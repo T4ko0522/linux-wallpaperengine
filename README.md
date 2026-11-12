@@ -122,7 +122,7 @@ linux-wallpaperengine --assets-dir /path/to/assets
 
 ### 2. Build from Source
 
-For the pinned Nix development environment, see [Development](docs/DEVELOPMENT.md).
+For the pinned Nix development environment, see [Development](docs/DEVELOPMENT.md). Design, migration, and validation documents are listed in the [documentation index](docs/README.md).
 
 > ⚠️ If you installed the AUR package mentioned before, you can skip this step.
 

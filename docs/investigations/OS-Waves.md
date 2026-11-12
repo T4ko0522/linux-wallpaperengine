@@ -1,5 +1,7 @@
 # OS Waves (3014738359) - Rendering Issues Investigation
 
+> 過去の調査記録（調査日は未記録）。以下の症状・実装説明・行番号は調査時点のもので、現在の未修正一覧ではない。2026-11-13 時点の実装には [CText の描画経路](../../src/WallpaperEngine/Render/Wallpapers/CScene.cpp) があるため、「text unsupported」は現状には当てはまらない。この壁紙の全症状を再検証した記録ではない。
+
 Investigation of rendering differences between linux-wallpaperengine and the native
 Windows Wallpaper Engine for the OS Waves wallpaper (workshop ID 3014738359).
 

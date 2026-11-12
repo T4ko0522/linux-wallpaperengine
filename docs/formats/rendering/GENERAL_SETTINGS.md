@@ -1,5 +1,6 @@
 # General scene settings
-- ambientcolor: Color to use when clearing the scene
+- ambientcolor: Ambient light color
+- clearcolor: Color to use when clearing the scene
 - bloom: Whether bloom is enabled or not
 
 - orthogonalprojection:

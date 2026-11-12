@@ -99,7 +99,7 @@ def write_json(path, data):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--inventory', type=Path, default=ROOT / 'docs/REWRITE_ISSUES.json')
+    parser.add_argument('--inventory', type=Path, default=ROOT / 'docs/rewrite/ISSUES.json')
     parser.add_argument('--cache', type=Path, default=ROOT / '.cache/rewrite')
     parser.add_argument('--offline', action='store_true', help='Use the cached REST pages')
     args = parser.parse_args()
