@@ -1,7 +1,10 @@
 #pragma once
 
 #include "MemoryStreamProtocol.h"
-#include "WallpaperEngine/Render/RenderContext.h"
+#include "WallpaperEngine/Render/Helpers/ContextAware.h"
+
+#include <filesystem>
+#include <optional>
 
 #include <GL/glew.h>
 #include <mpv/client.h>
@@ -9,16 +12,16 @@
 #include <string>
 
 namespace WallpaperEngine::VideoPlayback::MPV {
-class GLPlayer : public Helpers::ContextAware {
+class GLPlayer : public Render::Helpers::ContextAware {
     friend struct MemoryStreamProtocol;
 
 public:
     GLPlayer (
-	RenderContext& context, GLuint outputTexture, const std::filesystem::path& file, int64_t baseWidth,
+	Render::RenderContext& context, GLuint outputTexture, const std::filesystem::path& file, int64_t baseWidth,
 	int64_t baseHeight, GLuint fbo = GL_NONE
     );
     GLPlayer (
-	RenderContext& context, GLuint outputTexture, MemoryStreamProtocolUniquePtr stream, int64_t baseWidth,
+	Render::RenderContext& context, GLuint outputTexture, MemoryStreamProtocolUniquePtr stream, int64_t baseWidth,
 	int64_t baseHeight, GLuint fbo = GL_NONE
     );
     ~GLPlayer () override;

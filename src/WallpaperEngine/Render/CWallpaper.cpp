@@ -6,8 +6,10 @@
 
 #include "WallpaperEngine/Data/Model/Project.h"
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
+#include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 
 using namespace WallpaperEngine::Render;
+using WallpaperEngine::Data::Utils::ScopeGuard;
 
 CWallpaper::CWallpaper (
     const Wallpaper& wallpaperData, RenderContext& context, AudioContext& audioContext,
@@ -15,6 +17,7 @@ CWallpaper::CWallpaper (
 ) :
     ContextAware (context), FBOProvider (nullptr), m_wallpaperData (wallpaperData), m_audioContext (audioContext),
     m_state (scalingMode, clampMode) {
+    ScopeGuard rollback ([this] { this->releaseGL (); });
     // generate the VAO to stop opengl from complaining
     glGenVertexArrays (1, &this->m_vaoBuffer);
     glBindVertexArray (this->m_vaoBuffer);
@@ -34,21 +37,20 @@ CWallpaper::CWallpaper (
     glGenBuffers (1, &this->m_positionBuffer);
     glBindBuffer (GL_ARRAY_BUFFER, this->m_positionBuffer);
     glBufferData (GL_ARRAY_BUFFER, sizeof (position), position, GL_STATIC_DRAW);
+    rollback.cancel ();
 }
 
-CWallpaper::~CWallpaper () {
-    // destroy shader programs
-    GLuint attachedShaders[2];
-    GLsizei attachedCount = 0;
+CWallpaper::~CWallpaper () { this->releaseGL (); }
 
-    // destroy shaders (we only attach 2 to each program)
-    glGetAttachedShaders (this->m_shader, 2, &attachedCount, attachedShaders);
-
-    for (auto i = 0; i < attachedCount; i++) {
-	glDeleteShader (attachedShaders[i]);
+void CWallpaper::releaseGL () {
+    if (this->m_shader != GL_NONE) {
+	GLint currentProgram = GL_NONE;
+	glGetIntegerv (GL_CURRENT_PROGRAM, &currentProgram);
+	if (static_cast<GLuint> (currentProgram) == this->m_shader) {
+	    glUseProgram (GL_NONE);
+	}
+	glDeleteProgram (this->m_shader);
     }
-
-    glDeleteProgram (this->m_shader);
 
     // destroy used buffers
     glDeleteBuffers (1, &this->m_texCoordBuffer);
@@ -67,6 +69,7 @@ GLuint CWallpaper::getWallpaperTexture () const { return this->m_sceneFBO->getTe
 void CWallpaper::setupShaders () {
     // reserve shaders in OpenGL
     const GLuint vertexShaderID = glCreateShader (GL_VERTEX_SHADER);
+    ScopeGuard releaseVertex ([vertexShaderID] { glDeleteShader (vertexShaderID); });
 
     // give shader's source code to OpenGL to be compiled
     const char* sourcePointer = "#version 330\n"
@@ -90,21 +93,15 @@ void CWallpaper::setupShaders () {
     glGetShaderiv (vertexShaderID, GL_INFO_LOG_LENGTH, &infoLogLength);
 
     if (infoLogLength > 0) {
-	const auto logBuffer = new char[infoLogLength + 1];
-	// ensure logBuffer ends with a \0
-	memset (logBuffer, 0, infoLogLength + 1);
+	std::string logBuffer (infoLogLength, '\0');
 	// get information about the error
-	glGetShaderInfoLog (vertexShaderID, infoLogLength, nullptr, logBuffer);
-	// throw an exception about the issue
-	const std::string message = logBuffer;
-	// free the buffer
-	delete[] logBuffer;
-	// throw an exception
-	sLog.exception (message);
+	glGetShaderInfoLog (vertexShaderID, infoLogLength, nullptr, logBuffer.data ());
+	sLog.exception (logBuffer.c_str ());
     }
 
     // reserve shaders in OpenGL
     const GLuint fragmentShaderID = glCreateShader (GL_FRAGMENT_SHADER);
+    ScopeGuard releaseFragment ([fragmentShaderID] { glDeleteShader (fragmentShaderID); });
 
     // give shader's source code to OpenGL to be compiled
     sourcePointer = "#version 330\n"
@@ -127,17 +124,10 @@ void CWallpaper::setupShaders () {
     glGetShaderiv (fragmentShaderID, GL_INFO_LOG_LENGTH, &infoLogLength);
 
     if (infoLogLength > 0) {
-	const auto logBuffer = new char[infoLogLength + 1];
-	// ensure logBuffer ends with a \0
-	memset (logBuffer, 0, infoLogLength + 1);
+	std::string logBuffer (infoLogLength, '\0');
 	// get information about the error
-	glGetShaderInfoLog (fragmentShaderID, infoLogLength, nullptr, logBuffer);
-	// throw an exception about the issue
-	const std::string message = logBuffer;
-	// free the buffer
-	delete[] logBuffer;
-	// throw an exception
-	sLog.exception (message);
+	glGetShaderInfoLog (fragmentShaderID, infoLogLength, nullptr, logBuffer.data ());
+	sLog.exception (logBuffer.c_str ());
     }
 
     // create the final program
@@ -154,25 +144,15 @@ void CWallpaper::setupShaders () {
     glGetProgramiv (this->m_shader, GL_INFO_LOG_LENGTH, &infoLogLength);
 
     if (infoLogLength > 0) {
-	const auto logBuffer = new char[infoLogLength + 1];
-	// ensure logBuffer ends with a \0
-	memset (logBuffer, 0, infoLogLength + 1);
+	std::string logBuffer (infoLogLength, '\0');
 	// get information about the error
-	glGetProgramInfoLog (this->m_shader, infoLogLength, nullptr, logBuffer);
-	// throw an exception about the issue
-	const std::string message = logBuffer;
-	// free the buffer
-	delete[] logBuffer;
-	// throw an exception
-	sLog.exception (message);
+	glGetProgramInfoLog (this->m_shader, infoLogLength, nullptr, logBuffer.data ());
+	sLog.exception (logBuffer.c_str ());
     }
 
     // after being liked shaders can be dettached and deleted
     glDetachShader (this->m_shader, vertexShaderID);
     glDetachShader (this->m_shader, fragmentShaderID);
-
-    glDeleteShader (vertexShaderID);
-    glDeleteShader (fragmentShaderID);
 
     // get textures
     this->g_Texture0 = glGetUniformLocation (this->m_shader, "g_Texture0");
@@ -199,8 +179,8 @@ void CWallpaper::updateUVs (const glm::ivec4& viewport, const bool vflip) {
 void CWallpaper::render (
     const glm::ivec4& viewport, const bool vflip, const glm::ivec2& globalPosition, const glm::ivec2& logicalSize
 ) {
-    // Get current frame counter from the driver to avoid redundant scene renders
-    const uint32_t currentFrame = this->getContext ().getDriver ().getFrameCounter ();
+    // Shared wallpapers draw the scene once per frame.
+    const auto currentFrame = this->getContext ().getFrame ().number;
     const bool needsSceneRender = (currentFrame != this->m_lastRenderedFrame);
     const glm::ivec4 sceneViewport = this->m_spanInfo.has_value ()
 	? glm::ivec4 { 0, 0, this->m_spanInfo->totalBounds.z, this->m_spanInfo->totalBounds.w }
@@ -210,6 +190,7 @@ void CWallpaper::render (
     glPushDebugGroup (GL_DEBUG_SOURCE_APPLICATION, 0, -1, "Rendering scene");
 #endif /* !NDEBUG */
     if (needsSceneRender) {
+	glColorMask (GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 	this->renderFrame (sceneViewport);
 	this->m_lastRenderedFrame = currentFrame;
     }
@@ -276,6 +257,7 @@ void CWallpaper::render (
     glViewport (viewport.x, viewport.y, viewport.z, viewport.w);
 
     glBindFramebuffer (GL_FRAMEBUFFER, this->m_destFramebuffer);
+    glColorMask (GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 
     glBindVertexArray (this->m_vaoBuffer);
 

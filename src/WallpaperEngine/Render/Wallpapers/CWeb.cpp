@@ -95,7 +95,7 @@ CWeb::CWeb (
 
     CefBrowserSettings browserSettings;
     // CEF accepts windowless frame rate limits between 1 and 60 FPS.
-    const int maximumFPS = context.getApp ().getContext ().settings.render.maximumFPS;
+    const int maximumFPS = context.getSettings ().maximumFPS;
     browserSettings.windowless_frame_rate = std::clamp (maximumFPS, 1, 60);
 
     this->m_client
@@ -168,11 +168,11 @@ void CWeb::updateMouse (const glm::ivec4& viewport) {
     auto host = browser->GetHost ();
 
     // update virtual mouse position first
-    auto& input = this->getContext ().getInputContext ().getMouseInput ();
+    const auto& input = this->getContext ().getFrame ().mouse;
 
-    const glm::dvec2 position = input.position ();
-    const auto leftClick = input.leftClick ();
-    const auto rightClick = input.rightClick ();
+    const glm::dvec2 position = input.position;
+    const auto leftClick = input.leftClick;
+    const auto rightClick = input.rightClick;
 
     CefMouseEvent evt;
     // Set mouse current position. Maybe clamps are not needed

@@ -19,6 +19,9 @@
           ./CMakeLists.txt
           ./CMakeModules
           ./LICENSE
+          ./include
+          ./tests/abi
+          ./tests/rewrite/fixtures
           ./protocols
           ./src
         ];
@@ -53,6 +56,7 @@
             ffmpeg
             gdb
             nixfmt
+            pulseaudio
             rust-analyzer
             rustc
             rustfmt
@@ -147,6 +151,7 @@
           devShells.comparison = pkgs.mkShellNoCC {
             packages = with pkgs; [
               dbus
+              cmake
               ffmpeg
               (lib.getBin imagemagick)
               mesa-demos
@@ -158,7 +163,11 @@
             LIBGL_DRIVERS_PATH = "${pkgs.mesa}/lib/dri";
             __EGL_VENDOR_LIBRARY_FILENAMES = "${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json";
             __GLX_VENDOR_LIBRARY_NAME = "mesa";
-            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.mesa ];
+            # ASan's dlopen interceptor needs SDL2-compat's SDL3 dependency on the search path.
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
+              pkgs.mesa
+              (pkgs.sdl3.override { traySupport = false; })
+            ];
           };
         }
       );

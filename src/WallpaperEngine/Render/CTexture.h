@@ -82,7 +82,7 @@ private:
     /** The texture header */
     TextureUniquePtr m_header;
     /** OpenGL's texture ID */
-    GLuint* m_textureID = nullptr;
+    std::vector<GLuint> m_textureID;
     /** Resolution vector of the texture */
     glm::vec4 m_resolution {};
     /** The video player in use */

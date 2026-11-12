@@ -7,7 +7,6 @@
 #include "Modules/ScriptModule.h"
 #include "SceneObject.h"
 
-#include <chrono>
 #include <future>
 #include <map>
 #include <memory>
@@ -18,6 +17,7 @@
 
 #include "WallpaperEngine/Data/Model/DynamicValue.h"
 #include "WallpaperEngine/Data/Model/Types.h"
+#include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Media/MediaSource.h"
 
 namespace WallpaperEngine::Media {
@@ -64,6 +64,7 @@ public:
     JSContext* getContext () const { return m_context; }
     JSValue getGlobalThis () const { return m_globalThis; }
     LoadedModule* getRunningModule () const { return m_runningModule; }
+    const ScriptPropertiesObject* getScriptPropertiesObject () const { return m_scriptPropertiesObject.get (); }
     JSValue dynamicToJs (DynamicValue& value) const;
 
     /**
@@ -118,10 +119,10 @@ public:
      * Advance a layer by one frame.
      *
      * On the first call, invokes `init()` (if defined) before `update()`.
-     * Updates a `thisScene` context visible to the script (time, fps).
+     * Layer clock reads use the current scene frame.
      * Silently no-ops if the handle is invalid.
      */
-    void tickLayer (ScriptLayerHandle handle, double time, double deltaTime, double fps);
+    void tickLayer (ScriptLayerHandle handle);
 
     /**
      * Read the current value of `thisLayer.text` for the given layer.
@@ -142,6 +143,7 @@ private:
     JSValue call (JSValue module, int argc, JSValueConst argv[], const char* name);
 
     void installBuiltins ();
+    void releaseScript ();
 
     void notifyMediaUpdate (const Media::MediaSource::MediaInfo& media);
 
@@ -150,7 +152,8 @@ private:
 
     JSRuntime* m_runtime = nullptr;
     JSContext* m_context = nullptr;
-    JSValue m_globalThis;
+    JSValue m_globalThis = JS_UNDEFINED;
+    JSValue m_tickTimers = JS_UNDEFINED;
     Render::Wallpapers::CScene& m_scene;
     std::unique_ptr<EngineObject> m_engineObject;
     std::unique_ptr<InputObject> m_inputObject;
@@ -166,10 +169,10 @@ private:
     ScriptLayerHandle m_nextLayerId = 1;
     bool m_layerRegistryReady = false;
     std::map<ScriptLayerHandle, bool> m_layerInitialized;
-    bool m_builtinsInstalled = false;
     Media::MediaSource& m_mediaSource;
-    std::function<void ()> m_unregisterMediaUpdateCallback;
-    std::function<void ()> m_unregisterAlbumArtUpdateCallback;
+    using MediaSubscription = Data::Utils::ScopeGuard<std::function<void ()>>;
+    std::optional<MediaSubscription> m_mediaSubscription;
+    std::optional<MediaSubscription> m_albumArtSubscription;
 
     JSObjectAdapters m_adapters;
 };

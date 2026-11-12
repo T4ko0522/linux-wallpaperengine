@@ -103,7 +103,7 @@ private:
     ApplicationContext& m_context;
     WaylandMouseInput m_mouseInput;
 
-    std::chrono::high_resolution_clock::time_point renderStart = std::chrono::high_resolution_clock::now ();
+    std::chrono::steady_clock::time_point renderStart = std::chrono::steady_clock::now ();
 };
 } // namespace WallpaperEngine::Render::Drivers
 #endif /* ENABLE_WAYLAND */

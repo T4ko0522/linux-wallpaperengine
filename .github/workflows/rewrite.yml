@@ -10,6 +10,7 @@ on:
       - 'tools/check-dev-environment.sh'
       - 'CMakeModules/**'
       - 'src/**'
+      - 'include/**'
       - 'protocols/**'
       - '.gitmodules'
       - 'LICENSE'
@@ -28,6 +29,7 @@ on:
       - 'tools/check-dev-environment.sh'
       - 'CMakeModules/**'
       - 'src/**'
+      - 'include/**'
       - 'protocols/**'
       - '.gitmodules'
       - 'LICENSE'
@@ -89,7 +91,7 @@ jobs:
         run: nix build --print-build-logs .#checks.x86_64-linux.dev-environment
       - name: Configure development build
         run: |
-          nix develop -c cmake --preset dev
+          nix develop -c cmake --preset dev -DWALLPAPER_SANITIZE_LIFECYCLE=ON
           nix develop -c ninja -C build/dev -n linux-wallpaperengine tests
       - name: Test CEF selection
         run: nix develop -c python -m unittest discover -s tests/cmake -v
@@ -97,6 +99,11 @@ jobs:
         run: |
           nix develop -c cmake --build build/dev --target media-source-test
           nix develop -c ctest --test-dir build/dev -R '^media-' --output-on-failure
+      - name: Test scene ABI and audio lifecycle
+        run: |
+          nix develop -c cmake --build build/dev --target scene-abi-contract scene-abi-render scene-abi-media scene-script-clock-test scene-abi-lifecycle scene-abi-lifecycle-sanitized audio-playback-test audio-capture-test
+          nix develop .#comparison -c env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ctest --test-dir build/dev -R '^(scene-abi-|scene-script-clock|audio-playback-)' --output-on-failure --no-tests=error
+          nix develop .#comparison -c ctest --test-dir build/dev -R '^audio-capture-' --output-on-failure --no-tests=error
       - name: Test issue synchronization
         run: nix develop -c python -m unittest discover -s tests/rewrite_issues -v
       - name: Test comparison fixtures

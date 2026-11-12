@@ -1,8 +1,11 @@
+#include <catch2/catch_approx.hpp>
 #include <catch2/catch_test_macros.hpp>
 
+#include "WallpaperEngine/Data/Builders/ColorBuilder.h"
 #include "WallpaperEngine/Data/Model/Property.h"
 #include "WallpaperEngine/Data/Parsers/PropertyParser.h"
 
+using WallpaperEngine::Data::Builders::ColorBuilder;
 using WallpaperEngine::Data::JSON::JSON;
 using WallpaperEngine::Data::Model::DynamicValue;
 using WallpaperEngine::Data::Model::PropertyCombo;
@@ -105,4 +108,33 @@ TEST_CASE ("Combo properties keep adjacent large integer options distinct", "[pr
     REQUIRE (std::holds_alternative<uint64_t> (option->selection.value));
     CHECK (std::get<uint64_t> (option->selection.value) == 9007199254740993ULL);
     CHECK (option->label == "Exact");
+}
+
+TEST_CASE ("Hex colors preserve their RGB channels and alpha", "[property-parser]") {
+    for (const auto* text : { "#f00", "#ff0000" }) {
+	const auto color = ColorBuilder::parse (text, 0.25f);
+	CHECK (color.r == 1.0f);
+	CHECK (color.g == 0.0f);
+	CHECK (color.b == 0.0f);
+	CHECK (color.a == 0.25f);
+    }
+
+    const auto shorthand = ColorBuilder::parse ("#f008", 0.25f);
+    CHECK (shorthand.r == 1.0f);
+    CHECK (shorthand.g == 0.0f);
+    CHECK (shorthand.b == 0.0f);
+    CHECK (shorthand.a == Catch::Approx (136.0f / 255.0f));
+
+    const auto rgba = ColorBuilder::parse ("#12ab3480", 0.25f);
+    CHECK (rgba.r == Catch::Approx (18.0f / 255.0f));
+    CHECK (rgba.g == Catch::Approx (171.0f / 255.0f));
+    CHECK (rgba.b == Catch::Approx (52.0f / 255.0f));
+    CHECK (rgba.a == Catch::Approx (128.0f / 255.0f));
+
+    const auto white = ColorBuilder::parse ("#ffffffff");
+    CHECK (white.r == 1.0f);
+    CHECK (white.g == 1.0f);
+    CHECK (white.b == 1.0f);
+    CHECK (white.a == 1.0f);
+    CHECK_THROWS_AS (ColorBuilder::parse ("#01ffzz"), std::invalid_argument);
 }

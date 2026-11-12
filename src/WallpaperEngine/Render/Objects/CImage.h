@@ -62,6 +62,7 @@ protected:
 
 private:
     void loadPuppetMesh ();
+    void releaseBuffers ();
     void updatePuppetPositions ();
     ResolvedTransform updateGeometryBuffers ();
     [[nodiscard]] glm::vec2 resolveGeometrySize (float sceneWidth, float sceneHeight, glm::vec3& origin) const;
@@ -76,11 +77,11 @@ private:
 	bool& inTargetEffectSequence
     );
 
-    GLuint m_sceneSpacePosition;
-    GLuint m_copySpacePosition;
-    GLuint m_passSpacePosition;
-    GLuint m_texcoordCopy;
-    GLuint m_texcoordPass;
+    GLuint m_sceneSpacePosition = GL_NONE;
+    GLuint m_copySpacePosition = GL_NONE;
+    GLuint m_passSpacePosition = GL_NONE;
+    GLuint m_texcoordCopy = GL_NONE;
+    GLuint m_texcoordPass = GL_NONE;
     GLuint m_puppetSpacePosition = GL_NONE;
     GLuint m_puppetTexCoord = GL_NONE;
     GLuint m_puppetIndices = GL_NONE;
@@ -107,7 +108,7 @@ private:
 
     const Image& m_image;
 
-    std::vector<Effects::CPass*> m_passes = {};
+    std::vector<std::unique_ptr<Effects::CPass>> m_passes;
     std::vector<MaterialPassUniquePtr> m_virtualPassess = {};
 
     glm::vec4 m_pos = {};

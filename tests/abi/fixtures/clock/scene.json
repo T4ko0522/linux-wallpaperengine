@@ -1,0 +1,27 @@
+{
+  "camera": {
+    "center": "0 0 0",
+    "eye": "0 0 1",
+    "up": "0 1 0"
+  },
+  "general": {
+    "orthogonalprojection": {
+      "width": 160,
+      "height": 96
+    },
+    "clearcolor": "0.2 0.4 0.8"
+  },
+  "objects": [
+    {
+      "id": 1,
+      "name": "Clock-gated text",
+      "text": {
+        "value": "",
+        "script": "const born = Date.now();\nconst started = engine.runtime;\nconst initialAliases = engine.time === started && thisScene.time === started && thisScene.dt === 0 && thisScene.fps === 60;\nlet ready = false;\nengine.setTimeout(() => { ready = thisScene.currentTime === engine.runtime; }, 1000);\nexport function update(value) {\n    return born === 1704067200123 && started === 10 && initialAliases && ready &&\n        Date.now() === 1704067201123 && new Date().getTime() === 1704067201123 ? 'F' : '';\n}"
+      },
+      "font": "materials/fonts/fixture.ttf",
+      "pointsize": 16,
+      "origin": "80 48 0"
+    }
+  ]
+}

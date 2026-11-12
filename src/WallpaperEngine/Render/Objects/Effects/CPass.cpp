@@ -4,8 +4,10 @@
 
 #include "WallpaperEngine/Render/Helpers/ContextAware.h"
 
+#include "WallpaperEngine/Audio/Drivers/Recorders/PlaybackRecorder.h"
 #include "WallpaperEngine/Data/Model/Effect.h"
 #include "WallpaperEngine/Data/Model/Material.h"
+#include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 
 #include "WallpaperEngine/Render/CFBO.h"
 #include "WallpaperEngine/Render/Objects/CImage.h"
@@ -25,9 +27,7 @@ using namespace WallpaperEngine::Render::Objects;
 
 using namespace WallpaperEngine::Render::Shaders::Variables;
 using namespace WallpaperEngine::Render::Objects::Effects;
-
-extern float g_Time;
-extern float g_Daytime;
+using WallpaperEngine::Data::Utils::ScopeGuard;
 
 const TextureMap DEFAULT_BINDS = {};
 const ImageEffectPassOverride DEFAULT_OVERRIDE = {};
@@ -58,29 +58,12 @@ CPass::CPass (
 
 CPass::~CPass () {
     glDeleteVertexArrays (1, &m_vao);
-    this->m_vao = GL_NONE;
-
-    // destroy shader programs
-    if (!glIsProgram (this->m_programID)) {
-	return; // program already invalid or deleted
+    GLint currentProgram = GL_NONE;
+    glGetIntegerv (GL_CURRENT_PROGRAM, &currentProgram);
+    if (static_cast<GLuint> (currentProgram) == this->m_programID) {
+	glUseProgram (GL_NONE);
     }
-
-    GLint shaderCount = 0;
-    glGetProgramiv (this->m_programID, GL_ATTACHED_SHADERS, &shaderCount);
-
-    if (shaderCount > 0) {
-	std::vector<GLuint> attachedShaders (shaderCount);
-	glGetAttachedShaders (this->m_programID, shaderCount, nullptr, attachedShaders.data ());
-
-	for (GLuint s : attachedShaders) {
-	    if (glIsShader (s)) {
-		glDeleteShader (s);
-	    }
-	}
-    }
-
     glDeleteProgram (this->m_programID);
-    this->m_programID = 0;
 }
 
 std::shared_ptr<const TextureProvider> CPass::resolveTexture (
@@ -214,9 +197,7 @@ std::shared_ptr<const TextureProvider> CPass::resolveTexture0 () {
 	return texture0;
     }
 
-    auto& chain = it->second;
-
-    do {
+    for (auto chain = it->second; chain != nullptr; chain = chain->next) {
 	texture0 = chain->texture;
 
 	if (texture0 == nullptr) {
@@ -230,9 +211,7 @@ std::shared_ptr<const TextureProvider> CPass::resolveTexture0 () {
 	} else if (texture0->isReady ()) {
 	    return texture0;
 	}
-
-	chain = chain->next;
-    } while (chain != nullptr);
+    }
 
     // got to the end of the chain, use previous input or current input if available
     if (this->m_previousInput != nullptr && this->m_previousInput->isReady ()) {
@@ -251,9 +230,8 @@ CPass::resolveTextureAnimationState (const std::shared_ptr<const TextureProvider
 	return state;
     }
 
-    double currentRenderTime = fmod (
-	static_cast<double> (this->getContext ().getDriver ().getRenderTime ()), this->m_renderable.getAnimationTime ()
-    );
+    double currentRenderTime
+	= fmod (static_cast<double> (this->getContext ().getFrame ().time), this->m_renderable.getAnimationTime ());
 
     for (const auto& frameCur : texture->getFrames ()) {
 	currentRenderTime -= frameCur->frametime;
@@ -455,7 +433,7 @@ void CPass::render () {
     // set the VAO for now
     glBindVertexArray (this->m_vao);
 
-    const auto& debug = this->getContext ().getApp ().getContext ().settings.render.debug;
+    const auto& debug = this->getContext ().getSettings ().debug;
     if (debug.passLog) {
 	sLog.out (
 	    "Render pass object=", this->m_renderable.getId (), " shader=", this->m_pass.shader,
@@ -543,7 +521,7 @@ const MaterialPass& CPass::getPass () const { return this->m_pass; }
 
 std::optional<std::reference_wrapper<std::string>> CPass::getTarget () const { return this->m_target; }
 
-Render::Shaders::Shader* CPass::getShader () const { return this->m_shader; }
+Render::Shaders::Shader* CPass::getShader () const { return this->m_shader.get (); }
 
 GLuint CPass::getProgramID () const { return this->m_programID; }
 
@@ -558,6 +536,7 @@ void CPass::setGeometryCallback (
 GLuint CPass::compileShader (const char* shader, GLuint type) {
     // reserve shaders in OpenGL
     const GLuint shaderID = glCreateShader (type);
+    ScopeGuard releaseShader ([shaderID] { glDeleteShader (shaderID); });
 
     glShaderSource (shaderID, 1, &shader, nullptr);
     glCompileShader (shaderID);
@@ -570,17 +549,12 @@ GLuint CPass::compileShader (const char* shader, GLuint type) {
     glGetShaderiv (shaderID, GL_INFO_LOG_LENGTH, &infoLogLength);
 
     if (infoLogLength > 0) {
-	const auto logBuffer = new char[infoLogLength + 1];
-	// ensure logBuffer ends with a \0
-	memset (logBuffer, 0, infoLogLength + 1);
+	std::string logBuffer (infoLogLength, '\0');
 	// get information about the error
-	glGetShaderInfoLog (shaderID, infoLogLength, nullptr, logBuffer);
+	glGetShaderInfoLog (shaderID, infoLogLength, nullptr, logBuffer.data ());
 	// throw an exception about the issue
 	std::stringstream buffer;
 	buffer << logBuffer << std::endl << "Compiled source code:" << std::endl << shader;
-	// free the buffer
-	delete[] logBuffer;
-
 	if (result == GL_FALSE) {
 	    // shader compilation failed completely, throw an exception
 	    sLog.exception (buffer.str ());
@@ -590,6 +564,11 @@ GLuint CPass::compileShader (const char* shader, GLuint type) {
 	}
     }
 
+    if (result != GL_TRUE) {
+	sLog.exception ("Shader compilation failed");
+    }
+
+    releaseShader.cancel ();
     return shaderID;
 }
 
@@ -621,7 +600,7 @@ void CPass::setupShaders () {
 	passTextures.insert_or_assign (index, texture);
     }
 
-    this->m_shader = new Render::Shaders::Shader (
+    this->m_shader = std::make_unique<Render::Shaders::Shader> (
 	this->m_renderable.getAssetLocator (), shaderName, this->m_combos, this->m_override.combos, passTextures,
 	this->m_override.textures, this->m_override.constants
     );
@@ -631,9 +610,12 @@ void CPass::setupShaders () {
 
     // compile the shaders
     const GLuint vertexShaderID = compileShader (vertex.c_str (), GL_VERTEX_SHADER);
+    ScopeGuard releaseVertex ([vertexShaderID] { glDeleteShader (vertexShaderID); });
     const GLuint fragmentShaderID = compileShader (fragment.c_str (), GL_FRAGMENT_SHADER);
+    ScopeGuard releaseFragment ([fragmentShaderID] { glDeleteShader (fragmentShaderID); });
     // create the final program
     this->m_programID = glCreateProgram ();
+    ScopeGuard releaseProgram ([this] { glDeleteProgram (this->m_programID); });
     // link the shaders together
     glAttachShader (this->m_programID, vertexShaderID);
     glAttachShader (this->m_programID, fragmentShaderID);
@@ -646,21 +628,15 @@ void CPass::setupShaders () {
     glGetProgramiv (this->m_programID, GL_INFO_LOG_LENGTH, &infoLogLength);
 
     if (infoLogLength > 0) {
-	const auto logBuffer = new char[infoLogLength + 1];
-	// ensure logBuffer ends with a \0
-	memset (logBuffer, 0, infoLogLength + 1);
+	std::string logBuffer (infoLogLength, '\0');
 	// get information about the error
-	glGetProgramInfoLog (this->m_programID, infoLogLength, nullptr, logBuffer);
-	// throw an exception about the issue
-	const std::string message = logBuffer;
-	// free the buffer
-	delete[] logBuffer;
+	glGetProgramInfoLog (this->m_programID, infoLogLength, nullptr, logBuffer.data ());
 	if (result == GL_FALSE) {
 	    // shader compilation failed completely, throw an exception
-	    sLog.exception (message);
+	    sLog.exception (logBuffer.c_str ());
 	} else {
 	    // some warning was emitted, log the error and keep chuging along
-	    sLog.error (message);
+	    sLog.error (logBuffer.c_str ());
 	}
     }
 
@@ -670,12 +646,13 @@ void CPass::setupShaders () {
     glObjectLabel (GL_SHADER, fragmentShaderID, -1, (shaderName + ".frag").c_str ());
 #endif /* DEBUG */
 
-    // after being liked shaders can be dettached and deleted
+    if (result != GL_TRUE) {
+	sLog.exception ("Shader program link failed");
+    }
+
+    // The program retains the linked executable after the shaders are detached.
     glDetachShader (this->m_programID, vertexShaderID);
     glDetachShader (this->m_programID, fragmentShaderID);
-
-    glDeleteShader (vertexShaderID);
-    glDeleteShader (fragmentShaderID);
 
     // first setup the default values, these will be overwritten by future values
     this->setupShaderVariables ();
@@ -687,6 +664,7 @@ void CPass::setupShaders () {
     // support three textures for now
     this->g_Texture0Rotation = glGetUniformLocation (this->m_programID, "g_Texture0Rotation");
     this->g_Texture0Translation = glGetUniformLocation (this->m_programID, "g_Texture0Translation");
+    releaseProgram.cancel ();
 }
 
 void CPass::setupAttributes () {
@@ -866,8 +844,8 @@ void CPass::setupUniforms () {
 	this->addUniform ("g_CompositeColor", renderable.getCompositeColor ());
     }
     // add some external variables
-    this->addUniform ("g_Time", &g_Time);
-    this->addUniform ("g_Daytime", &g_Daytime);
+    this->addUniform ("g_Time", &this->getContext ().getFrame ().time);
+    this->addUniform ("g_Daytime", &this->getContext ().getFrame ().daytime);
     // add model-view-projection matrix
     this->addUniform ("g_ModelViewProjectionMatrixInverse", &this->m_modelViewProjectionMatrixInverse);
     this->addUniform ("g_ModelViewProjectionMatrix", &this->m_modelViewProjectionMatrix);
@@ -897,7 +875,7 @@ void CPass::addAttribute (const std::string& name, GLint type, GLint elements, c
 	return;
     }
 
-    this->m_attribs.emplace_back (new AttribEntry (id, name, type, elements, value));
+    this->m_attribs.push_back (std::make_unique<AttribEntry> (id, name, type, elements, value));
 }
 
 template <typename T> void CPass::addUniform (const std::string& name, UniformType type, T value) {
@@ -908,70 +886,45 @@ template <typename T> void CPass::addUniform (const std::string& name, UniformTy
 	return;
     }
 
-    // free the uniform that's already registered if it's there already
-    const auto it = this->m_uniforms.find (name);
-
-    if (it != this->m_uniforms.end ()) {
-	delete it->second;
-    }
-
-    // build a copy of the value and allocate it somewhere
-    T* newValue = new T (value);
-
-    // uniform found, add it to the list
-    this->m_uniforms.insert_or_assign (name, new UniformEntry (id, name, type, newValue, 1));
+    auto ownedValue = std::make_shared<T> (value);
+    this->m_uniforms.insert_or_assign (
+	name, std::make_unique<UniformEntry> (id, name, type, ownedValue.get (), 1, ownedValue)
+    );
+    this->m_referenceUniforms.erase (name);
 }
 
 template <typename T> void CPass::addUniform (const std::string& name, UniformType type, T* value, int count) {
-    // this version is used to reference to system variables so things like g_Time works fine
-    GLint id = glGetUniformLocation (this->m_programID, name.c_str ());
-
-    // parameter not found, can be ignored
+    const GLint id = glGetUniformLocation (this->m_programID, name.c_str ());
     if (id == -1) {
 	return;
     }
 
-    // free the uniform that's already registered if it's there already
-
-    if (const auto it = this->m_uniforms.find (name); it != this->m_uniforms.end ()) {
-	delete it->second;
-    }
-
-    // uniform found, add it to the list
-    this->m_uniforms.insert_or_assign (name, new UniformEntry (id, name, type, value, count));
+    this->m_uniforms.insert_or_assign (name, std::make_unique<UniformEntry> (id, name, type, value, count));
+    this->m_referenceUniforms.erase (name);
 }
 
 template <typename T> void CPass::addUniform (const std::string& name, UniformType type, T** value) {
-    // this version is used to reference to system variables so things like g_Time works fine
     const GLint id = glGetUniformLocation (this->m_programID, name.c_str ());
-
-    // parameter not found, can be ignored
     if (id == -1) {
 	return;
     }
 
-    // free the uniform that's already registered if it's there already
-
-    if (const auto it = this->m_uniforms.find (name); it != this->m_uniforms.end ()) {
-	delete it->second;
-    }
-
-    // uniform found, add it to the list
     this->m_referenceUniforms.insert_or_assign (
-	name, new ReferenceUniformEntry (id, name, type, reinterpret_cast<const void**> (value))
+	name, std::make_unique<ReferenceUniformEntry> (id, name, type, reinterpret_cast<const void**> (value))
     );
+    this->m_uniforms.erase (name);
 }
 
 void CPass::setupShaderVariables () {
     for (const auto& cur : this->m_shader->getVertex ().getParameters ()) {
 	if (!this->m_uniforms.contains (cur->getName ())) {
-	    this->addUniform (cur);
+	    this->addUniform (cur.get ());
 	}
     }
 
     for (const auto& cur : this->m_shader->getFragment ().getParameters ()) {
 	if (!this->m_uniforms.contains (cur->getName ())) {
-	    this->addUniform (cur);
+	    this->addUniform (cur.get ());
 	}
     }
 

@@ -10,6 +10,7 @@
 #include <iterator>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -134,14 +135,20 @@ public:
 
     using Property::update;
     void update (const std::string& key, UpdateSource source) override {
+	if (!this->tryUpdate (key, source)) {
+	    sLog.error ("Combo value not found in combo options: ", key);
+	}
+    }
+
+    [[nodiscard]] bool tryUpdate (std::string_view key, UpdateSource source) {
 	const auto option = std::find_if (this->m_options.cbegin (), this->m_options.cend (), [&] (const auto& option) {
 	    return option.selection.key == key;
 	});
 	if (option == this->m_options.cend ()) {
-	    sLog.error ("Combo value not found in combo options: ", key);
-	    return;
+	    return false;
 	}
 	this->select (option, source);
+	return true;
     }
 
     [[nodiscard]] const ComboOption* getSelectedOption () const {

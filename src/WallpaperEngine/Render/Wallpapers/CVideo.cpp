@@ -1,4 +1,5 @@
 #include "CVideo.h"
+#include "WallpaperEngine/Audio/Drivers/AudioDriver.h"
 
 #include "WallpaperEngine/Data/Model/Project.h"
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
@@ -27,7 +28,7 @@ CVideo::CVideo (
     );
     // --silent disables audio (audio.enabled = false) and must mute video wallpapers too;
     // a volume of 0 mutes the mpv backend (matching what --volume 0 already does).
-    const auto& audioSettings = this->getContext ().getApp ().getContext ().settings.audio;
+    const auto& audioSettings = this->getContext ().getSettings ().audio;
     this->m_player->setVolume (audioSettings.enabled ? audioSettings.volume * 100.0 / 128.0 : 0.0);
     // make sure the video has at least one usage marked, this ensures the video plays
     this->m_player->incrementUsageCount ();
@@ -37,7 +38,7 @@ CVideo::~CVideo () { this->m_player->decrementUsageCount (); }
 
 void CVideo::renderFrame (const glm::ivec4& viewport) {
     // ensure the video's audio follows audio detection rules
-    if (this->getContext ().getApp ().getContext ().settings.audio.enabled
+    if (this->getContext ().getSettings ().audio.enabled
 	&& this->m_muted != this->getAudioContext ().getDriver ().getAudioDetector ().anythingPlaying ()) {
 	this->m_muted = !this->m_muted;
 

@@ -83,14 +83,21 @@ private:
 
     class UniformEntry {
     public:
-	UniformEntry (const GLint id, std::string name, UniformType type, const void* value, int count) :
-	    id (id), name (std::move (name)), type (type), value (value), count (count) { }
+	UniformEntry (
+	    const GLint id, std::string name, UniformType type, const void* value, int count,
+	    std::shared_ptr<const void> ownedValue = {}
+	) :
+	    id (id), name (std::move (name)), type (type), value (value), count (count),
+	    ownedValue (std::move (ownedValue)) { }
 
 	const GLint id;
 	std::string name;
 	UniformType type;
 	const void* value;
 	int count;
+
+    private:
+	std::shared_ptr<const void> ownedValue;
     };
 
     class ReferenceUniformEntry {
@@ -181,9 +188,9 @@ private:
     std::optional<std::reference_wrapper<std::string>> m_target;
     std::map<int, std::shared_ptr<const CFBO>> m_fbos = {};
     std::map<std::string, int> m_combos = {};
-    std::vector<AttribEntry*> m_attribs = {};
-    std::map<std::string, UniformEntry*> m_uniforms = {};
-    std::map<std::string, ReferenceUniformEntry*> m_referenceUniforms = {};
+    std::vector<std::unique_ptr<AttribEntry>> m_attribs = {};
+    std::map<std::string, std::unique_ptr<UniformEntry>> m_uniforms = {};
+    std::map<std::string, std::unique_ptr<ReferenceUniformEntry>> m_referenceUniforms = {};
     BlendingMode m_blendingmode = BlendingMode_Normal;
     const glm::mat4* m_modelViewProjectionMatrix;
     const glm::mat4* m_modelViewProjectionMatrixInverse;
@@ -195,14 +202,14 @@ private:
      */
     std::map<int, std::shared_ptr<TextureChainEntry>> m_textures = {};
 
-    Render::Shaders::Shader* m_shader = nullptr;
+    std::unique_ptr<Render::Shaders::Shader> m_shader;
 
     std::shared_ptr<const CFBO> m_drawTo = nullptr;
     std::shared_ptr<const TextureProvider> m_input = nullptr;
     std::shared_ptr<const TextureProvider> m_previousInput = nullptr;
     glm::vec4 m_texture0Resolution = {};
 
-    GLuint m_programID;
+    GLuint m_programID = GL_NONE;
 
     // shader variables used temporary
     GLint g_Texture0Rotation;

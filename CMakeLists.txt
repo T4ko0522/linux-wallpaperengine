@@ -307,6 +307,7 @@ include_directories(
     ${DBUS_INCLUDE_DIRS})
 
 set(COMMON_SOURCES
+    src/WallpaperEngine/Assets/SceneAssets.cpp
     src/External/MimeTypes/MimeTypes.cpp
     src/External/MimeTypes/MimeTypes.h
 
@@ -739,3 +740,109 @@ install(DIRECTORY ${TARGET_OUTPUT_DIRECTORY}/ DESTINATION .
     PATTERN "linux-wallpaperengine" EXCLUDE
     PATTERN "liblinux-wallpaperengine-lib.so" EXCLUDE
 )
+
+# C-facing scene entry points share the renderer used by the CLI.
+target_sources(linux-wallpaperengine-lib PRIVATE src/WallpaperEngine/ABI/Scene.cpp)
+target_include_directories(linux-wallpaperengine-lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+install(FILES include/wallpaperengine/scene.h DESTINATION include/wallpaperengine)
+if(BUILD_TESTING)
+    add_executable(scene-abi-contract tests/abi/scene_contract.c)
+    set_target_properties(scene-abi-contract PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_link_libraries(scene-abi-contract PRIVATE linux-wallpaperengine-lib)
+    target_compile_options(scene-abi-contract PRIVATE -UNDEBUG)
+    add_test(NAME scene-abi-contract COMMAND scene-abi-contract)
+    add_executable(audio-playback-test
+        src/WallpaperEngine/Audio/Testing/PlaybackLifecycle.cpp
+        src/WallpaperEngine/Audio/AudioContext.cpp
+        src/WallpaperEngine/Audio/AudioStream.cpp
+        src/WallpaperEngine/Audio/Drivers/AudioDriver.cpp
+        src/WallpaperEngine/Audio/Drivers/SDLAudioDriver.cpp
+        src/WallpaperEngine/Audio/Drivers/Detectors/AudioPlayingDetector.cpp
+        src/WallpaperEngine/Audio/Drivers/Recorders/PlaybackRecorder.cpp
+        src/WallpaperEngine/Logging/Log.cpp)
+    target_link_libraries(audio-playback-test PRIVATE ${SDL2_LIBRARIES} ${FFMPEG_LIBRARIES} Threads::Threads)
+    target_compile_options(audio-playback-test PRIVATE -UNDEBUG)
+    add_test(NAME audio-playback-lifecycle COMMAND audio-playback-test)
+    set_tests_properties(audio-playback-lifecycle PROPERTIES TIMEOUT 30)
+
+    add_executable(scene-abi-render tests/abi/scene_render.c)
+    set_target_properties(scene-abi-render PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_link_libraries(scene-abi-render PRIVATE linux-wallpaperengine-lib)
+    target_compile_options(scene-abi-render PRIVATE -UNDEBUG)
+    add_test(NAME scene-abi-render COMMAND scene-abi-render
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/scene
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/scene
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/broken-shader
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/authored-size
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/clock
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/parented-text)
+    set_tests_properties(scene-abi-render PROPERTIES TIMEOUT 60)
+
+    add_executable(scene-abi-media tests/abi/scene_media.c)
+    set_target_properties(scene-abi-media PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+    target_link_libraries(scene-abi-media PRIVATE linux-wallpaperengine-lib)
+    target_compile_options(scene-abi-media PRIVATE -UNDEBUG)
+    add_test(NAME scene-abi-media COMMAND scene-abi-media
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/media
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/authored-size)
+    set_tests_properties(scene-abi-media PROPERTIES TIMEOUT 30)
+
+    add_executable(audio-capture-test
+        src/WallpaperEngine/Audio/Testing/CaptureReconnect.cpp
+        src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp
+        src/WallpaperEngine/Audio/Drivers/Recorders/PlaybackRecorder.cpp
+        src/WallpaperEngine/Logging/Log.cpp)
+    target_link_libraries(audio-capture-test PRIVATE ${PULSEAUDIO_LIBRARY} kissfft)
+    target_compile_options(audio-capture-test PRIVATE -UNDEBUG)
+    find_program(PULSEAUDIO_EXECUTABLE pulseaudio)
+    if(PULSEAUDIO_EXECUTABLE)
+        add_test(NAME audio-capture-reconnect COMMAND audio-capture-test ${PULSEAUDIO_EXECUTABLE})
+        set_tests_properties(audio-capture-reconnect PROPERTIES TIMEOUT 20)
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_executable(scene-script-clock-test src/WallpaperEngine/Scripting/Testing/SceneClock.cpp)
+    target_link_libraries(scene-script-clock-test PRIVATE qjs)
+    add_test(NAME scene-script-clock COMMAND scene-script-clock-test)
+    set_tests_properties(scene-script-clock PROPERTIES TIMEOUT 15)
+
+    add_executable(scene-abi-lifecycle tests/abi/scene_lifecycle.cpp)
+    target_link_libraries(scene-abi-lifecycle PRIVATE linux-wallpaperengine-lib ${CMAKE_DL_LIBS})
+    target_compile_options(scene-abi-lifecycle PRIVATE -UNDEBUG)
+    set_target_properties(scene-abi-lifecycle PROPERTIES ENABLE_EXPORTS ON)
+    add_test(NAME scene-abi-lifecycle COMMAND scene-abi-lifecycle
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/authored-size
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/parented-text
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/puppet-effects
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/clock
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/broken-shader)
+    set_tests_properties(scene-abi-lifecycle PROPERTIES TIMEOUT 120)
+endif()
+
+option(WALLPAPER_SANITIZE_LIFECYCLE "Build the focused scene lifecycle sanitizer test" OFF)
+if(BUILD_TESTING AND WALLPAPER_SANITIZE_LIFECYCLE)
+    add_executable(scene-abi-lifecycle-sanitized
+        tests/abi/scene_lifecycle.cpp
+        src/WallpaperEngine/Scripting/ScriptEngine.cpp
+        src/WallpaperEngine/Scripting/EngineObject.cpp
+        src/WallpaperEngine/Scripting/ConsoleObject.cpp
+        src/WallpaperEngine/Scripting/InputObject.cpp
+        src/WallpaperEngine/Scripting/SceneObject.cpp
+        src/WallpaperEngine/Scripting/ScriptPropertiesObject.cpp
+        src/WallpaperEngine/Render/TextureCache.cpp)
+    target_link_libraries(scene-abi-lifecycle-sanitized PRIVATE linux-wallpaperengine-lib ${CMAKE_DL_LIBS})
+    target_compile_options(scene-abi-lifecycle-sanitized PRIVATE
+        -UNDEBUG -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
+    target_link_options(scene-abi-lifecycle-sanitized PRIVATE -fsanitize=address,undefined)
+    # Interpose instrumented SceneScript and subscription owners on the shared renderer.
+    set_target_properties(scene-abi-lifecycle-sanitized PROPERTIES ENABLE_EXPORTS ON)
+    add_test(NAME scene-abi-lifecycle-sanitized COMMAND scene-abi-lifecycle-sanitized
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/authored-size
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/parented-text
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/puppet-effects
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/clock
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/broken-shader)
+    set_tests_properties(scene-abi-lifecycle-sanitized PROPERTIES TIMEOUT 120
+        ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1;UBSAN_OPTIONS=halt_on_error=1")
+endif()

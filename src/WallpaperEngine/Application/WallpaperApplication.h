@@ -57,10 +57,6 @@ public:
      */
     void signal (int signal);
     /**
-     * @return Maps screens to loaded backgrounds
-     */
-    [[nodiscard]] const std::map<std::string, ProjectUniquePtr>& getBackgrounds () const;
-    /**
      * @return The current application context
      */
     [[nodiscard]] ApplicationContext& getContext () const;
@@ -89,6 +85,7 @@ private:
      * @param bg
      */
     AssetLocatorUniquePtr setupAssetLocator (const std::string& bg) const;
+    [[nodiscard]] std::vector<const AssetLocator*> getAssetLocators () const;
     /**
      * Initializes subsystems required for application operation
      */

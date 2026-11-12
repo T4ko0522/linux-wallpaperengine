@@ -431,10 +431,10 @@ void WaylandOpenGLDriver::dispatchEventQueue () {
 Output::Output& WaylandOpenGLDriver::getOutput () { return this->m_output; }
 
 float WaylandOpenGLDriver::getRenderTime () const {
-    return static_cast<float> (std::chrono::duration_cast<std::chrono::microseconds> (
-				   std::chrono::high_resolution_clock::now () - renderStart
+    return static_cast<float> (
+	       std::chrono::duration_cast<std::chrono::microseconds> (std::chrono::steady_clock::now () - renderStart)
+		   .count ()
 	   )
-				   .count ())
 	/ 1000000.0;
 }
 

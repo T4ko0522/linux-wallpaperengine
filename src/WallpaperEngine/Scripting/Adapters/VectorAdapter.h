@@ -21,7 +21,6 @@ public:
     void free (uint32_t vectorId);
 
 private:
-    JSValue m_prototype;
     uint32_t m_instanceId;
     std::string m_name;
     JSClassExoticMethods m_exoticMethods;

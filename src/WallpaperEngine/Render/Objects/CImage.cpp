@@ -18,9 +18,11 @@
 #include "WallpaperEngine/Data/Model/DynamicValue.h"
 #include "WallpaperEngine/Data/Model/Material.h"
 #include "WallpaperEngine/Data/Model/Object.h"
+#include "WallpaperEngine/Data/Model/Project.h"
 #include "WallpaperEngine/Data/Model/UserSetting.h"
 #include "WallpaperEngine/Data/Parsers/MaterialParser.h"
 #include "WallpaperEngine/Data/Parsers/PuppetParser.h"
+#include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Logging/Log.h"
 
 using namespace WallpaperEngine;
@@ -171,11 +173,9 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
 	    / static_cast<float> (this->getTexture ()->getTextureHeight (0));
     }
     // calculate the correct texCoord limits for the texture based on the texture screen size and real size
-    else if (
-	this->getTexture () != nullptr
-	&& (this->getTexture ()->getTextureWidth (0) != this->getTexture ()->getRealWidth ()
-	    || this->getTexture ()->getTextureHeight (0) != this->getTexture ()->getRealHeight ())
-    ) {
+    else if (this->getTexture () != nullptr
+	     && (this->getTexture ()->getTextureWidth (0) != this->getTexture ()->getRealWidth ()
+		 || this->getTexture ()->getTextureHeight (0) != this->getTexture ()->getRealHeight ())) {
 	// Account for padding in non-power-of-two textures: clamp UVs to the real content
 	width = static_cast<float> (this->getTexture ()->getRealWidth ())
 	    / static_cast<float> (this->getTexture ()->getTextureWidth (0));
@@ -230,6 +230,7 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
     GLfloat passSpacePosition[]
 	= { -1.0, 1.0, 0.0f, -1.0, -1.0, 0.0f, 1.0, 1.0, 0.0f, 1.0, 1.0, 0.0f, -1.0, -1.0, 0.0f, 1.0, -1.0, 0.0f };
 
+    WallpaperEngine::Data::Utils::ScopeGuard rollback ([this] { this->releaseBuffers (); });
     // bind vertex list to the openGL buffers
     glGenBuffers (1, &this->m_sceneSpacePosition);
     glBindBuffer (GL_ARRAY_BUFFER, this->m_sceneSpacePosition);
@@ -273,19 +274,17 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
     // ensure the input texture is marked as used
     // this makes video playback start if it's not already
     this->m_texture->incrementUsageCount ();
+    rollback.cancel ();
 }
 
 CImage::~CImage () {
     this->m_texture->decrementUsageCount ();
 
-    // delete passes first as they depend on the image's data
-    for (auto* pass : this->m_passes) {
-	delete pass;
-    }
-
     this->m_passes.clear ();
+    this->releaseBuffers ();
+}
 
-    // free any gl resources
+void CImage::releaseBuffers () {
     glDeleteBuffers (1, &this->m_sceneSpacePosition);
     glDeleteBuffers (1, &this->m_copySpacePosition);
     glDeleteBuffers (1, &this->m_passSpacePosition);
@@ -389,12 +388,14 @@ void CImage::setup () {
 	}
     }
 
-    const auto& debug = this->getScene ().getContext ().getApp ().getContext ().settings.render.debug;
+    const auto& debug = this->getScene ().getContext ().getSettings ().debug;
 
     // copy pass to the composite layer
     for (const auto& cur : this->getImage ().model->material->passes) {
 	this->m_passes.push_back (
-	    new CPass (*this, std::make_shared<FBOProvider> (this), *cur, std::nullopt, std::nullopt, std::nullopt)
+	    std::make_unique<CPass> (
+		*this, std::make_shared<FBOProvider> (this), *cur, std::nullopt, std::nullopt, std::nullopt
+	    )
 	);
     }
 
@@ -462,9 +463,11 @@ void CImage::setup () {
 		    const auto& config = *this->m_virtualPassess.emplace_back (std::move (virtualPass));
 
 		    // build a pass for a copy shader
-		    this->m_passes.push_back (new CPass (
-			*this, fboProvider, config, std::nullopt, std::nullopt, (*curEffect)->target.value ()
-		    ));
+		    this->m_passes.push_back (
+			std::make_unique<CPass> (
+			    *this, fboProvider, config, std::nullopt, std::nullopt, (*curEffect)->target.value ()
+			)
+		    );
 		} else {
 		    for (auto& pass : (*curEffect)->material.value ()->passes) {
 			const auto override = curOverride != endOverride
@@ -475,7 +478,7 @@ void CImage::setup () {
 			    : std::optional<std::reference_wrapper<std::string>> (std::nullopt);
 
 			this->m_passes.push_back (
-			    new CPass (*this, fboProvider, *pass, override, (*curEffect)->binds, target)
+			    std::make_unique<CPass> (*this, fboProvider, *pass, override, (*curEffect)->binds, target)
 			);
 		    }
 
@@ -506,11 +509,13 @@ void CImage::setup () {
 	    );
 	    this->m_materials.compatibilityOverrides.emplace_back (std::move (tintOverride));
 
-	    this->m_passes.push_back (new CPass (
-		*this, std::make_shared<FBOProvider> (this),
-		**this->m_materials.compatibilityMaterials.back ()->passes.begin (),
-		*this->m_materials.compatibilityOverrides.back (), std::nullopt, std::nullopt
-	    ));
+	    this->m_passes.push_back (
+		std::make_unique<CPass> (
+		    *this, std::make_shared<FBOProvider> (this),
+		    **this->m_materials.compatibilityMaterials.back ()->passes.begin (),
+		    *this->m_materials.compatibilityOverrides.back (), std::nullopt, std::nullopt
+		)
+	    );
 	}
     }
 
@@ -527,10 +532,13 @@ void CImage::setup () {
             .textures = {},
         });
 
-	this->m_passes.push_back (new CPass (
-	    *this, std::make_shared<FBOProvider> (this), **this->m_materials.colorBlending.material->passes.begin (),
-	    *this->m_materials.colorBlending.override, std::nullopt, std::nullopt
-	));
+	this->m_passes.push_back (
+	    std::make_unique<CPass> (
+		*this, std::make_shared<FBOProvider> (this),
+		**this->m_materials.colorBlending.material->passes.begin (), *this->m_materials.colorBlending.override,
+		std::nullopt, std::nullopt
+	    )
+	);
     }
 
     if (!this->m_puppet.vertices.empty ()) {
@@ -549,7 +557,9 @@ void CImage::setup () {
 	    })
 	);
 	this->m_passes.push_back (
-	    new CPass (*this, std::make_shared<FBOProvider> (this), pass, std::nullopt, std::nullopt, std::nullopt)
+	    std::make_unique<CPass> (
+		*this, std::make_shared<FBOProvider> (this), pass, std::nullopt, std::nullopt, std::nullopt
+	    )
 	);
     }
 
@@ -583,7 +593,7 @@ void CImage::setupPasses () {
 	// TODO: PROPERLY CHECK EFFECT'S VISIBILITY AND TAKE IT INTO ACCOUNT
 	// TODO: THIS REQUIRES ON-THE-FLY EVALUATION OF EFFECTS VISIBILITY TO FIGURE OUT
 	// TODO: WHICH ONE IS THE LAST + A FEW OTHER THINGS
-	Effects::CPass* pass = *cur;
+	Effects::CPass* pass = cur->get ();
 	std::shared_ptr<const CFBO> prevDrawTo = drawTo;
 	bool writesToTarget = false;
 	const bool isFirstPass = first;
@@ -652,7 +662,7 @@ bool CImage::shouldRenderFinalPass (bool isLastPass) const {
 	return false;
     }
 
-    const auto& debug = this->getScene ().getContext ().getApp ().getContext ().settings.render.debug;
+    const auto& debug = this->getScene ().getContext ().getSettings ().debug;
     return !(debug.noSolidFinal && this->getImage ().model->solidlayer);
 }
 
@@ -897,7 +907,7 @@ void CImage::updateScreenSpacePosition () {
 
     // Apply parallax displacement if enabled
     if (this->getScene ().getScene ().camera.parallax.enabled
-	&& !this->getScene ().getContext ().getApp ().getContext ().settings.mouse.disableparallax) {
+	&& !this->getScene ().getContext ().getSettings ().disableParallax) {
 	const double parallaxAmount = this->getScene ().getScene ().camera.parallax.amount->value->getFloat ();
 	const glm::vec2 depth = this->getImage ().parallaxDepth->value->getVec2 ();
 	const glm::vec2* displacement = this->getScene ().getParallaxDisplacement ();
