@@ -29,6 +29,7 @@ find_package(OpenGL REQUIRED)
 find_package(GLEW REQUIRED)
 
 find_package(DBus REQUIRED)
+find_package(Threads REQUIRED)
 find_package(GLUT REQUIRED)
 find_package(ZLIB REQUIRED)
 find_package(SDL2 REQUIRED)
@@ -551,6 +552,24 @@ set(COMMON_SOURCES
     src/WallpaperEngine/Maths.cpp)
 
 if(BUILD_TESTING)
+    enable_testing()
+    add_executable(media-source-test
+        src/WallpaperEngine/Testing/MediaSource.cpp
+        src/WallpaperEngine/Media/MediaSource.cpp
+        src/WallpaperEngine/Media/DBusMediaSource.cpp
+        src/WallpaperEngine/Logging/Log.cpp)
+    target_include_directories(media-source-test PRIVATE src ${DBUS_INCLUDE_DIRS})
+    target_link_libraries(media-source-test PRIVATE ${DBUS_LIBRARIES} Threads::Threads)
+    add_test(NAME media-no-bus COMMAND ${CMAKE_COMMAND} -E env
+        DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/wallpaperengine-test-bus
+        $<TARGET_FILE:media-source-test> --no-bus)
+    set_tests_properties(media-no-bus PROPERTIES TIMEOUT 15)
+    find_program(DBUS_RUN_SESSION dbus-run-session)
+    if(DBUS_RUN_SESSION)
+        add_test(NAME media-session COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:media-source-test>)
+        set_tests_properties(media-session PROPERTIES TIMEOUT 15)
+    endif()
+
     add_executable(
         tests
 
@@ -577,6 +596,7 @@ add_library(
     ${DEMOMODE_SOURCES})
 
 target_link_libraries (linux-wallpaperengine-lib PUBLIC
+    Threads::Threads
     ${OPENGL_LIBRARIES}
     GLEW::GLEW
     ${GLUT_LIBRARIES}
@@ -602,6 +622,7 @@ target_link_libraries (linux-wallpaperengine-lib PUBLIC
 
 if (BUILD_TESTING)
     target_link_libraries (tests PRIVATE
+        Threads::Threads
         Catch2::Catch2WithMain
         ${OPENGL_LIBRARIES}
         GLEW::GLEW

@@ -1,8 +1,10 @@
 #pragma once
 
-#include <chrono>
+#include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
+#include <optional>
 #include <string>
 
 namespace WallpaperEngine::Media {
@@ -15,20 +17,21 @@ public:
     };
 
     struct MediaInfo {
-	PlaybackState playbackState;
+	PlaybackState playbackState = Stopped;
 	std::string title;
 	std::string artist;
 	std::string album;
 	std::optional<std::string> url;
-	double duration;
-	double position;
-	bool available;
+	double duration = 0;
+	double position = 0;
+	bool available = false;
+
+	bool operator== (const MediaInfo&) const = default;
     };
 
-    explicit MediaSource (std::chrono::milliseconds updateInterval);
     virtual ~MediaSource ();
 
-    virtual void update ();
+    virtual void update () = 0;
 
     /**
      * @param listener The callback to call when media info changes
@@ -46,17 +49,14 @@ public:
     [[nodiscard]] const MediaInfo& getMediaInfo () const { return m_mediaInfo; }
 
 protected:
-    void fireMetadataListeners ();
-    void fireAlbumArtListeners ();
-    virtual void performUpdate () = 0;
+    void publishMediaInfo (MediaInfo info);
 
-    std::shared_ptr<bool> m_aliveFlag;
+private:
+    std::shared_ptr<bool> m_aliveFlag = std::make_shared<bool> (true);
     uint32_t m_metadataListenerId = 0;
-    std::map<uint32_t, std::function<void (MediaInfo&)>> m_metadataListeners;
+    std::map<uint32_t, std::function<void (const MediaInfo&)>> m_metadataListeners;
     uint32_t m_albumArtListenerId = 0;
-    std::map<uint32_t, std::function<void (MediaInfo&)>> m_albumArtListeners;
+    std::map<uint32_t, std::function<void (const MediaInfo&)>> m_albumArtListeners;
     MediaInfo m_mediaInfo;
-    std::chrono::milliseconds m_updateInterval;
-    std::chrono::time_point<std::chrono::steady_clock> m_nextUpdate;
 };
 }
