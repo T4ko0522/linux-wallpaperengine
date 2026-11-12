@@ -1,0 +1,6 @@
+{
+  "material": "materials/card.json",
+  "puppet": "models/card.mdl",
+  "width": 32,
+  "height": 32
+}

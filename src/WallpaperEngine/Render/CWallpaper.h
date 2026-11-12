@@ -4,6 +4,7 @@
 #include <GLFW/glfw3.h>
 #include <optional>
 
+#include "WallpaperEngine/Assets/AssetLocator.h"
 #include "WallpaperEngine/Audio/AudioContext.h"
 
 #include "WallpaperEngine/Render/CFBO.h"
@@ -31,6 +32,7 @@ namespace Helpers {
 
 using namespace WallpaperEngine::Render;
 using namespace WallpaperEngine::Audio;
+using WallpaperEngine::Assets::AssetLocator;
 using namespace WallpaperEngine::Data::Model;
 using namespace WallpaperEngine::FileSystem;
 
@@ -127,6 +129,9 @@ public:
      */
     [[nodiscard]] virtual int getHeight () const = 0;
 
+    /** Whether the wallpaper has rendered content that can be captured. */
+    [[nodiscard]] virtual bool isScreenshotReady () const { return this->m_lastRenderedFrame.has_value (); }
+
     /**
      * Creates a new instance of CWallpaper based on the information provided by the read backgrounds
      *
@@ -181,6 +186,7 @@ private:
     GLuint m_destFramebuffer = GL_NONE;
     /** Setups OpenGL's shaders for this wallpaper backbuffer */
     void setupShaders ();
+    void releaseGL ();
     /** List of FBOs registered for this wallpaper */
     std::map<std::string, std::shared_ptr<const CFBO>> m_fbos = {};
     /** Audio context that is using this wallpaper */
@@ -190,6 +196,6 @@ private:
     /** Span info for multi-monitor spanning (optional) */
     std::optional<SpanInfo> m_spanInfo = std::nullopt;
     /** Frame counter to avoid redundant renderFrame calls when shared across viewports */
-    uint32_t m_lastRenderedFrame = UINT32_MAX;
+    std::optional<uint64_t> m_lastRenderedFrame;
 };
 } // namespace WallpaperEngine::Render

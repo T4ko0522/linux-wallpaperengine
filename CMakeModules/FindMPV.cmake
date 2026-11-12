@@ -67,13 +67,31 @@ mark_as_advanced(MPV_LIBRARY_DIRS)
 set(MPV_INCLUDE_DIRS ${MPV_INCLUDE_DIR})
 
 #
-### Check if everything was found and if the version is sufficient.
+### Check the render API used by GLPlayer.
 #
+if(MPV_INCLUDE_DIR AND MPV_LIBRARY)
+  include(CheckCXXSourceCompiles)
+  include(CMakePushCheckState)
+  cmake_push_check_state(RESET)
+  set(CMAKE_REQUIRED_INCLUDES "${MPV_INCLUDE_DIR}")
+  set(CMAKE_REQUIRED_LIBRARIES "${MPV_LIBRARY}")
+  unset(MPV_HAS_BLOCK_FOR_TARGET_TIME CACHE)
+  check_cxx_source_compiles([=[
+    #include <mpv/render.h>
+    #include <mpv/client.h>
+    int main() {
+      (void) MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME;
+      return mpv_client_api_version() == 0;
+    }
+  ]=] MPV_HAS_BLOCK_FOR_TARGET_TIME)
+  cmake_pop_check_state()
+endif()
+
 include(FindPackageHandleStandardArgs)
 find_package_handle_standard_args(
   MPV
-  REQUIRED_VARS ${_MPV_REQUIRED_VARS}
-  VERSION_VAR MPV_VERSION_STRING
+  REQUIRED_VARS ${_MPV_REQUIRED_VARS} MPV_HAS_BLOCK_FOR_TARGET_TIME
+  REASON_FAILURE_MESSAGE "libmpv must provide MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME in mpv/render.h and a linkable client library"
 )
 
 if(MPV_FOUND)

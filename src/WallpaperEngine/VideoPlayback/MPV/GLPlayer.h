@@ -1,7 +1,10 @@
 #pragma once
 
 #include "MemoryStreamProtocol.h"
-#include "WallpaperEngine/Render/RenderContext.h"
+#include "WallpaperEngine/Render/Helpers/ContextAware.h"
+
+#include <filesystem>
+#include <optional>
 
 #include <GL/glew.h>
 #include <mpv/client.h>
@@ -9,16 +12,16 @@
 #include <string>
 
 namespace WallpaperEngine::VideoPlayback::MPV {
-class GLPlayer : public Helpers::ContextAware {
+class GLPlayer : public Render::Helpers::ContextAware {
     friend struct MemoryStreamProtocol;
 
 public:
     GLPlayer (
-	RenderContext& context, GLuint outputTexture, const std::filesystem::path& file, int64_t baseWidth,
+	Render::RenderContext& context, GLuint outputTexture, const std::filesystem::path& file, int64_t baseWidth,
 	int64_t baseHeight, GLuint fbo = GL_NONE
     );
     GLPlayer (
-	RenderContext& context, GLuint outputTexture, MemoryStreamProtocolUniquePtr stream, int64_t baseWidth,
+	Render::RenderContext& context, GLuint outputTexture, MemoryStreamProtocolUniquePtr stream, int64_t baseWidth,
 	int64_t baseHeight, GLuint fbo = GL_NONE
     );
     ~GLPlayer () override;
@@ -50,6 +53,7 @@ public:
 
     int getWidth () const;
     int getHeight () const;
+    [[nodiscard]] bool hasVideoFrame () const;
 
 private:
     void prepareGL ();
@@ -65,6 +69,9 @@ protected:
     GLuint m_fbo = GL_NONE;
     mutable int64_t m_width;
     mutable int64_t m_height;
+    mutable bool m_videoConfigured = false;
+    mutable bool m_playbackStarted = false;
+    mutable bool m_hasVideoFrame = false;
     mpv_handle* m_handle = nullptr;
     mpv_render_context* m_renderContext = nullptr;
     double m_volume = 0.0f;

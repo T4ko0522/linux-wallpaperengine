@@ -1,4 +1,5 @@
 #include "CTexture.h"
+#include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Logging/Log.h"
 
 #include <lz4.h>
@@ -9,6 +10,7 @@
 #include <stb_image.h>
 
 using namespace WallpaperEngine::Render;
+using WallpaperEngine::Data::Utils::ScopeGuard;
 
 CTexture::CTexture (RenderContext& context, TextureUniquePtr header) :
     Helpers::ContextAware (context), m_header (std::move (header)) {
@@ -16,15 +18,20 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header) :
     this->setupResolution ();
     const GLint internalFormat = this->setupInternalFormat ();
 
-    // videos are a bit special, they only have one framebuffer, one mipmap
+    ScopeGuard releaseTextures ([this] {
+	this->m_player.reset ();
+	glDeleteTextures (this->m_textureID.size (), this->m_textureID.data ());
+    });
+
+    // Video textures have a single framebuffer and mip level.
     if (this->m_header->isVideoMp4 || this->m_header->flags & TextureFlags_Video) {
 	if (this->m_header->images.empty () || this->m_header->images.begin ()->second.empty ()) {
 	    sLog.exception ("Cannot load video texture, no mipmaps found");
 	}
 
 	// generate the texture and set it up to be used by the player
-	this->m_textureID = new GLuint[1];
-	glGenTextures (1, this->m_textureID);
+	this->m_textureID.resize (1);
+	glGenTextures (1, this->m_textureID.data ());
 	this->setupOpenGLParameters (0);
 
 	const auto mipmap = *this->m_header->images.begin ()->second.begin ();
@@ -38,14 +45,14 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header) :
 	this->m_player->setMuted ();
 	this->m_player->setVolume (0.0f);
 	this->m_player->setUntimed ();
-	// texture is ready, nothing else to do
+	releaseTextures.cancel ();
 	return;
     }
 
     // allocate texture ids list
-    this->m_textureID = new GLuint[this->m_header->imageCount];
+    this->m_textureID.resize (this->m_header->imageCount);
     // ask opengl for the correct amount of textures and framebuffers
-    glGenTextures (this->m_header->imageCount, this->m_textureID);
+    glGenTextures (this->m_textureID.size (), this->m_textureID.data ());
 
     for (const auto& [index, mipmaps] : this->m_header->images) {
 	this->setupOpenGLParameters (index);
@@ -54,6 +61,7 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header) :
 
 	for (const auto& mipmap : mipmaps) {
 	    stbi_uc* handle = nullptr;
+	    ScopeGuard releaseImage ([&handle] { stbi_image_free (handle); });
 	    const void* dataptr = mipmap->uncompressedData.get ();
 	    int width = mipmap->width;
 	    int height = mipmap->height;
@@ -96,27 +104,17 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header) :
 		    sLog.exception ("Cannot load texture, unknown format", this->m_header->format);
 	    }
 
-	    // stbi_image buffer won't be used anymore, so free memory
-	    if (this->m_header->freeImageFormat != FIF_UNKNOWN) {
-		stbi_image_free (handle);
-	    }
-
 	    level++;
 	}
     }
+    releaseTextures.cancel ();
 }
 
 CTexture::~CTexture () {
     // first release the player to prevent using null references
     this->m_player.reset ();
 
-    if (this->m_header->isVideoMp4 || this->m_header->flags & TextureFlags_Video) {
-	glDeleteTextures (1, this->m_textureID);
-    } else {
-	glDeleteTextures (this->m_header->imageCount, this->m_textureID);
-    }
-
-    delete[] this->m_textureID;
+    glDeleteTextures (this->m_textureID.size (), this->m_textureID.data ());
 }
 
 void CTexture::setupResolution () {

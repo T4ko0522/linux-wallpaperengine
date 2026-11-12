@@ -2,10 +2,11 @@
 
 #include "Steam/FileSystem/FileSystem.h"
 #include "WallpaperEngine/Application/ApplicationState.h"
-#include "WallpaperEngine/Assets/AssetLoadException.h"
+#include "WallpaperEngine/Assets/SceneAssets.h"
 #include "WallpaperEngine/Audio/Drivers/Detectors/PulseAudioPlayingDetector.h"
-#include "WallpaperEngine/FileSystem/Container.h"
+#include "WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.h"
 #include "WallpaperEngine/Logging/Log.h"
+#include "WallpaperEngine/Render/Drivers/Output/OutputViewport.h"
 #include "WallpaperEngine/Render/Drivers/VideoFactories.h"
 #include "WallpaperEngine/Render/RenderContext.h"
 
@@ -15,7 +16,6 @@
 #include "WallpaperEngine/Data/Model/Property.h"
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
 #include "WallpaperEngine/Debugging/CallStack.h"
-#include "WallpaperEngine/FileSystem/Adapters/MediaCover.h"
 #include "WallpaperEngine/Media/DBusMediaSource.h"
 
 #if DEMOMODE
@@ -24,7 +24,9 @@
 
 #include <algorithm>
 #include <climits>
+#include <ctime>
 #include <numeric>
+#include <ranges>
 #include <unistd.h>
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
@@ -32,14 +34,22 @@
 
 #define FULLSCREEN_CHECK_WAIT_TIME 250
 
-float g_Time;
-float g_TimeLast;
-float g_Daytime;
-
 using namespace WallpaperEngine::Assets;
 using namespace WallpaperEngine::Application;
 using namespace WallpaperEngine::Data::Model;
 using namespace WallpaperEngine::FileSystem;
+
+namespace {
+void updateWallClock (WallpaperEngine::Render::RenderFrame& frame) {
+    const auto now = std::chrono::system_clock::now ();
+    frame.unixTimeMs = std::chrono::duration_cast<std::chrono::milliseconds> (now.time_since_epoch ()).count ();
+    const std::time_t seconds = std::chrono::system_clock::to_time_t (now);
+    std::tm local {};
+    if (localtime_r (&seconds, &local)) {
+	frame.daytime = static_cast<float> (local.tm_hour * 60 + local.tm_min) / (24.0f * 60.0f);
+    }
+}
+}
 
 void CustomGLDebugCallback (
     GLenum source, GLenum type, GLuint id, GLenum severity, GLsizei length, const GLchar* message, const void* userParam
@@ -70,113 +80,15 @@ WallpaperApplication::WallpaperApplication (ApplicationContext& context) : m_con
     this->initializePlaylists ();
 }
 
+WallpaperApplication::~WallpaperApplication () { this->cleanup (); }
+
 void WallpaperApplication::initializeSubsystems () {
     // initialize player dbus (update every 2 seconds)
     m_mediaSource = std::make_unique<WallpaperEngine::Media::DBusMediaSource> (std::chrono::milliseconds (2000));
 }
 
 AssetLocatorUniquePtr WallpaperApplication::setupAssetLocator (const std::string& bg) const {
-    auto container = std::make_unique<Container> ();
-
-    const std::filesystem::path path = bg;
-
-    container->registerAdapterFactory (std::make_unique<MediaCoverFactory> (*this->m_mediaSource));
-    container->mount ("$mediaThumbnail", "$mediaThumbnail");
-    container->mount (path, "/");
-
-    try {
-	container->mount (path / "scene.pkg", "/");
-    } catch (std::runtime_error&) { }
-
-    try {
-	container->mount (path / "gifscene.pkg", "/");
-    } catch (std::runtime_error&) { }
-
-    try {
-	container->mount (this->m_context.settings.general.assets, "/");
-    } catch (std::runtime_error&) {
-	sLog.exception ("Cannot find a valid assets folder, resolved to ", this->m_context.settings.general.assets);
-    }
-
-    // mount the current directory as root
-    try {
-	container->mount (std::filesystem::current_path (), "/");
-    } catch (std::runtime_error&) { }
-
-    auto& vfs = container->getVFS ();
-
-    //
-    // Had to get a little creative with the effects to achieve the same bloom effect without any custom code
-    // these virtual files are loaded by an image in the scene that takes current _rt_FullFrameBuffer and
-    // applies the bloom effect to render it out to the screen
-    //
-
-    // add the effect file for screen bloom
-
-    // add some model for the image element even if it's going to waste rendering cycles
-    vfs.add (
-	"effects/wpenginelinux/bloomeffect.json",
-	{ { "name", "camerabloom_wpengine_linux" },
-	  { "group", "wpengine_linux_camera" },
-	  { "dependencies", JSON::array () },
-	  {
-	      "passes",
-	      JSON::array (
-		  { { { "material", "materials/util/downsample_quarter_bloom.json" },
-		      { "target", "_rt_4FrameBuffer" },
-		      { "bind", JSON::array ({ { { "name", "_rt_FullFrameBuffer" }, { "index", 0 } } }) } },
-		    { { "material", "materials/util/downsample_eighth_blur_v.json" },
-		      { "target", "_rt_8FrameBuffer" },
-		      { "bind", JSON::array ({ { { "name", "_rt_4FrameBuffer" }, { "index", 0 } } }) } },
-		    { { "material", "materials/util/blur_h_bloom.json" },
-		      { "target", "_rt_Bloom" },
-		      { "bind", JSON::array ({ { { "name", "_rt_8FrameBuffer" }, { "index", 0 } } }) } },
-		    { { "material", "materials/util/combine.json" },
-		      { "target", "_rt_FullFrameBuffer" },
-		      { "bind",
-			JSON::array (
-			    { { { "name", "_rt_imageLayerComposite_-1_a" }, { "index", 0 } },
-			      { { "name", "_rt_Bloom" }, { "index", 1 } } }
-			) } } }
-	      ),
-	  } }
-    );
-
-    vfs.add ("models/wpenginelinux.json", { { "material", "materials/wpenginelinux.json" } });
-
-    vfs.add (
-	"materials/wpenginelinux.json",
-	{ { "passes",
-	    JSON::array (
-		{ { { "blending", "normal" },
-		    { "cullmode", "nocull" },
-		    { "depthtest", "disabled" },
-		    { "depthwrite", "disabled" },
-		    { "shader", "genericimage2" },
-		    { "textures", JSON::array ({ "_rt_FullFrameBuffer" }) } } }
-	    ) } }
-    );
-
-    vfs.add (
-	"shaders/commands/copy.frag",
-	"uniform sampler2D g_Texture0;\n"
-	"in vec2 v_TexCoord;\n"
-	"void main () {\n"
-	"out_FragColor = texture (g_Texture0, v_TexCoord);\n"
-	"}"
-    );
-    vfs.add (
-	"shaders/commands/copy.vert",
-	"in vec3 a_Position;\n"
-	"in vec2 a_TexCoord;\n"
-	"out vec2 v_TexCoord;\n"
-	"void main () {\n"
-	"gl_Position = vec4 (a_Position, 1.0);\n"
-	"v_TexCoord = a_TexCoord;\n"
-	"}"
-    );
-
-    return std::make_unique<AssetLocator> (std::move (container));
+    return createSceneAssets (bg, this->m_context.settings.general.assets, *this->m_mediaSource);
 }
 
 void WallpaperApplication::loadBackgrounds () {
@@ -231,11 +143,7 @@ ProjectUniquePtr WallpaperApplication::loadBackground (const std::string& bg) {
     // this allows taking screenshots after a background changes
     // useful for playlists
     if (this->m_context.settings.screenshot.take) {
-	this->m_nextFrameScreenshot = this->m_context.settings.screenshot.delay;
-
-	if (this->m_videoDriver != nullptr) {
-	    this->m_nextFrameScreenshot += this->m_videoDriver->getFrameCounter ();
-	}
+	this->m_screenshotStartFrame = this->m_videoDriver ? this->m_videoDriver->getFrameCounter () : 0;
 
 	this->m_screenShotTaken = false;
     }
@@ -334,7 +242,7 @@ bool WallpaperApplication::makeAnyViewportCurrent () const {
 	return false;
     }
 
-    const auto& viewports = this->m_renderContext->getOutput ().getViewports ();
+    const auto& viewports = this->m_videoDriver->getOutput ().getViewports ();
 
     if (viewports.empty ()) {
 	return false;
@@ -423,6 +331,8 @@ void WallpaperApplication::advancePlaylist (
     const auto& nextPath = playlist.definition.items[playlist.order[playlist.orderIndex]];
 
     bool loaded = false;
+    const auto previousScreenshotStartFrame = this->m_screenshotStartFrame;
+    const bool previousScreenshotTaken = this->m_screenShotTaken;
 
     try {
 	if (!this->makeAnyViewportCurrent ()) {
@@ -435,8 +345,6 @@ void WallpaperApplication::advancePlaylist (
 	this->setupPropertiesForProject (*project);
 	this->ensureBrowserForProject (*project);
 
-	this->m_backgrounds[screen] = std::move (project);
-
 	const auto scalingIt = this->m_context.settings.general.screenScalings.find (screen);
 	const auto clampIt = this->m_context.settings.general.screenClamps.find (screen);
 	const auto scaling = scalingIt != this->m_context.settings.general.screenScalings.end ()
@@ -446,14 +354,31 @@ void WallpaperApplication::advancePlaylist (
 	    ? clampIt->second
 	    : this->m_context.settings.render.window.clamp;
 
-	if (this->m_renderContext) {
-	    this->m_renderContext->setWallpaper (
-		screen,
-		WallpaperEngine::Render::CWallpaper::fromWallpaper (
-		    *this->m_backgrounds[screen]->wallpaper, *this->m_renderContext, *this->m_audioContext,
+	auto previousAssetLocators
+	    = this->m_renderContext ? this->m_renderContext->getAssetLocators () : std::vector<const AssetLocator*> {};
+	auto [projectEntry, inserted] = this->m_backgrounds.try_emplace (screen);
+	auto& currentProject = projectEntry->second;
+	auto previousProject = std::move (currentProject);
+	currentProject = std::move (project);
+	try {
+	    if (this->m_renderContext) {
+		this->m_renderContext->setAssetLocators (this->getAssetLocators ());
+		auto wallpaper = WallpaperEngine::Render::CWallpaper::fromWallpaper (
+		    *currentProject->wallpaper, *this->m_renderContext, *this->m_audioContext,
 		    this->m_browserContext.get (), scaling, clamp
-		)
-	    );
+		);
+		this->m_renderContext->setWallpaper (screen, std::move (wallpaper));
+	    }
+	} catch (...) {
+	    if (inserted) {
+		this->m_backgrounds.erase (projectEntry);
+	    } else {
+		currentProject = std::move (previousProject);
+	    }
+	    if (this->m_renderContext) {
+		this->m_renderContext->setAssetLocators (std::move (previousAssetLocators));
+	    }
+	    throw;
 	}
 
 	this->m_context.settings.general.screenBackgrounds[screen] = nextPath;
@@ -463,6 +388,8 @@ void WallpaperApplication::advancePlaylist (
     }
 
     if (!loaded) {
+	this->m_screenshotStartFrame = previousScreenshotStartFrame;
+	this->m_screenShotTaken = previousScreenshotTaken;
 	playlist.failedIndices.insert (playlist.order[playlist.orderIndex]);
 
 	// Keep current position; next timer tick will retry advancement
@@ -540,9 +467,9 @@ void WallpaperApplication::setupBrowser () {
 }
 
 void WallpaperApplication::takeScreenshot (const std::filesystem::path& filename) const {
-    const int width = this->m_renderContext->getOutput ().getFullWidth ();
-    const int height = this->m_renderContext->getOutput ().getFullHeight ();
-    const bool vflip = this->m_renderContext->getOutput ().renderVFlip ();
+    const int width = this->m_videoDriver->getOutput ().getFullWidth ();
+    const int height = this->m_videoDriver->getOutput ().getFullHeight ();
+    const bool vflip = this->m_videoDriver->getOutput ().renderVFlip ();
     const auto& wallpapers = this->m_renderContext->getWallpapers ();
 
     struct ViewportCapture {
@@ -558,7 +485,7 @@ void WallpaperApplication::takeScreenshot (const std::filesystem::path& filename
     std::vector<ViewportCapture> captures;
     int currentXOffset = 0;
 
-    for (const auto& [screen, viewport] : this->m_renderContext->getOutput ().getViewports ()) {
+    for (const auto& [screen, viewport] : this->m_videoDriver->getOutput ().getViewports ()) {
 	// activate opengl context so we can read from the framebuffer
 	viewport->makeCurrent ();
 
@@ -703,17 +630,19 @@ void WallpaperApplication::setupAudio () {
 
     if (this->m_context.settings.audio.automute) {
 	m_audioDetector = std::make_unique<WallpaperEngine::Audio::Drivers::Detectors::PulseAudioPlayingDetector> (
-	    this->m_context, *this->m_fullScreenDetector
+	    this->m_context.settings.audio.automute, *this->m_fullScreenDetector
 	);
     } else {
-	m_audioDetector = std::make_unique<WallpaperEngine::Audio::Drivers::Detectors::AudioPlayingDetector> (
-	    this->m_context, *this->m_fullScreenDetector
-	);
+	m_audioDetector = std::make_unique<WallpaperEngine::Audio::Drivers::Detectors::AudioPlayingDetector> ();
     }
 
     // initialize sdl audio driver
     m_audioDriver = std::make_unique<WallpaperEngine::Audio::Drivers::SDLAudioDriver> (
-	this->m_context, *this->m_audioDetector, *this->m_audioRecorder
+	WallpaperEngine::Audio::Drivers::SDLAudioSettings {
+	    .enabled = this->m_context.settings.audio.enabled,
+	    .volume = this->m_context.state.audio.volume,
+	},
+	*this->m_audioDetector, *this->m_audioRecorder
     );
     // initialize audio context
     m_audioContext = std::make_unique<WallpaperEngine::Audio::AudioContext> (*m_audioDriver);
@@ -721,8 +650,33 @@ void WallpaperApplication::setupAudio () {
 
 void WallpaperApplication::prepareOutputs () {
     // initialize render context
-    m_renderContext
-	= std::make_unique<WallpaperEngine::Render::RenderContext> (*m_videoDriver, *this, *this->m_mediaSource);
+    const auto& settings = this->m_context.settings;
+    const auto& debug = settings.render.debug;
+    m_renderContext = std::make_unique<WallpaperEngine::Render::RenderContext> (
+	WallpaperEngine::Render::RenderSettings {
+	    .disableParticles = settings.general.disableParticles,
+	    .disableParallax = settings.mouse.disableparallax,
+	    .debug = {
+		.baseOnly = debug.baseOnly,
+		.noSolidFinal = debug.noSolidFinal,
+		.passLog = debug.passLog,
+		.objectFilter = debug.objectFilter,
+		.skipObjects = debug.skipObjects,
+		.skipEffects = debug.skipEffects,
+	    },
+	    .audio = { .enabled = settings.audio.enabled, .volume = settings.audio.volume },
+	    .maximumFPS = settings.render.maximumFPS,
+	    .hwdec = settings.render.hwdec,
+	},
+	*this->m_mediaSource, this->getAssetLocators (),
+	[this] (const char* name) { return this->m_videoDriver->getProcAddress (name); }
+    );
+    const auto& output = this->m_videoDriver->getOutput ();
+    WallpaperEngine::Render::RenderFrame initialFrame;
+    initialFrame.time = m_videoDriver->getRenderTime ();
+    initialFrame.outputSize = { output.getFullWidth (), output.getFullHeight () };
+    updateWallClock (initialFrame);
+    m_renderContext->setFrame (initialFrame);
     // create a new background for each screen
 
     // set all the specific wallpapers required (skip span group synthetic keys)
@@ -760,7 +714,7 @@ void WallpaperApplication::prepareOutputs () {
 	}
 
 	// Compute the bounding box of all viewports in this span group
-	const auto& viewports = m_renderContext->getOutput ().getViewports ();
+	const auto& viewports = m_videoDriver->getOutput ().getViewports ();
 	int minX = INT_MAX, minY = INT_MAX, maxX = INT_MIN, maxY = INT_MIN;
 	bool anyFound = false;
 
@@ -853,9 +807,6 @@ void WallpaperApplication::setup () {
 }
 
 void WallpaperApplication::render () {
-    static time_t seconds;
-    static struct tm* timeinfo;
-
     if (this->m_isPaused) {
 	usleep (FULLSCREEN_CHECK_WAIT_TIME);
 	if (this->m_fullScreenDetector->anythingFullscreen () && this->m_context.state.general.keepRunning) {
@@ -876,15 +827,13 @@ void WallpaperApplication::render () {
 
 	this->m_isPaused = false;
     } else {
-	// update g_Daytime
-	time (&seconds);
-	timeinfo = localtime (&seconds);
-	g_Daytime = static_cast<float> ((timeinfo->tm_hour * 60) + timeinfo->tm_min) / (24.0f * 60.0f);
+	auto frame = m_renderContext->getFrame ();
+	updateWallClock (frame);
+	const float previousTime = frame.time;
+	frame.time = m_videoDriver->getRenderTime ();
+	frame.deltaTime = frame.time - previousTime;
+	m_renderContext->setFrame (frame);
 
-	// keep track of the previous frame's time
-	g_TimeLast = g_Time;
-	// calculate the current time value
-	g_Time = m_videoDriver->getRenderTime ();
 	// update audio recorder
 	m_audioDriver->update ();
 	// update the media source
@@ -943,7 +892,17 @@ void WallpaperApplication::render () {
 	return;
     }
 
-    if (this->m_videoDriver->getFrameCounter () < this->m_nextFrameScreenshot) {
+    const uint32_t elapsedFrames = this->m_videoDriver->getFrameCounter () - this->m_screenshotStartFrame;
+    if (elapsedFrames < this->m_context.settings.screenshot.delay) {
+	return;
+    }
+
+    const auto& wallpapers = this->m_renderContext->getWallpapers ();
+    const auto& viewports = this->m_videoDriver->getOutput ().getViewports ();
+    if (viewports.empty () || std::ranges::any_of (viewports | std::views::keys, [&wallpapers] (const auto& screen) {
+	    const auto wallpaper = wallpapers.find (screen);
+	    return wallpaper != wallpapers.end () && !wallpaper->second->isScreenshotReady ();
+	})) {
 	return;
     }
 
@@ -958,6 +917,15 @@ void WallpaperApplication::cleanup () {
     close_encoder ();
 #endif /* DEMOMODE */
 
+    this->makeAnyViewportCurrent ();
+    this->m_renderContext.reset ();
+    this->m_browserContext.reset ();
+    this->m_audioContext.reset ();
+    this->m_audioDriver.reset ();
+    this->m_audioRecorder.reset ();
+    this->m_audioDetector.reset ();
+    this->m_fullScreenDetector.reset ();
+    this->m_videoDriver.reset ();
     SDL_Quit ();
 }
 
@@ -966,12 +934,26 @@ void WallpaperApplication::show () {
     while (this->m_context.state.general.keepRunning) {
 	render ();
     }
-    cleanup ();
 }
 
 void WallpaperApplication::update (Render::Drivers::Output::OutputViewport* viewport) {
-    // render the scene
-    m_renderContext->render (viewport);
+    auto frame = m_renderContext->getFrame ();
+    const auto& output = m_videoDriver->getOutput ();
+    const auto& mouse = m_videoDriver->getInputContext ().getMouseInput ();
+    frame.number = m_videoDriver->getFrameCounter ();
+    frame.outputSize = { output.getFullWidth (), output.getFullHeight () };
+    frame.mouse = { mouse.position (), mouse.leftClick (), mouse.rightClick () };
+    m_renderContext->setFrame (frame);
+
+    viewport->makeCurrent ();
+    const auto& wallpapers = m_renderContext->getWallpapers ();
+    if (const auto wallpaper = wallpapers.find (viewport->name); wallpaper != wallpapers.end ()) {
+	wallpaper->second->setDestinationFramebuffer (this->m_destinationFramebuffer);
+	wallpaper->second->render (
+	    viewport->viewport, output.renderVFlip (), viewport->globalPosition, viewport->logicalSize
+	);
+    }
+    viewport->swapOutput ();
 }
 
 void WallpaperApplication::signal (int signal) {
@@ -979,22 +961,23 @@ void WallpaperApplication::signal (int signal) {
     this->m_context.state.general.keepRunning = false;
 }
 
-const std::map<std::string, ProjectUniquePtr>& WallpaperApplication::getBackgrounds () const {
-    return this->m_backgrounds;
+std::vector<const AssetLocator*> WallpaperApplication::getAssetLocators () const {
+    std::vector<const AssetLocator*> locators;
+    locators.reserve (this->m_backgrounds.size ());
+    for (const auto& project : this->m_backgrounds | std::views::values) {
+	locators.push_back (project->assetLocator.get ());
+    }
+    return locators;
 }
 
 ApplicationContext& WallpaperApplication::getContext () const { return this->m_context; }
 
 const WallpaperEngine::Render::Drivers::Output::Output& WallpaperApplication::getOutput () const {
-    return this->m_renderContext->getOutput ();
+    return this->m_videoDriver->getOutput ();
 }
 
 void WallpaperApplication::setDestinationFramebuffer (GLuint framebuffer) {
     this->m_destinationFramebuffer = framebuffer;
-    // Update all wallpapers with the new destination framebuffer
-    for (const auto& [screen, wallpaper] : this->m_renderContext->getWallpapers ()) {
-	wallpaper->setDestinationFramebuffer (framebuffer);
-    };
 }
 
 GLuint WallpaperApplication::getDestinationFramebuffer () const { return this->m_destinationFramebuffer; }

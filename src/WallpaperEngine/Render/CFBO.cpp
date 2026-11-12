@@ -1,13 +1,19 @@
 #include "CFBO.h"
+#include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Logging/Log.h"
 
 using namespace WallpaperEngine::Render;
+using WallpaperEngine::Data::Utils::ScopeGuard;
 
 CFBO::CFBO (
     std::string name, const TextureFormat format, const uint32_t flags, const float scale, uint32_t realWidth,
     uint32_t realHeight, uint32_t textureWidth, uint32_t textureHeight
 ) : m_scale (scale), m_name (std::move (name)), m_format (format), m_flags (flags) {
-    // create an empty texture that'll be free'd so the FBO is transparent
+    ScopeGuard rollback ([this] {
+	glDeleteTextures (1, &this->m_texture);
+	glDeleteFramebuffers (1, &this->m_framebuffer);
+    });
+    // create an empty texture so the FBO is transparent
     constexpr GLenum drawBuffers[1] = { GL_COLOR_ATTACHMENT0 };
     // create the main framebuffer
     glGenFramebuffers (1, &this->m_framebuffer);
@@ -77,6 +83,7 @@ CFBO::CFBO (
     frame->y = 0;
 
     this->m_frames.push_back (frame);
+    rollback.cancel ();
 }
 
 CFBO::~CFBO () {

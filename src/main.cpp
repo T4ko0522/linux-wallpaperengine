@@ -4,6 +4,8 @@
 #include "WallpaperEngine/Application/ApplicationContext.h"
 #include "WallpaperEngine/Application/WallpaperApplication.h"
 #include "WallpaperEngine/Logging/Log.h"
+#include "WallpaperEngine/WebBrowser/WebBrowserContext.h"
+#include <memory>
 
 WallpaperEngine::Application::WallpaperApplication* app;
 
@@ -21,37 +23,26 @@ void initLogging () {
 }
 
 int main (int argc, char* argv[]) {
+    std::unique_ptr<WallpaperEngine::Application::ApplicationContext> context;
+    std::unique_ptr<WallpaperEngine::Application::WallpaperApplication> application;
     try {
-	// if type parameter is specified, this is a subprocess, so no logging should be enabled from our side
-	bool enableLogging = true;
-	const std::string typeZygote = "--type=zygote";
-	const std::string typeUtility = "--type=utility";
-
-	for (int i = 1; i < argc; i++) {
-	    if (strncmp (typeZygote.c_str (), argv[i], typeZygote.size ()) == 0) {
-		enableLogging = false;
-		break;
-	    }
-
-	    if (strncmp (typeUtility.c_str (), argv[i], typeUtility.size ()) == 0) {
-		enableLogging = false;
-		break;
-	    }
+	if (const int result = WallpaperEngine::WebBrowser::WebBrowserContext::executeSubprocess (argc, argv);
+	    result >= 0) {
+	    return result;
 	}
+	initLogging ();
 
-	if (enableLogging) {
-	    initLogging ();
-	}
-
-	WallpaperEngine::Application::ApplicationContext appContext (argc, argv);
+	context = std::make_unique<WallpaperEngine::Application::ApplicationContext> (argc, argv);
+	auto& appContext = *context;
 
 	appContext.loadSettingsFromArgv ();
 
-	app = new WallpaperEngine::Application::WallpaperApplication (appContext);
+	application = std::make_unique<WallpaperEngine::Application::WallpaperApplication> (appContext);
+	app = application.get ();
 
 	// halt if the list-properties option was specified
 	if (appContext.settings.general.onlyListProperties) {
-	    delete app;
+	    app = nullptr;
 	    return 0;
 	}
 
@@ -68,10 +59,13 @@ int main (int argc, char* argv[]) {
 	std::signal (SIGTERM, SIG_DFL);
 	std::signal (SIGKILL, SIG_DFL);
 
-	delete app;
+	app = nullptr;
 
 	return 0;
     } catch (const std::exception& e) {
+	std::signal (SIGINT, SIG_DFL);
+	std::signal (SIGTERM, SIG_DFL);
+	app = nullptr;
 	std::cerr << e.what () << std::endl;
 	return 1;
     }

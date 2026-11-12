@@ -1,5 +1,7 @@
 #pragma once
 
+#include <set>
+
 #include "WallpaperEngine/Render/Camera.h"
 
 #include "WallpaperEngine/Render/CWallpaper.h"
@@ -30,9 +32,7 @@ public:
     [[nodiscard]] int getWidth () const override;
     [[nodiscard]] int getHeight () const override;
 
-    // Time accessors used by dynamic text layers (CText + ScriptEngine).
-    // Read from the application-wide g_Time/g_TimeLast globals that other
-    // renderers already consume via extern (e.g. CParticle).
+    // Values supplied by the host for the current frame.
     [[nodiscard]] float getTime () const;
     [[nodiscard]] float getDeltaTime () const;
     [[nodiscard]] float getFps () const;
@@ -53,14 +53,16 @@ protected:
 
 private:
     Render::CObject* createObject (const Object& object);
-    Render::CObject* dispatchObjectType (const Object& object);
+    std::unique_ptr<Render::CObject> dispatchObjectType (const Object& object);
     void addObjectToRenderOrder (const Object& object);
+    void clearObjects ();
 
     std::unique_ptr<Scripting::ScriptEngine> m_scriptEngine;
     std::unique_ptr<Camera> m_camera;
     ObjectUniquePtr m_bloomObjectData;
     CObject* m_bloomObject = nullptr;
-    std::map<int, CObject*> m_objects = {};
+    std::set<int> m_creatingObjects;
+    std::map<int, std::unique_ptr<CObject>> m_objects;
     std::vector<CObject*> m_objectsByRenderOrder = {};
     std::vector<DynamicValue*> m_scriptedValues = {};
     glm::vec2 m_mousePosition = {};

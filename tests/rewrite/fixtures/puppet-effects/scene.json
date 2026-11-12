@@ -1,0 +1,34 @@
+{
+  "camera": {
+    "center": "0 0 0",
+    "eye": "0 0 1",
+    "up": "0 1 0"
+  },
+  "general": {
+    "orthogonalprojection": { "width": 160, "height": 96 },
+    "clearcolor": "0.2 0.4 0.8"
+  },
+  "objects": [
+    {
+      "id": 1,
+      "name": "Animated puppet",
+      "image": "models/card.json",
+      "origin": "80 48 0",
+      "size": "32 32",
+      "animationlayers": [
+        {"id": 1, "animation": 7, "blend": 0.5, "visible": true},
+        {"id": 2, "animation": 256, "blend": 0.5, "visible": true}
+      ],
+      "effects": [{"id": 1, "file": "effects/mirror.json"}]
+    },
+    {
+      "id": 2,
+      "name": "Hidden animation layer",
+      "image": "models/card.json",
+      "origin": "40 48 0",
+      "size": "32 32",
+      "animationlayers": [{"id": 1, "animation": 7, "visible": false}],
+      "effects": [{"id": 1, "file": "effects/mirror.json"}]
+    }
+  ]
+}

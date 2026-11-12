@@ -1,0 +1,38 @@
+{
+  "camera": {
+    "center": "0 0 0",
+    "eye": "0 0 1",
+    "up": "0 1 0"
+  },
+  "general": {
+    "orthogonalprojection": { "width": 160, "height": 96 },
+    "clearcolor": "0.2 0.4 0.8"
+  },
+  "objects": [
+    {
+      "id": 1,
+      "name": "Rotated parent",
+      "solid": true,
+      "origin": "110 36 0",
+      "angles": "0 0 1.5707963267948966"
+    },
+    {
+      "id": 2,
+      "name": "Offset F glyph",
+      "text": "F",
+      "font": "materials/fonts/fixture.ttf",
+      "pointsize": 16,
+      "parent": 1,
+      "origin": "10 0 0"
+    },
+    {
+      "id": 3,
+      "name": "Scaled upright F glyph",
+      "text": "F",
+      "font": "materials/fonts/fixture.ttf",
+      "pointsize": 16,
+      "origin": "34 66 0",
+      "scale": "1.5 2 1"
+    }
+  ]
+}

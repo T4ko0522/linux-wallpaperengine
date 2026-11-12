@@ -2,10 +2,19 @@
 // https://github.com/if1live/cef-gl-example
 // https://github.com/andmcgregor/cefgui
 #include "CWeb.h"
+#include "WallpaperEngine/WebBrowser/CEF/WPSchemeHandler.h"
 #include "WallpaperEngine/WebBrowser/CEF/WPSchemeHandlerFactory.h"
+#include "WallpaperEngine/WebBrowser/WebBrowserContext.h"
+#include "include/cef_app.h"
 
 #include "WallpaperEngine/Data/Model/Project.h"
+#include "WallpaperEngine/Data/Model/Property.h"
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
+#include "WallpaperEngine/Logging/Log.h"
+
+#include <algorithm>
+#include <format>
+#include <nlohmann/json.hpp>
 
 using namespace WallpaperEngine::Render;
 using namespace WallpaperEngine::Render::Wallpapers;
@@ -13,10 +22,69 @@ using namespace WallpaperEngine::Render::Wallpapers;
 using namespace WallpaperEngine::WebBrowser;
 using namespace WallpaperEngine::WebBrowser::CEF;
 
+namespace {
+nlohmann::json propertyValue (const Property& property) {
+    switch (property.getType ()) {
+	case DynamicValue::Boolean:
+	    return property.getBool ();
+	case DynamicValue::Float:
+	    return property.getFloat ();
+	case DynamicValue::Int:
+	    return property.getInt ();
+	case DynamicValue::String:
+	    return property.getString ();
+	case DynamicValue::Vec4:
+	    {
+		const auto& color = property.getVec3 ();
+		return std::format ("{} {} {}", color.r, color.g, color.b);
+	    }
+	default:
+	    return nullptr;
+    }
+}
+
+nlohmann::json initialUserProperties (const Properties& properties) {
+    auto result = nlohmann::json::object ();
+    for (const auto& [name, property] : properties) {
+	if (const auto* combo = dynamic_cast<const PropertyCombo*> (property.get ())) {
+	    if (const auto* option = combo->getSelectedOption ()) {
+		result[name] = {
+		    { "value",
+		      std::visit ([] (const auto& value) { return nlohmann::json (value); }, option->selection.value) },
+		    { "text", option->label },
+		};
+	    }
+	    continue;
+	}
+
+	auto value = propertyValue (*property);
+	if (value.is_null () || property->is<PropertyText> ()) {
+	    continue;
+	}
+
+	result[name] = { { "value", std::move (value) } };
+    }
+    return result;
+}
+}
+
 CWeb::CWeb (
     const Wallpaper& wallpaper, RenderContext& context, AudioContext& audioContext, WebBrowserContext& browserContext,
     const WallpaperState::TextureUVsScaling& scalingMode, const uint32_t& clampMode
-) : CWallpaper (wallpaper, context, audioContext, scalingMode, clampMode), m_browserContext (browserContext) {
+) : CWallpaper (wallpaper, context, audioContext, scalingMode, clampMode) {
+    const auto& web = this->getWeb ();
+    const std::string htmlURL
+	= std::string (WPSchemeHandlerFactory::Scheme) + "://" + WPSchemeHandlerFactory::Domain + "/" + web.filename;
+    const auto entryPath = WPSchemeHandler::assetPath (htmlURL);
+    if (!entryPath) {
+	sLog.exception ("Invalid web wallpaper entry point ", web.filename);
+    }
+    try {
+	(void)web.project.assetLocator->read (*entryPath);
+    } catch (const std::runtime_error& error) {
+	sLog.exception ("Could not read web wallpaper entry point ", web.filename, ": ", error.what ());
+    }
+
     // setup framebuffers
     this->setupFramebuffers ();
 
@@ -26,15 +94,20 @@ CWeb::CWeb (
     this->m_renderHandler = new WebBrowser::CEF::RenderHandler (this);
 
     CefBrowserSettings browserSettings;
-    // documentaion says that 60 fps is maximum value
-    browserSettings.windowless_frame_rate = std::max (60, context.getApp ().getContext ().settings.render.maximumFPS);
+    // CEF accepts windowless frame rate limits between 1 and 60 FPS.
+    const int maximumFPS = context.getSettings ().maximumFPS;
+    browserSettings.windowless_frame_rate = std::clamp (maximumFPS, 1, 60);
 
-    this->m_client = new WebBrowser::CEF::BrowserClient (m_renderHandler);
-    // use the custom scheme for the wallpaper's files
-    const std::string htmlURL = WPSchemeHandlerFactory::generateSchemeName (this->getWeb ().project.workshopId)
-	+ "://root/" + this->getWeb ().filename;
-    this->m_browser
-	= CefBrowserHost::CreateBrowserSync (window_info, this->m_client, htmlURL, browserSettings, nullptr, nullptr);
+    this->m_client
+	= new WebBrowser::CEF::BrowserClient (m_renderHandler, initialUserProperties (web.project.properties));
+    const auto requestContext = browserContext.createRequestContext (web.project.assetLocator);
+    const auto browser = CefBrowserHost::CreateBrowserSync (
+	window_info, this->m_client, htmlURL, browserSettings, nullptr, requestContext
+    );
+    if (!browser) {
+	sLog.exception ("Could not create the web wallpaper browser");
+    }
+    sLog.out ("Web wallpaper frame rate limit: ", browser->GetHost ()->GetWindowlessFrameRate (), " FPS");
 }
 
 void CWeb::setSize (const int width, const int height) {
@@ -51,9 +124,12 @@ void CWeb::setSize (const int width, const int height) {
     glTexImage2D (
 	GL_TEXTURE_2D, 0, GL_RGBA8, this->getWidth (), this->getHeight (), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr
     );
+    this->m_renderHandler->resetPaintedFrame ();
 
     // Notify cef that it was resized(maybe it's not even needed)
-    this->m_browser->GetHost ()->WasResized ();
+    if (auto* browser = this->m_client->getBrowser ()) {
+	browser->GetHost ()->WasResized ();
+    }
 }
 
 void CWeb::renderFrame (const glm::ivec4& viewport) {
@@ -78,15 +154,25 @@ void CWeb::renderFrame (const glm::ivec4& viewport) {
     // But for now let it be like this
     //  glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     CefDoMessageLoopWork ();
+    // A CEF tick can paint other wallpapers too. Wait for this wallpaper's own render pass before capture.
+    this->m_renderedPaintedFrame = this->m_renderHandler->hasPaintedFrame ();
 }
 
-void CWeb::updateMouse (const glm::ivec4& viewport) {
-    // update virtual mouse position first
-    auto& input = this->getContext ().getInputContext ().getMouseInput ();
+bool CWeb::isScreenshotReady () const { return this->m_renderedPaintedFrame; }
 
-    const glm::dvec2 position = input.position ();
-    const auto leftClick = input.leftClick ();
-    const auto rightClick = input.rightClick ();
+void CWeb::updateMouse (const glm::ivec4& viewport) {
+    auto* browser = this->m_client->getBrowser ();
+    if (!browser) {
+	return;
+    }
+    auto host = browser->GetHost ();
+
+    // update virtual mouse position first
+    const auto& input = this->getContext ().getFrame ().mouse;
+
+    const glm::dvec2 position = input.position;
+    const auto leftClick = input.leftClick;
+    const auto rightClick = input.rightClick;
 
     CefMouseEvent evt;
     // Set mouse current position. Maybe clamps are not needed
@@ -94,18 +180,18 @@ void CWeb::updateMouse (const glm::ivec4& viewport) {
     // Convert from OpenGL coordinates (Y=0 at bottom) to CEF coordinates (Y=0 at top)
     evt.y = viewport.w - std::clamp (static_cast<int> (position.y - viewport.y), 0, viewport.w);
     // Send mouse position to cef
-    this->m_browser->GetHost ()->SendMouseMoveEvent (evt, false);
+    host->SendMouseMoveEvent (evt, false);
 
     // TODO: ANY OTHER MOUSE EVENTS TO SEND?
     if (leftClick != this->m_leftClick) {
-	this->m_browser->GetHost ()->SendMouseClickEvent (
+	host->SendMouseClickEvent (
 	    evt, CefBrowserHost::MouseButtonType::MBT_LEFT,
 	    leftClick == WallpaperEngine::Input::MouseClickStatus::Released, 1
 	);
     }
 
     if (rightClick != this->m_rightClick) {
-	this->m_browser->GetHost ()->SendMouseClickEvent (
+	host->SendMouseClickEvent (
 	    evt, CefBrowserHost::MouseButtonType::MBT_RIGHT,
 	    rightClick == WallpaperEngine::Input::MouseClickStatus::Released, 1
 	);
@@ -116,8 +202,6 @@ void CWeb::updateMouse (const glm::ivec4& viewport) {
 }
 
 CWeb::~CWeb () {
-    CefDoMessageLoopWork ();
-    this->m_browser->GetHost ()->CloseBrowser (true);
-
-    delete this->m_renderHandler;
+    this->m_renderHandler->detach ();
+    this->m_client->close ();
 }

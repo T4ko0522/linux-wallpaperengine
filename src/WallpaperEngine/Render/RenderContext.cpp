@@ -1,47 +1,23 @@
-#include <iostream>
-
-#include <GL/glew.h>
-
-#include "CWallpaper.h"
 #include "RenderContext.h"
 
-#include "WallpaperEngine/Data/Model/Project.h"
+#include "CWallpaper.h"
+#include "TextureCache.h"
+
+#include <ranges>
+#include <utility>
 
 namespace WallpaperEngine::Render {
 RenderContext::RenderContext (
-    Drivers::VideoDriver& driver, WallpaperApplication& app, Media::MediaSource& mediaSource
+    RenderSettings settings, Media::MediaSource& mediaSource, std::vector<const Assets::AssetLocator*> assetLocators,
+    std::function<void*(const char*)> getProcAddress
 ) :
-    m_driver (driver), m_app (app), m_mediaSource (mediaSource),
-    m_textureCache (std::make_unique<TextureCache> (*this)) { }
+    m_settings (std::move (settings)), m_mediaSource (mediaSource), m_assetLocators (std::move (assetLocators)),
+    m_getProcAddress (std::move (getProcAddress)), m_textureCache (std::make_unique<TextureCache> (*this)) { }
 
-void RenderContext::render (Drivers::Output::OutputViewport* viewport) {
-    viewport->makeCurrent ();
-
-#if !NDEBUG
-    const std::string str = "Rendering to output " + viewport->name;
-
-    glPushDebugGroup (GL_DEBUG_SOURCE_APPLICATION, 0, -1, str.c_str ());
-#endif /* DEBUG */
-
-    // search the background in the viewport selection
-
-    // render the background
-    if (const auto ref = this->m_wallpapers.find (viewport->name); ref != this->m_wallpapers.end ()) {
-	ref->second->render (
-	    viewport->viewport, this->getOutput ().renderVFlip (), viewport->globalPosition, viewport->logicalSize
-	);
-    }
-
-#if !NDEBUG
-    glPopDebugGroup ();
-#endif /* DEBUG */
-
-    viewport->swapOutput ();
-}
+RenderContext::~RenderContext () = default;
 
 void RenderContext::setWallpaper (const std::string& display, std::shared_ptr<CWallpaper> wallpaper) {
-    wallpaper->setDestinationFramebuffer (this->m_app.getDestinationFramebuffer ());
-    this->m_wallpapers.insert_or_assign (display, wallpaper);
+    this->m_wallpapers.insert_or_assign (display, std::move (wallpaper));
 }
 
 void RenderContext::setPause (const bool newState) const {
@@ -50,13 +26,23 @@ void RenderContext::setPause (const bool newState) const {
     }
 }
 
-Input::InputContext& RenderContext::getInputContext () const { return this->m_driver.getInputContext (); }
+void RenderContext::setFrame (const RenderFrame& frame) { this->m_frame = frame; }
 
-const WallpaperApplication& RenderContext::getApp () const { return this->m_app; }
+void RenderContext::setAssetLocators (std::vector<const Assets::AssetLocator*> assetLocators) {
+    this->m_assetLocators = std::move (assetLocators);
+}
 
-const Drivers::VideoDriver& RenderContext::getDriver () const { return this->m_driver; }
+const RenderSettings& RenderContext::getSettings () const { return this->m_settings; }
 
-const Drivers::Output::Output& RenderContext::getOutput () const { return this->m_driver.getOutput (); }
+const RenderFrame& RenderContext::getFrame () const { return this->m_frame; }
+
+const std::vector<const Assets::AssetLocator*>& RenderContext::getAssetLocators () const {
+    return this->m_assetLocators;
+}
+
+void* RenderContext::getProcAddress (const char* name) const {
+    return this->m_getProcAddress ? this->m_getProcAddress (name) : nullptr;
+}
 
 std::shared_ptr<const TextureProvider> RenderContext::resolveTexture (const std::string& name) const {
     return this->m_textureCache->resolve (name);

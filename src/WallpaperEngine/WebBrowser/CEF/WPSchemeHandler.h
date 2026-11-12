@@ -1,5 +1,6 @@
 #pragma once
 
+#include <optional>
 #include <string>
 
 #include "WallpaperEngine/Assets/AssetLocator.h"
@@ -7,21 +8,18 @@
 #include "include/cef_resource_handler.h"
 #include "include/wrapper/cef_helpers.h"
 
-namespace WallpaperEngine::Data::Model {
-struct Project;
-}
-
 namespace WallpaperEngine::WebBrowser::CEF {
 
 using namespace WallpaperEngine::Assets;
-using namespace WallpaperEngine::Data::Model;
 
 /**
- * wp{id}:// actual handler called by cef to access files
+ * Serves wallpaper files from the browser's project.
  */
 class WPSchemeHandler : public CefResourceHandler {
 public:
-    explicit WPSchemeHandler (const Project& project);
+    explicit WPSchemeHandler (std::shared_ptr<const AssetLocator> assetLocator);
+
+    [[nodiscard]] static std::optional<std::string> assetPath (const CefString& url);
 
     bool Open (CefRefPtr<CefRequest> request, bool& handle_request, CefRefPtr<CefCallback> callback) override;
 
@@ -34,9 +32,7 @@ public:
     Read (void* data_out, int bytes_to_read, int& bytes_read, CefRefPtr<CefResourceReadCallback> callback) override;
 
 private:
-    const Project& m_project;
-
-    const AssetLocator& m_assetLoader;
+    std::shared_ptr<const AssetLocator> m_assetLocator;
     ReadStreamSharedPtr m_contents = nullptr;
     std::string m_mimeType;
 

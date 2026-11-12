@@ -19,7 +19,6 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
-#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <ctime>
@@ -42,8 +41,6 @@ using namespace WallpaperEngine::Scripting;
 using namespace WallpaperEngine::Data::Model;
 
 extern char** environ;
-extern float g_Time;
-extern float g_TimeLast;
 
 void scriptengine_dump (JSContext* ctx, JSValueConst obj) {
     JSPropertyEnum* props;
@@ -178,17 +175,7 @@ static void jsToDynamicValue (JSContext* ctx, JSValue val, DynamicValue& source)
 
 ScriptEngine::ScriptEngine (Wallpapers::CScene& scene, Media::MediaSource& mediaSource) :
     m_scene (scene), m_mediaSource (mediaSource) {
-    this->m_unregisterMediaUpdateCallback
-	= mediaSource.addMetadataListener ([this] (const Media::MediaSource::MediaInfo& info) {
-	      this->notifyMediaUpdate (info);
-	  });
-
-    this->m_unregisterAlbumArtUpdateCallback
-	= mediaSource.addAlbumArtListener ([this] (const Media::MediaSource::MediaInfo& info) {
-	      // TODO: SEPARATE THESE INTO THEIR OWN UPDATES SO JS ONLY RECEIVES THE MEANINGFUL UPDATES
-	      this->notifyMediaUpdate (info);
-	  });
-
+    WallpaperEngine::Data::Utils::ScopeGuard rollback ([this] { this->releaseScript (); });
     this->m_runtime = JS_NewRuntime ();
 
     if (!this->m_runtime) {
@@ -201,10 +188,10 @@ ScriptEngine::ScriptEngine (Wallpapers::CScene& scene, Media::MediaSource& media
     this->m_context = JS_NewContext (this->m_runtime);
 
     if (!this->m_context) {
-	JS_FreeRuntime (this->m_runtime);
 	sLog.exception ("ScriptEngine: Failed to create JS context");
     }
 
+    JS_SetContextOpaque (this->m_context, this);
     this->m_globalThis = JS_GetGlobalObject (this->m_context);
 
     this->m_adapters = {
@@ -215,11 +202,11 @@ ScriptEngine::ScriptEngine (Wallpapers::CScene& scene, Media::MediaSource& media
 	= std::unique_ptr<Adapters::ScriptableObjectAdapter> (new Adapters::ScriptableObjectAdapter (*this, "ILayer")),
     };
 
-    this->m_engineObject = std::make_unique<EngineObject> (*this, scene);
+    this->m_engineObject = std::make_unique<EngineObject> (*this);
     this->m_inputObject = std::make_unique<InputObject> (*this, scene);
     this->m_sceneObject = std::make_unique<SceneObject> (*this, scene);
     this->m_consoleObject = std::make_unique<ConsoleObject> (*this, scene);
-    this->m_scriptPropertiesObject = std::make_unique<ScriptPropertiesObject> (*this, scene);
+    this->m_scriptPropertiesObject = std::make_unique<ScriptPropertiesObject> (*this);
 
     auto wemath = std::make_unique<Modules::MathModule> (*this);
     auto wecolor = std::make_unique<Modules::ColorModule> (*this);
@@ -230,38 +217,47 @@ ScriptEngine::ScriptEngine (Wallpapers::CScene& scene, Media::MediaSource& media
     JS_SetModuleLoaderFunc (this->m_runtime, nullptr, scriptengine_module_loader, this);
     // setup scene objects and other things
     this->installBuiltins ();
-    // add engine to the global
-    JS_DefinePropertyValueStr (
-	this->m_context, this->m_globalThis, "engine", this->m_engineObject->getInstance (), JS_PROP_ENUMERABLE
-    );
-    JS_DefinePropertyValueStr (
-	this->m_context, this->m_globalThis, "input", this->m_inputObject->getInstance (), JS_PROP_ENUMERABLE
-    );
-    JS_DefinePropertyValueStr (
-	this->m_context, this->m_globalThis, "thisScene", this->m_sceneObject->getInstance (), JS_PROP_ENUMERABLE
-    );
-    JS_DefinePropertyValueStr (
-	this->m_context, this->m_globalThis, "console", this->m_consoleObject->getInstance (), JS_PROP_ENUMERABLE
-    );
+    // getInstance() borrows the wrapper's reference. The global property consumes its own.
+    const auto publishInstance = [this] (const char* name, JSValueConst instance) {
+	if (!JS_IsObject (instance)
+	    || JS_DefinePropertyValueStr (
+		   this->m_context, this->m_globalThis, name, JS_DupValue (this->m_context, instance),
+		   JS_PROP_ENUMERABLE
+	       ) != 1) {
+	    sLog.exception ("ScriptEngine: Could not publish ", name);
+	}
+    };
+    publishInstance ("engine", this->m_engineObject->getInstance ());
+    publishInstance ("input", this->m_inputObject->getInstance ());
+    publishInstance ("thisScene", this->m_sceneObject->getInstance ());
+    publishInstance ("console", this->m_consoleObject->getInstance ());
     JS_DefinePropertyValueStr (
 	this->m_context, this->m_globalThis, "shared", JS_NewObject (this->m_context), JS_PROP_ENUMERABLE
     );
+
+    this->m_mediaSubscription.emplace (mediaSource.addMetadataListener (
+	[this] (const Media::MediaSource::MediaInfo& info) { this->notifyMediaUpdate (info); }
+    ));
+    this->m_albumArtSubscription.emplace (mediaSource.addAlbumArtListener (
+	[this] (const Media::MediaSource::MediaInfo& info) { this->notifyMediaUpdate (info); }
+    ));
+    rollback.cancel ();
 }
 
-ScriptEngine::~ScriptEngine () {
-    this->m_unregisterMediaUpdateCallback ();
-    this->m_unregisterAlbumArtUpdateCallback ();
+ScriptEngine::~ScriptEngine () { this->releaseScript (); }
+
+void ScriptEngine::releaseScript () {
+    this->m_mediaSubscription.reset ();
+    this->m_albumArtSubscription.reset ();
 
     for (const auto& module : this->m_scriptModules | std::views::values) {
 	JS_FreeValue (this->m_context, module.module);
     }
 
-    JS_FreeValue (this->m_context, this->m_globalThis);
-
-    this->m_adapters.vec4.reset ();
-    this->m_adapters.vec3.reset ();
-    this->m_adapters.vec2.reset ();
-    this->m_adapters.object.reset ();
+    if (this->m_context) {
+	JS_FreeValue (this->m_context, this->m_tickTimers);
+	JS_FreeValue (this->m_context, this->m_globalThis);
+    }
 
     this->m_consoleObject.reset ();
     this->m_engineObject.reset ();
@@ -277,6 +273,12 @@ ScriptEngine::~ScriptEngine () {
     if (this->m_runtime) {
 	JS_FreeRuntime (this->m_runtime);
     }
+
+    // Vector finalizers access their adapter to release temporary values.
+    this->m_adapters.vec4.reset ();
+    this->m_adapters.vec3.reset ();
+    this->m_adapters.vec2.reset ();
+    this->m_adapters.object.reset ();
 }
 
 /// Helper to check for and log JS exceptions
@@ -292,20 +294,45 @@ static void logJSException (JSContext* ctx, const char* context) {
     JS_FreeValue (ctx, exc);
 }
 
-void ScriptEngine::installBuiltins () {
-    if (this->m_builtinsInstalled || !this->m_context) {
-	return;
-    }
+namespace {
+JSValue readSceneUnixTime (JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    const auto& scene = static_cast<ScriptEngine*> (JS_GetContextOpaque (ctx))->getScene ();
+    return JS_NewInt64 (ctx, scene.getContext ().getFrame ().unixTimeMs);
+}
 
-    JSValue result = JS_Eval (
+JSValue readSceneElapsedTime (JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    const auto& scene = static_cast<ScriptEngine*> (JS_GetContextOpaque (ctx))->getScene ();
+    return JS_NewFloat64 (ctx, scene.getTime ());
+}
+}
+
+void ScriptEngine::installBuiltins () {
+    const auto installer = JS_Eval (
 	this->m_context, SCENE_SCRIPT_BUILTINS, strlen (SCENE_SCRIPT_BUILTINS), "<scene-script-builtins>",
 	JS_EVAL_TYPE_GLOBAL
     );
-    if (JS_IsException (result)) {
+    ScopeGuard releaseInstaller ([&] { JS_FreeValue (this->m_context, installer); });
+    if (JS_IsException (installer)) {
 	logJSException (this->m_context, "installBuiltins");
+	sLog.exception ("ScriptEngine: Could not load builtins");
     }
-    JS_FreeValue (this->m_context, result);
-    this->m_builtinsInstalled = true;
+
+    JSValue args[] = {
+	this->m_engineObject->getInstance (),
+	JS_NewCFunction (this->m_context, readSceneUnixTime, "now", 0),
+	JS_NewCFunction (this->m_context, readSceneElapsedTime, "elapsedTime", 0),
+    };
+    ScopeGuard releaseClockReaders ([&] {
+	JS_FreeValue (this->m_context, args[1]);
+	JS_FreeValue (this->m_context, args[2]);
+    });
+    this->m_tickTimers = JS_Call (this->m_context, installer, JS_UNDEFINED, 3, args);
+    if (JS_IsException (this->m_tickTimers)) {
+	logJSException (this->m_context, "installClock");
+    }
+    if (!JS_IsFunction (this->m_context, this->m_tickTimers)) {
+	sLog.exception ("ScriptEngine: Could not install the scene clock");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -375,19 +402,15 @@ ScriptLayerHandle ScriptEngine::createLayerScript (
 	<< "  var __id = " << id << ";\n"
 	<< "  var __props = Object.assign({}, globalThis.__layerSeedProps || {});\n"
 	<< "  var thisLayer = { text: String(globalThis.__layerSeedText || '') };\n"
+	// Text scripts retain their existing time alias and inherit the scene engine, including timers.
+	<< "  var engine = Object.create(globalThis.engine, {\n"
+	<< "    time: { get: function() { return globalThis.engine.runtime; }, enumerable: true }\n"
+	<< "  });\n"
 	<< "  var thisScene = {\n"
-	<< "    get time()        { var c = globalThis.__sceneCtx; return c ? c.time : 0; },\n"
-	<< "    get currentTime() { var c = globalThis.__sceneCtx; return c ? c.time : 0; },\n"
-	<< "    get dt()          { var c = globalThis.__sceneCtx; return c ? c.dt   : 0; },\n"
-	<< "    get fps()         { var c = globalThis.__sceneCtx; return c ? c.fps  : 60; },\n"
-	<< "  };\n"
-	// Minimal WE `engine` shim. Real Wallpaper Engine exposes a broad API
-	// (media events, audio buffer, user input); we provide just enough for
-	// the common built-in text scripts to run without ReferenceError.
-	// `frametime` is the per-frame delta in seconds (what InsertFPS reads).
-	<< "  var engine = {\n"
-	<< "    get frametime() { var c = globalThis.__sceneCtx; return c ? c.dt : 0; },\n"
-	<< "    get time()      { var c = globalThis.__sceneCtx; return c ? c.time : 0; },\n"
+	<< "    get time()        { return globalThis.engine.runtime; },\n"
+	<< "    get currentTime() { return globalThis.engine.runtime; },\n"
+	<< "    get dt()          { return globalThis.engine.frametime; },\n"
+	<< "    get fps()         { var dt = globalThis.engine.frametime; return dt > 1e-6 ? 1 / dt : 60; },\n"
 	<< "  };\n"
 	<< "  function createScriptProperties() {\n"
 	<< "    var builder = {\n"
@@ -442,18 +465,12 @@ ScriptLayerHandle ScriptEngine::createLayerScript (
     return id;
 }
 
-void ScriptEngine::tickLayer (ScriptLayerHandle handle, double time, double deltaTime, double fps) {
+void ScriptEngine::tickLayer (ScriptLayerHandle handle) {
     if (!this->m_context || handle == kInvalidLayerHandle) {
 	return;
     }
     JSContext* ctx = this->m_context;
     JSValue globalObj = JS_GetGlobalObject (ctx);
-
-    JSValue sceneCtx = JS_NewObject (ctx);
-    JS_SetPropertyStr (ctx, sceneCtx, "time", JS_NewFloat64 (ctx, time));
-    JS_SetPropertyStr (ctx, sceneCtx, "dt", JS_NewFloat64 (ctx, deltaTime));
-    JS_SetPropertyStr (ctx, sceneCtx, "fps", JS_NewFloat64 (ctx, fps));
-    JS_SetPropertyStr (ctx, globalObj, "__sceneCtx", sceneCtx);
 
     JSValue layers = JS_GetPropertyStr (ctx, globalObj, "__textLayers");
     JSValue layerObj = JS_GetPropertyUint32 (ctx, layers, static_cast<uint32_t> (handle));
@@ -615,8 +632,11 @@ void ScriptEngine::queueScript (const std::string& key, DynamicValue& currentVal
 }
 
 void ScriptEngine::tick () {
-    // run intervals
-    this->m_engineObject->tick ();
+    const auto timerResult = JS_Call (this->m_context, this->m_tickTimers, JS_UNDEFINED, 0, nullptr);
+    if (JS_IsException (timerResult)) {
+	logJSException (this->m_context, "timer");
+    }
+    JS_FreeValue (this->m_context, timerResult);
 
     // run any pending notifications
 

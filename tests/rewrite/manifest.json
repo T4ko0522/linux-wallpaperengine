@@ -1,0 +1,76 @@
+{
+  "schema_version": 1,
+  "capture": {
+    "resolution": [160, 96],
+    "scaling": "stretch",
+    "fps": 5,
+    "screenshot_delay_frames": 5,
+    "render_time": "uncontrolled",
+    "seed": "uncontrolled",
+    "input_events": [],
+    "audio_input": "disabled"
+  },
+  "fixtures": {
+    "scene": {
+      "properties": {},
+      "expected_pixels": [
+        {"position": [40, 48], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [120, 48], "rgb": [51, 102, 204], "tolerance": 1}
+      ]
+    },
+    "authored-size": {
+      "properties": {},
+      "expected_pixels": [
+        {"position": [80, 48], "rgb": [224, 80, 32], "tolerance": 1},
+        {"position": [53, 48], "rgb": [224, 80, 32], "tolerance": 1},
+        {"position": [107, 48], "rgb": [224, 80, 32], "tolerance": 1},
+        {"position": [80, 32], "rgb": [224, 80, 32], "tolerance": 1},
+        {"position": [80, 63], "rgb": [224, 80, 32], "tolerance": 1},
+        {"position": [46, 48], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [113, 48], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [80, 27], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [80, 68], "rgb": [51, 102, 204], "tolerance": 1}
+      ]
+    },
+    "puppet-effects": {
+      "properties": {},
+      "expected_pixels": [
+        {"position": [104, 48], "rgb": [32, 184, 144], "tolerance": 1},
+        {"position": [119, 48], "rgb": [32, 184, 144], "tolerance": 1},
+        {"position": [80, 48], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [128, 48], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [40, 48], "rgb": [32, 184, 144], "tolerance": 1},
+        {"position": [65, 48], "rgb": [51, 102, 204], "tolerance": 1}
+      ]
+    },
+    "parented-text": {
+      "properties": {},
+      "expected_pixels": [
+        {"position": [112, 45], "rgb": [255, 255, 255], "tolerance": 1},
+        {"position": [122, 56], "rgb": [255, 255, 255], "tolerance": 1},
+        {"position": [122, 45], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [108, 55], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [43, 34], "rgb": [255, 255, 255], "tolerance": 1},
+        {"position": [25, 58], "rgb": [255, 255, 255], "tolerance": 1},
+        {"position": [36, 48], "rgb": [255, 255, 255], "tolerance": 1},
+        {"position": [43, 58], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [25, 26], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [25, 64], "rgb": [51, 102, 204], "tolerance": 1}
+      ]
+    },
+    "web": {
+      "properties": {"fixturetoggle": "1"},
+      "expected_pixels": [
+        {"position": [40, 48], "rgb": [223, 128, 32], "tolerance": 2},
+        {"position": [120, 48], "rgb": [40, 160, 80], "tolerance": 2}
+      ]
+    },
+    "video": {
+      "properties": {},
+      "expected_pixels": [
+        {"position": [40, 48], "rgb": [0, 0, 255], "tolerance": 8},
+        {"position": [120, 48], "rgb": [0, 255, 0], "tolerance": 8}
+      ]
+    }
+  }
+}

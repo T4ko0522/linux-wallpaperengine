@@ -1,185 +1,124 @@
 #include "ScriptPropertiesObject.h"
 
-#include "Adapters/ScriptableObjectAdapter.h"
-#include "EngineObject.h"
 #include "ScriptEngine.h"
+#include "WallpaperEngine/Data/Model/UserSetting.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
-#include "WallpaperEngine/Render/Wallpapers/CScene.h"
+#include "WallpaperEngine/Logging/Log.h"
 
+#include <exception>
+#include <initializer_list>
+
+using WallpaperEngine::Data::Utils::ScopeGuard;
 using namespace WallpaperEngine::Scripting;
 
-static uint32_t ScriptPropertiesObjectInstanceId = 0;
-std::map<uint32_t, ScriptPropertiesObject&> scriptPropertiesObjectInstances;
+namespace {
+ScriptEngine& engineFor (JSContext* ctx) { return *static_cast<ScriptEngine*> (JS_GetContextOpaque (ctx)); }
 
-struct OpaqueScriptPropertiesInstance {
-    ScriptPropertiesObject& object;
-    DynamicValue& value;
-};
-
-struct OpaqueScriptProperties {
-    ScriptPropertiesObject& object;
-};
-
-JSValue scriptproperties_property_get (JSContext* ctx, JSValueConst obj_val, JSAtom atom, JSValueConst receiver) {
-    JSClassID classId = 0;
-
-    auto* container = static_cast<OpaqueScriptPropertiesInstance*> (JS_GetAnyOpaque (obj_val, &classId));
-
-    const char* name = JS_AtomToCString (ctx, atom);
-
-    if (name == nullptr) {
-	return JS_EXCEPTION;
-    }
-
-    ScopeGuard guard ([=] { JS_FreeCString (ctx, name); });
-
-    try {
-	auto& properties = container->value.getProperties ();
-	const auto it = properties.find (name);
-
-	if (it == properties.end ()) {
-	    return JS_UNDEFINED;
-	}
-
-	return container->object.getEngine ().dynamicToJs (*it->second->value);
-    } catch (const std::exception& e) {
-	return JS_EXCEPTION;
-    }
-}
-
-int scriptproperties_property_set (
-    JSContext* ctx, JSValueConst obj_val, JSAtom atom, JSValueConst val, JSValueConst receiver, int flags
-) {
-    // do not support setting properties
-    return -1;
-}
-
-JSValue scriptpropertiescreator_add (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    // no need to do anything, any add call should just return itself
-    // we'll set them either way as what comes in the DynamicValue
-    // TODO: PROPERLY IMPLEMENT THIS CHAIN AT SOME POINT
-    return this_val;
-}
-
-JSValue scriptpropertiescreator_finish (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
-    JSClassID classId = 0;
-    const auto container = static_cast<OpaqueScriptProperties*> (JS_GetAnyOpaque (this_val, &classId));
-
-    // get all the properties and set the right values
-    const auto* module = container->object.getEngine ().getRunningModule ();
-
-    if (module == nullptr) {
+JSValue scriptproperties_property_get (JSContext* ctx, JSValueConst object, JSAtom atom, JSValueConst) {
+    auto& engine = engineFor (ctx);
+    const auto* properties = engine.getScriptPropertiesObject ();
+    if (!properties) {
 	return JS_UNDEFINED;
     }
 
-    // create a new object based off the properties in the dynamic value and call it a day
-    JSValue result = JS_NewObjectClass (ctx, container->object.getPropertiesClassId ());
-    JS_SetOpaque (
-	result,
-	new OpaqueScriptPropertiesInstance { .object = container->object,
-					     .value = container->object.getEngine ().getRunningModule ()->value }
-    );
+    auto* value = static_cast<DynamicValue*> (JS_GetOpaque (object, properties->getPropertiesClassId ()));
+    if (!value) {
+	return JS_UNDEFINED;
+    }
 
+    const char* name = JS_AtomToCString (ctx, atom);
+    if (!name) {
+	return JS_EXCEPTION;
+    }
+    ScopeGuard releaseName ([&] { JS_FreeCString (ctx, name); });
+
+    try {
+	const auto& values = value->getProperties ();
+	const auto it = values.find (name);
+	return it != values.end () ? engine.dynamicToJs (*it->second->value) : JS_UNDEFINED;
+    } catch (const std::exception& e) {
+	return JS_ThrowInternalError (ctx, "%s", e.what ());
+    } catch (...) {
+	return JS_ThrowInternalError (ctx, "Could not read script property");
+    }
+}
+
+int scriptproperties_property_set (JSContext*, JSValueConst, JSAtom, JSValueConst, JSValueConst, int) { return -1; }
+
+JSValue scriptpropertiescreator_add (JSContext* ctx, JSValueConst creator, int, JSValueConst*) {
+    // Values are supplied by the wallpaper's DynamicValue. Return the builder for chaining.
+    return JS_DupValue (ctx, creator);
+}
+
+JSValue scriptpropertiescreator_finish (JSContext* ctx, JSValueConst creator, int, JSValueConst*) {
+    auto& engine = engineFor (ctx);
+    const auto* properties = engine.getScriptPropertiesObject ();
+    if (!properties || JS_GetClassID (creator) != properties->getCreatorClassId ()) {
+	return JS_ThrowTypeError (ctx, "Invalid script properties builder");
+    }
+
+    const auto* module = engine.getRunningModule ();
+    if (!module) {
+	return JS_UNDEFINED;
+    }
+
+    const JSValue result = JS_NewObjectClass (ctx, properties->getPropertiesClassId ());
+    if (!JS_IsException (result)) {
+	// The scene project owns the DynamicValue for the lifetime of this JS context.
+	JS_SetOpaque (result, &module->value);
+    }
     return result;
 }
 
-void scriptpropertiescreator_finalizer (JSRuntime* rt, JSValueConst val) {
-    JSClassID classId = 0;
-
-    delete static_cast<OpaqueScriptProperties*> (JS_GetAnyOpaque (val, &classId));
+JSValue scriptpropertiescreator_create (JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    const auto* properties = engineFor (ctx).getScriptPropertiesObject ();
+    return properties ? JS_NewObjectClass (ctx, properties->getCreatorClassId ()) : JS_UNDEFINED;
 }
 
-void scriptproperties_finalizer (JSRuntime* rt, JSValueConst val) {
-    JSClassID classId = 0;
-
-    delete static_cast<OpaqueScriptPropertiesInstance*> (JS_GetAnyOpaque (val, &classId));
+// QuickJS keeps this pointer until the runtime is freed.
+JSClassExoticMethods propertiesMethods {
+    .get_property = scriptproperties_property_get,
+    .set_property = scriptproperties_property_set,
+};
 }
 
-JSValue
-scriptpropertiescreator_create (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
-    const auto instance = scriptPropertiesObjectInstances.find (magic);
-
-    if (instance == scriptPropertiesObjectInstances.end ()) {
-	return JS_UNDEFINED;
+ScriptPropertiesObject::ScriptPropertiesObject (ScriptEngine& engine) {
+    auto* const ctx = engine.getContext ();
+    auto* const runtime = engine.getRuntime ();
+    const JSClassDef creatorDefinition { .class_name = "IScriptPropertiesCreator" };
+    const JSClassDef propertiesDefinition {
+	.class_name = "IScriptProperties",
+	.exotic = &propertiesMethods,
+    };
+    JS_NewClassID (runtime, &m_creatorClassId);
+    JS_NewClassID (runtime, &m_propertiesClassId);
+    if (JS_NewClass (runtime, m_creatorClassId, &creatorDefinition) < 0
+	|| JS_NewClass (runtime, m_propertiesClassId, &propertiesDefinition) < 0) {
+	sLog.exception ("ScriptEngine: Could not register script property classes");
     }
 
-    JSValue creator = JS_NewObjectClass (ctx, instance->second.getCreatorClassId ());
+    const JSValue creatorPrototype = JS_NewObject (ctx);
+    ScopeGuard releaseCreator ([&] { JS_FreeValue (ctx, creatorPrototype); });
+    const JSValue propertiesPrototype = JS_NewObject (ctx);
+    ScopeGuard releaseProperties ([&] { JS_FreeValue (ctx, propertiesPrototype); });
+    if (JS_IsException (creatorPrototype) || JS_IsException (propertiesPrototype)) {
+	sLog.exception ("ScriptEngine: Could not create script property prototypes");
+    }
 
-    // setup the current script properties creator
-    JS_SetOpaque (creator, new OpaqueScriptProperties { .object = instance->second });
-
-    return creator;
-}
-
-ScriptPropertiesObject::ScriptPropertiesObject (ScriptEngine& engine, Render::Wallpapers::CScene& scene) :
-    m_scene (scene), m_engine (engine), m_instanceId (++ScriptPropertiesObjectInstanceId), m_creatorClassId (0),
-    m_propertiesClassId (0) {
-    scriptPropertiesObjectInstances.emplace (this->m_instanceId, *this);
-
-    this->m_exoticMethods = {
-	.get_property = scriptproperties_property_get,
-	.set_property = scriptproperties_property_set,
+    const auto defineMethod = [ctx] (JSValueConst target, const char* name, JSCFunction* callback) {
+	const JSValue method = JS_NewCFunction (ctx, callback, name, 0);
+	if (JS_IsException (method) || JS_DefinePropertyValueStr (ctx, target, name, method, JS_PROP_ENUMERABLE) != 1) {
+	    sLog.exception ("ScriptEngine: Could not define ", name);
+	}
     };
-    this->m_creatorDefinition = {
-	.class_name = "IScriptPropertiesCreator",
-	.finalizer = scriptpropertiescreator_finalizer,
-    };
-    JS_NewClassID (this->m_engine.getRuntime (), &this->m_creatorClassId);
-    JS_NewClass (this->m_engine.getRuntime (), this->m_creatorClassId, &this->m_creatorDefinition);
-    this->m_creatorPrototype = JS_NewObject (this->m_engine.getContext ());
+    for (const auto* name : { "addSlider", "addCheckbox", "addText", "addCombo", "addColor" }) {
+	defineMethod (creatorPrototype, name, scriptpropertiescreator_add);
+    }
+    defineMethod (creatorPrototype, "finish", scriptpropertiescreator_finish);
+    defineMethod (engine.getGlobalThis (), "createScriptProperties", scriptpropertiescreator_create);
 
-    this->m_propertiesDefinition = {
-	.class_name = "IScriptProperties",
-	.finalizer = scriptproperties_finalizer,
-	.exotic = &this->m_exoticMethods,
-    };
-    JS_NewClassID (this->m_engine.getRuntime (), &this->m_propertiesClassId);
-    JS_NewClass (this->m_engine.getRuntime (), this->m_propertiesClassId, &this->m_propertiesDefinition);
-    this->m_propertiesPrototype = JS_NewObject (this->m_engine.getContext ());
-
-    JS_DupValue (this->m_engine.getContext (), this->m_propertiesPrototype);
-    JS_DupValue (this->m_engine.getContext (), this->m_creatorPrototype);
-
-    // set properties
-    JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), this->m_creatorPrototype, "addSlider",
-	JS_NewCFunction (this->m_engine.getContext (), scriptpropertiescreator_add, "addSlider", 0), JS_PROP_ENUMERABLE
-    );
-    JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), this->m_creatorPrototype, "addCheckbox",
-	JS_NewCFunction (this->m_engine.getContext (), scriptpropertiescreator_add, "addCheckbox", 0),
-	JS_PROP_ENUMERABLE
-    );
-    JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), this->m_creatorPrototype, "addText",
-	JS_NewCFunction (this->m_engine.getContext (), scriptpropertiescreator_add, "addText", 0), JS_PROP_ENUMERABLE
-    );
-    JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), this->m_creatorPrototype, "addCombo",
-	JS_NewCFunction (this->m_engine.getContext (), scriptpropertiescreator_add, "addCombo", 0), JS_PROP_ENUMERABLE
-    );
-    JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), this->m_creatorPrototype, "addColor",
-	JS_NewCFunction (this->m_engine.getContext (), scriptpropertiescreator_add, "addColor", 0), JS_PROP_ENUMERABLE
-    );
-    JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), this->m_creatorPrototype, "finish",
-	JS_NewCFunction (this->m_engine.getContext (), scriptpropertiescreator_finish, "finish", 0), JS_PROP_ENUMERABLE
-    );
-    JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), this->m_engine.getGlobalThis (), "createScriptProperties",
-	JS_NewCFunctionMagic (
-	    this->m_engine.getContext (), scriptpropertiescreator_create, "createScriptProperties", 0, JS_CFUNC_generic,
-	    m_instanceId
-	),
-	JS_PROP_ENUMERABLE
-    );
-
-    JS_SetClassProto (this->m_engine.getContext (), this->m_propertiesClassId, this->m_propertiesPrototype);
-    JS_SetClassProto (this->m_engine.getContext (), this->m_creatorClassId, this->m_creatorPrototype);
-}
-
-ScriptPropertiesObject::~ScriptPropertiesObject () {
-    JS_FreeValue (this->m_engine.getContext (), this->m_creatorPrototype);
-    JS_FreeValue (this->m_engine.getContext (), this->m_propertiesPrototype);
+    JS_SetClassProto (ctx, m_creatorClassId, creatorPrototype);
+    releaseCreator.cancel ();
+    JS_SetClassProto (ctx, m_propertiesClassId, propertiesPrototype);
+    releaseProperties.cancel ();
 }

@@ -1,36 +1,40 @@
 #include "GLPlayer.h"
 
+#include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Logging/Log.h"
+#include "WallpaperEngine/Render/RenderContext.h"
 
 #include <mpv/render_gl.h>
 #include <mpv/stream_cb.h>
 
 using namespace WallpaperEngine::VideoPlayback::MPV;
+using WallpaperEngine::Data::Utils::ScopeGuard;
+using WallpaperEngine::Render::RenderContext;
 
 void* get_proc_address (void* ctx, const char* name) {
-    return static_cast<GLPlayer*> (ctx)->getContext ().getDriver ().getProcAddress (name);
+    return static_cast<GLPlayer*> (ctx)->getContext ().getProcAddress (name);
 }
 
 GLPlayer::GLPlayer (
     RenderContext& context, GLuint outputTexture, const std::filesystem::path& file, const int64_t baseWidth,
     const int64_t baseHeight, const GLuint fbo
-) : ContextAware (context), m_outputTexture (outputTexture), m_width (baseWidth), m_height (baseHeight) {
+) : ContextAware (context), m_outputTexture (outputTexture), m_width (baseWidth), m_height (baseHeight), m_file (file) {
     this->m_fbo = fbo;
     this->m_doWeOwnFramebuffer = this->m_fbo == GL_NONE;
 
     this->prepareGL ();
-    this->setSource (file);
 }
 
 GLPlayer::GLPlayer (
     RenderContext& context, const GLuint outputTexture, MemoryStreamProtocolUniquePtr stream, const int64_t baseWidth,
     const int64_t baseHeight, const GLuint fbo
-) : ContextAware (context), m_outputTexture (outputTexture), m_width (baseWidth), m_height (baseHeight) {
+) :
+    ContextAware (context), m_outputTexture (outputTexture), m_width (baseWidth), m_height (baseHeight),
+    m_stream (std::move (stream)) {
     this->m_fbo = fbo;
     this->m_doWeOwnFramebuffer = this->m_fbo == GL_NONE;
 
     this->prepareGL ();
-    this->setSource (std::move (stream));
 }
 
 GLPlayer::~GLPlayer () {
@@ -45,11 +49,11 @@ GLPlayer::~GLPlayer () {
 }
 
 void GLPlayer::incrementUsageCount () {
-    this->m_usageCount++;
-
-    if (this->m_usageCount == 1) {
+    if (this->m_usageCount == 0) {
 	this->play ();
     }
+
+    this->m_usageCount++;
 }
 
 void GLPlayer::decrementUsageCount () {
@@ -134,24 +138,32 @@ void GLPlayer::render () const {
 	    break;
 	}
 
+	if (event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+	    // libmpv queues the first decoded video frame before restarting playback.
+	    this->m_playbackStarted = true;
+	}
+	if (event->event_id == MPV_EVENT_END_FILE) {
+	    this->m_playbackStarted = false;
+	    this->m_videoConfigured = false;
+	}
+
 	if (event->event_id != MPV_EVENT_VIDEO_RECONFIG) {
 	    continue;
 	}
 
 	int64_t width, height;
-
-	if (mpv_get_property (this->m_handle, "dwidth", MPV_FORMAT_INT64, &width) < 0) {
+	if (mpv_get_property (this->m_handle, "dwidth", MPV_FORMAT_INT64, &width) < 0
+	    || mpv_get_property (this->m_handle, "dheight", MPV_FORMAT_INT64, &height) < 0 || width <= 0
+	    || height <= 0) {
+	    this->m_videoConfigured = false;
 	    continue;
 	}
 
-	if (mpv_get_property (this->m_handle, "dheight", MPV_FORMAT_INT64, &height) < 0) {
+	if (this->m_videoConfigured && width == this->m_width && height == this->m_height) {
 	    continue;
 	}
 
-	if (width < 0 || height < 0) {
-	    continue;
-	}
-
+	this->m_videoConfigured = true;
 	this->m_width = width;
 	this->m_height = height;
 	// reconfigure the texture
@@ -178,11 +190,14 @@ void GLPlayer::render () const {
 				  { MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block_for_target_time },
 				  { MPV_RENDER_PARAM_INVALID, nullptr } };
 
-    mpv_render_context_render (this->m_renderContext, params);
+    const int result = mpv_render_context_render (this->m_renderContext, params);
+    this->m_hasVideoFrame = this->m_videoConfigured && this->m_playbackStarted && result >= 0;
 }
 
 int GLPlayer::getWidth () const { return this->m_width; }
 int GLPlayer::getHeight () const { return this->m_height; }
+
+bool GLPlayer::hasVideoFrame () const { return this->m_hasVideoFrame; }
 
 void GLPlayer::prepareGL () {
     if (!this->m_doWeOwnFramebuffer || this->m_fbo != GL_NONE) {
@@ -190,6 +205,7 @@ void GLPlayer::prepareGL () {
     }
 
     glGenFramebuffers (1, &this->m_fbo);
+    ScopeGuard releaseFramebuffer ([this] { glDeleteFramebuffers (1, &this->m_fbo); });
     glBindFramebuffer (GL_FRAMEBUFFER, this->m_fbo);
     glBindTexture (GL_TEXTURE_2D, this->m_outputTexture);
     // reset texture's contents
@@ -205,6 +221,7 @@ void GLPlayer::prepareGL () {
 
     // clear the framebuffer
     glClear (GL_COLOR_BUFFER_BIT);
+    releaseFramebuffer.cancel ();
 }
 
 void GLPlayer::init () {
@@ -234,7 +251,7 @@ void GLPlayer::init () {
     }
 
     // ensure video is muted and plays in a loop
-    const auto& hwdec = this->getContext ().getApp ().getContext ().settings.render.hwdec;
+    const auto& hwdec = this->getContext ().getSettings ().hwdec;
     mpv_set_property_string (this->m_handle, "hwdec", hwdec.c_str ());
     mpv_set_property_string (this->m_handle, "loop", "inf");
     mpv_set_property (this->m_handle, "volume", MPV_FORMAT_DOUBLE, &this->m_volume);
@@ -268,6 +285,7 @@ void GLPlayer::play () {
 	sLog.exception ("Cannot play a GLPlayer without a source");
     }
 
+    ScopeGuard rollback ([this] { this->stop (); });
     this->init ();
 
     if (this->m_file.has_value ()) {
@@ -287,9 +305,14 @@ void GLPlayer::play () {
 	    sLog.exception ("Cannot load video texture to play");
 	}
     }
+    rollback.cancel ();
 }
 
 void GLPlayer::stop () {
+    this->m_hasVideoFrame = false;
+    this->m_playbackStarted = false;
+    this->m_videoConfigured = false;
+
     // clean up mpv and get it ready to start again at some point
     if (this->m_renderContext) {
 	mpv_render_context_free (this->m_renderContext);

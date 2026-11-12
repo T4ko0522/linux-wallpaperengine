@@ -105,12 +105,10 @@ void ShaderUnit::preprocessVariables () {
 
 	if (combo != std::string::npos) {
 	    this->parseComboConfiguration (line.substr (combo + strlen ("// [COMBO] ")), 0);
-	} else if (
-	    uniform != std::string::npos && comment != std::string::npos && semicolon != std::string::npos &&
-	    // this check ensures that the comment is after the semicolon (so it's not a commented-out line)
-	    // this needs further refining as it's not taking into account block comments
-	    semicolon < comment
-	) {
+	} else if (uniform != std::string::npos && comment != std::string::npos && semicolon != std::string::npos &&
+		   // this check ensures that the comment is after the semicolon (so it's not a commented-out line)
+		   // this needs further refining as it's not taking into account block comments
+		   semicolon < comment) {
 	    // uniforms with comments should never have a value assigned, use this fact to detect the required parts
 	    const size_t last_space = line.find_last_of (' ', semicolon);
 
@@ -264,7 +262,8 @@ void ShaderUnit::preprocessIncludes () {
 	size_t current = 0;
 
 	while (
-	    std::regex_search (this->m_preprocessed.cbegin () + current, this->m_preprocessed.cend (), match, ifdef)) {
+	    std::regex_search (this->m_preprocessed.cbegin () + current, this->m_preprocessed.cend (), match, ifdef)
+	) {
 	    current += match.position ();
 
 	    // if it's opening an #ifdef keep track of the start of the block
@@ -507,26 +506,27 @@ void ShaderUnit::parseParameterConfiguration (
 	}
     }
 
-    Variables::ShaderVariable* parameter = nullptr;
+    std::unique_ptr<Variables::ShaderVariable> parameter;
 
     if (type == "vec4") {
-	parameter
-	    = new Variables::ShaderVariableVector4 (VectorBuilder::parse<glm::vec4> (defvalue->get<std::string> ()));
+	parameter = std::make_unique<Variables::ShaderVariableVector4> (
+	    VectorBuilder::parse<glm::vec4> (defvalue->get<std::string> ())
+	);
     } else if (type == "vec3") {
-	parameter = new Variables::ShaderVariableVector3 (VectorBuilder::parse<glm::vec3> (*defvalue));
+	parameter = std::make_unique<Variables::ShaderVariableVector3> (VectorBuilder::parse<glm::vec3> (*defvalue));
     } else if (type == "vec2") {
-	parameter = new Variables::ShaderVariableVector2 (VectorBuilder::parse<glm::vec2> (*defvalue));
+	parameter = std::make_unique<Variables::ShaderVariableVector2> (VectorBuilder::parse<glm::vec2> (*defvalue));
     } else if (type == "float") {
 	if (defvalue->is_string ()) {
-	    parameter = new Variables::ShaderVariableFloat (std::stoi (defvalue->get<std::string> ()));
+	    parameter = std::make_unique<Variables::ShaderVariableFloat> (std::stoi (defvalue->get<std::string> ()));
 	} else {
-	    parameter = new Variables::ShaderVariableFloat (defvalue->get<float> ());
+	    parameter = std::make_unique<Variables::ShaderVariableFloat> (defvalue->get<float> ());
 	}
     } else if (type == "int") {
 	if (defvalue->is_string ()) {
-	    parameter = new Variables::ShaderVariableInteger (std::stoi (defvalue->get<std::string> ()));
+	    parameter = std::make_unique<Variables::ShaderVariableInteger> (std::stoi (defvalue->get<std::string> ()));
 	} else {
-	    parameter = new Variables::ShaderVariableInteger (defvalue->get<int> ());
+	    parameter = std::make_unique<Variables::ShaderVariableInteger> (defvalue->get<int> ());
 	}
     } else if (type == "sampler2D" || type == "sampler2DComparison") {
 	// samplers can have special requirements, check what sampler we're working with and create definitions
@@ -633,7 +633,7 @@ void ShaderUnit::parseParameterConfiguration (
 	parameter->setIdentifierName (*material);
 	parameter->setName (name);
 
-	this->m_parameters.push_back (parameter);
+	this->m_parameters.push_back (std::move (parameter));
     }
 }
 
@@ -721,5 +721,7 @@ const std::string& ShaderUnit::compile () {
     return this->m_final;
 }
 
-const std::vector<Variables::ShaderVariable*>& ShaderUnit::getParameters () const { return this->m_parameters; }
+const std::vector<std::unique_ptr<Variables::ShaderVariable>>& ShaderUnit::getParameters () const {
+    return this->m_parameters;
+}
 const TextureMap& ShaderUnit::getTextures () const { return this->m_defaultTextures; }

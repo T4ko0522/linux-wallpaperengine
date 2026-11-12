@@ -10,16 +10,16 @@
 
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
 #include "WallpaperEngine/Data/Parsers/ObjectParser.h"
+#include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 
 #include <ranges>
-
-extern float g_Time;
-extern float g_TimeLast;
+#include <utility>
 
 using namespace WallpaperEngine;
 using namespace WallpaperEngine::Render;
 using namespace WallpaperEngine::Data::Model;
 using namespace WallpaperEngine::Data::Parsers;
+using WallpaperEngine::Data::Utils::ScopeGuard;
 using namespace WallpaperEngine::Render::Wallpapers;
 
 CScene::CScene (
@@ -62,8 +62,8 @@ CScene::CScene (
 	    width = maxExtent.x * 2.0f;
 	    height = maxExtent.y * 2.0f;
 	} else {
-	    width = this->getContext ().getOutput ().getFullWidth ();
-	    height = this->getContext ().getOutput ().getFullHeight ();
+	    width = this->getContext ().getFrame ().outputSize.x;
+	    height = this->getContext ().getFrame ().outputSize.y;
 	    sLog.debug ("Auto projection: falling back to screen resolution ", width, "x", height);
 	}
     }
@@ -85,11 +85,7 @@ CScene::CScene (
     );
     this->alias ("_alias_lightCookie", "_rt_shadowAtlas");
 
-    // set clear color
-    const glm::vec3 clearColor = scene->colors.clear->value->getVec3 ();
-
-    glClearColor (clearColor.r, clearColor.g, clearColor.b, 1.0f);
-
+    ScopeGuard rollback ([this] { this->clearObjects (); });
     // create all objects based off their dependencies
     for (const auto& object : scene->objects) {
 	this->createObject (*object);
@@ -162,29 +158,30 @@ CScene::CScene (
 	this->m_bloomObjectData = ObjectParser::parse (bloom, scene->project);
 	this->m_bloomObject = this->createObject (*this->m_bloomObjectData);
 
-	this->m_objectsByRenderOrder.push_back (this->m_bloomObject);
+	if (this->m_bloomObject) {
+	    this->m_objectsByRenderOrder.push_back (this->m_bloomObject);
+	}
     }
+    rollback.cancel ();
 }
 
-CScene::~CScene () {
-    // bloom object is in the objects list, so no need to explicitly delete it
-    this->m_bloomObject = nullptr;
+CScene::~CScene () { this->clearObjects (); }
 
-    for (const auto& val : this->m_objects | std::views::values) {
-	delete val;
-    }
-
+void CScene::clearObjects () {
+    // SceneScript destroy hooks can query the scene while layer objects are released.
     this->m_objectsByRenderOrder.clear ();
-    this->m_objects.clear ();
+    auto objects = std::move (this->m_objects);
 }
 
 Render::CObject* CScene::createObject (const Object& object) {
-    Render::CObject* renderObject = nullptr;
-
-    // ensure the item is not loaded already
     if (const auto current = this->m_objects.find (object.id); current != this->m_objects.end ()) {
-	return current->second;
+	return current->second.get ();
     }
+
+    if (!this->m_creatingObjects.insert (object.id).second) {
+	sLog.exception ("Circular scene dependency at object ", object.id);
+    }
+    ScopeGuard clearCreating ([this, id = object.id] { this->m_creatingObjects.erase (id); });
 
     // check dependencies too!
     for (const auto& cur : object.dependencies) {
@@ -216,28 +213,27 @@ Render::CObject* CScene::createObject (const Object& object) {
 	this->createObject (**dep);
     }
 
-    renderObject = this->dispatchObjectType (object);
-
-    if (renderObject != nullptr) {
-	this->m_objects.emplace (renderObject->getId (), renderObject);
+    auto renderObject = this->dispatchObjectType (object);
+    auto* result = renderObject.get ();
+    if (result != nullptr) {
+	this->m_objects.emplace (result->getId (), std::move (renderObject));
     }
-
-    return renderObject;
+    return result;
 }
 
-Render::CObject* CScene::dispatchObjectType (const Object& object) {
-    Render::CObject* renderObject = nullptr;
+std::unique_ptr<Render::CObject> CScene::dispatchObjectType (const Object& object) {
+    std::unique_ptr<Render::CObject> renderObject;
 
     if (object.is<Image> ()) {
-	renderObject = new Objects::CImage (*this, *object.as<Image> ());
+	renderObject = std::make_unique<Objects::CImage> (*this, *object.as<Image> ());
     } else if (object.is<Sound> ()) {
-	renderObject = new Objects::CSound (*this, *object.as<Sound> ());
+	renderObject = std::make_unique<Objects::CSound> (*this, *object.as<Sound> ());
     } else if (object.is<Text> ()) {
-	renderObject = new Objects::CText (*this, *object.as<Text> ());
+	renderObject = std::make_unique<Objects::CText> (*this, *object.as<Text> ());
     } else if (object.is<Particle> ()) {
 	const auto& particleData = *object.as<Particle> ();
 
-	if (this->getContext ().getApp ().getContext ().settings.general.disableParticles == true) {
+	if (this->getContext ().getSettings ().disableParticles) {
 	    sLog.debug ("Ignoring particle system (disabled in settings): ", particleData.name);
 	    return nullptr;
 	}
@@ -247,18 +243,20 @@ Render::CObject* CScene::dispatchObjectType (const Object& object) {
 	    return nullptr;
 	}
 
-	renderObject = new Objects::CParticle (*this, particleData);
+	renderObject = std::make_unique<Objects::CParticle> (*this, particleData);
     } else {
 	sLog.error ("Unknown object type, creating placeholder, empty object: ", object.id);
-	renderObject = new CObject (*this, object);
+	renderObject = std::make_unique<CObject> (*this, object);
     }
 
     try {
 	renderObject->setup ();
     } catch (const std::exception& e) {
+	if (this->getContext ().getSettings ().failOnObjectSetupError) {
+	    throw;
+	}
 	sLog.error ("Failed to setup object ", object.id, ": ", e.what ());
-	delete renderObject;
-	renderObject = nullptr;
+	return nullptr;
     }
 
     return renderObject;
@@ -295,7 +293,7 @@ void CScene::addObjectToRenderOrder (const Object& object) {
     });
 
     if (renderIt == this->m_objectsByRenderOrder.end ()) {
-	this->m_objectsByRenderOrder.emplace_back (obj->second);
+	this->m_objectsByRenderOrder.emplace_back (obj->second.get ());
     }
 }
 
@@ -308,11 +306,11 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
 
     // update the parallax position if required
     if (this->getScene ().camera.parallax.enabled->value->getBool ()
-	&& !this->getContext ().getApp ().getContext ().settings.mouse.disableparallax) {
+	&& !this->getContext ().getSettings ().disableParallax) {
 	const float influence = this->getScene ().camera.parallax.mouseInfluence->value->getFloat ();
 	const float amount = this->getScene ().camera.parallax.amount->value->getFloat ();
 	const float delay = glm::clamp (
-	    this->getScene ().camera.parallax.delay->value->getFloat () * (g_Time - g_TimeLast), 0.0f, 1.0f
+	    this->getScene ().camera.parallax.delay->value->getFloat () * this->getDeltaTime (), 0.0f, 1.0f
 	);
 
 	const glm::vec2 centeredMouse = this->m_mousePosition - glm::vec2 (0.5f, 0.5f);
@@ -351,10 +349,12 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
     // ensure we render over the whole framebuffer
     glViewport (0, 0, this->m_sceneFBO->getRealWidth (), this->m_sceneFBO->getRealHeight ());
 
+    const auto clearColor = this->getScene ().colors.clear->value->getVec3 ();
+    glClearColor (clearColor.r, clearColor.g, clearColor.b, 1.0f);
     glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     for (const auto& cur : this->m_objectsByRenderOrder) {
-	const auto& debug = this->getContext ().getApp ().getContext ().settings.render.debug;
+	const auto& debug = this->getContext ().getSettings ().debug;
 	if (debug.objectFilter.has_value () && cur->getId () != debug.objectFilter.value ()) {
 	    continue;
 	}
@@ -368,7 +368,7 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
 
 void CScene::updateMouse (const glm::ivec4& viewport) {
     // update virtual mouse position first
-    const glm::dvec2 position = this->getContext ().getInputContext ().getMouseInput ().position ();
+    const glm::dvec2 position = this->getContext ().getFrame ().mouse.position;
 
     // rollover the position to the last
     this->m_mousePositionLast = this->m_mousePosition;
@@ -401,14 +401,12 @@ int CScene::getWidth () const { return this->m_camera->getWidth (); }
 
 int CScene::getHeight () const { return this->m_camera->getHeight (); }
 
-float CScene::getTime () const { return g_Time; }
+float CScene::getTime () const { return this->getContext ().getFrame ().time; }
 
-float CScene::getDeltaTime () const { return g_Time - g_TimeLast; }
+float CScene::getDeltaTime () const { return this->getContext ().getFrame ().deltaTime; }
 
 float CScene::getFps () const {
-    const float dt = g_Time - g_TimeLast;
-    // Guard against the first frame (where g_TimeLast is 0 so dt == g_Time)
-    // and division by zero on the very first call.
+    const float dt = this->getDeltaTime ();
     if (dt <= 1e-6f) {
 	return 60.0f;
     }
@@ -427,5 +425,5 @@ const std::vector<CObject*>& CScene::getObjectsByRenderOrder () const { return t
 
 const CObject* CScene::getObject (int id) const {
     const auto object = this->m_objects.find (id);
-    return object == this->m_objects.end () ? nullptr : object->second;
+    return object == this->m_objects.end () ? nullptr : object->second.get ();
 }

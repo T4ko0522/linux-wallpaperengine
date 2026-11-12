@@ -1,0 +1,33 @@
+{
+  "title": "Rewrite fixture \u2013 scene clear color",
+  "type": "scene",
+  "file": "scene.json",
+  "general": {
+    "properties": {
+      "backgroundcolor": {
+        "type": "color",
+        "text": "Background",
+        "value": "0.2 0.4 0.8"
+      },
+      "theme": {
+        "type": "combo",
+        "value": "day",
+        "options": [
+          {"value": "day", "label": "Day"},
+          {"value": "night", "label": "Night"}
+        ]
+      },
+      "intensity": {
+        "type": "slider",
+        "value": 1,
+        "min": 0,
+        "max": 10,
+        "step": 0.1
+      },
+      "enabled": {
+        "type": "bool",
+        "value": false
+      }
+    }
+  }
+}

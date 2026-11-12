@@ -89,6 +89,7 @@ struct ImageEffect {
  */
 struct ImageAnimationLayer {
     int id;
+    bool additive;
     UserSettingUniquePtr rate;
     UserSettingUniquePtr visible;
     UserSettingUniquePtr blend;

@@ -5,9 +5,15 @@
 #include "DynamicValue.h"
 #include "WallpaperEngine/Logging/Log.h"
 
-#include <map>
+#include <algorithm>
+#include <cstdint>
+#include <iterator>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <variant>
+#include <vector>
 
 namespace WallpaperEngine::Data::Model {
 using namespace WallpaperEngine::Data::Utils;
@@ -24,8 +30,14 @@ struct SliderData {
     float step;
 };
 
-struct ComboData {
-    std::map<std::string, std::string> values;
+struct ComboValue {
+    std::string key;
+    std::variant<std::string, int64_t, uint64_t, double> value;
+};
+
+struct ComboOption {
+    ComboValue selection;
+    std::string label;
 };
 
 class Property : public DynamicValue, public TypeCaster, public PropertyData {
@@ -105,22 +117,42 @@ public:
     }
 };
 
-class PropertyCombo final : public Property, ComboData {
+class PropertyCombo final : public Property {
 public:
-    PropertyCombo (PropertyData data, ComboData comboData, const std::string& value) :
-	Property (std::move (data)), ComboData (std::move (comboData)) {
-	this->PropertyCombo::update (value, UpdateSource::Initialization);
+    PropertyCombo (PropertyData data, std::vector<ComboOption> options, const ComboValue& value) :
+	Property (std::move (data)), m_options (std::move (options)) {
+	const bool isString = std::holds_alternative<std::string> (value.value);
+	const auto option = std::find_if (this->m_options.cbegin (), this->m_options.cend (), [&] (const auto& option) {
+	    return option.selection.key == value.key
+		&& std::holds_alternative<std::string> (option.selection.value) == isString;
+	});
+	if (option != this->m_options.cend ()) {
+	    this->select (option, UpdateSource::Initialization);
+	} else {
+	    this->PropertyCombo::update (value.key, UpdateSource::Initialization);
+	}
     }
 
     using Property::update;
-    void update (const std::string& value, UpdateSource source) override {
-	if (this->values.contains (value) == false) {
-	    sLog.error ("Combo value not found in combo options: ", value);
-	    return;
+    void update (const std::string& key, UpdateSource source) override {
+	if (!this->tryUpdate (key, source)) {
+	    sLog.error ("Combo value not found in combo options: ", key);
 	}
+    }
 
-	// search for the value in the combo options or default to the textual value
-	this->DynamicValue::update (value, source);
+    [[nodiscard]] bool tryUpdate (std::string_view key, UpdateSource source) {
+	const auto option = std::find_if (this->m_options.cbegin (), this->m_options.cend (), [&] (const auto& option) {
+	    return option.selection.key == key;
+	});
+	if (option == this->m_options.cend ()) {
+	    return false;
+	}
+	this->select (option, source);
+	return true;
+    }
+
+    [[nodiscard]] const ComboOption* getSelectedOption () const {
+	return this->m_selectedOption ? &this->m_options[*this->m_selectedOption] : nullptr;
     }
 
     [[nodiscard]] std::string dump () const override {
@@ -131,12 +163,21 @@ public:
 	   << "\tValue: " << this->toString () << std::endl
 	   << "Values: " << std::endl;
 
-	for (const auto& [key, value] : this->values) {
-	    ss << "\t\t" << key << " = " << value << std::endl;
+	for (const auto& option : this->m_options) {
+	    ss << "\t\t" << option.selection.key << " = " << option.label << std::endl;
 	}
 
 	return ss.str ();
     }
+
+private:
+    void select (std::vector<ComboOption>::const_iterator option, UpdateSource source) {
+	this->m_selectedOption = std::distance (this->m_options.cbegin (), option);
+	this->DynamicValue::update (option->selection.key, source);
+    }
+
+    std::vector<ComboOption> m_options;
+    std::optional<std::size_t> m_selectedOption;
 };
 
 class PropertyText final : public Property {

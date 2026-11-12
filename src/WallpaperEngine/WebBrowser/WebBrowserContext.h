@@ -1,15 +1,14 @@
 #pragma once
 
-#include "WallpaperEngine/Application/ApplicationContext.h"
-#include "WallpaperEngine/Application/WallpaperApplication.h"
-#include "include/cef_app.h"
-#include "include/cef_browser_process_handler.h"
-#include "include/wrapper/cef_helpers.h"
+#include "include/cef_request_context.h"
+#include <memory>
 
-#define WPENGINE_SCHEME "wp"
+namespace WallpaperEngine::Application {
+class WallpaperApplication;
+}
 
-namespace WallpaperEngine::WebBrowser::CEF {
-class BrowserApp;
+namespace WallpaperEngine::Assets {
+class AssetLocator;
 }
 
 namespace WallpaperEngine::WebBrowser {
@@ -18,9 +17,11 @@ public:
     explicit WebBrowserContext (WallpaperEngine::Application::WallpaperApplication& wallpaperApplication);
     ~WebBrowserContext ();
 
-private:
-    CefRefPtr<CefApp> m_browserApplication = nullptr;
-    CefRefPtr<CefCommandLine> m_commandLine = nullptr;
-    WallpaperEngine::Application::WallpaperApplication& m_wallpaperApplication;
+    static int executeSubprocess (int argc, char** argv);
+    [[nodiscard]] CefRefPtr<CefRequestContext>
+    createRequestContext (std::shared_ptr<const Assets::AssetLocator> assetLocator) const;
+
+    WebBrowserContext (const WebBrowserContext&) = delete;
+    WebBrowserContext& operator= (const WebBrowserContext&) = delete;
 };
 } // namespace WallpaperEngine::WebBrowser

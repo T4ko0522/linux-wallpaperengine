@@ -196,8 +196,6 @@ SceneObject::SceneObject (ScriptEngine& engine, Render::Wallpapers::CScene& scen
     JS_NewClass (this->m_engine.getRuntime (), this->m_classId, &this->m_definition);
     this->m_instance = JS_NewObjectClass (this->m_engine.getContext (), this->m_classId);
 
-    JS_DupValue (this->m_engine.getContext (), this->m_instance);
-
     // set properties
     JS_SetOpaque (this->m_instance, this);
     JS_DefinePropertyGetSet (

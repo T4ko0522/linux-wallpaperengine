@@ -1,16 +1,25 @@
 #include "WPSchemeHandler.h"
-#include "WallpaperEngine/Assets/AssetLoadException.h"
 #include <iostream>
 
 #include "MimeTypes.h"
 #include "include/cef_parser.h"
 
-#include "WallpaperEngine/Data/Model/Project.h"
-
 using namespace WallpaperEngine::WebBrowser::CEF;
 
-WPSchemeHandler::WPSchemeHandler (const Project& project) :
-    m_project (project), m_assetLoader (*this->m_project.assetLocator) { }
+WPSchemeHandler::WPSchemeHandler (std::shared_ptr<const AssetLocator> assetLocator) :
+    m_assetLocator (std::move (assetLocator)) { }
+
+std::optional<std::string> WPSchemeHandler::assetPath (const CefString& url) {
+    CefURLParts parts;
+    if (!CefParseURL (url, parts)) {
+	return std::nullopt;
+    }
+    const std::string path = CefString (&parts.path);
+    if (path.size () <= 1) {
+	return std::nullopt;
+    }
+    return path.substr (1);
+}
 
 bool WPSchemeHandler::Open (CefRefPtr<CefRequest> request, bool& handle_request, CefRefPtr<CefCallback> callback) {
     DCHECK (!CefCurrentlyOn (TID_UI) && !CefCurrentlyOn (TID_IO));
@@ -18,38 +27,21 @@ bool WPSchemeHandler::Open (CefRefPtr<CefRequest> request, bool& handle_request,
 #if !NDEBUG
     std::cout << "Processing request for path " << request->GetURL ().c_str () << std::endl;
 #endif
-    // url contains the full path, we need to get rid of the protocol
-    // otherwise files won't be found
-    CefURLParts parts;
-
-    // url parsing is a must
-    if (!CefParseURL (request->GetURL (), parts)) {
-	return false;
+    handle_request = true;
+    const auto file = assetPath (request->GetURL ());
+    if (!file) {
+	return true;
     }
-
-    const std::string host = CefString (&parts.host);
-    const std::string path = CefString (&parts.path);
-
-    const std::string file = path.substr (1);
 
     try {
-	// try to read the file on the current container, if the file doesn't exists
-	// an exception will be thrown
-	if (const char* mime = MimeTypes::getType (file.c_str ()); !mime) {
-	    this->m_mimeType = "application/octet+stream";
-	} else {
-	    this->m_mimeType = mime;
-	}
-
-	this->m_contents = this->m_assetLoader.read (file);
-	callback->Continue ();
-    } catch (AssetLoadException&) {
+	const char* mime = MimeTypes::getType (file->c_str ());
+	this->m_mimeType = mime ? mime : "application/octet-stream";
+	this->m_contents = this->m_assetLocator->read (*file);
+    } catch (const std::runtime_error&) {
 #if !NDEBUG
-	std::cout << "Cannot read file " << file << std::endl;
+	std::cout << "Cannot read file " << *file << std::endl;
 #endif
     }
-
-    handle_request = true;
 
     return true;
 }
@@ -82,18 +74,22 @@ bool WPSchemeHandler::Read (
 
     bytes_read = 0;
 
-    if (this->m_contents->eof ()) {
+    if (!this->m_contents || this->m_contents->eof ()) {
 	return false;
     }
 
     try {
 	this->m_contents->read (static_cast<std::istream::char_type*> (data_out), bytes_to_read);
-    } catch (std::ios::failure&) {
-	bytes_read = -1;
+    } catch (const std::ios::failure&) {
+	bytes_read = ERR_FAILED;
 	return false;
     }
 
     bytes_read = this->m_contents->gcount ();
+    if (this->m_contents->bad ()) {
+	bytes_read = ERR_FAILED;
+	return false;
+    }
 
-    return true;
+    return bytes_read > 0;
 }

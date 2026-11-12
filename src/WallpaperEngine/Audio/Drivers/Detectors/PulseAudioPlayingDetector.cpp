@@ -1,5 +1,6 @@
 #include "PulseAudioPlayingDetector.h"
 #include "WallpaperEngine/Logging/Log.h"
+#include "WallpaperEngine/Render/Drivers/Detectors/FullScreenDetector.h"
 
 #include <unistd.h>
 
@@ -35,25 +36,20 @@ void sinkInputInfoCallback (pa_context* context, const pa_sink_input_info* info,
 }
 
 PulseAudioPlayingDetector::PulseAudioPlayingDetector (
-    Application::ApplicationContext& appContext,
-    const Render::Drivers::Detectors::FullScreenDetector& fullscreenDetector
-) : AudioPlayingDetector (appContext, fullscreenDetector) {
-    this->m_mainloop = pa_mainloop_new ();
-    this->m_mainloopApi = pa_mainloop_get_api (this->m_mainloop);
-
-    this->connect ();
-}
-
-PulseAudioPlayingDetector::~PulseAudioPlayingDetector () {
-    this->disconnect ();
-
-    if (this->m_mainloop) {
-	pa_mainloop_free (this->m_mainloop);
+    const bool automute, const Render::Drivers::Detectors::FullScreenDetector& fullscreenDetector
+) : m_automute (automute), m_fullscreenDetector (fullscreenDetector) {
+    if (this->m_automute) {
+	this->m_mainloop.reset (pa_mainloop_new ());
+	if (this->m_mainloop.get ()) {
+	    this->connect ();
+	}
     }
 }
 
+PulseAudioPlayingDetector::~PulseAudioPlayingDetector () { this->disconnect (); }
+
 bool PulseAudioPlayingDetector::isConnected () const {
-    return this->m_context != nullptr && pa_context_get_state (this->m_context) == PA_CONTEXT_READY;
+    return this->m_context != nullptr && pa_context_get_state (this->m_context.get ()) == PA_CONTEXT_READY;
 }
 
 template <typename Predicate>
@@ -70,8 +66,8 @@ bool PulseAudioPlayingDetector::iterateUntil (Predicate done, const std::chrono:
 	const auto remaining = std::chrono::duration_cast<std::chrono::microseconds> (deadline - now);
 
 	// same steps as pa_mainloop_iterate, but never blocks past the deadline
-	if (pa_mainloop_prepare (this->m_mainloop, static_cast<int> (remaining.count ())) < 0
-	    || pa_mainloop_poll (this->m_mainloop) < 0 || pa_mainloop_dispatch (this->m_mainloop) < 0) {
+	if (pa_mainloop_prepare (this->m_mainloop.get (), static_cast<int> (remaining.count ())) < 0
+	    || pa_mainloop_poll (this->m_mainloop.get ()) < 0 || pa_mainloop_dispatch (this->m_mainloop.get ()) < 0) {
 	    return done ();
 	}
     }
@@ -84,9 +80,10 @@ void PulseAudioPlayingDetector::connect () {
 
     this->m_connectStarted = now;
     this->m_nextConnectAttempt = now + RECONNECT_INTERVAL;
-    this->m_context = pa_context_new (this->m_mainloopApi, "wallpaperengine");
+    this->m_context.reset (pa_context_new (pa_mainloop_get_api (this->m_mainloop.get ()), "wallpaperengine"));
 
-    if (this->m_context == nullptr || pa_context_connect (this->m_context, nullptr, PA_CONTEXT_NOFLAGS, nullptr) < 0) {
+    if (this->m_context == nullptr
+	|| pa_context_connect (this->m_context.get (), nullptr, PA_CONTEXT_NOFLAGS, nullptr) < 0) {
 	this->connectionFailed ();
     }
 }
@@ -96,9 +93,8 @@ void PulseAudioPlayingDetector::disconnect () {
 	return;
     }
 
-    pa_context_disconnect (this->m_context);
-    pa_context_unref (this->m_context);
-    this->m_context = nullptr;
+    pa_context_disconnect (this->m_context.get ());
+    this->m_context.reset ();
 }
 
 void PulseAudioPlayingDetector::connectionFailed () {
@@ -111,18 +107,22 @@ void PulseAudioPlayingDetector::connectionFailed () {
 }
 
 void PulseAudioPlayingDetector::update () {
-    if (!this->getApplicationContext ().settings.audio.automute) {
+    if (!this->m_automute) {
 	return this->setIsPlaying (false);
     }
-    if (this->getFullscreenDetector ().anythingFullscreen ()) {
+    if (this->m_fullscreenDetector.anythingFullscreen ()) {
 	return this->setIsPlaying (true);
     }
 
     // reset playing state
     this->setIsPlaying (false);
 
+    if (!this->m_mainloop) {
+	return;
+    }
+
     // handle whatever the server sent since the last frame without waiting for more
-    for (int event = 0; event < MAX_EVENTS_PER_FRAME && pa_mainloop_iterate (this->m_mainloop, 0, nullptr) > 0;
+    for (int event = 0; event < MAX_EVENTS_PER_FRAME && pa_mainloop_iterate (this->m_mainloop.get (), 0, nullptr) > 0;
 	 event++) { }
 
     // the server can go away at any time (e.g. when it's restarted), so keep reconnecting until it's back
@@ -135,7 +135,7 @@ void PulseAudioPlayingDetector::update () {
 	    return;
 	}
 
-	const bool connecting = PA_CONTEXT_IS_GOOD (pa_context_get_state (this->m_context));
+	const bool connecting = PA_CONTEXT_IS_GOOD (pa_context_get_state (this->m_context.get ()));
 
 	// a server that doesn't finish the handshake in time is treated like a missing one
 	if (!connecting || std::chrono::steady_clock::now () - this->m_connectStarted >= CONNECT_TIMEOUT) {
@@ -151,7 +151,7 @@ void PulseAudioPlayingDetector::update () {
     }
 
     // libpulse returns no operation when the connection has died since the last frame
-    pa_operation* op = pa_context_get_sink_input_info_list (this->m_context, sinkInputInfoCallback, this);
+    pa_operation* op = pa_context_get_sink_input_info_list (this->m_context.get (), sinkInputInfoCallback, this);
 
     if (op == nullptr) {
 	this->connectionFailed ();

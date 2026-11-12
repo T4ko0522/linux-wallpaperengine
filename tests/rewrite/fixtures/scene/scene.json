@@ -1,0 +1,12 @@
+{
+  "camera": {
+    "center": "0 0 0",
+    "eye": "0 0 1",
+    "up": "0 1 0"
+  },
+  "general": {
+    "orthogonalprojection": { "width": 160, "height": 96 },
+    "clearcolor": "0.2 0.4 0.8"
+  },
+  "objects": []
+}

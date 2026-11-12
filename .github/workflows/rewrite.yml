@@ -1,0 +1,112 @@
+name: Rewrite baselines
+
+on:
+  pull_request:
+    paths:
+      - 'flake.*'
+      - 'nix/**'
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - 'tools/check-dev-environment.sh'
+      - 'CMakeModules/**'
+      - 'src/**'
+      - 'include/**'
+      - 'protocols/**'
+      - '.gitmodules'
+      - 'LICENSE'
+      - 'tests/**'
+      - 'tools/*rewrite*'
+      - 'tools/steam_wallpaper_comparison.py'
+      - 'tools/run-steam-wallpaper-comparison.sh'
+      - '.github/workflows/rewrite.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'flake.*'
+      - 'nix/**'
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - 'tools/check-dev-environment.sh'
+      - 'CMakeModules/**'
+      - 'src/**'
+      - 'include/**'
+      - 'protocols/**'
+      - '.gitmodules'
+      - 'LICENSE'
+      - 'tests/**'
+      - 'tools/*rewrite*'
+      - 'tools/steam_wallpaper_comparison.py'
+      - 'tools/run-steam-wallpaper-comparison.sh'
+      - '.github/workflows/rewrite.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        package: [default, tests, baseline-upstream, baseline-dotfiles]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: nixbuild/nix-quick-install-action@v35
+      - name: Build pinned package
+        run: nix build --print-build-logs .#${{ matrix.package }}
+      - name: Run C++ tests
+        if: matrix.package == 'tests'
+        run: ./result/bin/linux-wallpaperengine-tests
+      - name: Capture fixtures and test Web runtime on X11
+        if: matrix.package == 'default'
+        env:
+          WALLPAPERENGINE_WEB_TEST_PLAYLIST: '1'
+        run: >-
+          nix develop .#comparison -c bash tools/run-rewrite-comparison.sh
+          ./result/bin/linux-wallpaperengine build/comparison --web-runtime-tests
+      - name: Capture pinned baseline fixtures on X11
+        if: startsWith(matrix.package, 'baseline-')
+        run: >-
+          nix develop .#comparison -c bash tools/run-rewrite-comparison.sh
+          ./result/bin/linux-wallpaperengine build/comparison --baseline
+      - name: Upload comparison results
+        if: always() && matrix.package != 'tests'
+        uses: actions/upload-artifact@v4
+        with:
+          name: comparison-${{ matrix.package }}
+          path: build/comparison/
+  tooling:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: nixbuild/nix-quick-install-action@v35
+      - name: Check configuration
+        run: nix flake check --no-build --all-systems
+      - name: Check development toolchain
+        run: nix build --print-build-logs .#checks.x86_64-linux.dev-environment
+      - name: Configure development build
+        run: |
+          nix develop -c cmake --preset dev -DWALLPAPER_SANITIZE_LIFECYCLE=ON
+          nix develop -c ninja -C build/dev -n linux-wallpaperengine tests
+      - name: Test CEF selection
+        run: nix develop -c python -m unittest discover -s tests/cmake -v
+      - name: Test media source without and with a session bus
+        run: |
+          nix develop -c cmake --build build/dev --target media-source-test
+          nix develop -c ctest --test-dir build/dev -R '^media-' --output-on-failure
+      - name: Test scene ABI and audio lifecycle
+        run: |
+          nix develop -c cmake --build build/dev --target scene-abi-contract scene-abi-render scene-abi-media scene-script-clock-test scene-abi-lifecycle scene-abi-lifecycle-sanitized audio-playback-test audio-capture-test
+          nix develop .#comparison -c env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ctest --test-dir build/dev -R '^(scene-abi-|scene-script-clock|audio-playback-)' --output-on-failure --no-tests=error
+          nix develop .#comparison -c ctest --test-dir build/dev -R '^audio-capture-' --output-on-failure --no-tests=error
+      - name: Test issue synchronization
+        run: nix develop -c python -m unittest discover -s tests/rewrite_issues -v
+      - name: Test comparison fixtures
+        run: nix develop -c python -m unittest discover -s tests/rewrite -p test_fixtures.py -v
+      - name: Test Steam sequence comparison
+        run: nix develop -c python -m unittest discover -s tests/rewrite -p test_steam_comparison.py -v

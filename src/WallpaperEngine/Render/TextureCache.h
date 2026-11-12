@@ -3,9 +3,11 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "TextureProvider.h"
+#include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Render/Helpers/ContextAware.h"
 #include "WallpaperEngine/Render/RenderContext.h"
 
@@ -49,6 +51,6 @@ private:
     /** Cached textures */
     std::map<std::string, std::shared_ptr<const TextureProvider>> m_textureCache = {};
     /** The callback to de-register media events */
-    std::function<void ()> m_mediaCallback;
+    std::optional<Data::Utils::ScopeGuard<std::function<void ()>>> m_mediaSubscription;
 };
 } // namespace WallpaperEngine::Render

@@ -223,19 +223,15 @@ int vector_property_set (
     void* into = nullptr;
 
     if (strcmp (name, "x") == 0) {
-	if constexpr (
-	    std::is_same_v<decltype (vec), glm::vec2> || std::is_same_v<decltype (vec), glm::vec3>
-	    || std::is_same_v<decltype (vec), glm::vec4>
-	) {
+	if constexpr (std::is_same_v<decltype (vec), glm::vec2> || std::is_same_v<decltype (vec), glm::vec3>
+		      || std::is_same_v<decltype (vec), glm::vec4>) {
 	    into = &vec.x;
 	} else if constexpr (std::is_same_v<decltype (vec), Color>) {
 	    into = &vec.r;
 	}
     } else if (strcmp (name, "y") == 0) {
-	if constexpr (
-	    std::is_same_v<decltype (vec), glm::vec2> || std::is_same_v<decltype (vec), glm::vec3>
-	    || std::is_same_v<decltype (vec), glm::vec4>
-	) {
+	if constexpr (std::is_same_v<decltype (vec), glm::vec2> || std::is_same_v<decltype (vec), glm::vec3>
+		      || std::is_same_v<decltype (vec), glm::vec4>) {
 	    into = &vec.y;
 	} else if constexpr (std::is_same_v<decltype (vec), Color>) {
 	    into = &vec.g;
@@ -830,107 +826,103 @@ VectorAdapter<components>::VectorAdapter (ScriptEngine& engine) :
     );
 
     // build the prototype for the Vector and assign the required methods
-    m_prototype = JS_NewObject (this->m_engine.getContext ());
-
-    JS_DupValue (this->m_engine.getContext (), m_prototype);
+    const JSValue prototype = JS_NewObject (this->m_engine.getContext ());
 
     JSValue ctor = JS_NewCFunctionMagic (
 	this->m_engine.getContext (), vector_constructor<components>, this->m_name.c_str (), 1,
 	JS_CFUNC_constructor_magic, this->m_instanceId
     );
 
-    JS_SetConstructor (this->m_engine.getContext (), ctor, m_prototype);
+    JS_SetConstructor (this->m_engine.getContext (), ctor, prototype);
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "copy",
+	this->m_engine.getContext (), prototype, "copy",
 	JS_NewCFunction (this->m_engine.getContext (), vector_copy<components>, "copy", 0), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "equals",
+	this->m_engine.getContext (), prototype, "equals",
 	JS_NewCFunction (this->m_engine.getContext (), vector_equals<components>, "equals", 1), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "length",
+	this->m_engine.getContext (), prototype, "length",
 	JS_NewCFunction (this->m_engine.getContext (), vector_length<components>, "length", 0), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "lengthSqr",
+	this->m_engine.getContext (), prototype, "lengthSqr",
 	JS_NewCFunction (this->m_engine.getContext (), vector_length<components>, "lengthSqr", 0), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "normalize",
+	this->m_engine.getContext (), prototype, "normalize",
 	JS_NewCFunction (this->m_engine.getContext (), vector_normalize<components>, "normalize", 0), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "add",
+	this->m_engine.getContext (), prototype, "add",
 	JS_NewCFunction (this->m_engine.getContext (), vector_add<components>, "add", 1), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "subtract",
+	this->m_engine.getContext (), prototype, "subtract",
 	JS_NewCFunction (this->m_engine.getContext (), vector_subtract<components>, "subtract", 1), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "multiply",
+	this->m_engine.getContext (), prototype, "multiply",
 	JS_NewCFunction (this->m_engine.getContext (), vector_multiply<components>, "multiply", 1), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "divide",
+	this->m_engine.getContext (), prototype, "divide",
 	JS_NewCFunction (this->m_engine.getContext (), vector_divide<components>, "divide", 1), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "dot",
+	this->m_engine.getContext (), prototype, "dot",
 	JS_NewCFunction (this->m_engine.getContext (), vector_dot<components>, "dot", 1), JS_PROP_ENUMERABLE
     );
     if constexpr (components == 3) {
 	JS_DefinePropertyValueStr (
-	    this->m_engine.getContext (), m_prototype, "cross",
+	    this->m_engine.getContext (), prototype, "cross",
 	    JS_NewCFunction (this->m_engine.getContext (), vector_cross<components>, "cross", 1), JS_PROP_ENUMERABLE
 	);
     }
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "mix",
+	this->m_engine.getContext (), prototype, "mix",
 	JS_NewCFunction (this->m_engine.getContext (), vector_mix<components>, "mix", 2), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "min",
+	this->m_engine.getContext (), prototype, "min",
 	JS_NewCFunction (this->m_engine.getContext (), vector_min<components>, "min", 1), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "max",
+	this->m_engine.getContext (), prototype, "max",
 	JS_NewCFunction (this->m_engine.getContext (), vector_max<components>, "max", 1), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "abs",
+	this->m_engine.getContext (), prototype, "abs",
 	JS_NewCFunction (this->m_engine.getContext (), vector_abs<components>, "abs", 0), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "sign",
+	this->m_engine.getContext (), prototype, "sign",
 	JS_NewCFunction (this->m_engine.getContext (), vector_sign<components>, "sign", 0), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "round",
+	this->m_engine.getContext (), prototype, "round",
 	JS_NewCFunction (this->m_engine.getContext (), vector_round<components>, "round", 0), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "floor",
+	this->m_engine.getContext (), prototype, "floor",
 	JS_NewCFunction (this->m_engine.getContext (), vector_floor<components>, "floor", 0), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "ceil",
+	this->m_engine.getContext (), prototype, "ceil",
 	JS_NewCFunction (this->m_engine.getContext (), vector_ceil<components>, "ceil", 0), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), m_prototype, "toString",
+	this->m_engine.getContext (), prototype, "toString",
 	JS_NewCFunction (this->m_engine.getContext (), vector_toString<components>, "toString", 0), JS_PROP_ENUMERABLE
     );
 
-    JS_SetClassProto (this->m_engine.getContext (), this->m_classId, m_prototype);
+    JS_SetClassProto (this->m_engine.getContext (), this->m_classId, prototype);
     JS_FreeValue (this->m_engine.getContext (), ctor);
 }
 
 template <int components> VectorAdapter<components>::~VectorAdapter () {
     vectorAdapterInstances<components>.erase (this->m_instanceId);
-
-    JS_FreeValue (this->m_engine.getContext (), m_prototype);
 }
 
 template <int components> JSValue VectorAdapter<components>::instantiate (ScriptableObject& object) {

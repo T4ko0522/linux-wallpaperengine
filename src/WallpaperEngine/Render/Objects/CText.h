@@ -57,7 +57,7 @@ private:
     bool initFreeType ();
     bool loadEmbeddedFont ();
     bool loadSystemFont ();
-    unsigned int computeEffectivePixelSize () const;
+    unsigned int computeEffectivePixelSize (const glm::vec3& scale) const;
     void initScriptLayer ();
 
     const Text& m_text;

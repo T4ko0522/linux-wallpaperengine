@@ -1,0 +1,5 @@
+{
+  "passes": [
+    {"shader": "passthrough", "textures": ["stripes"]}
+  ]
+}

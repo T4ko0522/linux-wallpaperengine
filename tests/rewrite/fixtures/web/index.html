@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Rewrite fixture – Web property</title>
+<style>
+  body { display: flex; margin: 0; height: 100vh; }
+  div { flex: 1; background: #df8020; }
+  #property { background: #2850a0; }
+  #property[data-value="false"] { background: #a02850; }
+  #property[data-value="true"] { background: #28a050; }
+</style>
+<div></div>
+<div id="property"></div>
+<script>
+  const property = document.getElementById("property");
+  window.wallpaperPropertyListener = {
+    applyUserProperties(properties) {
+      if (typeof properties.fixturetoggle?.value === "boolean") {
+        property.dataset.value = String(properties.fixturetoggle.value);
+      }
+    }
+  };
+</script>
+</html>

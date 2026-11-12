@@ -139,8 +139,9 @@ TEST_CASE ("PulseAudioPlayingDetector keeps going when no server is running") {
 
     // this used to wait forever for the connection to become ready
     std::unique_ptr<PulseAudioPlayingDetector> detector;
-    const auto constructTime
-	= timed ([&] { detector = std::make_unique<PulseAudioPlayingDetector> (context, fullscreen); });
+    const auto constructTime = timed ([&] {
+	detector = std::make_unique<PulseAudioPlayingDetector> (context.settings.audio.automute, fullscreen);
+    });
 
     CHECK (constructTime < MAX_CONSTRUCT_TIME);
 
@@ -162,8 +163,9 @@ TEST_CASE ("PulseAudioPlayingDetector doesn't hang on a server that never answer
     FullScreenDetector fullscreen (context);
 
     std::unique_ptr<PulseAudioPlayingDetector> detector;
-    const auto constructTime
-	= timed ([&] { detector = std::make_unique<PulseAudioPlayingDetector> (context, fullscreen); });
+    const auto constructTime = timed ([&] {
+	detector = std::make_unique<PulseAudioPlayingDetector> (context.settings.audio.automute, fullscreen);
+    });
 
     CHECK (constructTime < MAX_CONSTRUCT_TIME);
 
@@ -182,7 +184,7 @@ TEST_CASE ("PulseAudioPlayingDetector settings still apply without a server") {
 
     SECTION ("anything fullscreen counts as playing") {
 	AlwaysFullscreen fullscreen (context);
-	PulseAudioPlayingDetector detector (context, fullscreen);
+	PulseAudioPlayingDetector detector (context.settings.audio.automute, fullscreen);
 
 	detector.update ();
 
@@ -191,9 +193,7 @@ TEST_CASE ("PulseAudioPlayingDetector settings still apply without a server") {
 
     SECTION ("automute turned off never counts as playing") {
 	AlwaysFullscreen fullscreen (context);
-	PulseAudioPlayingDetector detector (context, fullscreen);
-
-	context.settings.audio.automute = false;
+	PulseAudioPlayingDetector detector (false, fullscreen);
 	detector.update ();
 
 	CHECK_FALSE (detector.anythingPlaying ());
