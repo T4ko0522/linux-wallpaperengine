@@ -1,13 +1,36 @@
 #include "WebBrowserContext.h"
 #include "CEF/BrowserApp.h"
+#include "CEF/WPSchemeHandlerFactory.h"
+#include "WallpaperEngine/Application/WallpaperApplication.h"
 #include "WallpaperEngine/Logging/Log.h"
-#include "WallpaperEngine/WebBrowser/CEF/SubprocessApp.h"
 #include "include/cef_app.h"
-#include "include/cef_render_handler.h"
+#include <csignal>
 #include <filesystem>
 #include <random>
+#include <sstream>
 
 using namespace WallpaperEngine::WebBrowser;
+
+#if defined(OS_POSIX)
+namespace {
+class ApplicationSignalHandlers {
+public:
+    ApplicationSignalHandlers () {
+	sigaction (SIGINT, nullptr, &this->m_interrupt);
+	sigaction (SIGTERM, nullptr, &this->m_terminate);
+    }
+
+    ~ApplicationSignalHandlers () {
+	sigaction (SIGINT, &this->m_interrupt, nullptr);
+	sigaction (SIGTERM, &this->m_terminate, nullptr);
+    }
+
+private:
+    struct sigaction m_interrupt {};
+    struct sigaction m_terminate {};
+};
+}
+#endif
 
 // TODO: THIS IS USED TO GENERATE A RANDOM FOLDER FOR THE CHROME PROFILE, MAYBE A DIFFERENT APPROACH WOULD BE BETTER?
 namespace uuid {
@@ -44,36 +67,13 @@ std::string generate_uuid_v4 () {
 }
 }
 
-WebBrowserContext::WebBrowserContext (WallpaperEngine::Application::WallpaperApplication& wallpaperApplication) :
-    m_browserApplication (nullptr), m_wallpaperApplication (wallpaperApplication) {
-    CefMainArgs main_args (
-	this->m_wallpaperApplication.getContext ().getArgc (), this->m_wallpaperApplication.getContext ().getArgv ()
-    );
+int WebBrowserContext::executeSubprocess (int argc, char** argv) {
+    return CefExecuteProcess (CefMainArgs (argc, argv), new CEF::SubprocessApp, nullptr);
+}
 
-    // only care about app if the process is the main process
-    // we should maybe use a better lib for handling command line arguments instead
-    // or using C's version on some places and CefCommandLine on others
-    // TODO: ANOTHER THING TO TAKE CARE OF BEFORE MERGING
-    const CefRefPtr<CefCommandLine> commandLine = CefCommandLine::CreateCommandLine ();
-
-    commandLine->InitFromArgv (main_args.argc, main_args.argv);
-
-    if (!commandLine->HasSwitch ("type")) {
-	this->m_browserApplication = new CEF::BrowserApp (wallpaperApplication);
-    } else {
-	this->m_browserApplication = new CEF::SubprocessApp (wallpaperApplication);
-    }
-
-    // this blocks for anything not-main-thread
-    const int exit_code = CefExecuteProcess (main_args, this->m_browserApplication, nullptr);
-
-    // this is needed to kill subprocesses after they're done
-    if (exit_code >= 0) {
-	// Sub proccess has endend, so exit
-	exit (exit_code);
-    }
-
-    // Configurate Chromium
+WebBrowserContext::WebBrowserContext (WallpaperEngine::Application::WallpaperApplication& wallpaperApplication) {
+    const auto& context = wallpaperApplication.getContext ();
+    const CefMainArgs main_args (context.getArgc (), context.getArgv ());
     CefSettings settings;
     std::string cache_path = (std::filesystem::temp_directory_path () / uuid::generate_uuid_v4 ()).string ();
     // CefString(&settings.locales_dir_path) = "OffScreenCEF/godot/locales";
@@ -87,11 +87,27 @@ WebBrowserContext::WebBrowserContext (WallpaperEngine::Application::WallpaperApp
     settings.no_sandbox = true;
 #endif
 
-    // spawns two new processess
-
-    if (!CefInitialize (main_args, settings, this->m_browserApplication, nullptr)) {
+#if defined(OS_POSIX)
+    // Chromium installs its shutdown handlers even when CEF signal handlers are disabled.
+    const ApplicationSignalHandlers signalHandlers;
+#endif
+    if (!CefInitialize (main_args, settings, new CEF::BrowserApp, nullptr)) {
 	sLog.exception ("CefInitialize: failed");
     }
+}
+
+CefRefPtr<CefRequestContext>
+WebBrowserContext::createRequestContext (std::shared_ptr<const Assets::AssetLocator> assetLocator) const {
+    using CEF::WPSchemeHandlerFactory;
+    auto context = CefRequestContext::CreateContext (CefRequestContextSettings (), nullptr);
+    if (!context
+	|| !context->RegisterSchemeHandlerFactory (
+	    WPSchemeHandlerFactory::Scheme, WPSchemeHandlerFactory::Domain,
+	    new WPSchemeHandlerFactory (std::move (assetLocator))
+	)) {
+	sLog.exception ("Could not register the web wallpaper asset handler");
+    }
+    return context;
 }
 
 WebBrowserContext::~WebBrowserContext () {

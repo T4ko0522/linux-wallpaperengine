@@ -11,11 +11,29 @@
 #include "WallpaperEngine/Data/Model/Project.h"
 #include "WallpaperEngine/Logging/Log.h"
 
+#include <cstdlib>
 #include <glm/gtc/constants.hpp>
 #include <sstream>
 
 using namespace WallpaperEngine::Data::Parsers;
 using namespace WallpaperEngine::Data::Model;
+
+namespace {
+glm::vec2 parsePadding (const JSON& object) {
+    using WallpaperEngine::Data::Builders::VectorBuilder;
+    const auto value = object.optional ("padding");
+    if (!value || !(value->is_number () || value->is_string ())) {
+	return glm::vec2 (0.0f);
+    }
+    if (value->is_string ()) {
+	const auto& text = value->get_ref<const std::string&> ();
+	if (VectorBuilder::preparseSize (text) == 1) {
+	    return glm::vec2 (std::strtof (text.c_str (), nullptr));
+	}
+    }
+    return *value;
+}
+}
 
 ObjectUniquePtr ObjectParser::parse (const JSON& it, const Project& project) {
     const auto imageIt = it.find ("image");
@@ -142,7 +160,7 @@ TextUniquePtr ObjectParser::parseText (const JSON& it, const Project& project, O
 	    .visible = it.user ("visible", project.properties, true),
 	    .alignment = it.optional ("horizontalalign", it.optional ("alignment", std::string ("center"))),
 	    .verticalalign = it.optional ("verticalalign", std::string ("center")),
-	    .padding = it.optional ("padding", glm::vec2 (0.0f)),
+	    .padding = parsePadding (it),
 	}
     );
 }
@@ -286,6 +304,7 @@ ImageAnimationLayerUniquePtr ObjectParser::parseAnimationLayer (const JSON& it, 
 
     return std::make_unique<ImageAnimationLayer> (ImageAnimationLayer {
 	.id = it.require<int> ("id", "Animation layer must have an id"),
+	.additive = it.optional ("additive", false),
 	.rate = it.user ("rate", properties, 1.0f),
 	.visible = it.user ("visible", properties, false),
 	.blend = it.user ("blend", properties, 1.0f),

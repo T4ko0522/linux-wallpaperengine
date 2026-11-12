@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CRenderable.h"
+#include "PuppetAnimation.h"
 #include "WallpaperEngine/Render/CObject.h"
 #include "WallpaperEngine/Render/Objects/Effects/CPass.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
@@ -23,8 +24,6 @@ class CPass;
 
 namespace WallpaperEngine::Render::Objects {
 class CImage final : public CRenderable, public ScriptableObject {
-    friend CObject;
-
 public:
     CImage (Wallpapers::CScene& scene, const Image& image);
     ~CImage () override;
@@ -61,24 +60,9 @@ protected:
 
     void updateScreenSpacePosition ();
 
-    struct ResolvedTransform {
-	glm::vec3 origin;
-	glm::vec3 scale;
-	float angle;
-    };
-
-    [[nodiscard]] ResolvedTransform resolveTransform (const WallpaperEngine::Data::Model::Object& object) const;
-
-    /**
-     * Computes the object's own transform (origin/scale/angle) without walking the
-     * parent chain. Used as the per-node step of resolveTransform.
-     */
-    [[nodiscard]] static ResolvedTransform localTransform (const WallpaperEngine::Data::Model::Object& object);
-
 private:
-    bool loadPuppetMesh (const glm::vec2& size);
-    void updatePuppetPositionBuffer (const glm::vec2& size);
-    void setupPuppetGeometryCallback (Effects::CPass* pass) const;
+    void loadPuppetMesh ();
+    void updatePuppetPositions ();
     ResolvedTransform updateGeometryBuffers ();
     [[nodiscard]] glm::vec2 resolveGeometrySize (float sceneWidth, float sceneHeight, glm::vec3& origin) const;
     void updateScenePosition (
@@ -100,14 +84,16 @@ private:
     GLuint m_puppetSpacePosition = GL_NONE;
     GLuint m_puppetTexCoord = GL_NONE;
     GLuint m_puppetIndices = GL_NONE;
-    GLsizei m_puppetIndexCount = 0;
-    bool m_hasPuppetMesh = false;
-    std::vector<GLfloat> m_puppetRawPositions = {};
+    Data::Model::PuppetModel m_puppet;
+    std::vector<PuppetLayer> m_puppetLayers;
+    std::vector<glm::vec3> m_puppetPositions;
 
     glm::mat4 m_modelViewProjectionScreen = {};
+    glm::mat4 m_modelViewProjectionPuppet = {};
     glm::mat4 m_modelViewProjectionPass = {};
     glm::mat4 m_modelViewProjectionCopy = {};
     glm::mat4 m_modelViewProjectionScreenInverse = {};
+    glm::mat4 m_modelViewProjectionPuppetInverse = {};
     glm::mat4 m_modelViewProjectionPassInverse = {};
     glm::mat4 m_modelViewProjectionCopyInverse = {};
 

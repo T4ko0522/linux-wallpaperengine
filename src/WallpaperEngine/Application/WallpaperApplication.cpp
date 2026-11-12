@@ -71,6 +71,8 @@ WallpaperApplication::WallpaperApplication (ApplicationContext& context) : m_con
     this->initializePlaylists ();
 }
 
+WallpaperApplication::~WallpaperApplication () { this->cleanup (); }
+
 void WallpaperApplication::initializeSubsystems () {
     // initialize player dbus (update every 2 seconds)
     m_mediaSource = std::make_unique<WallpaperEngine::Media::DBusMediaSource> (std::chrono::milliseconds (2000));
@@ -420,6 +422,8 @@ void WallpaperApplication::advancePlaylist (
     const auto& nextPath = playlist.definition.items[playlist.order[playlist.orderIndex]];
 
     bool loaded = false;
+    const auto previousScreenshotStartFrame = this->m_screenshotStartFrame;
+    const bool previousScreenshotTaken = this->m_screenShotTaken;
 
     try {
 	if (!this->makeAnyViewportCurrent ()) {
@@ -432,8 +436,6 @@ void WallpaperApplication::advancePlaylist (
 	this->setupPropertiesForProject (*project);
 	this->ensureBrowserForProject (*project);
 
-	this->m_backgrounds[screen] = std::move (project);
-
 	const auto scalingIt = this->m_context.settings.general.screenScalings.find (screen);
 	const auto clampIt = this->m_context.settings.general.screenClamps.find (screen);
 	const auto scaling = scalingIt != this->m_context.settings.general.screenScalings.end ()
@@ -443,14 +445,25 @@ void WallpaperApplication::advancePlaylist (
 	    ? clampIt->second
 	    : this->m_context.settings.render.window.clamp;
 
-	if (this->m_renderContext) {
-	    this->m_renderContext->setWallpaper (
-		screen,
-		WallpaperEngine::Render::CWallpaper::fromWallpaper (
-		    *this->m_backgrounds[screen]->wallpaper, *this->m_renderContext, *this->m_audioContext,
+	auto [projectEntry, inserted] = this->m_backgrounds.try_emplace (screen);
+	auto& currentProject = projectEntry->second;
+	auto previousProject = std::move (currentProject);
+	currentProject = std::move (project);
+	try {
+	    if (this->m_renderContext) {
+		auto wallpaper = WallpaperEngine::Render::CWallpaper::fromWallpaper (
+		    *currentProject->wallpaper, *this->m_renderContext, *this->m_audioContext,
 		    this->m_browserContext.get (), scaling, clamp
-		)
-	    );
+		);
+		this->m_renderContext->setWallpaper (screen, std::move (wallpaper));
+	    }
+	} catch (...) {
+	    if (inserted) {
+		this->m_backgrounds.erase (projectEntry);
+	    } else {
+		currentProject = std::move (previousProject);
+	    }
+	    throw;
 	}
 
 	this->m_context.settings.general.screenBackgrounds[screen] = nextPath;
@@ -460,6 +473,8 @@ void WallpaperApplication::advancePlaylist (
     }
 
     if (!loaded) {
+	this->m_screenshotStartFrame = previousScreenshotStartFrame;
+	this->m_screenShotTaken = previousScreenshotTaken;
 	playlist.failedIndices.insert (playlist.order[playlist.orderIndex]);
 
 	// Keep current position; next timer tick will retry advancement
@@ -965,6 +980,15 @@ void WallpaperApplication::cleanup () {
     close_encoder ();
 #endif /* DEMOMODE */
 
+    this->makeAnyViewportCurrent ();
+    this->m_renderContext.reset ();
+    this->m_browserContext.reset ();
+    this->m_fullScreenDetector.reset ();
+    this->m_videoDriver.reset ();
+    this->m_audioContext.reset ();
+    this->m_audioDriver.reset ();
+    this->m_audioRecorder.reset ();
+    this->m_audioDetector.reset ();
     SDL_Quit ();
 }
 
@@ -973,7 +997,6 @@ void WallpaperApplication::show () {
     while (this->m_context.state.general.keepRunning) {
 	render ();
     }
-    cleanup ();
 }
 
 void WallpaperApplication::update (Render::Drivers::Output::OutputViewport* viewport) {

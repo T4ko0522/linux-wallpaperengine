@@ -1,0 +1,47 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+for tool in cmake ninja c++ clang-format clang-tidy python3 cargo rustc rustfmt clippy-driver pkg-config ffmpeg; do
+    if ! command -v "$tool" >/dev/null; then
+        printf 'Missing development tool: %s\n' "$tool" >&2
+        exit 1
+    fi
+done
+
+test -f "${CEF_ROOT:?Run this check inside nix develop}/cmake/FindCEF.cmake"
+test -f "$CEF_ROOT/Release/libcef.so"
+
+probe_dir=$(mktemp -d)
+trap 'rm -rf "$probe_dir"' EXIT
+
+cat > "$probe_dir/native.cpp" <<'CPP'
+#include <concepts>
+#include <dbus/dbus.h>
+#include <mpv/client.h>
+#include <pulse/version.h>
+#include <GLFW/glfw3.h>
+#include <glm/glm.hpp>
+
+static_assert(std::integral<int>);
+int main() {
+    int major, minor, micro;
+    dbus_get_version(&major, &minor, &micro);
+    return major > 0 && mpv_client_api_version() > 0
+        && pa_get_library_version() && glfwGetVersionString()
+        && glm::vec2(1.0f).x == 1.0f ? 0 : 1;
+}
+CPP
+
+# pkg-config emits compiler arguments separated by whitespace.
+read -r -a native_flags <<< "$(pkg-config --cflags --libs dbus-1 mpv libpulse glfw3)"
+c++ -std=c++20 "$probe_dir/native.cpp" "${native_flags[@]}" -o "$probe_dir/native"
+"$probe_dir/native"
+
+cat > "$probe_dir/main.rs" <<'RS'
+fn main() {
+    assert_eq!(std::mem::size_of::<u64>(), 8);
+}
+RS
+rustc --edition=2024 "$probe_dir/main.rs" -o "$probe_dir/rust"
+"$probe_dir/rust"
+printf '%s\n' 'Development tools, native linking, and Rust compilation passed.'

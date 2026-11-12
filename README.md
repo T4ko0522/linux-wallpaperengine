@@ -25,16 +25,17 @@ Bring **Wallpaper Engine**-style live wallpapers to Linux! This project allows y
 To compile and run this, you'll need:
 
 - OpenGL 3.3 support
-- CMake
+- CMake 3.22.1 or newer
 - LZ4, Zlib
 - SDL2
 - FFmpeg
 - X11 or Wayland
 - Xrandr (for X11)
 - GLFW3, GLEW, GLUT, GLM
-- MPV
+- libmpv with `MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME` in `mpv/render.h` and a linkable client library (checked during configuration)
 - PulseAudio
-- FFTW3
+- D-Bus, FreeType
+- KissFFT (included as a submodule)
 
 Install the required dependencies on Ubuntu/Debian-based systems:
 
@@ -120,6 +121,8 @@ linux-wallpaperengine --assets-dir /path/to/assets
 ---
 
 ### 2. Build from Source
+
+For the pinned Nix development environment, see [Development](docs/DEVELOPMENT.md).
 
 > ⚠️ If you installed the AUR package mentioned before, you can skip this step.
 

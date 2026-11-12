@@ -1,8 +1,34 @@
 #include "PropertyParser.h"
 #include "../Model/Property.h"
 
+#include <algorithm>
+#include <cmath>
+#include <format>
+
 using namespace WallpaperEngine::Data::Parsers;
 using namespace WallpaperEngine::Data::Model;
+
+namespace {
+ComboValue parseComboValue (const WallpaperEngine::Data::JSON::JSON& value) {
+    if (value.is_number_unsigned ()) {
+	return { value.dump (), value.get<uint64_t> () };
+    }
+    if (value.is_number_integer ()) {
+	return { value.dump (), value.get<int64_t> () };
+    }
+    if (value.is_number_float ()) {
+	const auto number = value.get<double> ();
+	if (number == 0.0) {
+	    return { "0", number };
+	}
+	// Give equivalent JSON integer and floating-point values the same lookup key.
+	const auto key = std::trunc (number) == number ? std::format ("{:.0f}", number) : std::format ("{}", number);
+	return { key, number };
+    }
+    auto text = value.get<std::string> ();
+    return { text, std::move (text) };
+}
+}
 
 PropertySharedPtr PropertyParser::parse (const JSON& it, const std::string& name) {
     // type might not be included, in which case means the same as a group
@@ -46,7 +72,7 @@ PropertySharedPtr PropertyParser::parse (const JSON& it, const std::string& name
 }
 
 PropertySharedPtr PropertyParser::parseCombo (const JSON& it, const std::string& name) {
-    std::map<std::string, std::string> optionsMap = {};
+    std::vector<ComboOption> comboOptions;
 
     const auto options = it.require ("options", "Combo property must have options");
 
@@ -54,18 +80,21 @@ PropertySharedPtr PropertyParser::parseCombo (const JSON& it, const std::string&
 	sLog.exception ("Property combo options should be an array");
     }
 
-    for (auto& cur : options) {
+    for (const auto& cur : options) {
 	if (!cur.is_object ()) {
 	    continue;
 	}
 
-	const auto value = cur.require ("value", "Combo option must have a value");
-
-	optionsMap.emplace (
-	    value.is_number () ? std::to_string (value.get<int> ()) : value.get<std::string> (),
-	    cur.require ("label", "Combo option must have a label")
+	comboOptions.push_back (
+	    {
+		.selection = parseComboValue (cur.require ("value", "Combo option must have a value")),
+		.label = cur.require ("label", "Combo option must have a label"),
+	    }
 	);
     }
+    std::stable_sort (comboOptions.begin (), comboOptions.end (), [] (const auto& left, const auto& right) {
+	return left.selection.key < right.selection.key;
+    });
 
     const auto value = it.require ("value", "Combo property must have a value");
 
@@ -74,8 +103,7 @@ PropertySharedPtr PropertyParser::parseCombo (const JSON& it, const std::string&
 	    .name = name,
 	    .text = it.optional<std::string> ("text", ""),
 	},
-	ComboData { .values = optionsMap },
-	value.is_number () ? std::to_string (value.get<int> ()) : value.get<std::string> ()
+	std::move (comboOptions), parseComboValue (value)
     );
 }
 
@@ -142,11 +170,12 @@ PropertySharedPtr PropertyParser::parseFile (const JSON& it, const std::string& 
 }
 
 PropertySharedPtr PropertyParser::parseTextInput (const JSON& it, const std::string& name) {
+    const auto value = it.optional ("value");
     return std::make_shared<PropertyTextInput> (
 	PropertyData {
 	    .name = name,
 	    .text = it.optional<std::string> ("text", ""),
 	},
-	it.require ("value", "Property must have a value").dump ()
+	value ? (value->is_string () ? value->get<std::string> () : value->dump ()) : std::string ()
     );
 }

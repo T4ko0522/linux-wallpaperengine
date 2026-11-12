@@ -1,9 +1,10 @@
 #include "CImage.h"
 
 #include "CRenderable.h"
+#include "ImageGeometry.h"
+#include "PuppetAnimation.h"
 
 #include <algorithm>
-#include <cstring>
 #include <iterator>
 #include <optional>
 #include <sstream>
@@ -19,8 +20,7 @@
 #include "WallpaperEngine/Data/Model/Object.h"
 #include "WallpaperEngine/Data/Model/UserSetting.h"
 #include "WallpaperEngine/Data/Parsers/MaterialParser.h"
-#include "WallpaperEngine/Data/Utils/BinaryReader.h"
-#include "WallpaperEngine/Data/Utils/MemoryStream.h"
+#include "WallpaperEngine/Data/Parsers/PuppetParser.h"
 #include "WallpaperEngine/Logging/Log.h"
 
 using namespace WallpaperEngine;
@@ -28,15 +28,8 @@ using namespace WallpaperEngine::Render::Objects;
 using namespace WallpaperEngine::Render::Objects::Effects;
 using namespace WallpaperEngine::Data::Parsers;
 using namespace WallpaperEngine::Data::Builders;
-using namespace WallpaperEngine::Data::Utils;
 
 namespace {
-glm::vec2 rotateVec2 (const glm::vec2& value, float angle) {
-    const float cosAngle = std::cos (angle);
-    const float sinAngle = std::sin (angle);
-    return { value.x * cosAngle - value.y * sinAngle, value.x * sinAngle + value.y * cosAngle };
-}
-
 bool isMagentaNeonTint (const glm::vec3& color) { return color.r > 0.55f && color.g < 0.25f && color.b > 0.45f; }
 
 std::optional<glm::vec3> findMagentaCompositeTint (const Image& image, const std::vector<int>& skippedEffectIds) {
@@ -71,100 +64,6 @@ std::optional<glm::vec3> findMagentaCompositeTint (const Image& image, const std
     return std::nullopt;
 }
 
-struct PuppetMeshBlock {
-    size_t headerOffset = 0;
-    uint32_t vertexBytes = 0;
-    uint32_t indexBytes = 0;
-};
-
-std::optional<PuppetMeshBlock> findPuppetMeshBlock (
-    const BinaryReader& reader, size_t markerSize, size_t mdlsOffset, size_t meshHeaderSize, size_t vertexStride
-) {
-    for (size_t offset = markerSize; offset + meshHeaderSize + sizeof (uint32_t) < mdlsOffset; offset++) {
-	reader.base ().seekg (static_cast<std::streamoff> (offset + sizeof (uint32_t)), std::ios::beg);
-	const uint32_t candidateVertexBytes = reader.nextUInt32 ();
-	const size_t verticesOffset = offset + meshHeaderSize;
-	const size_t indexLengthOffset = verticesOffset + candidateVertexBytes;
-
-	if (candidateVertexBytes == 0 || candidateVertexBytes % vertexStride != 0
-	    || indexLengthOffset + sizeof (uint32_t) > mdlsOffset) {
-	    continue;
-	}
-
-	reader.base ().seekg (static_cast<std::streamoff> (indexLengthOffset), std::ios::beg);
-	const uint32_t candidateIndexBytes = reader.nextUInt32 ();
-	const size_t indicesOffset = indexLengthOffset + sizeof (uint32_t);
-	if (candidateIndexBytes == 0 || candidateIndexBytes % (sizeof (uint16_t) * 3) != 0
-	    || indicesOffset + candidateIndexBytes > mdlsOffset) {
-	    continue;
-	}
-
-	return PuppetMeshBlock { .headerOffset = offset,
-				 .vertexBytes = candidateVertexBytes,
-				 .indexBytes = candidateIndexBytes };
-    }
-
-    return std::nullopt;
-}
-}
-
-CImage::ResolvedTransform CImage::localTransform (const Object& object) {
-    glm::vec3 origin = object.origin->value->getVec3 ();
-    glm::vec3 scale = glm::vec3 (1.0f);
-    float angle = 0.0f;
-
-    if (object.is<Image> ()) {
-	const auto* image = object.as<Image> ();
-	scale = image->scale->value->getVec3 ();
-	angle = image->angles->value->getVec3 ().z;
-    } else if (object.is<Text> ()) {
-	const auto* text = object.as<Text> ();
-	scale = text->scale->value->getVec3 ();
-    } else {
-	scale = object.groupScale->value->getVec3 ();
-	angle = object.groupAngles->value->getVec3 ().z;
-    }
-
-    return { origin, scale, angle };
-}
-
-CImage::ResolvedTransform CImage::resolveTransform (const Object& object) const {
-    constexpr int kMaxParentDepth = 32;
-
-    // Walk up the parent chain leaf-first, bounded by kMaxParentDepth to guard
-    // against cycles. chain[0] is the requested object; the last entry is the root.
-    const Object* chain[kMaxParentDepth + 1];
-    int count = 0;
-    const Object* current = &object;
-    chain[count++] = current;
-
-    while (current->parent.has_value ()) {
-	if (count > kMaxParentDepth) {
-	    sLog.error ("Parent transform chain is too deep; possible cycle at object id=", current->id);
-	    break;
-	}
-	const auto* parentObject = this->getScene ().getObject (current->parent.value ());
-	if (parentObject == nullptr) {
-	    break;
-	}
-	current = &parentObject->getObject ();
-	chain[count++] = current;
-    }
-
-    // Accumulate top-down: the root's local transform is already its resolved
-    // transform, then fold each child onto its already-resolved parent.
-    ResolvedTransform resolved = localTransform (*chain[count - 1]);
-    for (int i = count - 2; i >= 0; --i) {
-	ResolvedTransform local = localTransform (*chain[i]);
-	const glm::vec2 offset
-	    = rotateVec2 ({ local.origin.x * resolved.scale.x, local.origin.y * resolved.scale.y }, resolved.angle);
-	local.origin.x = resolved.origin.x + offset.x;
-	local.origin.y = resolved.origin.y + offset.y;
-	local.origin.z = resolved.origin.z + local.origin.z * resolved.scale.z;
-	resolved = { local.origin, local.scale * resolved.scale, local.angle + resolved.angle };
-    }
-
-    return resolved;
 }
 
 CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
@@ -189,7 +88,7 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
 
     const auto transform = this->resolveTransform (this->getImage ());
     glm::vec3 origin = transform.origin;
-    glm::vec2 size = this->getSize ();
+    glm::vec2 size = this->getImage ().size;
     glm::vec3 scale = transform.scale;
 
     this->detectTexture ();
@@ -209,26 +108,7 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
 	);
     }
 
-    // If the wallpaper doesn't specify a size, fall back to the texture or model dimensions
-    if ((size.x == 0.0f || size.y == 0.0f) && this->m_texture != nullptr) {
-	size.x = static_cast<float> (this->m_texture->getRealWidth ());
-	size.y = static_cast<float> (this->m_texture->getRealHeight ());
-    } else if (
-	(size.x == 0.0f || size.y == 0.0f) && this->getImage ().model->width.has_value ()
-	&& this->getImage ().model->height.has_value ()
-    ) {
-	size.x = static_cast<float> (this->getImage ().model->width.value ());
-	size.y = static_cast<float> (this->getImage ().model->height.value ());
-    }
-
-    // fullscreen layers should use the whole projection's size
-    // TODO: WHAT SHOULD AUTOSIZE DO?
-    if (this->getImage ().model->fullscreen) {
-	size = { scene_width, scene_height };
-	origin = { scene_width / 2, scene_height / 2, 0 };
-
-	// TODO: CHANGE ALIGNMENT TOO?
-    }
+    size = this->resolveGeometrySize (scene_width, scene_height, origin);
     this->m_size = size;
 
     glm::vec2 scaledSize = size * glm::vec2 (scale);
@@ -372,7 +252,7 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
     glBindBuffer (GL_ARRAY_BUFFER, this->m_texcoordPass);
     glBufferData (GL_ARRAY_BUFFER, sizeof (texcoordPass), texcoordPass, GL_STATIC_DRAW);
 
-    this->m_hasPuppetMesh = this->loadPuppetMesh (size);
+    this->loadPuppetMesh ();
 
     // compute the center of the image in scene space for rotation
     this->m_sceneCenter
@@ -422,174 +302,61 @@ CImage::~CImage () {
     }
 }
 
-bool CImage::loadPuppetMesh (const glm::vec2& size) {
-    if (!this->getImage ().model->puppet.has_value ()) {
-	return false;
-    }
-
-    try {
-	const auto stream = this->getScene ().getScene ().project.assetLocator->read (*this->getImage ().model->puppet);
-	std::vector<char> data { std::istreambuf_iterator<char> (*stream), std::istreambuf_iterator<char> () };
-
-	constexpr size_t markerSize = 9;
-	constexpr size_t meshHeaderSize = sizeof (uint32_t) * 2;
-	constexpr size_t vertexStride = 80;
-	constexpr size_t positionOffset = 0;
-	constexpr size_t uvOffset = 72;
-
-	const std::string puppetVersion
-	    = data.size () >= markerSize ? std::string (data.data (), strlen ("MDLV0021")) : "";
-	if (puppetVersion != "MDLV0021" && puppetVersion != "MDLV0023") {
-	    sLog.error ("Unsupported puppet model header ", puppetVersion, " in ", *this->getImage ().model->puppet);
-	    return false;
-	}
-
-	const size_t mdlsOffset = [&data] () -> size_t {
-	    for (size_t offset = markerSize; offset + strlen ("MDLS") < data.size (); offset++) {
-		if (std::memcmp (data.data () + offset, "MDLS", strlen ("MDLS")) == 0) {
-		    return offset;
-		}
-	    }
-	    return data.size ();
-	}();
-
-	auto meshBuffer = std::make_unique<char[]> (data.size ());
-	std::copy (data.begin (), data.end (), meshBuffer.get ());
-	const BinaryReader reader (std::make_shared<MemoryStream> (std::move (meshBuffer), data.size ()));
-	const auto meshBlock = findPuppetMeshBlock (reader, markerSize, mdlsOffset, meshHeaderSize, vertexStride);
-	if (!meshBlock.has_value ()) {
-	    sLog.error ("Could not find a usable MDLV mesh block in ", *this->getImage ().model->puppet);
-	    return false;
-	}
-
-	const size_t vertexCount = meshBlock->vertexBytes / vertexStride;
-	const size_t verticesOffset = meshBlock->headerOffset + meshHeaderSize;
-	const size_t indicesOffset = verticesOffset + meshBlock->vertexBytes + sizeof (uint32_t);
-	const size_t indexCount = meshBlock->indexBytes / sizeof (uint16_t);
-	std::vector<GLfloat> texcoords;
-	std::vector<GLushort> indices;
-
-	this->m_puppetRawPositions.clear ();
-	this->m_puppetRawPositions.reserve (vertexCount * 3);
-	texcoords.reserve (vertexCount * 2);
-	indices.reserve (indexCount);
-
-	for (size_t index = 0; index < vertexCount; index++) {
-	    const size_t vertexOffset = verticesOffset + index * vertexStride;
-	    reader.base ().seekg (static_cast<std::streamoff> (vertexOffset + positionOffset), std::ios::beg);
-	    const float x = reader.nextFloat ();
-	    const float y = reader.nextFloat ();
-	    const float z = reader.nextFloat ();
-	    reader.base ().seekg (static_cast<std::streamoff> (vertexOffset + uvOffset), std::ios::beg);
-	    const float u = reader.nextFloat ();
-	    const float v = reader.nextFloat ();
-
-	    this->m_puppetRawPositions.push_back (x);
-	    this->m_puppetRawPositions.push_back (y);
-	    this->m_puppetRawPositions.push_back (z);
-	    texcoords.push_back (u);
-	    texcoords.push_back (v);
-	}
-
-	reader.base ().seekg (static_cast<std::streamoff> (indicesOffset), std::ios::beg);
-	for (size_t index = 0; index < indexCount; index++) {
-	    uint16_t value = 0;
-	    reader.next (reinterpret_cast<char*> (&value), sizeof (value));
-	    if (value >= vertexCount) {
-		sLog.error ("Invalid puppet mesh index ", value, " in ", *this->getImage ().model->puppet);
-		return false;
-	    }
-	    indices.push_back (value);
-	}
-
-	this->updatePuppetPositionBuffer (size);
-
-	glGenBuffers (1, &this->m_puppetTexCoord);
-	glBindBuffer (GL_ARRAY_BUFFER, this->m_puppetTexCoord);
-	glBufferData (GL_ARRAY_BUFFER, texcoords.size () * sizeof (GLfloat), texcoords.data (), GL_STATIC_DRAW);
-
-	glGenBuffers (1, &this->m_puppetIndices);
-	glBindBuffer (GL_ELEMENT_ARRAY_BUFFER, this->m_puppetIndices);
-	glBufferData (GL_ELEMENT_ARRAY_BUFFER, indices.size () * sizeof (GLushort), indices.data (), GL_STATIC_DRAW);
-
-	this->m_puppetIndexCount = static_cast<GLsizei> (indices.size ());
-	sLog.out (
-	    "Loaded puppet mesh ", *this->getImage ().model->puppet, " version=", puppetVersion,
-	    " vertices=", vertexCount, " indices=", this->m_puppetIndexCount
-	);
-
-	return true;
-    } catch (const std::exception& ex) {
-	sLog.error ("Could not load puppet mesh ", *this->getImage ().model->puppet, ": ", ex.what ());
-	return false;
-    }
-}
-
-void CImage::updatePuppetPositionBuffer (const glm::vec2& size) {
-    if (this->m_puppetRawPositions.empty ()) {
+void CImage::loadPuppetMesh () {
+    const auto& filename = this->getImage ().model->puppet;
+    if (!filename) {
 	return;
     }
 
-    std::vector<GLfloat> positions;
-    positions.reserve (this->m_puppetRawPositions.size ());
-    for (size_t index = 0; index + 2 < this->m_puppetRawPositions.size (); index += 3) {
-	positions.push_back (size.x / 2.0f + this->m_puppetRawPositions[index]);
-	positions.push_back (size.y / 2.0f - this->m_puppetRawPositions[index + 1]);
-	positions.push_back (this->m_puppetRawPositions[index + 2]);
+    try {
+	const auto stream = this->getScene ().getScene ().project.assetLocator->read (*filename);
+	const std::string bytes { std::istreambuf_iterator<char> (*stream), std::istreambuf_iterator<char> () };
+	this->m_puppet = parsePuppet (bytes);
+    } catch (const std::exception& error) {
+	sLog.error ("Could not load puppet mesh ", *filename, ": ", error.what ());
+	return;
     }
 
-    if (this->m_puppetSpacePosition == GL_NONE) {
-	glGenBuffers (1, &this->m_puppetSpacePosition);
+    std::vector<glm::vec2> texcoords;
+    texcoords.reserve (this->m_puppet.vertices.size ());
+    for (const auto& vertex : this->m_puppet.vertices) {
+	texcoords.push_back (vertex.uv);
     }
-    glBindBuffer (GL_ARRAY_BUFFER, this->m_puppetSpacePosition);
-    glBufferData (GL_ARRAY_BUFFER, positions.size () * sizeof (GLfloat), positions.data (), GL_DYNAMIC_DRAW);
+    glGenBuffers (1, &this->m_puppetSpacePosition);
+    glGenBuffers (1, &this->m_puppetTexCoord);
+    glBindBuffer (GL_ARRAY_BUFFER, this->m_puppetTexCoord);
+    glBufferData (GL_ARRAY_BUFFER, texcoords.size () * sizeof (glm::vec2), texcoords.data (), GL_STATIC_DRAW);
+    glGenBuffers (1, &this->m_puppetIndices);
+    // Upload without a VAO. The final pass binds the index buffer to its own VAO.
+    glBindBuffer (GL_COPY_WRITE_BUFFER, this->m_puppetIndices);
+    glBufferData (
+	GL_COPY_WRITE_BUFFER, this->m_puppet.indices.size () * sizeof (uint16_t), this->m_puppet.indices.data (),
+	GL_STATIC_DRAW
+    );
+    glBindBuffer (GL_COPY_WRITE_BUFFER, 0);
+    this->updatePuppetPositions ();
 }
 
-void CImage::setupPuppetGeometryCallback (Effects::CPass* pass) const {
-    pass->setGeometryCallback (
-	[this, pass] () {
-	    const GLint position = glGetAttribLocation (pass->getProgramID (), "a_Position");
-	    const GLint texCoord = glGetAttribLocation (pass->getProgramID (), "a_TexCoord");
+void CImage::updatePuppetPositions () {
+    this->m_puppetLayers.clear ();
+    for (const auto& layer : this->getImage ().animationLayers) {
+	this->m_puppetLayers.push_back (
+	    {
+		.animationId = static_cast<uint32_t> (layer->animation->value->getInt ()),
+		.rate = layer->rate->value->getFloat (),
+		.blend = layer->blend->value->getFloat (),
+		.visible = layer->visible->value->getBool (),
+		.additive = layer->additive,
+	    }
+	);
+    }
 
-	    if (position >= 0) {
-		glEnableVertexAttribArray (position);
-		glBindBuffer (GL_ARRAY_BUFFER, this->m_puppetSpacePosition);
-		glVertexAttribPointer (position, 3, GL_FLOAT, GL_FALSE, 0, nullptr);
-	    }
-
-	    if (texCoord >= 0) {
-		glEnableVertexAttribArray (texCoord);
-		glBindBuffer (GL_ARRAY_BUFFER, this->m_puppetTexCoord);
-		glVertexAttribPointer (texCoord, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
-	    }
-	},
-	[this] () {
-	    GLint currentFramebuffer = 0;
-	    glGetIntegerv (GL_DRAW_FRAMEBUFFER_BINDING, &currentFramebuffer);
-	    if (currentFramebuffer != static_cast<GLint> (this->getScene ().getFBO ()->getFramebuffer ())) {
-		GLfloat previousClearColor[4] = {};
-		glGetFloatv (GL_COLOR_CLEAR_VALUE, previousClearColor);
-		glClearColor (0.0f, 0.0f, 0.0f, 0.0f);
-		glClear (GL_COLOR_BUFFER_BIT);
-		glClearColor (
-		    previousClearColor[0], previousClearColor[1], previousClearColor[2], previousClearColor[3]
-		);
-	    }
-	    glBindBuffer (GL_ELEMENT_ARRAY_BUFFER, this->m_puppetIndices);
-	    glDrawElements (GL_TRIANGLES, this->m_puppetIndexCount, GL_UNSIGNED_SHORT, nullptr);
-	},
-	[pass] () {
-	    const GLint position = glGetAttribLocation (pass->getProgramID (), "a_Position");
-	    const GLint texCoord = glGetAttribLocation (pass->getProgramID (), "a_TexCoord");
-
-	    if (position >= 0) {
-		glDisableVertexAttribArray (position);
-	    }
-
-	    if (texCoord >= 0) {
-		glDisableVertexAttribArray (texCoord);
-	    }
-	}
+    skinPuppet (this->m_puppet, this->m_puppetLayers, this->getScene ().getTime (), this->m_puppetPositions);
+    static_assert (sizeof (glm::vec3) == 3 * sizeof (GLfloat));
+    glBindBuffer (GL_ARRAY_BUFFER, this->m_puppetSpacePosition);
+    glBufferData (
+	GL_ARRAY_BUFFER, this->m_puppetPositions.size () * sizeof (glm::vec3), this->m_puppetPositions.data (),
+	this->m_puppet.clips.empty () ? GL_STATIC_DRAW : GL_DYNAMIC_DRAW
     );
 }
 
@@ -766,6 +533,26 @@ void CImage::setup () {
 	));
     }
 
+    if (!this->m_puppet.vertices.empty ()) {
+	// The input already contains the material color and completed effects.
+	const auto& pass = *this->m_virtualPassess.emplace_back (
+	    std::make_unique<MaterialPass> (MaterialPass {
+		.blending = BlendingMode_Normal,
+		.cullmode = CullingMode_Disable,
+		.depthtest = DepthtestMode_Disabled,
+		.depthwrite = DepthwriteMode_Disabled,
+		.shader = "passthrough",
+		.textures = {},
+		.usertextures = {},
+		.combos = { { "TRANSFORM", 1 } },
+		.constants = {},
+	    })
+	);
+	this->m_passes.push_back (
+	    new CPass (*this, std::make_shared<FBOProvider> (this), pass, std::nullopt, std::nullopt, std::nullopt)
+	);
+    }
+
     // if there's more than one pass the blendmode has to be moved from the beginning to the end
     if (this->m_passes.size () > 1) {
 	const auto first = this->m_passes.begin ();
@@ -785,7 +572,6 @@ void CImage::setupPasses () {
     // do a pass on everything and setup proper inputs and values
     std::shared_ptr<const CFBO> drawTo = this->m_currentMainFBO;
     std::shared_ptr<const TextureProvider> asInput = this->getTexture ();
-    GLuint texcoord = this->getTexCoordCopy ();
 
     auto cur = this->m_passes.begin ();
     auto end = this->m_passes.end ();
@@ -801,19 +587,13 @@ void CImage::setupPasses () {
 	std::shared_ptr<const CFBO> prevDrawTo = drawTo;
 	bool writesToTarget = false;
 	const bool isFirstPass = first;
-	GLuint spacePosition = (isFirstPass)
-	    ? (this->m_hasPuppetMesh ? this->m_puppetSpacePosition : this->getCopySpacePosition ())
-	    : this->getPassSpacePosition ();
+	GLuint spacePosition = isFirstPass ? this->getCopySpacePosition () : this->getPassSpacePosition ();
+	GLuint texcoord = isFirstPass ? this->getTexCoordCopy () : this->getTexCoordPass ();
 	const glm::mat4* projection
 	    = (isFirstPass) ? &this->m_modelViewProjectionCopy : &this->m_modelViewProjectionPass;
 	const glm::mat4* inverseProjection
 	    = (isFirstPass) ? &this->m_modelViewProjectionCopyInverse : &this->m_modelViewProjectionPassInverse;
 	first = false;
-
-	if (isFirstPass && this->m_hasPuppetMesh) {
-	    pass->setBlendingMode (BlendingMode_Translucent);
-	    this->setupPuppetGeometryCallback (pass);
-	}
 
 	pass->setModelMatrix (&this->m_modelMatrix);
 	pass->setViewProjectionMatrix (&this->m_viewProjectionMatrix);
@@ -827,6 +607,24 @@ void CImage::setupPasses () {
 	    drawTo = this->getScene ().getFBO ();
 	    projection = &this->m_modelViewProjectionScreen;
 	    inverseProjection = &this->m_modelViewProjectionScreenInverse;
+
+	    if (!this->m_puppet.vertices.empty ()) {
+		spacePosition = this->m_puppetSpacePosition;
+		texcoord = this->m_puppetTexCoord;
+		projection = &this->m_modelViewProjectionPuppet;
+		inverseProjection = &this->m_modelViewProjectionPuppetInverse;
+		pass->setGeometryCallback (
+		    {},
+		    [this] () {
+			glBindBuffer (GL_ELEMENT_ARRAY_BUFFER, this->m_puppetIndices);
+			glDrawElements (
+			    GL_TRIANGLES, static_cast<GLsizei> (this->m_puppet.indices.size ()), GL_UNSIGNED_SHORT,
+			    nullptr
+			);
+		    },
+		    {}
+		);
+	    }
 	}
 
 	pass->setDestination (drawTo);
@@ -836,8 +634,6 @@ void CImage::setupPasses () {
 	pass->setTexCoord (texcoord);
 	pass->setModelViewProjectionMatrix (projection);
 	pass->setModelViewProjectionMatrixInverse (inverseProjection);
-
-	texcoord = this->getTexCoordPass ();
 
 	if (writesToTarget) {
 	    asInput = drawTo;
@@ -920,6 +716,9 @@ void CImage::render () {
 
     // Always update screen transform (handles rotation + parallax dynamically)
     this->updateScreenSpacePosition ();
+    if (!this->m_puppet.clips.empty ()) {
+	this->updatePuppetPositions ();
+    }
 
 #if !NDEBUG
     std::string str = "Image ";
@@ -962,25 +761,18 @@ const glm::vec4& CImage::getColor4 () const { return this->m_image.color->value-
 const glm::vec3& CImage::getCompositeColor () const { return this->m_image.color->value->getVec3 (); }
 
 glm::vec2 CImage::resolveGeometrySize (float sceneWidth, float sceneHeight, glm::vec3& origin) const {
-    glm::vec2 size = this->getSize ();
-
-    if ((size.x == 0.0f || size.y == 0.0f) && this->m_texture != nullptr) {
-	size.x = static_cast<float> (this->m_texture->getRealWidth ());
-	size.y = static_cast<float> (this->m_texture->getRealHeight ());
-    } else if (
-	(size.x == 0.0f || size.y == 0.0f) && this->getImage ().model->width.has_value ()
-	&& this->getImage ().model->height.has_value ()
-    ) {
-	size.x = static_cast<float> (this->getImage ().model->width.value ());
-	size.y = static_cast<float> (this->getImage ().model->height.value ());
-    }
-
     if (this->getImage ().model->fullscreen) {
-	size = { sceneWidth, sceneHeight };
 	origin = { sceneWidth / 2.0f, sceneHeight / 2.0f, 0.0f };
+	return { sceneWidth, sceneHeight };
     }
 
-    return size;
+    const auto textureSize = this->m_texture != nullptr
+	? std::make_optional<glm::vec2> (this->m_texture->getRealWidth (), this->m_texture->getRealHeight ())
+	: std::nullopt;
+    const auto& model = this->getImage ().model;
+    const auto modelSize
+	= model->width && model->height ? std::make_optional<glm::vec2> (*model->width, *model->height) : std::nullopt;
+    return imageGeometrySize (this->getImage ().size, textureSize, modelSize);
 }
 
 void CImage::updateScenePosition (
@@ -1080,11 +872,7 @@ CImage::ResolvedTransform CImage::updateGeometryBuffers () {
     glm::vec3 origin = transform.origin;
     const glm::vec3 scale = transform.scale;
     const glm::vec2 size = this->resolveGeometrySize (sceneWidth, sceneHeight, origin);
-    const glm::vec2 previousSize = this->m_size;
     this->m_size = size;
-    if (this->m_hasPuppetMesh && size != previousSize) {
-	this->updatePuppetPositionBuffer (size);
-    }
 
     this->updateScenePosition (origin, size, scale, sceneWidth, sceneHeight);
     this->uploadGeometryBuffers (size);
@@ -1121,6 +909,13 @@ void CImage::updateScreenSpacePosition () {
 
     this->m_modelViewProjectionScreen = mvp;
     this->m_modelViewProjectionScreenInverse = glm::inverse (mvp);
+    if (!this->m_puppet.vertices.empty ()) {
+	// The final pass maps centered mesh coordinates straight to the scene.
+	// Animated vertices may extend beyond the authored effect card.
+	const auto localToScene = glm::scale (glm::translate (glm::mat4 (1.0f), this->m_sceneCenter), transform.scale);
+	this->m_modelViewProjectionPuppet = mvp * localToScene;
+	this->m_modelViewProjectionPuppetInverse = glm::inverse (this->m_modelViewProjectionPuppet);
+    }
     if (this->getImage ().model->passthrough) {
 	this->m_modelViewProjectionCopy = this->m_modelViewProjectionScreen;
 	this->m_modelViewProjectionCopyInverse = this->m_modelViewProjectionScreenInverse;

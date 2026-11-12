@@ -1,4 +1,4 @@
-cmake_minimum_required(VERSION 3.12)
+cmake_minimum_required(VERSION 3.22.1)
 project(linux-wallpaperengine)
 
 # prevent installing to /usr by default so we don't bork anything
@@ -27,6 +27,11 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-narrowing")
 find_package(X11)
 find_package(OpenGL REQUIRED)
 find_package(GLEW REQUIRED)
+if(GLEW_USE_STATIC_LIBS)
+    set(WALLPAPER_GLEW_TARGET GLEW::glew_s)
+else()
+    set(WALLPAPER_GLEW_TARGET GLEW::glew)
+endif()
 
 find_package(DBus REQUIRED)
 find_package(Threads REQUIRED)
@@ -112,12 +117,18 @@ if(CEF_DISTRIBUTION_TYPE AND NOT CEF_DISTRIBUTION_TYPE STREQUAL "standard")
 endif()
 message(STATUS "Using CEF for ${CMAKE_SYSTEM_NAME} - ${CEF_PLATFORM} (${CEF_ARCH_DETECTION})")
 include(DownloadCEF)
-DownloadCEF("${CEF_PLATFORM}" "${CEF_VERSION}" "${CMAKE_CURRENT_BINARY_DIR}/cef")
+include(ResolveCEF)
 
 # add cef's cmake files to the lookup so we can use those directly
 list(APPEND CMAKE_MODULE_PATH "${CEF_ROOT}/cmake")
 
 find_package(CEF REQUIRED)
+
+# Linux minimal distributions provide the Release library only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT EXISTS "${CEF_LIB_DEBUG}")
+    set(CEF_LIB_DEBUG "${CEF_LIB_RELEASE}")
+    set(CEF_BINARY_DIR "${CEF_BINARY_DIR_RELEASE}")
+endif()
 
 # remove some switches that forbid us from using things that are commonplace in our codebase
 list(REMOVE_ITEM CEF_CXX_COMPILER_FLAGS -fno-exceptions)
@@ -435,6 +446,7 @@ set(COMMON_SOURCES
     src/WallpaperEngine/Render/Objects/CRenderable.h
     src/WallpaperEngine/Render/Objects/CImage.h
     src/WallpaperEngine/Render/Objects/CImage.cpp
+    src/WallpaperEngine/Render/Objects/PuppetAnimation.cpp
     src/WallpaperEngine/Render/Objects/CSound.h
     src/WallpaperEngine/Render/Objects/CSound.cpp
     src/WallpaperEngine/Render/Objects/CParticle.h
@@ -496,6 +508,7 @@ set(COMMON_SOURCES
     src/WallpaperEngine/Data/Parsers/MaterialParser.cpp
     src/WallpaperEngine/Data/Parsers/MaterialParser.h
     src/WallpaperEngine/Data/Parsers/ModelParser.cpp
+    src/WallpaperEngine/Data/Parsers/PuppetParser.cpp
     src/WallpaperEngine/Data/Parsers/ModelParser.h
     src/WallpaperEngine/Data/Parsers/ShaderConstantParser.cpp
     src/WallpaperEngine/Data/Parsers/ShaderConstantParser.h
@@ -584,6 +597,7 @@ if(BUILD_TESTING)
         src/WallpaperEngine/Testing/Harnesses/RenderHarness.h
         src/WallpaperEngine/Testing/Cases/MouseCoordinates.cpp
         src/WallpaperEngine/Testing/Cases/PropertyParser.cpp
+        src/WallpaperEngine/Testing/Cases/PuppetWarp.cpp
         src/WallpaperEngine/Testing/Cases/PulseAudioPlayingDetector.cpp)
 endif()
 
@@ -598,7 +612,7 @@ add_library(
 target_link_libraries (linux-wallpaperengine-lib PUBLIC
     Threads::Threads
     ${OPENGL_LIBRARIES}
-    GLEW::GLEW
+    ${WALLPAPER_GLEW_TARGET}
     ${GLUT_LIBRARIES}
     ${ZLIB_LIBRARIES}
     ${LZ4_LIBRARY}
@@ -625,7 +639,7 @@ if (BUILD_TESTING)
         Threads::Threads
         Catch2::Catch2WithMain
         ${OPENGL_LIBRARIES}
-        GLEW::GLEW
+        ${WALLPAPER_GLEW_TARGET}
         ${GLUT_LIBRARIES}
         ${ZLIB_LIBRARIES}
         ${LZ4_LIBRARY}
@@ -697,8 +711,7 @@ target_include_directories(linux-wallpaperengine-lib PUBLIC
 
 COPY_FILES(linux-wallpaperengine-lib "${CEF_BINARY_FILES}" "${CEF_BINARY_DIR}" "${TARGET_OUTPUT_DIRECTORY}")
 COPY_FILES(linux-wallpaperengine-lib "${CEF_RESOURCE_FILES}" "${CEF_RESOURCE_DIR}" "${TARGET_OUTPUT_DIRECTORY}")
-# remove the vulkan lib as chromium includes a broken libvulkan.so.1 with it
-file(REMOVE "${CEF_BINARY_DIR}/libvulkan.so.1")
+# libvulkan.so.1 is excluded from CEF_BINARY_FILES above; keep the source immutable.
 set_target_properties(linux-wallpaperengine-lib PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY ${TARGET_OUTPUT_DIRECTORY})
 

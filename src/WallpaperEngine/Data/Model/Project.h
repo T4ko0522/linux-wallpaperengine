@@ -27,6 +27,6 @@ struct Project {
     /** The wallpaper this project defines */
     WallpaperUniquePtr wallpaper;
     /** Abstraction over asset loading to provide access to them */
-    AssetLocatorUniquePtr assetLocator;
+    std::shared_ptr<const AssetLocator> assetLocator;
 };
 };

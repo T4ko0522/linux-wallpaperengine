@@ -1,0 +1,10 @@
+{
+  "title": "Rewrite fixture – Web property",
+  "type": "web",
+  "file": "index.html",
+  "general": {
+    "properties": {
+      "fixturetoggle": { "type": "bool", "text": "Fixture toggle", "value": false }
+    }
+  }
+}
