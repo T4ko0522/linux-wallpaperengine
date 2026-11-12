@@ -127,6 +127,9 @@ public:
      */
     [[nodiscard]] virtual int getHeight () const = 0;
 
+    /** Whether the wallpaper has rendered content that can be captured. */
+    [[nodiscard]] virtual bool isScreenshotReady () const { return this->m_lastRenderedFrame != UINT32_MAX; }
+
     /**
      * Creates a new instance of CWallpaper based on the information provided by the read backgrounds
      *

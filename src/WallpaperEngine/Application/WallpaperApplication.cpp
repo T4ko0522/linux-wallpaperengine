@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <climits>
 #include <numeric>
+#include <ranges>
 #include <unistd.h>
 #define STB_IMAGE_WRITE_IMPLEMENTATION
 #include <stb_image_write.h>
@@ -231,11 +232,7 @@ ProjectUniquePtr WallpaperApplication::loadBackground (const std::string& bg) {
     // this allows taking screenshots after a background changes
     // useful for playlists
     if (this->m_context.settings.screenshot.take) {
-	this->m_nextFrameScreenshot = this->m_context.settings.screenshot.delay;
-
-	if (this->m_videoDriver != nullptr) {
-	    this->m_nextFrameScreenshot += this->m_videoDriver->getFrameCounter ();
-	}
+	this->m_screenshotStartFrame = this->m_videoDriver ? this->m_videoDriver->getFrameCounter () : 0;
 
 	this->m_screenShotTaken = false;
     }
@@ -943,7 +940,17 @@ void WallpaperApplication::render () {
 	return;
     }
 
-    if (this->m_videoDriver->getFrameCounter () < this->m_nextFrameScreenshot) {
+    const uint32_t elapsedFrames = this->m_videoDriver->getFrameCounter () - this->m_screenshotStartFrame;
+    if (elapsedFrames < this->m_context.settings.screenshot.delay) {
+	return;
+    }
+
+    const auto& wallpapers = this->m_renderContext->getWallpapers ();
+    const auto& viewports = this->m_renderContext->getOutput ().getViewports ();
+    if (viewports.empty () || std::ranges::any_of (viewports | std::views::keys, [&wallpapers] (const auto& screen) {
+	    const auto wallpaper = wallpapers.find (screen);
+	    return wallpaper != wallpapers.end () && !wallpaper->second->isScreenshotReady ();
+	})) {
 	return;
     }
 

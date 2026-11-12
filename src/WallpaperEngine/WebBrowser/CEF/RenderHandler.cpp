@@ -1,8 +1,22 @@
 #include "RenderHandler.h"
 
+#include "WallpaperEngine/Render/Wallpapers/CWeb.h"
+
 using namespace WallpaperEngine::WebBrowser::CEF;
 
 RenderHandler::RenderHandler (WallpaperEngine::Render::Wallpapers::CWeb* webdata) : m_webdata (webdata) { }
+
+void RenderHandler::setDocumentLoaded (bool loaded) {
+    this->m_documentLoaded = loaded;
+    this->resetPaintedFrame ();
+}
+
+void RenderHandler::resetPaintedFrame () {
+    this->m_hasPaintedFrame = false;
+    this->m_webdata->m_renderedPaintedFrame = false;
+}
+
+bool RenderHandler::hasPaintedFrame () const { return this->m_hasPaintedFrame; }
 
 // Required by CEF
 void RenderHandler::GetViewRect (CefRefPtr<CefBrowser> browser, CefRect& rect) {
@@ -14,10 +28,15 @@ void RenderHandler::OnPaint (
     CefRefPtr<CefBrowser> browser, PaintElementType type, const RectList& dirtyRects, const void* buffer,
     const int width, const int height
 ) {
+    if (type != PET_VIEW) {
+	return;
+    }
+
     glActiveTexture (GL_TEXTURE0);
     glBindTexture (GL_TEXTURE_2D, this->texture ());
     glTexImage2D (GL_TEXTURE_2D, 0, GL_RGBA, width, height, 0, GL_BGRA_EXT, GL_UNSIGNED_BYTE, buffer);
     glBindTexture (GL_TEXTURE_2D, 0);
+    this->m_hasPaintedFrame = this->m_documentLoaded;
 }
 
 int RenderHandler::getWidth () const { return this->m_webdata->getWidth (); }

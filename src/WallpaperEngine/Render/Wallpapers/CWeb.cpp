@@ -6,6 +6,8 @@
 
 #include "WallpaperEngine/Data/Model/Project.h"
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
+#include "WallpaperEngine/Logging/Log.h"
+#include "include/cef_app.h"
 
 using namespace WallpaperEngine::Render;
 using namespace WallpaperEngine::Render::Wallpapers;
@@ -26,8 +28,9 @@ CWeb::CWeb (
     this->m_renderHandler = new WebBrowser::CEF::RenderHandler (this);
 
     CefBrowserSettings browserSettings;
-    // documentaion says that 60 fps is maximum value
-    browserSettings.windowless_frame_rate = std::max (60, context.getApp ().getContext ().settings.render.maximumFPS);
+    // CEF accepts windowless frame rate limits between 1 and 60 FPS.
+    const int maximumFPS = context.getApp ().getContext ().settings.render.maximumFPS;
+    browserSettings.windowless_frame_rate = std::clamp (maximumFPS, 1, 60);
 
     this->m_client = new WebBrowser::CEF::BrowserClient (m_renderHandler);
     // use the custom scheme for the wallpaper's files
@@ -35,6 +38,9 @@ CWeb::CWeb (
 	+ "://root/" + this->getWeb ().filename;
     this->m_browser
 	= CefBrowserHost::CreateBrowserSync (window_info, this->m_client, htmlURL, browserSettings, nullptr, nullptr);
+    if (this->m_browser) {
+	sLog.out ("Web wallpaper frame rate limit: ", this->m_browser->GetHost ()->GetWindowlessFrameRate (), " FPS");
+    }
 }
 
 void CWeb::setSize (const int width, const int height) {
@@ -51,6 +57,8 @@ void CWeb::setSize (const int width, const int height) {
     glTexImage2D (
 	GL_TEXTURE_2D, 0, GL_RGBA8, this->getWidth (), this->getHeight (), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr
     );
+
+    this->m_renderHandler->resetPaintedFrame ();
 
     // Notify cef that it was resized(maybe it's not even needed)
     this->m_browser->GetHost ()->WasResized ();
@@ -78,7 +86,11 @@ void CWeb::renderFrame (const glm::ivec4& viewport) {
     // But for now let it be like this
     //  glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     CefDoMessageLoopWork ();
+    // A CEF tick can paint other wallpapers too. Wait for this wallpaper's own render pass before capture.
+    this->m_renderedPaintedFrame = this->m_renderHandler->hasPaintedFrame ();
 }
+
+bool CWeb::isScreenshotReady () const { return this->m_renderedPaintedFrame; }
 
 void CWeb::updateMouse (const glm::ivec4& viewport) {
     // update virtual mouse position first

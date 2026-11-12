@@ -50,6 +50,7 @@ public:
 
     int getWidth () const;
     int getHeight () const;
+    [[nodiscard]] bool hasVideoFrame () const;
 
 private:
     void prepareGL ();
@@ -65,6 +66,9 @@ protected:
     GLuint m_fbo = GL_NONE;
     mutable int64_t m_width;
     mutable int64_t m_height;
+    mutable bool m_videoConfigured = false;
+    mutable bool m_playbackStarted = false;
+    mutable bool m_hasVideoFrame = false;
     mpv_handle* m_handle = nullptr;
     mpv_render_context* m_renderContext = nullptr;
     double m_volume = 0.0f;

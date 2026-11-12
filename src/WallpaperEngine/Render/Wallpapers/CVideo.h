@@ -20,6 +20,7 @@ public:
 
     [[nodiscard]] int getWidth () const override;
     [[nodiscard]] int getHeight () const override;
+    [[nodiscard]] bool isScreenshotReady () const override;
 
     void setPause (bool newState) override;
 

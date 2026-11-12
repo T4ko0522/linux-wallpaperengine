@@ -34,6 +34,8 @@ public:
 
     [[nodiscard]] int getHeight () const override { return this->m_height; }
 
+    [[nodiscard]] bool isScreenshotReady () const override;
+
     void setSize (int width, int height);
 
 protected:
@@ -42,6 +44,7 @@ protected:
     const Web& getWeb () const { return *this->getWallpaperData ().as<Web> (); }
 
     friend class CWallpaper;
+    friend class WallpaperEngine::WebBrowser::CEF::RenderHandler;
 
 private:
     WallpaperEngine::WebBrowser::WebBrowserContext& m_browserContext;
@@ -51,6 +54,7 @@ private:
 
     int m_width = 16;
     int m_height = 17;
+    bool m_renderedPaintedFrame = false;
 
     WallpaperEngine::Input::MouseClickStatus m_leftClick = Input::Released;
     WallpaperEngine::Input::MouseClickStatus m_rightClick = Input::Released;

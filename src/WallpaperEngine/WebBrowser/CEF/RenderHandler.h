@@ -1,7 +1,8 @@
 #pragma once
 
-#include "WallpaperEngine/Render/Wallpapers/CWeb.h"
-#include "include/cef_browser.h"
+#include "include/cef_render_handler.h"
+
+#include <GL/glew.h>
 
 namespace WallpaperEngine::Render::Wallpapers {
 class CWeb;
@@ -14,6 +15,10 @@ namespace WallpaperEngine::WebBrowser::CEF {
 class RenderHandler : public CefRenderHandler {
 public:
     explicit RenderHandler (WallpaperEngine::Render::Wallpapers::CWeb* webdata);
+
+    void setDocumentLoaded (bool loaded);
+    void resetPaintedFrame ();
+    [[nodiscard]] bool hasPaintedFrame () const;
 
     //! \brief
     ~RenderHandler () override = default;
@@ -33,6 +38,8 @@ public:
 
 private:
     WallpaperEngine::Render::Wallpapers::CWeb* m_webdata = nullptr;
+    bool m_documentLoaded = false;
+    bool m_hasPaintedFrame = false;
 
     [[nodiscard]] int getWidth () const;
     [[nodiscard]] int getHeight () const;

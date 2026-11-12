@@ -134,24 +134,31 @@ void GLPlayer::render () const {
 	    break;
 	}
 
+	if (event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
+	    // libmpv queues the first decoded video frame before restarting playback.
+	    this->m_playbackStarted = true;
+	}
+	if (event->event_id == MPV_EVENT_END_FILE) {
+	    this->m_playbackStarted = false;
+	    this->m_videoConfigured = false;
+	}
+
 	if (event->event_id != MPV_EVENT_VIDEO_RECONFIG) {
 	    continue;
 	}
 
 	int64_t width, height;
-
-	if (mpv_get_property (this->m_handle, "dwidth", MPV_FORMAT_INT64, &width) < 0) {
+	if (mpv_get_property (this->m_handle, "dwidth", MPV_FORMAT_INT64, &width) < 0
+	    || mpv_get_property (this->m_handle, "dheight", MPV_FORMAT_INT64, &height) < 0 || width <= 0 || height <= 0) {
+	    this->m_videoConfigured = false;
 	    continue;
 	}
 
-	if (mpv_get_property (this->m_handle, "dheight", MPV_FORMAT_INT64, &height) < 0) {
+	if (this->m_videoConfigured && width == this->m_width && height == this->m_height) {
 	    continue;
 	}
 
-	if (width < 0 || height < 0) {
-	    continue;
-	}
-
+	this->m_videoConfigured = true;
 	this->m_width = width;
 	this->m_height = height;
 	// reconfigure the texture
@@ -178,11 +185,14 @@ void GLPlayer::render () const {
 				  { MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block_for_target_time },
 				  { MPV_RENDER_PARAM_INVALID, nullptr } };
 
-    mpv_render_context_render (this->m_renderContext, params);
+    const int result = mpv_render_context_render (this->m_renderContext, params);
+    this->m_hasVideoFrame = this->m_videoConfigured && this->m_playbackStarted && result >= 0;
 }
 
 int GLPlayer::getWidth () const { return this->m_width; }
 int GLPlayer::getHeight () const { return this->m_height; }
+
+bool GLPlayer::hasVideoFrame () const { return this->m_hasVideoFrame; }
 
 void GLPlayer::prepareGL () {
     if (!this->m_doWeOwnFramebuffer || this->m_fbo != GL_NONE) {
@@ -290,6 +300,10 @@ void GLPlayer::play () {
 }
 
 void GLPlayer::stop () {
+    this->m_hasVideoFrame = false;
+    this->m_playbackStarted = false;
+    this->m_videoConfigured = false;
+
     // clean up mpv and get it ready to start again at some point
     if (this->m_renderContext) {
 	mpv_render_context_free (this->m_renderContext);
