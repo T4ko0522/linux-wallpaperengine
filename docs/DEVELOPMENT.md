@@ -28,6 +28,23 @@ cmake --preset dev
 cmake --build build/dev --target <target>
 ```
 
+Cargo で Wayland／Xwayland の描画を伴う CLI や試験をビルドするときは、先に `LWE_EGL_LIBRARY` を設定する。Nix の `rust-app` パッケージはこの変数に固定 nixpkgs の libglvnd が提供する `libEGL.so.1` を指定する。開発シェルから Cargo を直接使う場合は、ルートの `flake.lock` から同じ nixpkgs を参照してパスを求める。これで作業ツリー全体を Nix の入力にせずに済む。
+
+```sh
+lwe_egl_library=$(nix eval --raw --impure --expr '
+  let
+    lock = builtins.fromJSON (builtins.readFile ./flake.lock);
+    source = lock.nodes.${lock.nodes.root.inputs.nixpkgs}.locked;
+    nixpkgs = builtins.getFlake "github:${source.owner}/${source.repo}/${source.rev}";
+    pkgs = nixpkgs.legacyPackages.${builtins.currentSystem};
+  in "${pkgs.lib.getLib pkgs.libglvnd}/lib/libEGL.so.1"
+') &&
+  test -r "$lwe_egl_library" &&
+  export LWE_EGL_LIBRARY="$lwe_egl_library"
+```
+
+評価で得たパスは、ローダーが現在の Nix store にあり読み取れる場合に使う。`crates/platform` はこの値をコンパイル時に取り込む。未設定でビルドしたバイナリで描画するには、設定後に対象の Cargo ターゲットを再ビルドする。実行時の export だけでは描画を初期化できない。
+
 clangd の起動時には `--compile-commands-dir=build/dev` を指定する。clang-tidy は単一ファイルにも実行できる。
 
 ```sh

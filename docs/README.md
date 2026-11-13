@@ -5,9 +5,10 @@
 | 文書 | 用途 |
 | --- | --- |
 | [アーキテクチャ](ARCHITECTURE.md) | Rust 移行後の設計・責務・操作契約の正本。実装済みを意味しない |
-| [実装計画](rewrite/PLAN.md) | P0〜P5 の作業順序と段階別完了条件 |
+| [実装計画](rewrite/PLAN.md) | P0〜P6 の作業順序と段階別完了条件 |
 | [受け入れ条件](rewrite/ACCEPTANCE.md) | 検証ケース、必須環境、資源予算と合否閾値 |
 | [検証記録](rewrite/VALIDATION.md) | 実施済みの試験、証拠と未検証範囲 |
+| [Wallpaper Engine との互換性調査](rewrite/COMPATIBILITY.md) | 現行 Linux 版で確認した差と、本体との照合が必要な挙動 |
 | [Issue 台帳](rewrite/ISSUES.json) | 採用・除外・Closed の履歴と判断根拠 |
 | [シーン C ABI](SCENE_ABI.md) | 現行 C++ シーン API の契約 |
 
