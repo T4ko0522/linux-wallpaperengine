@@ -1,0 +1,595 @@
+#include "assets.h"
+#include "image_pool.h"
+#include "include/cef_app.h"
+#include "include/cef_audio_handler.h"
+#include "include/cef_browser.h"
+#include "include/cef_client.h"
+#include "include/cef_parser.h"
+#include "include/cef_permission_handler.h"
+#include "include/cef_resource_handler.h"
+#include "include/cef_scheme.h"
+#include "pcm.h"
+#include "supervisor.h"
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <filesystem>
+#include <iostream>
+#include <memory>
+#include <nlohmann/json.hpp>
+#include <optional>
+#include <poll.h>
+#include <stdexcept>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+namespace {
+using Json = nlohmann::json;
+namespace fs = std::filesystem;
+constexpr size_t max_message = 65536;
+
+class Channel {
+public:
+    explicit Channel (int fd) : fd_ (fd) {
+	if (fcntl (fd_, F_SETFL, fcntl (fd_, F_GETFL) | O_NONBLOCK) < 0) {
+	    throw std::runtime_error ("control fcntl failed");
+	}
+    }
+    ~Channel () {
+	if (pcm_fd_ >= 0) {
+	    close (pcm_fd_);
+	}
+    }
+    int pcmFd () const {
+	if (pcm_fd_ < 0) {
+	    throw std::runtime_error ("missing PCM descriptor");
+	}
+	return pcm_fd_;
+    }
+    void closePcmFd () { close (std::exchange (pcm_fd_, -1)); }
+    std::optional<Json> receive () {
+	if (input_.size () >= 4) {
+	    uint32_t len;
+	    std::memcpy (&len, input_.data (), 4);
+	    if (len == 0 || len > max_message) {
+		throw std::runtime_error ("control length invalid");
+	    }
+	    if (input_.size () >= len + 4) {
+		auto value = Json::parse (input_.begin () + 4, input_.begin () + 4 + len);
+		input_.erase (input_.begin (), input_.begin () + 4 + len);
+		if (!value.is_object ()) {
+		    throw std::runtime_error ("control must be object");
+		}
+		return value;
+	    }
+	}
+	std::array<uint8_t, 4096> buffer;
+	const auto room = max_message + 4 - input_.size ();
+	if (!room) {
+	    throw std::runtime_error ("control queue exhausted");
+	}
+	// Isolate the first byte of the init frame, the only byte that may carry an FD.
+	const auto limit = first_byte_ ? 1 : std::min (room, buffer.size ());
+	iovec data { buffer.data (), limit };
+	alignas (cmsghdr) std::array<char, CMSG_SPACE (sizeof (int))> ancillary {};
+	msghdr message {};
+	message.msg_iov = &data;
+	message.msg_iovlen = 1;
+	message.msg_control = ancillary.data ();
+	message.msg_controllen = ancillary.size ();
+	const auto n = recvmsg (fd_, &message, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+	if (n == 0) {
+	    throw std::runtime_error ("parent disconnected");
+	}
+	if (n < 0) {
+	    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+		return {};
+	    }
+	    throw std::runtime_error ("control read failed");
+	}
+	receivePcmFd (message);
+	first_byte_ = false;
+	input_.insert (input_.end (), buffer.begin (), buffer.begin () + n);
+	return {}; // bounded work; next tick parses the accumulated packet
+    }
+    void send (const Json& value) {
+	const auto body = value.dump ();
+	const uint32_t size = body.size ();
+	if (size > max_message || output_.size () + size + 4 > max_message + 4) {
+	    {
+		failed_ = true;
+		return;
+	    }
+	}
+	const auto* bytes = reinterpret_cast<const uint8_t*> (&size);
+	output_.insert (output_.end (), bytes, bytes + 4);
+	output_.insert (output_.end (), body.begin (), body.end ());
+    }
+    void flush () {
+	if (failed_) {
+	    throw std::runtime_error ("event queue exhausted");
+	}
+	if (output_.empty ()) {
+	    return;
+	}
+	const auto n = ::send (fd_, output_.data (), output_.size (), MSG_DONTWAIT | MSG_NOSIGNAL);
+	if (n > 0) {
+	    output_.erase (output_.begin (), output_.begin () + n);
+	} else if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) {
+	    throw std::runtime_error ("event write failed");
+	}
+    }
+
+private:
+    void receivePcmFd (msghdr& message) {
+	bool invalid = message.msg_flags & MSG_CTRUNC;
+	for (auto* control = CMSG_FIRSTHDR (&message); control; control = CMSG_NXTHDR (&message, control)) {
+	    if (control->cmsg_level != SOL_SOCKET || control->cmsg_type != SCM_RIGHTS
+		|| control->cmsg_len < CMSG_LEN (0)) {
+		invalid = true;
+		continue;
+	    }
+	    const auto count = (control->cmsg_len - CMSG_LEN (0)) / sizeof (int);
+	    for (size_t i = 0; i < count; ++i) {
+		int fd;
+		std::memcpy (&fd, CMSG_DATA (control) + i * sizeof (int), sizeof fd);
+		if (!first_byte_ || invalid || count != 1 || pcm_fd_ >= 0) {
+		    close (fd);
+		    invalid = true;
+		} else {
+		    pcm_fd_ = fd;
+		}
+	    }
+	}
+	if (invalid) {
+	    throw std::runtime_error ("unexpected PCM descriptor data");
+	}
+    }
+    int fd_;
+    int pcm_fd_ = -1;
+    std::vector<uint8_t> input_, output_;
+    bool first_byte_ = true, failed_ = false;
+};
+uint64_t integer (const Json& value, const char* key, uint64_t limit) {
+    if (!value.contains (key) || !value[key].is_number_unsigned ()) {
+	throw std::runtime_error (std::string ("invalid integer: ") + key);
+    }
+    auto n = value[key].get<uint64_t> ();
+    if (n > limit) {
+	throw std::runtime_error (std::string ("integer out of range: ") + key);
+    }
+    return n;
+}
+std::string string (const Json& value, const char* key, size_t limit = 4096) {
+    if (!value.contains (key) || !value[key].is_string ()) {
+	throw std::runtime_error (std::string ("invalid string: ") + key);
+    }
+    auto text = value[key].get<std::string> ();
+    if (text.size () > limit || text.find ('\0') != std::string::npos) {
+	throw std::runtime_error ("string too large or contains NUL");
+    }
+    return text;
+}
+// Decode only the URL path; AssetRoot opens it beneath its retained directory FD.
+std::string asset_path (const std::string& url) {
+    CefURLParts parts;
+    if (!CefParseURL (url, parts) || CefString (&parts.scheme).ToString () != "wp"
+	|| CefString (&parts.host).ToString () != "root") {
+	throw std::runtime_error ("invalid wallpaper URL");
+    }
+    auto path = CefURIDecode (
+		    CefString (&parts.path), false,
+		    static_cast<cef_uri_unescape_rule_t> (
+			UU_SPACES | UU_URL_SPECIAL_CHARS_EXCEPT_PATH_SEPARATORS | UU_PATH_SEPARATORS
+		    )
+    )
+		    .ToString ();
+    if (path.empty () || path.front () != '/') {
+	throw std::runtime_error ("invalid asset path");
+    }
+    return path.substr (1);
+}
+class Resource final : public CefResourceHandler {
+public:
+    Resource (web_host::AssetFile file, const std::string& path) : file_ (std::move (file)) {
+	auto extension = fs::path (path).extension ().string ();
+	if (!extension.empty ()) {
+	    extension.erase (0, 1);
+	}
+	mime_ = CefGetMimeType (extension);
+	if (mime_.empty ()) {
+	    mime_ = "application/octet-stream";
+	}
+    }
+    Resource () = default;
+    bool Open (CefRefPtr<CefRequest>, bool& handle_request, CefRefPtr<CefCallback>) override {
+	handle_request = true;
+	return true;
+    }
+    void GetResponseHeaders (CefRefPtr<CefResponse> response, int64_t& length, CefString&) override {
+	if (!file_) {
+	    response->SetStatus (404);
+	    response->SetError (ERR_FILE_NOT_FOUND);
+	    length = 0;
+	    return;
+	}
+	response->SetStatus (200);
+	response->SetMimeType (mime_);
+	length = file_->size ();
+	response->SetHeaderByName ("Permissions-Policy", "clipboard-read=(), clipboard-write=()", true);
+    }
+    bool Read (void* out, int count, int& read, CefRefPtr<CefResourceReadCallback>) override {
+	read = 0;
+	if (!file_ || count <= 0) {
+	    return false;
+	}
+	try {
+	    read = file_->read (out, count);
+	    return read > 0;
+	} catch (const std::exception&) {
+	    read = ERR_FAILED;
+	    return false;
+	}
+    }
+    void Cancel () override { }
+
+private:
+    std::optional<web_host::AssetFile> file_;
+    std::string mime_;
+    IMPLEMENT_REFCOUNTING (Resource);
+};
+class Factory final : public CefSchemeHandlerFactory {
+public:
+    explicit Factory (std::shared_ptr<web_host::AssetRoot> root) : root_ (std::move (root)) { }
+    CefRefPtr<CefResourceHandler>
+    Create (CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString&, CefRefPtr<CefRequest> request) override {
+	try {
+	    auto path = asset_path (request->GetURL ());
+	    return new Resource (root_->open (path), path);
+	} catch (const std::exception&) {
+	    return new Resource ();
+	}
+    }
+
+private:
+    std::shared_ptr<web_host::AssetRoot> root_;
+    IMPLEMENT_REFCOUNTING (Factory);
+};
+class App final : public CefApp {
+public:
+    void OnRegisterCustomSchemes (CefRawPtr<CefSchemeRegistrar> registrar) override {
+	registrar->AddCustomScheme (
+	    "wp", CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_SECURE | CEF_SCHEME_OPTION_FETCH_ENABLED
+	);
+    }
+    void OnBeforeCommandLineProcessing (const CefString&, CefRefPtr<CefCommandLine> command) override {
+	command->AppendSwitch ("disable-gpu");
+	command->AppendSwitch ("disable-software-rasterizer");
+	command->AppendSwitch ("disable-gpu-compositing");
+	command->AppendSwitchWithValue ("ozone-platform", "headless");
+	command->AppendSwitch ("no-sandbox");
+	// Chromium 135 routes device output to a fake stream from process start.
+	// The tab stays audible to CEF's loopback capturer.
+	command->AppendSwitch ("disable-audio-output");
+	command->AppendSwitchWithValue ("autoplay-policy", "no-user-gesture-required");
+	command->AppendSwitch ("disable-background-networking");
+    }
+
+private:
+    IMPLEMENT_REFCOUNTING (App);
+};
+class Client final : public CefClient,
+		     public CefAudioHandler,
+		     public CefRenderHandler,
+		     public CefLifeSpanHandler,
+		     public CefLoadHandler,
+		     public CefPermissionHandler {
+public:
+    Client (
+	web_host::ImagePool& images, Channel& channel, std::shared_ptr<web_host::Pcm> pcm, uint32_t width,
+	uint32_t height, Json properties
+    ) :
+	images_ (images), channel_ (channel), pcm_ (std::move (pcm)), width_ (width), height_ (height),
+	properties_ (std::move (properties)) { }
+    CefRefPtr<CefAudioHandler> GetAudioHandler () override { return this; }
+    CefRefPtr<CefRenderHandler> GetRenderHandler () override { return this; }
+    CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler () override { return this; }
+    CefRefPtr<CefLoadHandler> GetLoadHandler () override { return this; }
+    CefRefPtr<CefPermissionHandler> GetPermissionHandler () override { return this; }
+    bool GetAudioParameters (CefRefPtr<CefBrowser>, CefAudioParameters& params) override {
+	pcm_->traceParameters ();
+	params.channel_layout = CEF_CHANNEL_LAYOUT_STEREO;
+	params.sample_rate = web_host::Pcm::rate;
+	params.frames_per_buffer = web_host::Pcm::frames;
+	return true;
+    }
+    void OnAudioStreamStarted (CefRefPtr<CefBrowser>, const CefAudioParameters& params, int channels) override {
+	pcm_->start (
+	    params.channel_layout == CEF_CHANNEL_LAYOUT_STEREO ? channels : 0, params.sample_rate,
+	    params.frames_per_buffer
+	);
+    }
+    void OnAudioStreamPacket (CefRefPtr<CefBrowser>, const float** data, int frames, int64_t pts) override {
+	pcm_->packet (data, frames, pts);
+    }
+    void OnAudioStreamStopped (CefRefPtr<CefBrowser>) override { pcm_->stop (); }
+    void OnAudioStreamError (CefRefPtr<CefBrowser>, const CefString& message) override {
+	pcm_->captureError (
+	    message.empty () ? std::u16string_view () : std::u16string_view (message.c_str (), message.size ())
+	);
+    }
+    bool OnShowPermissionPrompt (
+	CefRefPtr<CefBrowser>, uint64_t, const CefString&, uint32_t, CefRefPtr<CefPermissionPromptCallback> callback
+    ) override {
+	callback->Continue (CEF_PERMISSION_RESULT_DENY);
+	return true;
+    }
+    bool OnRequestMediaAccessPermission (
+	CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString&, uint32_t,
+	CefRefPtr<CefMediaAccessCallback> callback
+    ) override {
+	callback->Cancel ();
+	return true;
+    }
+    void GetViewRect (CefRefPtr<CefBrowser>, CefRect& rect) override { rect = CefRect (0, 0, width_, height_); }
+    void OnPaint (
+	CefRefPtr<CefBrowser>, PaintElementType type, const RectList&, const void* buffer, int width, int height
+    ) override {
+	if (type != PET_VIEW || closing_ || !loaded_ || width != static_cast<int> (width_)
+	    || height != static_cast<int> (height_)) {
+	    return;
+	}
+	repaint_pending_ = !images_.publish (buffer, width, height, generation_);
+    }
+    bool OnBeforePopup (
+	CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int, const CefString&, const CefString&, WindowOpenDisposition,
+	bool, const CefPopupFeatures&, CefWindowInfo&, CefRefPtr<CefClient>&, CefBrowserSettings&,
+	CefRefPtr<CefDictionaryValue>&, bool*
+    ) override {
+	return true;
+    }
+    void OnAfterCreated (CefRefPtr<CefBrowser> browser) override { browser_ = browser; }
+    void OnBeforeClose (CefRefPtr<CefBrowser>) override {
+	if (stop_requested_) {
+	    pcm_->beginClose ();
+	}
+	browser_ = nullptr;
+	closed_ = true;
+    }
+    void OnLoadStart (CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
+	if (frame->IsMain ()) {
+	    loaded_ = false;
+	    channel_.send ({ { "event", "loading" } });
+	}
+    }
+    void OnLoadEnd (CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int status) override {
+	if (!frame->IsMain () || frame->GetURL ().ToString () == "about:blank") {
+	    return;
+	}
+	if (status < 200 || status >= 300) {
+	    channel_.send ({ { "event", "error" }, { "message", "entry load failed" } });
+	    return;
+	}
+	pcm_->traceLoaded ();
+	apply ();
+	loaded_ = true;
+	browser->GetHost ()->Invalidate (PET_VIEW);
+	channel_.send ({ { "event", "loaded" } });
+    }
+    void OnLoadError (
+	CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, ErrorCode code, const CefString&, const CefString&
+    ) override {
+	if (frame->IsMain () && code != ERR_ABORTED) {
+	    channel_.send ({ { "event", "error" }, { "message", "entry load error" } });
+	}
+    }
+    void command (const Json& value) {
+	const auto op = string (value, "op", 32);
+	if (op == "stop") {
+	    stop_requested_ = true;
+	    close ();
+	    return;
+	}
+	if (closing_) {
+	    return;
+	}
+	if (op == "resize") {
+	    auto width = integer (value, "width", INT32_MAX / 4), height = integer (value, "height", INT32_MAX),
+		 generation = integer (value, "generation", UINT64_MAX);
+	    if (!images_.fits (width, height) || generation <= generation_) {
+		throw std::runtime_error ("invalid resize");
+	    }
+	    width_ = width;
+	    height_ = height;
+	    generation_ = generation;
+	    browser_->GetHost ()->WasResized ();
+	    browser_->GetHost ()->Invalidate (PET_VIEW);
+	} else if (op == "reload") {
+	    browser_->Reload ();
+	} else if (op == "properties") {
+	    if (!value.contains ("properties") || !value["properties"].is_object ()) {
+		throw std::runtime_error ("invalid properties");
+	    }
+	    properties_ = value["properties"];
+	    if (loaded_) {
+		apply ();
+	    }
+	} else if (op == "pointer") {
+	    if (!value.contains ("x") || !value.contains ("y") || !value["x"].is_number_integer ()
+		|| !value["y"].is_number_integer ()) {
+		throw std::runtime_error ("invalid pointer");
+	    }
+	    auto x = value["x"].get<int64_t> (), y = value["y"].get<int64_t> ();
+	    if (x < INT32_MIN || x > INT32_MAX || y < INT32_MIN || y > INT32_MAX) {
+		throw std::runtime_error ("pointer range");
+	    }
+	    CefMouseEvent event;
+	    event.x = std::clamp<int64_t> (x, 0, width_ - 1);
+	    event.y = std::clamp<int64_t> (y, 0, height_ - 1);
+	    if (value.contains ("button") && !value["button"].is_null ()) {
+		auto button = integer (value, "button", 2);
+		if (!value.contains ("down") || !value["down"].is_boolean ()) {
+		    throw std::runtime_error ("pointer down invalid");
+		}
+		browser_->GetHost ()->SendMouseClickEvent (
+		    event, static_cast<cef_mouse_button_type_t> (button), !value["down"].get<bool> (), 1
+		);
+	    } else {
+		browser_->GetHost ()->SendMouseMoveEvent (event, false);
+	    }
+	} else {
+	    throw std::runtime_error ("unknown control operation");
+	}
+    }
+    void tick () {
+	if (pcm_->error ()) {
+	    close ();
+	}
+	if (repaint_pending_ && !closing_ && images_.writable ()) {
+	    repaint_pending_ = false;
+	    browser_->GetHost ()->Invalidate (PET_VIEW);
+	}
+    }
+    bool closed () const { return closed_; }
+
+private:
+    void close () {
+	if (!closing_) {
+	    closing_ = true;
+	    browser_->GetHost ()->CloseBrowser (true);
+	}
+    }
+    void apply () {
+	const auto literal = Json (properties_.dump (-1, ' ', true)).dump (-1, ' ', true);
+	browser_->GetMainFrame ()->ExecuteJavaScript (
+	    "(()=>{if(location.protocol+'//'+location.host!=='wp://root')return;const "
+	    "p=window.wallpaperPropertyListener;if(typeof "
+	    "p?.applyUserProperties==='function')p.applyUserProperties(JSON.parse("
+		+ literal + "));})();",
+	    browser_->GetMainFrame ()->GetURL (), 1
+	);
+    }
+    web_host::ImagePool& images_;
+    Channel& channel_;
+    const std::shared_ptr<web_host::Pcm> pcm_;
+    uint32_t width_, height_;
+    uint64_t generation_ = 1;
+    Json properties_;
+    CefRefPtr<CefBrowser> browser_;
+    bool loaded_ = false, closing_ = false, closed_ = false, repaint_pending_ = false, stop_requested_ = false;
+    IMPLEMENT_REFCOUNTING (Client);
+};
+int worker (int argc, char** argv) {
+    // CEF children must not keep the parent's control channel or image fd alive.
+    fcntl (0, F_SETFD, FD_CLOEXEC);
+    fcntl (3, F_SETFD, FD_CLOEXEC);
+    Channel channel (0);
+    web_host::ImagePool images (3);
+    std::optional<Json> init;
+    while (!(init = channel.receive ())) {
+	std::this_thread::sleep_for (std::chrono::milliseconds (1));
+    }
+    if (string (*init, "op") != "init" || integer (*init, "version", 2) != 2 || integer (*init, "generation", 1) != 1) {
+	throw std::runtime_error ("invalid init version");
+    }
+    auto width = integer (*init, "width", INT32_MAX / 4), height = integer (*init, "height", INT32_MAX),
+	 fps = integer (*init, "fps", 60);
+    if (!images.fits (width, height) || fps < 1 || !init->contains ("properties")
+	|| !(*init)["properties"].is_object ()) {
+	throw std::runtime_error ("invalid init settings");
+    }
+    const char* trace = std::getenv ("LWE_WEB_AUDIO_TRACE");
+    auto pcm = std::make_shared<web_host::Pcm> (
+	channel.pcmFd (), integer (*init, "pcm_session", UINT64_MAX), trace && std::string_view (trace) == "1"
+    );
+    channel.closePcmFd ();
+    auto root = std::make_shared<web_host::AssetRoot> (string (*init, "root"));
+    auto entry = string (*init, "entry");
+    if (entry.empty () || entry.front () == '/' || entry.find ("://") != std::string::npos) {
+	throw std::runtime_error ("invalid entry");
+    }
+    const std::string url = "wp://root/" + entry;
+    root->open (asset_path (url)); // fail missing entry before starting Chromium
+    CefSettings settings;
+    settings.no_sandbox = true;
+    settings.windowless_rendering_enabled = true;
+    CefString (&settings.resources_dir_path) = WEB_CEF_ROOT "/Resources";
+    CefString (&settings.locales_dir_path) = WEB_CEF_ROOT "/Resources/locales";
+    const char* profile = getenv ("WEB_HOST_PROFILE");
+    if (!profile) {
+	throw std::runtime_error ("missing supervised profile");
+    }
+    CefString (&settings.root_cache_path) = profile;
+    CefString (&settings.log_file) = std::string (profile) + "/cef.log";
+    if (!CefInitialize (CefMainArgs (argc, argv), settings, new App, nullptr)) {
+	throw std::runtime_error ("CEF initialize failed");
+    }
+    auto context = CefRequestContext::CreateContext (CefRequestContextSettings (), nullptr);
+    context->RegisterSchemeHandlerFactory ("wp", "root", new Factory (root));
+    CefRefPtr<Client> client = new Client (images, channel, pcm, width, height, (*init)["properties"]);
+    CefWindowInfo window;
+    window.SetAsWindowless (0);
+    CefBrowserSettings browser_settings;
+    browser_settings.windowless_frame_rate = fps;
+    browser_settings.javascript_access_clipboard = STATE_DISABLED;
+    browser_settings.javascript_dom_paste = STATE_DISABLED;
+    auto browser
+	= CefBrowserHost::CreateBrowserSync (window, client, "about:blank", browser_settings, nullptr, context);
+    if (!browser) {
+	throw std::runtime_error ("CEF browser creation failed");
+    }
+    browser->GetMainFrame ()->LoadURL (url);
+    channel.send (
+	{ { "event", "ready" }, { "version", 2 }, { "pcm_session", integer (*init, "pcm_session", UINT64_MAX) } }
+    );
+    while (!client->closed ()) {
+	for (int i = 0; i < 8; ++i) {
+	    auto command = channel.receive ();
+	    if (!command) {
+		break;
+	    }
+	    client->command (*command);
+	}
+	client->tick ();
+	CefDoMessageLoopWork ();
+	channel.flush ();
+	std::this_thread::sleep_for (std::chrono::milliseconds (1));
+    }
+    browser = nullptr;
+    client = nullptr;
+    context = nullptr;
+    CefShutdown ();
+    pcm->dumpTrace (stderr);
+    if (pcm->active () || pcm->error ()) {
+	throw std::runtime_error ("PCM shutdown failed (error " + std::to_string (pcm->error ()) + ")");
+    }
+    return 0;
+}
+}
+int main (int argc, char** argv) {
+    try {
+	for (int i = 1; i < argc; ++i) {
+	    if (std::string_view (argv[i]).starts_with ("--type=")) {
+		return CefExecuteProcess (CefMainArgs (argc, argv), new App, nullptr);
+	    }
+	}
+	if (argc == 2 && std::string_view (argv[1]) == "--namespace-init") {
+	    return namespaceInit (argv[0]);
+	}
+	if (argc == 2 && std::string_view (argv[1]) == "--worker") {
+	    return worker (argc, argv);
+	}
+	std::cerr << "web host requires inherited session descriptors\n";
+	return 2;
+    } catch (const std::exception& error) {
+	std::cerr << "web host: " << error.what () << '\n';
+	return 1;
+    }
+}
