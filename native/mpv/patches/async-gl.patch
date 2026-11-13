@@ -1,0 +1,2204 @@
+--- /dev/null
++++ b/include/mpv/lwe_async.h
+@@ -0,0 +1,68 @@
++/* Wallpaper Engine asynchronous OpenGL compiler extension, ABI 1. */
++#pragma once
++
++#include <stddef.h>
++#include <stdint.h>
++
++#include "client.h"
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++enum lwe_compile_status {
++    LWE_COMPILE_FAILED = -1,
++    LWE_COMPILE_PENDING = 0,
++    LWE_COMPILE_READY = 1,
++};
++
++typedef int (*mpv_lwe_compile_v1_fn)(void *userdata, const char *vertex,
++                                   const char *fragment, const char *compute,
++                                   const char *const *attributes,
++                                   size_t attribute_count, unsigned *program,
++                                   uint64_t *lease_id);
++typedef void (*mpv_lwe_release_v1_fn)(void *userdata, uint64_t lease_id);
++
++MPV_EXPORT uint32_t mpv_lwe_async_abi_version(void);
++
++// Register for the next OpenGL create on this thread, or clear with both
++// callbacks NULL. The renderer copies the registration even on a later
++// initialization failure. Keep userdata live through context destruction.
++// Callbacks execute on that render owner with its GL context current.
++// Compile inputs are borrowed until return. Ready grants one lease on a
++// nonzero linked, synchronized program; every granted nonzero lease is
++// released once. Pending and Failed transfer nothing.
++MPV_EXPORT int mpv_lwe_set_compiler_v1(mpv_lwe_compile_v1_fn compile,
++                                      mpv_lwe_release_v1_fn release,
++                                      void *userdata);
++
++enum lwe_resource_kind {
++    LWE_RESOURCE_TEXTURE = 1,
++    LWE_RESOURCE_BUFFER = 2,
++};
++
++typedef uint64_t (*mpv_lwe_reserve_v1_fn)(void *userdata, uint32_t kind,
++                                         uint64_t bytes);
++
++// Register a resource budget for the next OpenGL create on this thread.
++// Independent of compiler registration. Requires an async compiler at
++// creation. A nonzero result grants one lease; zero rejects the allocation.
++MPV_EXPORT int mpv_lwe_set_allocator_v1(mpv_lwe_reserve_v1_fn reserve,
++                                       mpv_lwe_release_v1_fn release,
++                                       void *userdata);
++
++enum lwe_frame_status {
++    LWE_FRAME_FAILED = -1,
++    LWE_FRAME_COMPLETE = 0,
++    LWE_FRAME_PENDING = 1,
++    LWE_FRAME_NO_FRAME = 2,
++};
++
++// Status of the last render call on this thread. Complete only describes
++// command submission for the current frame. Synchronization and actual
++// presentation remain the caller's responsibility.
++MPV_EXPORT int mpv_lwe_frame_status_v1(void);
++
++#ifdef __cplusplus
++}
++#endif
+--- a/meson.build
++++ b/meson.build
+@@ -243,6 +243,7 @@
+     'video/out/vo_image.c',
+     'video/out/vo_lavc.c',
+     'video/out/vo_libmpv.c',
++    'video/out/lwe_program.c',
+     'video/out/vo_null.c',
+     'video/out/vo_tct.c',
+     'video/out/vo_kitty.c',
+@@ -1796,7 +1797,7 @@
+                  description: 'mpv media player client library')
+ 
+     headers = ['include/mpv/client.h', 'include/mpv/render.h',
+-               'include/mpv/render_gl.h', 'include/mpv/stream_cb.h']
++               'include/mpv/render_gl.h', 'include/mpv/stream_cb.h', 'include/mpv/lwe_async.h']
+     install_headers(headers, subdir: 'mpv')
+ 
+     # Allow projects to build with libmpv by cloning into ./subprojects/mpv
+--- a/video/out/gpu/context.h
++++ b/video/out/gpu/context.h
+@@ -71,6 +71,10 @@
+ // clean them up)
+ 
+ struct ra_ctx_params {
++    // Used by the libmpv OpenGL render backend during RA creation.
++    struct lwe_compiler_registration lwe_compiler;
++    struct lwe_allocator_registration lwe_allocator;
++
+     // For special contexts (i.e. wayland) that want to check visibility
+     // before drawing a frame.
+     bool (*check_visible)(struct ra_ctx *ctx);
+--- a/video/out/gpu/libmpv_gpu.c
++++ b/video/out/gpu/libmpv_gpu.c
+@@ -4,6 +4,7 @@
+ #include "mpv/render_gl.h"
+ #include "video.h"
+ #include "video/out/libmpv.h"
++#include "mpv/lwe_async.h"
+ 
+ static const struct libmpv_gpu_context_fns *context_backends[] = {
+ #if HAVE_GL
+@@ -85,10 +86,15 @@
+         }
+     }
+ 
++    ctx->lwe_async = p->context->ra_ctx->ra->lwe_request_program != NULL;
+     p->renderer = gl_video_init(p->context->ra_ctx->ra, ctx->log, ctx->global);
+ 
+     ctx->hwdec_devs = hwdec_devices_create();
+     gl_video_init_hwdecs(p->renderer, p->context->ra_ctx, ctx->hwdec_devs, true);
++    struct ra *ra = p->context->ra_ctx->ra;
++    if (ra->lwe_end_frame && !ra->lwe_end_frame(ra))
++        return MPV_ERROR_GENERIC;
++
+     ctx->driver_caps = VO_CAP_ROTATE90 | VO_CAP_VFLIP;
+     return 0;
+ }
+@@ -158,6 +164,10 @@
+ {
+     struct priv *p = ctx->priv;
+ 
++    struct ra *ra = p->context->ra_ctx->ra;
++    if (ra->lwe_begin_frame && !ra->lwe_begin_frame(ra))
++        return MPV_ERROR_GENERIC;
++
+     // Mapping the surface is cheap, better than adding new backend entrypoints.
+     struct ra_tex *tex;
+     int err = p->context->fns->wrap_fbo(p->context, params, &tex);
+@@ -173,6 +183,12 @@
+ {
+     struct priv *p = ctx->priv;
+ 
++    struct ra *ra = p->context->ra_ctx->ra;
++    if (ra->lwe_end_frame && !ra->lwe_end_frame(ra))
++        return MPV_ERROR_GENERIC;
++    if (ctx->lwe_async && !frame->current)
++        return LWE_FRAME_NO_FRAME;
++
+     // Mapping the surface is cheap, better than adding new backend entrypoints.
+     struct ra_tex *tex;
+     int err = p->context->fns->wrap_fbo(p->context, params, &tex);
+@@ -187,10 +203,15 @@
+                                              &(int){0});
+ 
+     struct ra_fbo target = {.tex = tex, .flip = flip};
+-    gl_video_render_frame(p->renderer, frame, &target, RENDER_FRAME_DEF);
+-    p->context->fns->done_frame(p->context, frame->display_synced);
++    int status = gl_video_render_frame(p->renderer, frame, &target,
++                                      RENDER_FRAME_DEF);
++    if (status != LWE_FRAME_COMPLETE)
++        return status < 0 ? MPV_ERROR_GENERIC : status;
++    // The host owns the private candidate and its synchronization.
++    if (!ctx->lwe_async)
++        p->context->fns->done_frame(p->context, frame->display_synced);
+ 
+-    return 0;
++    return LWE_FRAME_COMPLETE;
+ }
+ 
+ static struct mp_image *get_image(struct render_backend *ctx, int imgfmt,
+@@ -206,7 +227,10 @@
+ {
+     struct priv *p = ctx->priv;
+ 
+-    gl_video_screenshot(p->renderer, frame, args);
++    // The async pending contract applies to render() and its host-owned
++    // candidate only. Never expose an incomplete frame through screenshot().
++    if (!ctx->lwe_async)
++        gl_video_screenshot(p->renderer, frame, args);
+ }
+ 
+ static void perfdata(struct render_backend *ctx,
+@@ -221,8 +245,14 @@
+ {
+     struct priv *p = ctx->priv;
+ 
+-    if (p->renderer)
++    if (p->renderer) {
++        struct ra *ra = p->context->ra_ctx->ra;
++        if (ra->lwe_end_frame)
++            ra->lwe_end_frame(ra);
+         gl_video_uninit(p->renderer);
++        if (ra->lwe_end_frame)
++            ra->lwe_end_frame(ra);
++    }
+ 
+     hwdec_devices_destroy(ctx->hwdec_devs);
+ 
+--- a/video/out/gpu/osd.c
++++ b/video/out/gpu/osd.c
+@@ -313,7 +313,7 @@
+     gl_sc_blend(sc, factors[0], factors[1], factors[2], factors[3]);
+ 
+     gl_sc_dispatch_draw(sc, fbo->tex, false, vertex_vao, MP_ARRAY_SIZE(vertex_vao),
+-                        sizeof(struct vertex), part->vertices, part->num_vertices);
++                        sizeof(struct vertex), part->vertices, part->num_vertices, NULL);
+ }
+ 
+ static void set_res(struct mpgl_osd *ctx, struct mp_osd_res res, int stereo_mode)
+--- a/video/out/gpu/ra.h
++++ b/video/out/gpu/ra.h
+@@ -2,6 +2,9 @@
+ 
+ #include "common/common.h"
+ #include "misc/bstr.h"
++#include "video/out/lwe_program.h"
++
++struct ra_renderpass_params;
+ 
+ // Handle for a rendering API backend.
+ struct ra {
+@@ -44,6 +47,13 @@
+     // OpenGL. Set by the RA user.
+     bool use_pbo;
+ 
++    // The async compiler grants a lease for a linked shared GL program.
++    int (*lwe_request_program)(struct ra *ra,
++                               const struct ra_renderpass_params *params,
++                               unsigned *program, struct lwe_program_lease *lease);
++    bool (*lwe_begin_frame)(struct ra *ra);
++    bool (*lwe_end_frame)(struct ra *ra);
++
+     // Array of native resources. For the most part an "escape" mechanism, and
+     // usually does not contain parameters required for basic functionality.
+     struct ra_native_resource *native_resources;
+@@ -300,6 +310,8 @@
+     // xan read this in renderpass_create, or set this on the newly created
+     // ra_renderpass params field.
+     bstr cached_program;
++    unsigned lwe_program;
++    struct lwe_program_lease lwe_lease; // renderpass_create consumes it
+ 
+     // --- type==RA_RENDERPASS_TYPE_RASTER only
+ 
+--- a/video/out/gpu/shader_cache.c
++++ b/video/out/gpu/shader_cache.c
+@@ -13,6 +13,7 @@
+ #include "common/common.h"
+ #include "options/path.h"
+ #include "stream/stream.h"
++#include "mpv/lwe_async.h"
+ #include "shader_cache.h"
+ #include "utils.h"
+ 
+@@ -99,6 +100,7 @@
+     bool needs_reset;
+ 
+     bool error_state; // true if an error occurred
++    bool lwe_pending;
+ 
+     // temporary buffers (avoids frequent reallocations)
+     bstr tmp[6];
+@@ -166,6 +168,16 @@
+     talloc_free(sc);
+ }
+ 
++bool gl_sc_lwe_pending(struct gl_shader_cache *sc)
++{
++    return sc->lwe_pending;
++}
++
++void gl_sc_lwe_begin_frame(struct gl_shader_cache *sc)
++{
++    sc->lwe_pending = false;
++}
++
+ bool gl_sc_error_state(struct gl_shader_cache *sc)
+ {
+     return sc->error_state;
+@@ -521,7 +533,9 @@
+ {
+     struct sc_cached_uniform *un = &e->cached_uniforms[n];
+     struct ra_layout layout = ra_renderpass_input_layout(&u->input);
+-    if (layout.size > 0 && un->set && memcmp(&un->v, &u->v, layout.size) == 0)
++    bool shared_global = sc->ra->lwe_request_program && u->type == SC_UNIFORM_TYPE_GLOBAL;
++    if (!shared_global && layout.size > 0 && un->set &&
++        memcmp(&un->v, &u->v, layout.size) == 0)
+         return;
+ 
+     un->v = u->v;
+@@ -567,9 +581,10 @@
+     talloc_free(dir);
+ }
+ 
+-static bool create_pass(struct gl_shader_cache *sc, struct sc_entry *entry)
++static enum lwe_frame_status create_pass(struct gl_shader_cache *sc,
++                                         struct sc_entry *entry)
+ {
+-    bool ret = false;
++    enum lwe_frame_status status = LWE_FRAME_FAILED;
+ 
+     void *tmp = talloc_new(NULL);
+     struct ra_renderpass_params params = sc->params;
+@@ -578,7 +593,7 @@
+     char *cache_filename = NULL;
+     char *cache_dir = NULL;
+ 
+-    if (sc->cache_dir && sc->cache_dir[0]) {
++    if (!sc->ra->lwe_request_program && sc->cache_dir && sc->cache_dir[0]) {
+         // Try to load it from a disk cache.
+         cache_dir = mp_get_user_path(tmp, sc->global, sc->cache_dir);
+ 
+@@ -638,6 +653,17 @@
+         }
+     }
+ 
++    if (sc->ra->lwe_request_program) {
++        int result = sc->ra->lwe_request_program(sc->ra, &params, &params.lwe_program,
++                                                 &params.lwe_lease);
++        if (result == LWE_COMPILE_PENDING) {
++            status = LWE_FRAME_PENDING;
++            goto error;
++        }
++        if (result != LWE_COMPILE_READY || !params.lwe_program)
++            goto error;
++    }
++
+     entry->pass = sc->ra->fns->renderpass_create(sc->ra, &params);
+     if (!entry->pass)
+         goto error;
+@@ -657,11 +683,17 @@
+         }
+     }
+ 
+-    ret = true;
++    status = LWE_FRAME_COMPLETE;
+ 
+ error:
++    // The backend copies the descriptors before returning. Free both the
++    // original arrays and any reallocations made while adding the UBO input.
++    sc->params.inputs = NULL;
++    sc->params.vertex_attribs = NULL;
++    talloc_free(params.inputs);
++    talloc_free(params.vertex_attribs);
+     talloc_free(tmp);
+-    return ret;
++    return status;
+ }
+ 
+ #define ADD(x, ...) bstr_xappend_asprintf(sc, (x), __VA_ARGS__)
+@@ -958,7 +990,19 @@
+             MP_TARRAY_APPEND(entry, entry->cached_uniforms,
+                              entry->num_cached_uniforms, u);
+         }
+-        if (!create_pass(sc, entry))
++        enum lwe_frame_status status = create_pass(sc, entry);
++        if (status == LWE_FRAME_PENDING ||
++            (status == LWE_FRAME_FAILED && sc->ra->lwe_request_program))
++        {
++            ra_buf_free(sc->ra, &entry->ubo);
++            timer_pool_destroy(entry->timer);
++            talloc_free(entry);
++            sc->lwe_pending = status == LWE_FRAME_PENDING;
++            sc->error_state |= status == LWE_FRAME_FAILED;
++            sc->current_shader = NULL;
++            return;
++        }
++        if (status == LWE_FRAME_FAILED)
+             sc->error_state = true;
+         MP_TARRAY_APPEND(sc, sc->entries, sc->num_entries, entry);
+     }
+@@ -990,9 +1034,15 @@
+                                         struct ra_tex *target, bool discard,
+                                         const struct ra_renderpass_input *vao,
+                                         int vao_len, size_t vertex_stride,
+-                                        void *vertices, size_t num_vertices)
++                                        void *vertices, size_t num_vertices,
++                                        bool *drawn)
+ {
+     struct timer_pool *timer = NULL;
++    if (drawn)
++        *drawn = false;
++
++    if (sc->ra->lwe_request_program && (sc->lwe_pending || sc->error_state))
++        goto error;
+ 
+     sc->params.invalidate_target = discard;
+     gl_sc_generate(sc, RA_RENDERPASS_TYPE_RASTER, target->params.format,
+@@ -1019,6 +1069,10 @@
+     timer_pool_start(timer);
+     sc->ra->fns->renderpass_run(sc->ra, &run);
+     timer_pool_stop(timer);
++    if (sc->ra->lwe_end_frame && !sc->ra->lwe_end_frame(sc->ra))
++        sc->error_state = true;
++    else if (drawn)
++        *drawn = true;
+ 
+ error:
+     gl_sc_reset(sc);
+@@ -1030,6 +1084,19 @@
+ {
+     struct timer_pool *timer = NULL;
+ 
++    if (sc->ra->lwe_request_program) {
++        if (sc->lwe_pending || sc->error_state)
++            goto error;
++        // Scratch image passes can be redone. A writable buffer may carry
++        // history across attempts and needs explicit transactional handling.
++        for (int n = 0; n < sc->num_uniforms; n++) {
++            if (sc->uniforms[n].input.type == RA_VARTYPE_BUF_RW) {
++                sc->error_state = true;
++                goto error;
++            }
++        }
++    }
++
+     gl_sc_generate(sc, RA_RENDERPASS_TYPE_COMPUTE, NULL, NULL, 0, 0);
+     if (!sc->current_shader)
+         goto error;
+@@ -1047,6 +1114,8 @@
+     timer_pool_start(timer);
+     sc->ra->fns->renderpass_run(sc->ra, &run);
+     timer_pool_stop(timer);
++    if (sc->ra->lwe_end_frame && !sc->ra->lwe_end_frame(sc->ra))
++        sc->error_state = true;
+ 
+ error:
+     gl_sc_reset(sc);
+--- a/video/out/gpu/shader_cache.h
++++ b/video/out/gpu/shader_cache.h
+@@ -15,6 +15,8 @@
+                                      struct mp_log *log);
+ void gl_sc_destroy(struct gl_shader_cache *sc);
+ bool gl_sc_error_state(struct gl_shader_cache *sc);
++bool gl_sc_lwe_pending(struct gl_shader_cache *sc);
++void gl_sc_lwe_begin_frame(struct gl_shader_cache *sc);
+ void gl_sc_reset_error(struct gl_shader_cache *sc);
+ void gl_sc_add(struct gl_shader_cache *sc, const char *text);
+ void gl_sc_addf(struct gl_shader_cache *sc, const char *textf, ...)
+@@ -57,7 +59,7 @@
+                                         struct ra_tex *target, bool discard,
+                                         const struct ra_renderpass_input *vao,
+                                         int vao_len, size_t vertex_stride,
+-                                        void *ptr, size_t num);
++                                        void *ptr, size_t num, bool *drawn);
+ struct mp_pass_perf gl_sc_dispatch_compute(struct gl_shader_cache *sc,
+                                            int w, int h, int d);
+ // The application can call this on errors, to reset the current shader. This
+--- a/video/out/gpu/utils.c
++++ b/video/out/gpu/utils.c
+@@ -205,7 +205,8 @@
+         return false;
+     }
+ 
+-    ra_tex_free(ra, tex);
++    if (!ra->lwe_request_program)
++        ra_tex_free(ra, tex);
+     struct ra_tex_params params = {
+         .dimensions = 2,
+         .w = w,
+@@ -219,11 +220,15 @@
+         .blit_src = true,
+     };
+ 
+-    *tex = ra_tex_create(ra, &params);
+-    if (!*tex)
++    struct ra_tex *replacement = ra_tex_create(ra, &params);
++    if (!replacement) {
+         mp_err(log, "Error: texture could not be created.\n");
++        return false;
++    }
+ 
+-    return *tex;
++    ra_tex_free(ra, tex);
++    *tex = replacement;
++    return true;
+ }
+ 
+ struct timer_pool {
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -42,6 +42,7 @@
+ #include "video/out/filter_kernels.h"
+ #include "video/out/aspect.h"
+ #include "video/out/dither.h"
++#include "video/out/lwe_frame_result.h"
+ #include "video/out/vo.h"
+ 
+ // must be sorted, and terminated with 0
+@@ -1292,7 +1293,7 @@
+ 
+ static struct mp_pass_perf render_pass_quad(struct gl_video *p,
+                                             const struct ra_fbo *fbo, bool discard,
+-                                            const struct mp_rect *dst)
++                                            const struct mp_rect *dst, bool *drawn)
+ {
+     // The first element is reserved for `vec2 position`
+     int num_vertex_attribs = 1 + p->num_pass_imgs;
+@@ -1350,17 +1351,19 @@
+             vertex_stride);
+ 
+     return gl_sc_dispatch_draw(p->sc, fbo->tex, discard, p->vao, num_vertex_attribs,
+-                               vertex_stride, p->tmp_vertex, num_vertices);
++                               vertex_stride, p->tmp_vertex, num_vertices, drawn);
+ }
+ 
+-static void finish_pass_fbo(struct gl_video *p, const struct ra_fbo *fbo,
++static bool finish_pass_fbo(struct gl_video *p, const struct ra_fbo *fbo,
+                             bool discard, const struct mp_rect *dst)
+ {
+     pass_prepare_src_tex(p);
+-    struct mp_pass_perf perf = render_pass_quad(p, fbo, discard, dst);
++    bool drawn;
++    struct mp_pass_perf perf = render_pass_quad(p, fbo, discard, dst, &drawn);
+     pass_record(p, &perf);
+     debug_check_gl(p, "after rendering");
+     cleanup_binds(p);
++    return drawn;
+ }
+ 
+ // dst_fbo: this will be used for rendering; possibly reallocating the whole
+@@ -1371,6 +1374,8 @@
+                             int w, int h)
+ {
+     if (!ra_tex_resize(p->ra, p->log, dst_tex, w, h, p->fbo_format)) {
++        if (p->ra->lwe_request_program)
++            p->broken_frame = true;
+         cleanup_binds(p);
+         gl_sc_reset(p->sc);
+         return;
+@@ -3152,7 +3157,7 @@
+     return true;
+ }
+ 
+-static void pass_draw_to_screen(struct gl_video *p, const struct ra_fbo *fbo, int flags)
++static bool pass_draw_to_screen(struct gl_video *p, const struct ra_fbo *fbo, int flags)
+ {
+     if (p->dumb_mode)
+         pass_render_frame_dumb(p);
+@@ -3207,7 +3212,7 @@
+     if (flags & RENDER_SCREEN_COLOR)
+         pass_dither(p, fbo);
+     pass_describe(p, "output to screen");
+-    finish_pass_fbo(p, fbo, false, &p->dst_rect);
++    return finish_pass_fbo(p, fbo, false, &p->dst_rect);
+ }
+ 
+ // flags: bit set of RENDER_FRAME_* flags
+@@ -3409,16 +3414,45 @@
+     p->frames_drawn += 1;
+ }
+ 
+-void gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
++static bool lwe_supports_frame(struct gl_video *p, const struct ra_fbo *fbo)
++{
++    // Overlay bypasses the candidate FBO. Temporal HDR peak writes shared
++    // history, which would otherwise advance again on an incomplete retry.
++    bool stateful_peak = p->opts.tone_map.compute_peak >= 0 &&
++                         pl_color_space_is_hdr(&p->image_params.color);
++    return !p->hwdec_overlay && !p->opts.interpolation && !stateful_peak &&
++           p->dst_rect.x0 >= 0 && p->dst_rect.y0 >= 0 &&
++           p->dst_rect.x1 <= fbo->tex->params.w &&
++           p->dst_rect.y1 <= fbo->tex->params.h &&
++           mp_rect_w(p->dst_rect) > 0 && mp_rect_h(p->dst_rect) > 0;
++}
++
++int gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
+                            const struct ra_fbo *fbo, int flags)
+ {
++    bool async = p->ra->lwe_request_program != NULL;
+     gl_video_update_options(p);
++    if (async && !p->ra->lwe_end_frame(p->ra))
++        return LWE_FRAME_FAILED;
+ 
+     struct mp_rect target_rc = {0, 0, fbo->tex->params.w, fbo->tex->params.h};
+ 
+     p->broken_frame = false;
++    gl_sc_lwe_begin_frame(p->sc);
+ 
+     bool has_frame = !!frame->current;
++    AVLFG random_before;
++    if (async)
++        random_before = p->lfg;
++    struct lwe_frame_result result = {.has_video = has_frame};
++    if (async) {
++        if (!has_frame)
++            return LWE_FRAME_NO_FRAME;
++        if (!lwe_supports_frame(p, fbo))
++            return LWE_FRAME_FAILED;
++        // Require a fresh draw into the host candidate every time.
++        p->output_tex_valid = false;
++    }
+ 
+     struct m_color c = p->clear_color;
+     float clear_color[4] = {c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0};
+@@ -3485,15 +3519,32 @@
+                     r = ra_tex_resize(p->ra, p->log, &p->output_tex,
+                                       fbo->tex->params.w, fbo->tex->params.h,
+                                       fmt);
++                    if (async && !r) {
++                        // The selected stock path failed. Reject this attempt
++                        // before drawing via a different path.
++                        p->broken_frame = true;
++                        goto finish_async;
++                    }
+                 }
+                 const struct ra_fbo *dest_fbo =
+                     r ? &(struct ra_fbo) { .tex = p->output_tex, .color_space = fbo->color_space } : fbo;
+-                p->output_tex_valid = r;
+-                pass_draw_to_screen(p, dest_fbo, flags);
++                p->output_tex_valid = !async && r;
++                result.needs_blit = async && r;
++                result.final_draw = pass_draw_to_screen(p, dest_fbo, flags);
+             }
+ 
+-            // "output tex valid" and "output tex needed" are equivalent
+-            if (p->output_tex_valid && fbo->tex->params.blit_dst) {
++            if (result.needs_blit &&
++                (!p->ra->lwe_end_frame(p->ra) || p->broken_frame ||
++                 gl_sc_error_state(p->sc) || gl_sc_lwe_pending(p->sc) ||
++                 !result.final_draw))
++            {
++                // The candidate may have been cleared, but never copy an
++                // incomplete intermediate image into it.
++                goto finish_async;
++            }
++
++            // Only stock rendering may reuse a previous attempt's output.
++            if ((result.needs_blit || p->output_tex_valid) && fbo->tex->params.blit_dst) {
+                 pass_info_reset(p, true);
+                 pass_describe(p, "redraw cached frame");
+                 struct mp_rect src = p->dst_rect;
+@@ -3504,6 +3555,7 @@
+                 }
+                 timer_pool_start(p->blit_timer);
+                 p->ra->fns->blit(p->ra, fbo->tex, p->output_tex, &dst, &src);
++                result.final_blit = result.needs_blit;
+                 timer_pool_stop(p->blit_timer);
+                 struct mp_pass_perf perf = timer_pool_measure(p->blit_timer);
+                 pass_record(p, &perf);
+@@ -3513,6 +3565,10 @@
+ 
+ done:
+ 
++    if (async && (gl_sc_lwe_pending(p->sc) || p->broken_frame ||
++                       gl_sc_error_state(p->sc)))
++        goto finish_async;
++
+     debug_check_gl(p, "after video rendering");
+ 
+     if (p->osd && (flags & (RENDER_FRAME_SUBS | RENDER_FRAME_OSD))) {
+@@ -3532,6 +3588,9 @@
+         debug_check_gl(p, "after OSD rendering");
+     }
+ 
++    if (async)
++        goto finish_async;
++
+     p->broken_frame |= gl_sc_error_state(p->sc);
+     if (p->broken_frame) {
+         // Make the screen solid blue to make it visually clear that an
+@@ -3542,6 +3601,30 @@
+ 
+     p->frames_rendered++;
+     pass_report_performance(p);
++    return LWE_FRAME_COMPLETE;
++
++finish_async:
++    result.pending = gl_sc_lwe_pending(p->sc);
++    bool gl_ok = p->ra->lwe_end_frame(p->ra);
++    result.failed = !gl_ok || p->broken_frame || gl_sc_error_state(p->sc);
++    enum lwe_frame_status status = lwe_finish_frame(result);
++    if (status == LWE_FRAME_COMPLETE) {
++        p->frames_rendered++;
++        pass_report_performance(p);
++    } else {
++        // A partial draw is private to the candidate. Clear transient state
++        // so a retained frame can run every pass again.
++        gl_video_reset_surfaces(p);
++        gl_sc_reset(p->sc);
++        cleanup_binds(p);
++        p->pass_compute = (struct compute_info){0};
++        p->num_saved_imgs = 0;
++        p->idx_hook_textures = 0;
++        p->lfg = random_before;
++        if (status == LWE_FRAME_FAILED)
++            p->image.id = 0; // do not reuse a potentially failed source upload
++    }
++    return status;
+ }
+ 
+ void gl_video_screenshot(struct gl_video *p, struct vo_frame *frame,
+--- a/video/out/gpu/video.h
++++ b/video/out/gpu/video.h
+@@ -200,7 +200,7 @@
+ void gl_video_set_osd_source(struct gl_video *p, struct osd_state *osd);
+ bool gl_video_check_format(struct gl_video *p, int mp_format);
+ void gl_video_config(struct gl_video *p, struct mp_image_params *params);
+-void gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
++int gl_video_render_frame(struct gl_video *p, struct vo_frame *frame,
+                            const struct ra_fbo *fbo, int flags);
+ void gl_video_resize(struct gl_video *p,
+                      struct mp_rect *src, struct mp_rect *dst,
+--- a/video/out/libmpv.h
++++ b/video/out/libmpv.h
+@@ -29,6 +29,7 @@
+ 
+     // Set on init, immutable afterwards.
+     int driver_caps;
++    bool lwe_async;
+     struct mp_hwdec_devices *hwdec_devs;
+ 
+     void *priv;
+--- /dev/null
++++ b/video/out/lwe_frame_result.h
+@@ -0,0 +1,28 @@
++// Per-attempt result for the asynchronous OpenGL render API.
++#pragma once
++
++#include <stdbool.h>
++
++#include "mpv/lwe_async.h"
++
++struct lwe_frame_result {
++    bool has_video;
++    bool final_draw;
++    bool needs_blit;
++    bool final_blit;
++    bool pending;
++    bool failed;
++};
++
++static inline enum lwe_frame_status lwe_finish_frame(struct lwe_frame_result result)
++{
++    if (result.failed)
++        return LWE_FRAME_FAILED;
++    if (!result.has_video)
++        return LWE_FRAME_NO_FRAME;
++    if (result.pending)
++        return LWE_FRAME_PENDING;
++    if (!result.final_draw || (result.needs_blit && !result.final_blit))
++        return LWE_FRAME_FAILED;
++    return LWE_FRAME_COMPLETE;
++}
+--- /dev/null
++++ b/video/out/lwe_frame_ticket.h
+@@ -0,0 +1,80 @@
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++struct lwe_frame_ticket {
++    uint64_t sequence;
++};
++
++static inline void lwe_invalidate_frame(struct lwe_frame_ticket *current)
++{
++    current->sequence++;
++}
++
++static inline bool lwe_same_frame(struct lwe_frame_ticket current,
++                                  struct lwe_frame_ticket attempt)
++{
++    return current.sequence == attempt.sequence;
++}
++
++struct lwe_swap_credit {
++    bool outstanding;
++};
++
++static inline void lwe_offer_swap(struct lwe_swap_credit *credit,
++                                  bool queued, bool new_image)
++{
++    if (queued && new_image)
++        credit->outstanding = true;
++}
++
++static inline void lwe_expire_swap(struct lwe_swap_credit *credit)
++{
++    credit->outstanding = false;
++}
++
++static inline bool lwe_report_swap(struct lwe_swap_credit *credit)
++{
++    bool accepted = credit->outstanding;
++    lwe_expire_swap(credit);
++    return accepted;
++}
++
++static inline int64_t lwe_frame_deadline(bool droppable, bool still,
++                                         int64_t pts, double duration)
++{
++    if (!droppable || still || pts <= 0 || !(duration >= 1 && duration < 0x1p63))
++        return 0;
++
++    int64_t frame_duration = duration;
++    return pts <= INT64_MAX - frame_duration ? pts + frame_duration : 0;
++}
++
++static inline bool lwe_frame_expired(int64_t deadline, int64_t now)
++{
++    return deadline && now >= deadline;
++}
++
++static inline int64_t lwe_flip_deadline(int64_t frame_deadline, int64_t now,
++                                        int64_t max_wait)
++{
++    int64_t cap = now <= INT64_MAX - max_wait ? now + max_wait : INT64_MAX;
++    return frame_deadline && frame_deadline < cap ? frame_deadline : cap;
++}
++
++enum lwe_unconsumed_frame {
++    LWE_KEEP_STILL_FRAME,
++    LWE_DEFER_FRAME,
++    LWE_DROP_FRAME,
++};
++
++static inline enum lwe_unconsumed_frame lwe_unconsumed_frame(int64_t deadline,
++                                                             int64_t now,
++                                                             bool paused)
++{
++    if (!deadline)
++        return LWE_KEEP_STILL_FRAME;
++    return !paused && lwe_frame_expired(deadline, now)
++         ? LWE_DROP_FRAME : LWE_DEFER_FRAME;
++}
+--- /dev/null
++++ b/video/out/lwe_program.c
+@@ -0,0 +1,48 @@
++#include "lwe_program.h"
++
++static _Thread_local struct lwe_compiler_registration next_compiler;
++
++uint32_t mpv_lwe_async_abi_version(void)
++{
++    return 1;
++}
++
++int mpv_lwe_set_compiler_v1(mpv_lwe_compile_v1_fn compile,
++                           mpv_lwe_release_v1_fn release, void *userdata)
++{
++    if (!!compile != !!release)
++        return MPV_ERROR_INVALID_PARAMETER;
++
++    next_compiler = compile
++        ? (struct lwe_compiler_registration){compile, release, userdata}
++        : (struct lwe_compiler_registration){0};
++    return 0;
++}
++
++struct lwe_compiler_registration lwe_take_compiler(void)
++{
++    struct lwe_compiler_registration compiler = next_compiler;
++    next_compiler = (struct lwe_compiler_registration){0};
++    return compiler;
++}
++
++static _Thread_local struct lwe_allocator_registration next_allocator;
++
++int mpv_lwe_set_allocator_v1(mpv_lwe_reserve_v1_fn reserve,
++                            mpv_lwe_release_v1_fn release, void *userdata)
++{
++    if (!!reserve != !!release)
++        return MPV_ERROR_INVALID_PARAMETER;
++
++    next_allocator = reserve
++        ? (struct lwe_allocator_registration){reserve, release, userdata}
++        : (struct lwe_allocator_registration){0};
++    return 0;
++}
++
++struct lwe_allocator_registration lwe_take_allocator(void)
++{
++    struct lwe_allocator_registration allocator = next_allocator;
++    next_allocator = (struct lwe_allocator_registration){0};
++    return allocator;
++}
+--- /dev/null
++++ b/video/out/lwe_program.h
+@@ -0,0 +1,118 @@
++#pragma once
++
++#include <stdbool.h>
++
++#include "mpv/lwe_async.h"
++
++struct lwe_compiler_registration {
++    mpv_lwe_compile_v1_fn compile;
++    mpv_lwe_release_v1_fn release;
++    void *userdata;
++};
++
++struct lwe_allocator_registration {
++    mpv_lwe_reserve_v1_fn reserve;
++    mpv_lwe_release_v1_fn release;
++    void *userdata;
++};
++
++struct lwe_program_lease {
++    mpv_lwe_release_v1_fn release;
++    void *userdata;
++    uint64_t id;
++};
++
++struct lwe_compiler_registration lwe_take_compiler(void);
++struct lwe_allocator_registration lwe_take_allocator(void);
++
++static inline int lwe_reserve_lease(const struct lwe_allocator_registration *a,
++                                   uint32_t kind, uint64_t bytes,
++                                   struct lwe_program_lease *lease)
++{
++    if (!a->reserve || !bytes)
++        return 1;
++    uint64_t id = a->reserve(a->userdata, kind, bytes);
++    if (!id)
++        return 0;
++    *lease = (struct lwe_program_lease){a->release, a->userdata, id};
++    return 1;
++}
++
++static inline int lwe_texture_bytes(int dimensions, int w, int h, int d,
++                                    int pixel_size, uint64_t *bytes)
++{
++    if (dimensions < 1 || dimensions > 3 || w <= 0 || pixel_size <= 0)
++        return 0;
++    int extents[] = {w, h, d};
++    uint64_t size = pixel_size;
++    for (int i = 0; i < dimensions; i++) {
++        if (extents[i] <= 0 || size > UINT64_MAX / extents[i])
++            return 0;
++        size *= extents[i];
++    }
++    *bytes = size;
++    return 1;
++}
++
++static inline void lwe_release_lease(struct lwe_program_lease *lease)
++{
++    struct lwe_program_lease owned = *lease;
++    *lease = (struct lwe_program_lease){0};
++    if (owned.id)
++        owned.release(owned.userdata, owned.id);
++}
++
++static inline int lwe_request_lease(const struct lwe_compiler_registration *c,
++                                    const char *vertex, const char *fragment,
++                                    const char *compute,
++                                    const char *const *attributes, size_t count,
++                                    unsigned *program,
++                                    struct lwe_program_lease *lease)
++{
++    *program = 0;
++    *lease = (struct lwe_program_lease){0};
++    uint64_t id = 0;
++    int result = c->compile(c->userdata, vertex, fragment, compute,
++                            attributes, count, program, &id);
++    if (result != LWE_COMPILE_READY) {
++        *program = 0;
++        return result == LWE_COMPILE_PENDING ? LWE_COMPILE_PENDING
++                                             : LWE_COMPILE_FAILED;
++    }
++
++    *lease = (struct lwe_program_lease){c->release, c->userdata, id};
++    if (!*program || !id) {
++        lwe_release_lease(lease);
++        *program = 0;
++        return LWE_COMPILE_FAILED;
++    }
++    return LWE_COMPILE_READY;
++}
++
++struct lwe_compile_attempt {
++    bool blocked;
++    int status;
++};
++
++static inline int lwe_request_attempt(struct lwe_compile_attempt *attempt,
++                                      const struct lwe_compiler_registration *c,
++                                      const char *vertex, const char *fragment,
++                                      const char *compute,
++                                      const char *const *attributes, size_t count,
++                                      unsigned *program,
++                                      struct lwe_program_lease *lease)
++{
++    if (attempt->blocked) {
++        *program = 0;
++        *lease = (struct lwe_program_lease){0};
++        return attempt->status;
++    }
++
++    int result = lwe_request_lease(c, vertex, fragment, compute, attributes,
++                                   count, program, lease);
++    if (result != LWE_COMPILE_READY) {
++        attempt->blocked = true;
++        attempt->status = result;
++    }
++    return result;
++}
+--- a/video/out/opengl/context.c
++++ b/video/out/opengl/context.c
+@@ -160,7 +160,8 @@
+         MP_VERBOSE(p, "GL_*_swap_control extension missing.\n");
+     }
+ 
+-    ctx->ra = ra_create_gl(p->gl, ctx->log);
++    ctx->ra = ra_create_gl_with_callbacks(p->gl, ctx->log, params.lwe_compiler,
++                           params.lwe_allocator);
+     return !!ctx->ra;
+ }
+ 
+--- a/video/out/opengl/libmpv_gl.c
++++ b/video/out/opengl/libmpv_gl.c
+@@ -1,5 +1,6 @@
+ #include "common.h"
+ #include "context.h"
++#include "lwe_gl_error.h"
+ #include "ra_gl.h"
+ #include "options/m_config.h"
+ #include "mpv/render_gl.h"
+@@ -9,12 +10,30 @@
+ struct priv {
+     GL *gl;
+     struct ra_ctx *ra_ctx;
++    bool async;
+ };
+ 
++static bool check_initial_gl(struct priv *p)
++{
++    if (!p->async || !p->gl || !p->gl->GetError)
++        return true;
++    bool ok = true;
++    for (GLenum error; (error = p->gl->GetError()) != GL_NO_ERROR;) {
++        lwe_abort_on_gl_context_loss(error);
++        ok = false;
++    }
++    return ok;
++}
++
+ static int init(struct libmpv_gpu_context *ctx, mpv_render_param *params)
+ {
++    struct lwe_compiler_registration compiler = lwe_take_compiler();
++    struct lwe_allocator_registration allocator = lwe_take_allocator();
+     ctx->priv = talloc_zero(NULL, struct priv);
+     struct priv *p = ctx->priv;
++    p->async = compiler.compile != NULL;
++    if (allocator.reserve && !p->async)
++        return MPV_ERROR_INVALID_PARAMETER;
+ 
+     mpv_opengl_init_params *init_params =
+         get_mpv_render_param(params, MPV_RENDER_PARAM_OPENGL_INIT_PARAMS, NULL);
+@@ -23,9 +42,23 @@
+ 
+     p->gl = talloc_zero(p, GL);
+ 
++    if (p->async) {
++        // Keep this entry point even when loading fails before it reaches
++        // the core GL table (for example, GL_VERSION returned NULL).
++        p->gl->GetError = init_params->get_proc_address(
++            init_params->get_proc_address_ctx, "glGetError");
++        if (!p->gl->GetError || !check_initial_gl(p))
++            return MPV_ERROR_GENERIC;
++    }
++    GLenum (GLAPIENTRY *get_error)(void) = p->gl->GetError;
++
+     mpgl_load_functions2(p->gl, init_params->get_proc_address,
+                          init_params->get_proc_address_ctx,
+                          NULL, ctx->log);
++    if (!p->gl->GetError)
++        p->gl->GetError = get_error;
++    if (!check_initial_gl(p))
++        return MPV_ERROR_GENERIC;
+     if (!p->gl->version && !p->gl->es) {
+         MP_FATAL(ctx, "OpenGL not initialized.\n");
+         return MPV_ERROR_UNSUPPORTED;
+@@ -45,10 +78,18 @@
+     // not call them to begin with - so just set it to an empty object to
+     // signal to ra_gl_p that we don't care about its latency emulation
+     // functionality
+-    struct ra_ctx_params gl_params = {0};
++    struct ra_ctx_params gl_params = {
++        .lwe_compiler = compiler,
++        .lwe_allocator = allocator,
++    };
+     p->gl->SwapInterval = NULL; // we shouldn't randomly change this, so lock it
+-    if (!ra_gl_ctx_init(p->ra_ctx, p->gl, gl_params))
++    if (!ra_gl_ctx_init(p->ra_ctx, p->gl, gl_params)) {
++        check_initial_gl(p);
+         return MPV_ERROR_UNSUPPORTED;
++    }
++
++    if (!ra_gl_check_lwe_errors(p->ra_ctx->ra))
++        return MPV_ERROR_GENERIC;
+ 
+     struct ra_ctx_opts *ctx_opts = mp_get_config_group(ctx, ctx->global, &ra_ctx_conf);
+     p->ra_ctx->opts.debug = ctx_opts->debug;
+@@ -71,6 +112,10 @@
+     if (!fbo)
+         return MPV_ERROR_INVALID_PARAMETER;
+ 
++    if (p->ra_ctx->ra->lwe_request_program &&
++        (!fbo->fbo || fbo->w <= 0 || fbo->h <= 0))
++        return MPV_ERROR_INVALID_PARAMETER;
++
+     if (fbo->fbo && !(p->gl->mpgl_caps & MPGL_CAP_FB)) {
+         MP_FATAL(ctx, "Rendering to FBO requested, but no FBO extension found!\n");
+         return MPV_ERROR_UNSUPPORTED;
+@@ -97,8 +142,10 @@
+ {
+     struct priv *p = ctx->priv;
+ 
++    check_initial_gl(p);
+     if (p->ra_ctx)
+         ra_gl_ctx_uninit(p->ra_ctx);
++    check_initial_gl(p);
+ }
+ 
+ const struct libmpv_gpu_context_fns libmpv_gpu_context_gl = {
+--- /dev/null
++++ b/video/out/opengl/lwe_gl_error.h
+@@ -0,0 +1,13 @@
++// Async GL error checks must not consume context loss and return.
++#pragma once
++
++#include <stdlib.h>
++
++#define LWE_GL_CONTEXT_LOST 0x0507u
++
++static inline void lwe_abort_on_gl_context_loss(unsigned error)
++{
++    // Unwinding would destroy native GL resources with an invalid context.
++    if (error == LWE_GL_CONTEXT_LOST)
++        abort();
++}
+--- a/video/out/opengl/ra_gl.c
++++ b/video/out/opengl/ra_gl.c
+@@ -1,8 +1,11 @@
++#include <inttypes.h>
+ #include <libavutil/intreadwrite.h>
+ 
+ #include "formats.h"
++#include "lwe_gl_error.h"
+ #include "utils.h"
+ #include "ra_gl.h"
++#include "osdep/threads.h"
+ 
+ static const struct ra_fns ra_fns_gl;
+ 
+@@ -11,12 +14,95 @@
+     GL *gl;
+     bool debug_enable;
+     bool timer_active; // hack for GL_TIME_ELAPSED limitations
++    bool lwe_frame_error;
++    struct lwe_compiler_registration compiler;
++    struct lwe_compile_attempt attempt;
++    struct lwe_allocator_registration allocator;
++    mp_thread_id owner;
+ };
+ 
++static int lwe_request_program(struct ra *ra, const struct ra_renderpass_params *params,
++                               unsigned *program, struct lwe_program_lease *lease)
++{
++    struct ra_gl *p = ra->priv;
++    if (!mp_thread_id_equal(p->owner, mp_thread_current_id()))
++        abort();
++    const char *attributes[64];
++    if (params->num_vertex_attribs < 0 ||
++        params->num_vertex_attribs > MP_ARRAY_SIZE(attributes))
++        return LWE_COMPILE_FAILED;
++    for (int n = 0; n < params->num_vertex_attribs; n++)
++        attributes[n] = params->vertex_attribs[n].name;
++    return lwe_request_attempt(&p->attempt, &p->compiler,
++                               params->vertex_shader, params->frag_shader,
++                               params->compute_shader, attributes,
++                               params->num_vertex_attribs, program, lease);
++}
++
++static void lwe_check_frame_error(struct ra *ra)
++{
++    struct ra_gl *p = ra->priv;
++    if (!mp_thread_id_equal(p->owner, mp_thread_current_id()))
++        abort();
++    for (GLenum error; (error = p->gl->GetError()) != GL_NO_ERROR;) {
++        lwe_abort_on_gl_context_loss(error);
++        p->lwe_frame_error = true;
++        MP_ERR(ra, "Asynchronous video OpenGL error: %#x\n", (unsigned)error);
++    }
++}
++
++static bool lwe_end_frame(struct ra *ra)
++{
++    struct ra_gl *p = ra->priv;
++    lwe_check_frame_error(ra);
++    return !p->lwe_frame_error;
++}
++
++static bool lwe_begin_frame(struct ra *ra)
++{
++    struct ra_gl *p = ra->priv;
++    p->attempt = (struct lwe_compile_attempt){0};
++    return lwe_end_frame(ra);
++}
++
++bool ra_gl_check_lwe_errors(struct ra *ra)
++{
++    return !ra->lwe_end_frame || ra->lwe_end_frame(ra);
++}
++
++static void use_lwe_compiler(struct ra *ra, struct lwe_compiler_registration compiler,
++                             struct lwe_allocator_registration allocator)
++{
++    struct ra_gl *p = ra->priv;
++    if (compiler.compile) {
++        p->compiler = compiler;
++        p->allocator = allocator;
++        p->owner = mp_thread_current_id();
++        ra->lwe_request_program = lwe_request_program;
++        ra->lwe_begin_frame = lwe_begin_frame;
++        ra->lwe_end_frame = lwe_end_frame;
++    }
++}
++
++static bool reserve_storage(struct ra *ra, uint32_t kind, uint64_t bytes,
++                            struct lwe_program_lease *lease)
++{
++    struct ra_gl *p = ra->priv;
++    if (!ra_gl_check_lwe_errors(ra))
++        return false;
++    if (lwe_reserve_lease(&p->allocator, kind, bytes, lease))
++        return true;
++    p->lwe_frame_error = true;
++    MP_ERR(ra, "GPU storage reservation rejected (kind=%u, bytes=%" PRIu64 ").\n",
++           kind, bytes);
++    return false;
++}
++
+ // For ra_tex.priv
+ struct ra_tex_gl {
+     struct ra_buf_pool pbo; // for ra.use_pbo
+     bool own_objects;
++    struct lwe_program_lease storage;
+     GLenum target;
+     GLuint texture; // 0 if no texture data associated
+     GLuint fbo; // 0 if no rendering requested, or it default framebuffer
+@@ -31,31 +117,41 @@
+     GLenum target;
+     GLuint buffer;
+     GLsync fence;
++    struct lwe_program_lease storage;
+ };
+ 
+ // For ra_renderpass.priv
+ struct ra_renderpass_gl {
+     GLuint program;
++    struct lwe_program_lease lease;
+     // 1 entry for each ra_renderpass_params.inputs[] entry
+     GLint *uniform_loc;
+     int num_uniform_loc; // == ra_renderpass_params.num_inputs
+     struct gl_vao vao;
++    uint64_t vertex_capacity;
++    struct lwe_program_lease vertex_storage;
+ };
+ 
+ // (Init time only.)
+-static void probe_real_size(GL *gl, struct ra_format *fmt)
++static bool probe_real_size(struct ra *ra, struct ra_format *fmt)
+ {
++    GL *gl = ra_gl_get(ra);
+     const struct gl_format *gl_fmt = fmt->priv;
+ 
+     if (!gl->GetTexLevelParameteriv)
+-        return; // GLES
++        return true; // GLES
+ 
+     bool is_la = gl_fmt->format == GL_LUMINANCE ||
+                  gl_fmt->format == GL_LUMINANCE_ALPHA;
+     if (is_la && gl->es)
+-        return; // GLES doesn't provide GL_TEXTURE_LUMINANCE_SIZE.
++        return true; // GLES doesn't provide GL_TEXTURE_LUMINANCE_SIZE.
++
++    struct lwe_program_lease storage = {0};
++    if (!reserve_storage(ra, LWE_RESOURCE_TEXTURE, 64 * 64 * fmt->pixel_size,
++                         &storage))
++        return false;
+ 
+-    GLuint tex;
++    GLuint tex = 0;
+     gl->GenTextures(1, &tex);
+     gl->BindTexture(GL_TEXTURE_2D, tex);
+     gl->TexImage2D(GL_TEXTURE_2D, 0, gl_fmt->internal_format, 64, 64, 0,
+@@ -75,18 +171,25 @@
+         gl->GetTexLevelParameteriv(GL_TEXTURE_2D, 0, pnames[comp], &param);
+         fmt->component_depth[i] = param > 0 ? param : 0;
+     }
++    ra_gl_check_lwe_errors(ra);
+     gl->DeleteTextures(1, &tex);
++    bool ok = ra_gl_check_lwe_errors(ra);
++    lwe_release_lease(&storage);
++    return ok;
+ }
+ 
+-static int ra_init_gl(struct ra *ra, GL *gl)
++static int ra_init_gl(struct ra *ra, GL *gl,
++                      struct lwe_compiler_registration compiler,
++                      struct lwe_allocator_registration allocator)
+ {
+     if (gl->version < 210 && gl->es < 200) {
+         MP_ERR(ra, "At least OpenGL 2.1 or OpenGL ES 2.0 required.\n");
+         return -1;
+     }
+ 
+-    struct ra_gl *p = ra->priv = talloc_zero(NULL, struct ra_gl);
++    struct ra_gl *p = ra->priv = talloc_zero(ra, struct ra_gl);
+     p->gl = gl;
++    use_lwe_compiler(ra, compiler, allocator);
+ 
+     ra_gl_set_debug(ra, true);
+ 
+@@ -176,8 +279,9 @@
+             fmt->component_depth[i] = depth;
+         }
+ 
+-        if (fmt->ctype == RA_CTYPE_UNORM && depth != 8)
+-            probe_real_size(gl, fmt);
++        if (fmt->ctype == RA_CTYPE_UNORM && depth != 8 &&
++            !probe_real_size(ra, fmt))
++            return -1;
+ 
+         // Special formats for which OpenGL happens to have direct support.
+         if (strcmp(fmt->name, "rgb565") == 0) {
+@@ -237,17 +341,26 @@
+     return 0;
+ }
+ 
+-struct ra *ra_create_gl(GL *gl, struct mp_log *log)
++struct ra *ra_create_gl_with_callbacks(GL *gl, struct mp_log *log,
++                        struct lwe_compiler_registration compiler,
++                        struct lwe_allocator_registration allocator)
+ {
+     struct ra *ra = talloc_zero(NULL, struct ra);
+     ra->log = log;
+-    if (ra_init_gl(ra, gl) < 0) {
++    if (ra_init_gl(ra, gl, compiler, allocator) < 0) {
+         talloc_free(ra);
+         return NULL;
+     }
+     return ra;
+ }
+ 
++struct ra *ra_create_gl(GL *gl, struct mp_log *log)
++{
++    return ra_create_gl_with_callbacks(gl, log,
++        (struct lwe_compiler_registration){0},
++        (struct lwe_allocator_registration){0});
++}
++
+ static void gl_destroy(struct ra *ra)
+ {
+     talloc_free(ra->priv);
+@@ -268,6 +381,7 @@
+     GL *gl = ra_gl_get(ra);
+     struct ra_tex_gl *tex_gl = tex->priv;
+ 
++    ra_gl_check_lwe_errors(ra);
+     ra_buf_pool_uninit(ra, &tex_gl->pbo);
+ 
+     if (tex_gl->own_objects) {
+@@ -276,6 +390,8 @@
+ 
+         gl->DeleteTextures(1, &tex_gl->texture);
+     }
++    ra_gl_check_lwe_errors(ra);
++    lwe_release_lease(&tex_gl->storage);
+     talloc_free(tex_gl);
+     talloc_free(tex);
+ }
+@@ -328,6 +444,20 @@
+         return NULL;
+     struct ra_tex_gl *tex_gl = tex->priv;
+ 
++    if (ra->lwe_request_program) {
++        uint64_t bytes;
++        if (!lwe_texture_bytes(params->dimensions, params->w, params->h,
++                               params->d, params->format->pixel_size, &bytes)) {
++            ((struct ra_gl *)ra->priv)->lwe_frame_error = true;
++            ra_tex_free(ra, &tex);
++            return NULL;
++        }
++        if (!reserve_storage(ra, LWE_RESOURCE_TEXTURE, bytes, &tex_gl->storage)) {
++            ra_tex_free(ra, &tex);
++            return NULL;
++        }
++    }
++
+     tex_gl->own_objects = true;
+ 
+     gl->GenTextures(1, &tex_gl->texture);
+@@ -364,7 +494,12 @@
+ 
+     gl->BindTexture(tex_gl->target, 0);
+ 
+-    gl_check_error(gl, ra->log, "after creating texture");
++    if (!ra->lwe_request_program)
++        gl_check_error(gl, ra->log, "after creating texture");
++    if (!ra_gl_check_lwe_errors(ra)) {
++        ra_tex_free(ra, &tex);
++        return NULL;
++    }
+ 
+     // Even blitting needs an FBO in OpenGL for strange reasons.
+     // Download is handled by reading from an FBO.
+@@ -388,6 +523,8 @@
+         gl->BindFramebuffer(GL_FRAMEBUFFER, 0);
+ 
+         if (err != GL_FRAMEBUFFER_COMPLETE) {
++            if (ra->lwe_request_program)
++                ((struct ra_gl *)ra->priv)->lwe_frame_error = true;
+             MP_ERR(ra, "Error: framebuffer completeness check failed (error=%d).\n",
+                    (int)err);
+             ra_tex_free(ra, &tex);
+@@ -395,7 +532,12 @@
+         }
+ 
+ 
+-        gl_check_error(gl, ra->log, "after creating framebuffer");
++        if (!ra->lwe_request_program)
++            gl_check_error(gl, ra->log, "after creating framebuffer");
++        if (!ra_gl_check_lwe_errors(ra)) {
++            ra_tex_free(ra, &tex);
++            return NULL;
++        }
+     }
+ 
+     return tex;
+@@ -503,6 +645,20 @@
+     if (ra->use_pbo && !params->buf)
+         return ra_tex_upload_pbo(ra, &tex_gl->pbo, params);
+ 
++    struct lwe_program_lease replacement = {0};
++    if (tex_gl->storage.id && tex->params.dimensions != 2) {
++        // The stock 1D and 3D upload paths redefine the texture storage.
++        uint64_t bytes;
++        if (!lwe_texture_bytes(tex->params.dimensions, tex->params.w,
++                               tex->params.h, tex->params.d,
++                               tex->params.format->pixel_size, &bytes) ||
++            !reserve_storage(ra, LWE_RESOURCE_TEXTURE, bytes, &replacement))
++        {
++            ((struct ra_gl *)ra->priv)->lwe_frame_error = true;
++            return false;
++        }
++    }
++
+     const void *src = params->src;
+     if (buf) {
+         gl->BindBuffer(GL_PIXEL_UNPACK_BUFFER, buf_gl->buffer);
+@@ -549,6 +705,14 @@
+         }
+     }
+ 
++    if (!ra_gl_check_lwe_errors(ra)) {
++        lwe_release_lease(&replacement);
++        return false;
++    }
++    if (replacement.id) {
++        lwe_release_lease(&tex_gl->storage);
++        tex_gl->storage = replacement;
++    }
+     return true;
+ }
+ 
+@@ -572,6 +736,7 @@
+     GL *gl = ra_gl_get(ra);
+     struct ra_buf_gl *buf_gl = buf->priv;
+ 
++    ra_gl_check_lwe_errors(ra);
+     if (buf_gl->fence)
+         gl->DeleteSync(buf_gl->fence);
+ 
+@@ -582,6 +747,8 @@
+     }
+     gl->DeleteBuffers(1, &buf_gl->buffer);
+ 
++    ra_gl_check_lwe_errors(ra);
++    lwe_release_lease(&buf_gl->storage);
+     talloc_free(buf_gl);
+     talloc_free(buf);
+ }
+@@ -599,6 +766,18 @@
+     buf->params.initial_data = NULL;
+ 
+     struct ra_buf_gl *buf_gl = buf->priv = talloc_zero(NULL, struct ra_buf_gl);
++    if (ra->lwe_request_program && params->size > PTRDIFF_MAX) {
++        ((struct ra_gl *)ra->priv)->lwe_frame_error = true;
++        talloc_free(buf_gl);
++        talloc_free(buf);
++        return NULL;
++    }
++    if (!reserve_storage(ra, LWE_RESOURCE_BUFFER, params->size,
++                         &buf_gl->storage)) {
++        talloc_free(buf_gl);
++        talloc_free(buf);
++        return NULL;
++    }
+     gl->GenBuffers(1, &buf_gl->buffer);
+ 
+     switch (params->type) {
+@@ -622,9 +801,10 @@
+                           storflags);
+         buf->data = gl->MapBufferRange(buf_gl->target, 0, params->size, flags);
+         if (!buf->data) {
+-            gl_check_error(gl, ra->log, "mapping buffer");
+-            gl_buf_destroy(ra, buf);
+-            buf = NULL;
++            if (!ra->lwe_request_program)
++                gl_check_error(gl, ra->log, "mapping buffer");
++            if (ra->lwe_request_program)
++                ((struct ra_gl *)ra->priv)->lwe_frame_error = true;
+         }
+     } else {
+         GLenum hint;
+@@ -638,7 +818,12 @@
+         gl->BufferData(buf_gl->target, params->size, params->initial_data, hint);
+     }
+ 
++    // Unbind before the failure path frees buf_gl (and its target).
+     gl->BindBuffer(buf_gl->target, 0);
++    if (!ra_gl_check_lwe_errors(ra) || (params->host_mapped && !buf->data)) {
++        gl_buf_destroy(ra, buf);
++        return NULL;
++    }
+     return buf;
+ }
+ 
+@@ -726,8 +911,16 @@
+ {
+     GL *gl = ra_gl_get(ra);
+     struct ra_renderpass_gl *pass_gl = pass->priv;
+-    gl->DeleteProgram(pass_gl->program);
+-    gl_vao_uninit(&pass_gl->vao);
++    if (pass_gl->lease.id) {
++        ra_gl_check_lwe_errors(ra);
++        gl_vao_uninit(&pass_gl->vao);
++        ra_gl_check_lwe_errors(ra);
++        lwe_release_lease(&pass_gl->vertex_storage);
++        lwe_release_lease(&pass_gl->lease);
++    } else {
++        gl->DeleteProgram(pass_gl->program);
++        gl_vao_uninit(&pass_gl->vao);
++    }
+ 
+     talloc_free(pass_gl);
+     talloc_free(pass);
+@@ -891,7 +1084,11 @@
+         talloc_zero(NULL, struct ra_renderpass_gl);
+ 
+     bstr cached = {0};
+-    pass_gl->program = load_program(ra, params, &cached);
++    pass_gl->program = ra->lwe_request_program ? params->lwe_program
++                                              : load_program(ra, params, &cached);
++    pass_gl->lease = params->lwe_lease;
++    pass->params.lwe_program = 0;
++    pass->params.lwe_lease = (struct lwe_program_lease){0};
+     if (!pass_gl->program) {
+         gl_renderpass_destroy(ra, pass);
+         return NULL;
+@@ -922,6 +1119,10 @@
+     gl_vao_init(&pass_gl->vao, gl, pass->params.vertex_stride,
+                 pass->params.vertex_attribs, pass->params.num_vertex_attribs);
+ 
++    if (pass_gl->lease.id && !ra_gl_check_lwe_errors(ra)) {
++        gl_renderpass_destroy(ra, pass);
++        return NULL;
++    }
+     return pass;
+ }
+ 
+@@ -977,6 +1178,8 @@
+         break;
+     }
+     case RA_VARTYPE_IMG_W: {
++        if (pass_gl->lease.id)
++            gl->Uniform1i(loc, input->binding);
+         struct ra_tex *tex = *(struct ra_tex **)val->data;
+         struct ra_tex_gl *tex_gl = tex->priv;
+         mp_assert(tex->params.storage_dst);
+@@ -985,6 +1188,8 @@
+         break;
+     }
+     case RA_VARTYPE_TEX: {
++        if (pass_gl->lease.id)
++            gl->Uniform1i(loc, input->binding);
+         struct ra_tex *tex = *(struct ra_tex **)val->data;
+         struct ra_tex_gl *tex_gl = tex->priv;
+         mp_assert(tex->params.render_src);
+@@ -1035,6 +1240,41 @@
+     }
+ }
+ 
++static bool upload_leased_vertices(struct ra *ra, struct ra_renderpass_gl *pass,
++                                   const struct ra_renderpass_run_params *params)
++{
++    GL *gl = ra_gl_get(ra);
++    uint64_t bytes = (uint64_t)params->vertex_count * pass->vao.stride;
++    if (params->vertex_count < 0 || pass->vao.stride < 0 || bytes > PTRDIFF_MAX) {
++        ((struct ra_gl *)ra->priv)->lwe_frame_error = true;
++        return false;
++    }
++
++    struct lwe_program_lease storage = {0};
++    bool grow = bytes > pass->vertex_capacity;
++    if (grow && !reserve_storage(ra, LWE_RESOURCE_BUFFER, bytes, &storage))
++        return false;
++
++    gl->BindBuffer(GL_ARRAY_BUFFER, pass->vao.buffer);
++    if (grow) {
++        gl->BufferData(GL_ARRAY_BUFFER, bytes, params->vertex_data, GL_STREAM_DRAW);
++    } else if (bytes) {
++        gl->BufferSubData(GL_ARRAY_BUFFER, 0, bytes, params->vertex_data);
++    }
++    gl->BindBuffer(GL_ARRAY_BUFFER, 0);
++
++    if (!ra_gl_check_lwe_errors(ra)) {
++        lwe_release_lease(&storage);
++        return false;
++    }
++    if (grow) {
++        lwe_release_lease(&pass->vertex_storage);
++        pass->vertex_storage = storage;
++        pass->vertex_capacity = bytes;
++    }
++    return true;
++}
++
+ static void gl_renderpass_run(struct ra *ra,
+                               const struct ra_renderpass_run_params *params)
+ {
+@@ -1042,6 +1282,15 @@
+     struct ra_renderpass *pass = params->pass;
+     struct ra_renderpass_gl *pass_gl = pass->priv;
+ 
++    if (!ra_gl_check_lwe_errors(ra))
++        return;
++    void *vertex_data = params->vertex_data;
++    if (pass_gl->lease.id && vertex_data) {
++        if (!upload_leased_vertices(ra, pass_gl, params))
++            return;
++        vertex_data = NULL; // The reserved buffer already contains the upload.
++    }
++
+     gl->UseProgram(pass_gl->program);
+ 
+     for (int n = 0; n < params->num_values; n++)
+@@ -1072,7 +1321,7 @@
+                                   map_blend(pass->params.blend_dst_alpha));
+             gl->Enable(GL_BLEND);
+         }
+-        gl_vao_draw_data(&pass_gl->vao, GL_TRIANGLES, params->vertex_data,
++        gl_vao_draw_data(&pass_gl->vao, GL_TRIANGLES, vertex_data,
+                          params->vertex_count);
+         gl->Disable(GL_SCISSOR_TEST);
+         gl->Disable(GL_BLEND);
+@@ -1115,7 +1364,8 @@
+ {
+     GL *gl = ra_gl_get(ra);
+ 
+-    if (!gl->GenQueries)
++    // Avoid blocking GL_QUERY_RESULT reads on the async render owner.
++    if (ra->lwe_request_program || !gl->GenQueries)
+         return NULL;
+ 
+     struct gl_timer *timer = talloc_zero(NULL, struct gl_timer);
+@@ -1179,7 +1429,9 @@
+ {
+     struct ra_gl *p = ra->priv;
+ 
+-    if (p->debug_enable)
++    if (ra->lwe_request_program)
++        lwe_check_frame_error(ra);
++    else if (p->debug_enable)
+         gl_check_error(p->gl, ra->log, msg);
+ }
+ 
+--- a/video/out/opengl/ra_gl.h
++++ b/video/out/opengl/ra_gl.h
+@@ -4,6 +4,9 @@
+ #include "utils.h"
+ 
+ struct ra *ra_create_gl(GL *gl, struct mp_log *log);
++struct ra *ra_create_gl_with_callbacks(GL *gl, struct mp_log *log,
++                        struct lwe_compiler_registration compiler,
++                        struct lwe_allocator_registration allocator);
+ struct ra_tex *ra_create_wrapped_tex(struct ra *ra,
+                                      const struct ra_tex_params *params,
+                                      GLuint gl_texture);
+@@ -15,3 +18,4 @@
+ void ra_gl_get_raw_tex(struct ra *ra, struct ra_tex *tex,
+                        GLuint *out_texture, GLenum *out_target);
+ bool ra_is_gl(struct ra *ra);
++bool ra_gl_check_lwe_errors(struct ra *ra);
+--- a/video/out/vo.c
++++ b/video/out/vo.c
+@@ -137,6 +137,7 @@
+     bool want_redraw;               // redraw request from VO to player
+     bool send_reset;                // send VOCTRL_RESET
+     bool paused;
++    bool redraw_on_pause;
+     bool visible;
+     bool wakeup_on_done;
+     int queued_events;              // event mask for the user
+@@ -1229,7 +1230,7 @@
+     mp_mutex_lock(&in->lock);
+     if (in->paused != paused) {
+         in->paused = paused;
+-        if (in->paused && in->dropped_frame) {
++        if (in->paused && (in->dropped_frame || in->redraw_on_pause)) {
+             in->request_redraw = true;
+             wakeup_core(vo);
+         }
+@@ -1239,6 +1240,21 @@
+     mp_mutex_unlock(&in->lock);
+ }
+ 
++void vo_redraw_on_pause(struct vo *vo)
++{
++    mp_mutex_lock(&vo->in->lock);
++    vo->in->redraw_on_pause = true;
++    mp_mutex_unlock(&vo->in->lock);
++}
++
++bool vo_is_paused(struct vo *vo)
++{
++    mp_mutex_lock(&vo->in->lock);
++    bool paused = vo->in->paused;
++    mp_mutex_unlock(&vo->in->lock);
++    return paused;
++}
++
+ int64_t vo_get_drop_count(struct vo *vo)
+ {
+     mp_mutex_lock(&vo->in->lock);
+--- a/video/out/vo.h
++++ b/video/out/vo.h
+@@ -541,6 +541,8 @@
+ void vo_seek_reset(struct vo *vo);
+ void vo_destroy(struct vo *vo);
+ void vo_set_paused(struct vo *vo, bool paused);
++bool vo_is_paused(struct vo *vo);
++void vo_redraw_on_pause(struct vo *vo);
+ int64_t vo_get_drop_count(struct vo *vo);
+ void vo_increment_drop_count(struct vo *vo, int64_t n);
+ int64_t vo_get_delayed_count(struct vo *vo);
+--- a/video/out/vo_libmpv.c
++++ b/video/out/vo_libmpv.c
+@@ -26,6 +26,15 @@
+ #include "player/client.h"
+ 
+ #include "libmpv.h"
++#include "lwe_frame_ticket.h"
++#include "mpv/lwe_async.h"
++
++static _Thread_local enum lwe_frame_status lwe_frame_status = LWE_FRAME_NO_FRAME;
++
++int mpv_lwe_frame_status_v1(void)
++{
++    return lwe_frame_status;
++}
+ 
+ #if HAVE_MACOS_COCOA_CB
+ #include "osdep/mac/app_bridge.h"
+@@ -91,6 +100,14 @@
+     bool redrawing;                 // next_frame was a redraw request
+     int64_t flip_count;
+     struct vo_frame *cur_frame;
++    struct lwe_frame_ticket lwe_frame;
++    struct lwe_swap_credit lwe_swap;
++    int64_t lwe_next_deadline;
++    struct vo_frame *lwe_deferred_frame;
++    int64_t lwe_deferred_deadline;
++    int64_t lwe_swap_deadline;
++    uint64_t lwe_dropped_frame_id;
++    bool lwe_retry_pending;
+     struct mp_image_params img_params;
+     int vp_w, vp_h;
+     bool flip;
+@@ -107,6 +124,7 @@
+     // --- All of these can only be accessed from mpv_render_*() API, for
+     //     which the user makes sure they're called synchronized.
+     struct render_backend *renderer;
++    mp_thread_id render_owner;
+     struct m_config_cache *vo_opts_cache;
+     struct mp_vo_opts *vo_opts;
+ };
+@@ -139,8 +157,20 @@
+ 
+ static void forget_frames(struct mpv_render_context *ctx, bool all)
+ {
++    lwe_invalidate_frame(&ctx->lwe_frame);
++    ctx->lwe_retry_pending = false;
++    ctx->lwe_next_deadline = 0;
++    TA_FREEP(&ctx->lwe_deferred_frame);
++    ctx->lwe_deferred_deadline = 0;
++    ctx->lwe_swap_deadline = 0;
++    lwe_expire_swap(&ctx->lwe_swap);
+     mp_cond_broadcast(&ctx->video_wait);
++    if (ctx->renderer && ctx->renderer->lwe_async) {
++        talloc_free(ctx->next_frame);
++        ctx->next_frame = NULL;
++    }
+     if (all) {
++        ctx->lwe_dropped_frame_id = 0;
+         talloc_free(ctx->cur_frame);
+         ctx->cur_frame = NULL;
+     }
+@@ -207,6 +237,7 @@
+         return err;
+     }
+ 
++    ctx->render_owner = mp_thread_current_id();
+     ctx->hwdec_devs = ctx->renderer->hwdec_devs;
+ 
+     for (int n = IMGFMT_START; n < IMGFMT_END; n++) {
+@@ -249,11 +280,20 @@
+     mp_mutex_unlock(&ctx->control_lock);
+ }
+ 
++static void check_render_owner(mpv_render_context *ctx)
++{
++    if (ctx->renderer && ctx->renderer->lwe_async &&
++        !mp_thread_id_equal(ctx->render_owner, mp_thread_current_id()))
++        abort();
++}
++
+ void mpv_render_context_free(mpv_render_context *ctx)
+ {
+     if (!ctx)
+         return;
+ 
++    check_render_owner(ctx);
++
+     // From here on, ctx becomes invisible and cannot be newly acquired. Only
+     // a VO could still hold a reference.
+     mp_set_main_render_context(ctx->client_api, ctx, false);
+@@ -333,12 +373,45 @@
+     return atomic_compare_exchange_strong(&ctx->in_use, &prev, true);
+ }
+ 
++// The libmpv VO enters its driver callbacks without holding the VO lock.
++static bool async_vo_paused(struct mpv_render_context *ctx)
++{
++    return ctx->vo && vo_is_paused(ctx->vo);
++}
++
++static void forget_deferred_frame(struct mpv_render_context *ctx)
++{
++    TA_FREEP(&ctx->lwe_deferred_frame);
++    ctx->lwe_deferred_deadline = 0;
++}
++
++// ctx->lock is held and next_frame still belongs to this attempt.
++static void drop_async_frame(struct mpv_render_context *ctx)
++{
++    ctx->lwe_dropped_frame_id = ctx->next_frame->frame_id;
++    TA_FREEP(&ctx->next_frame);
++    ctx->lwe_next_deadline = 0;
++    ctx->lwe_retry_pending = false;
++    ctx->redrawing = true;
++    lwe_invalidate_frame(&ctx->lwe_frame);
++    if (ctx->vo)
++        vo_increment_drop_count(ctx->vo, 1);
++    mp_cond_broadcast(&ctx->video_wait);
++}
++
+ int mpv_render_context_render(mpv_render_context *ctx, mpv_render_param *params)
+ {
++    check_render_owner(ctx);
++    lwe_frame_status = LWE_FRAME_FAILED;
+     mp_mutex_lock(&ctx->lock);
+ 
+     int do_render =
+         !GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_SKIP_RENDERING, int, 0);
++    bool async = ctx->renderer->lwe_async;
++    if (async && ctx->lwe_swap.outstanding) {
++        lwe_expire_swap(&ctx->lwe_swap);
++        mp_cond_broadcast(&ctx->video_wait);
++    }
+ 
+     if (do_render) {
+         int vp_w, vp_h;
+@@ -383,17 +456,48 @@
+     }
+     ctx->need_reset = false;
+ 
++    bool deferred = async && do_render && !ctx->next_frame &&
++                    ctx->lwe_deferred_frame;
++    int64_t frame_deadline = deferred ? ctx->lwe_deferred_deadline
++                                      : ctx->lwe_next_deadline;
++    if (async && lwe_frame_expired(frame_deadline, mp_time_ns()) &&
++        !async_vo_paused(ctx))
++    {
++        if (deferred) {
++            ctx->lwe_dropped_frame_id = ctx->lwe_deferred_frame->frame_id;
++            forget_deferred_frame(ctx);
++            ctx->lwe_retry_pending = false;
++        } else {
++            drop_async_frame(ctx);
++        }
++        mp_mutex_unlock(&ctx->lock);
++        lwe_frame_status = LWE_FRAME_NO_FRAME;
++        return 0;
++    }
++
+     struct vo_frame *frame = ctx->next_frame;
+     int64_t wait_present_count = ctx->present_count;
+-    if (frame) {
++    struct lwe_frame_ticket ticket = ctx->lwe_frame;
++    bool queued = frame != NULL;
++    if (async && do_render && frame) {
++        // Retain the VO's queued frame until the candidate is complete. The
++        // VO may still drop or replace it on its ordinary deadline.
++        frame = vo_frame_ref(frame);
++    } else if (frame) {
+         ctx->next_frame = NULL;
++        ctx->lwe_next_deadline = 0;
+         if (!(frame->redraw || !frame->current))
+             wait_present_count += 1;
+         mp_cond_broadcast(&ctx->video_wait);
+         talloc_free(ctx->cur_frame);
+         ctx->cur_frame = vo_frame_ref(frame);
++        if (async) {
++            ctx->redrawing = true;
++            lwe_invalidate_frame(&ctx->lwe_frame);
++            ctx->lwe_retry_pending = false;
++        }
+     } else {
+-        frame = vo_frame_ref(ctx->cur_frame);
++        frame = vo_frame_ref(deferred ? ctx->lwe_deferred_frame : ctx->cur_frame);
+         if (frame)
+             frame->redraw = true;
+         MP_STATS(ctx, "glcb-noframe");
+@@ -411,9 +515,77 @@
+     if (do_render)
+         err = ctx->renderer->fns->render(ctx->renderer, params, frame);
+ 
++    if (async && do_render) {
++        if (err > LWE_FRAME_NO_FRAME)
++            err = MPV_ERROR_GENERIC;
++
++        mp_mutex_lock(&ctx->lock);
++        bool current = lwe_same_frame(ctx->lwe_frame, ticket);
++        if (current && lwe_frame_expired(frame_deadline, mp_time_ns()) &&
++            !async_vo_paused(ctx))
++        {
++            if (deferred) {
++                ctx->lwe_dropped_frame_id = ctx->lwe_deferred_frame->frame_id;
++                forget_deferred_frame(ctx);
++                ctx->lwe_retry_pending = false;
++            } else {
++                drop_async_frame(ctx);
++            }
++            current = false;
++        }
++        if (err >= 0 && !current)
++            err = LWE_FRAME_NO_FRAME;
++        if (current) {
++            ctx->lwe_retry_pending = err == LWE_FRAME_PENDING;
++            if (queued && err == LWE_FRAME_COMPLETE) {
++                bool new_image = frame->current && !frame->redraw && !frame->repeat &&
++                    (!ctx->cur_frame || !ctx->cur_frame->current ||
++                     frame->frame_id != ctx->cur_frame->frame_id);
++                lwe_offer_swap(&ctx->lwe_swap, queued, new_image);
++                ctx->redrawing = !new_image;
++                if (new_image) {
++                    ctx->expected_flip_count = ctx->flip_count + 1;
++                    ctx->lwe_swap_deadline = async_vo_paused(ctx)
++                                           ? 0 : ctx->lwe_next_deadline;
++                }
++                talloc_free(ctx->cur_frame);
++                ctx->cur_frame = ctx->next_frame;
++                ctx->next_frame = NULL;
++                ctx->lwe_next_deadline = 0;
++                lwe_invalidate_frame(&ctx->lwe_frame);
++                mp_cond_broadcast(&ctx->video_wait);
++            } else if (deferred && err == LWE_FRAME_COMPLETE) {
++                talloc_free(ctx->cur_frame);
++                ctx->cur_frame = ctx->lwe_deferred_frame;
++                ctx->lwe_deferred_frame = NULL;
++                ctx->lwe_deferred_deadline = 0;
++                lwe_invalidate_frame(&ctx->lwe_frame);
++            } else if (queued && err == LWE_FRAME_NO_FRAME && !frame->current) {
++                // Consume a queued no-image notification without publishing a
++                // candidate. Leave a concurrently newer frame alone.
++                talloc_free(ctx->cur_frame);
++                ctx->cur_frame = ctx->next_frame;
++                ctx->next_frame = NULL;
++                ctx->lwe_next_deadline = 0;
++                lwe_invalidate_frame(&ctx->lwe_frame);
++                mp_cond_broadcast(&ctx->video_wait);
++            }
++        }
++        mp_mutex_unlock(&ctx->lock);
++    }
++
+     if (frame != &dummy)
+         talloc_free(frame);
+ 
++    if (err < 0)
++        return err;
++
++    if (async) {
++        lwe_frame_status = do_render ? err : LWE_FRAME_NO_FRAME;
++        // Async candidates never wait for their target time on the owner.
++        return 0;
++    }
++
+     if (GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
+                              int, 1))
+     {
+@@ -431,19 +603,28 @@
+     MP_STATS(ctx, "glcb-reportflip");
+ 
+     mp_mutex_lock(&ctx->lock);
+-    ctx->flip_count += 1;
+-    mp_cond_broadcast(&ctx->video_wait);
++    if (ctx->renderer->lwe_async && ctx->lwe_swap.outstanding &&
++        lwe_frame_expired(ctx->lwe_swap_deadline, mp_time_ns()))
++    {
++        lwe_expire_swap(&ctx->lwe_swap);
++        mp_cond_broadcast(&ctx->video_wait);
++    }
++    if (!ctx->renderer->lwe_async || lwe_report_swap(&ctx->lwe_swap)) {
++        ctx->flip_count += 1;
++        mp_cond_broadcast(&ctx->video_wait);
++    }
+     mp_mutex_unlock(&ctx->lock);
+ }
+ 
+ uint64_t mpv_render_context_update(mpv_render_context *ctx)
+ {
++    check_render_owner(ctx);
+     uint64_t res = 0;
+ 
+     mp_dispatch_queue_process(ctx->dispatch, 0);
+ 
+     mp_mutex_lock(&ctx->lock);
+-    if (ctx->next_frame)
++    if (ctx->next_frame || ctx->lwe_deferred_frame || ctx->lwe_retry_pending)
+         res |= MPV_RENDER_UPDATE_FRAME;
+     mp_mutex_unlock(&ctx->lock);
+     return res;
+@@ -452,6 +633,7 @@
+ int mpv_render_context_set_parameter(mpv_render_context *ctx,
+                                      mpv_render_param param)
+ {
++    check_render_owner(ctx);
+     return ctx->renderer->fns->set_parameter(ctx->renderer, param);
+ }
+ 
+@@ -465,7 +647,7 @@
+     case MPV_RENDER_PARAM_NEXT_FRAME_INFO: {
+         mpv_render_frame_info *info = param.data;
+         *info = (mpv_render_frame_info){0};
+-        struct vo_frame *frame = ctx->next_frame;
++        struct vo_frame *frame = ctx->next_frame ? ctx->next_frame : ctx->lwe_deferred_frame;
+         if (frame) {
+             info->flags =
+                 MPV_RENDER_FRAME_INFO_PRESENT |
+@@ -492,8 +674,26 @@
+ 
+     mp_mutex_lock(&ctx->lock);
+     mp_assert(!ctx->next_frame);
++    if (ctx->renderer->lwe_async && !async_vo_paused(ctx) &&
++        frame->frame_id && frame->frame_id == ctx->lwe_dropped_frame_id)
++    {
++        // The generic VO can request a full redraw of the dropped image.
++        // Keep the last completed image while playback is advancing.
++        ctx->redrawing = true;
++        mp_mutex_unlock(&ctx->lock);
++        return true;
++    }
++    forget_deferred_frame(ctx);
+     ctx->next_frame = vo_frame_ref(frame);
+-    ctx->expected_flip_count = ctx->flip_count + 1;
++    ctx->lwe_swap_deadline = 0;
++    ctx->lwe_next_deadline = ctx->renderer->lwe_async
++        ? lwe_frame_deadline(frame->can_drop, frame->still,
++                             frame->pts, frame->duration)
++        : 0;
++    lwe_invalidate_frame(&ctx->lwe_frame);
++    ctx->lwe_retry_pending = false;
++    if (!ctx->renderer->lwe_async)
++        ctx->expected_flip_count = ctx->flip_count + 1;
+     ctx->redrawing = frame->redraw || !frame->current;
+     mp_mutex_unlock(&ctx->lock);
+ 
+@@ -505,14 +705,22 @@
+ {
+     struct vo_priv *p = vo->priv;
+     struct mpv_render_context *ctx = p->ctx;
+-    int64_t until = mp_time_ns() + MP_TIME_MS_TO_NS(200);
++    int64_t now = mp_time_ns();
+ 
+     mp_mutex_lock(&ctx->lock);
++    int64_t deadline = ctx->next_frame ? ctx->lwe_next_deadline
++                                       : ctx->lwe_swap_deadline;
++    int64_t watchdog = lwe_flip_deadline(0, now, MP_TIME_MS_TO_NS(200));
++    bool wake_owner = false;
+ 
+     // Wait until frame was rendered
+     while (ctx->next_frame) {
++        bool paused = deadline && async_vo_paused(ctx);
++        int64_t until = deadline && !paused ? MPMIN(deadline, watchdog)
++                                            : watchdog;
+         if (mp_cond_timedwait_until(&ctx->video_wait, &ctx->lock, until)) {
+-            if (ctx->next_frame) {
++            if (ctx->next_frame && (mp_time_ns() >= watchdog ||
++                                   !async_vo_paused(ctx))) {
+                 MP_VERBOSE(vo, "mpv_render_context_render() not being called "
+                            "or stuck.\n");
+                 goto done;
+@@ -531,9 +739,14 @@
+     while (ctx->expected_flip_count > ctx->flip_count) {
+         // mpv_render_report_swap() is declared as optional API.
+         // Assume the user calls it consistently _if_ it's called at all.
+-        if (!ctx->flip_count)
++        if (!ctx->flip_count ||
++            (ctx->renderer->lwe_async && !ctx->lwe_swap.outstanding))
+             break;
++        int64_t until = deadline && !async_vo_paused(ctx)
++                     ? MPMIN(deadline, watchdog) : watchdog;
+         if (mp_cond_timedwait_until(&ctx->video_wait, &ctx->lock, until)) {
++            if (ctx->renderer->lwe_async)
++                lwe_expire_swap(&ctx->lwe_swap);
+             MP_VERBOSE(vo, "mpv_render_report_swap() not being called.\n");
+             goto done;
+         }
+@@ -543,15 +756,36 @@
+ 
+     // Cleanup after the API user is not reacting, or is being unusually slow.
+     if (ctx->next_frame) {
+-        talloc_free(ctx->cur_frame);
+-        ctx->cur_frame = ctx->next_frame;
+-        ctx->next_frame = NULL;
+-        ctx->present_count += 2;
+-        mp_cond_signal(&ctx->video_wait);
+-        vo_increment_drop_count(vo, 1);
++        bool paused = ctx->lwe_next_deadline && async_vo_paused(ctx);
++        switch (lwe_unconsumed_frame(ctx->lwe_next_deadline, mp_time_ns(), paused)) {
++        case LWE_DROP_FRAME:
++            drop_async_frame(ctx);
++            break;
++        case LWE_DEFER_FRAME:
++            // Keep the deadline when releasing the VO after the watchdog.
++            ctx->lwe_deferred_frame = ctx->next_frame;
++            ctx->lwe_deferred_deadline = ctx->lwe_next_deadline;
++            ctx->next_frame = NULL;
++            ctx->lwe_next_deadline = 0;
++            lwe_invalidate_frame(&ctx->lwe_frame);
++            wake_owner = true;
++            break;
++        case LWE_KEEP_STILL_FRAME:
++            talloc_free(ctx->cur_frame);
++            ctx->cur_frame = ctx->next_frame;
++            ctx->next_frame = NULL;
++            ctx->lwe_next_deadline = 0;
++            lwe_invalidate_frame(&ctx->lwe_frame);
++            ctx->present_count += 2;
++            mp_cond_signal(&ctx->video_wait);
++            vo_increment_drop_count(vo, 1);
++            break;
++        }
+     }
+ 
+     mp_mutex_unlock(&ctx->lock);
++    if (wake_owner)
++        update(ctx);
+ }
+ 
+ static int query_format(struct vo *vo, int format)
+@@ -615,12 +849,14 @@
+         return VO_TRUE;
+     case VOCTRL_SET_PANSCAN:
+         mp_mutex_lock(&ctx->lock);
++        lwe_invalidate_frame(&ctx->lwe_frame);
+         ctx->need_resize = true;
+         mp_mutex_unlock(&ctx->lock);
+         vo->want_redraw = true;
+         return VO_TRUE;
+     case VOCTRL_UPDATE_RENDER_OPTS:
+         mp_mutex_lock(&ctx->lock);
++        lwe_invalidate_frame(&ctx->lwe_frame);
+         ctx->need_update_external = true;
+         mp_mutex_unlock(&ctx->lock);
+         vo->want_redraw = true;
+@@ -735,6 +971,8 @@
+     ctx->need_update_external = true;
+     mp_mutex_unlock(&ctx->lock);
+ 
++    if (ctx->renderer->lwe_async)
++        vo_redraw_on_pause(vo);
+     vo->hwdec_devs = ctx->hwdec_devs;
+     control(vo, VOCTRL_PREINIT, NULL);
+ 

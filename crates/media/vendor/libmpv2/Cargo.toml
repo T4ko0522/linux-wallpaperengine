@@ -1,0 +1,14 @@
+[package]
+name = "libmpv2"
+version = "7.0.1"
+edition = "2024"
+license = "LGPL-2.1"
+build = "build.rs"
+repository = "https://github.com/kohsine/libmpv-rs"
+[dependencies]
+libmpv2-sys = "=4.0.1"
+[features]
+default = ["render"]
+render = []
+build_libmpv = []
+
