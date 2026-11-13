@@ -55,76 +55,6 @@
       }
     },
     {
-      "number": 370,
-      "title": "Desktop Icons Disappear on KDE Plasma",
-      "url": "https://github.com/Almamu/linux-wallpaperengine/issues/370",
-      "upstream_state": "OPEN",
-      "updated_at": "2026-03-01T02:02:50Z",
-      "labels": [
-        "bug"
-      ],
-      "assessment": "reviewed",
-      "phase": "P2/P5",
-      "acceptance": "KDE上で壁紙とデスクトップのアイコン・右クリック操作が共存する。壁紙の入力可否を別に検証する。",
-      "evidence": [
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3465940212",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3539332210",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3574303682",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3594632803",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3610426323",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3649425528",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3689309277",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3689409916",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3702042364",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3702093876",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3702110079",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3702126459",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3702130459",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3702342026",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3707154559",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3707267558",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3708453327",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3716808286",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3733278007",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3737258655",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3922446013",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3922598458",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3947957697",
-        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3978849305",
-        "../src/WallpaperEngine/Render/Drivers/Output/WaylandOutputViewport.cpp",
-        "https://github.com/CaptSilver/wallpaper-engine-kde-plugin",
-        "https://github.com/Acters/linux-wallpaperengine/tree/wayland-layer-cli"
-      ],
-      "source_sha256": "b847d36e342d4deb167790630c0f03cb103cf1b67bf5bb0714d79cf3d768a217",
-      "comment_count": 24,
-      "needs_review": true,
-      "present_in_snapshot": true,
-      "reproduction": "Plasma 6.3.4〜6.5.4のWaylandでroot出力を起動し、background/bottomとマウス入力の有無を比較する。",
-      "environment": "Kubuntu 25.04/25.10、CachyOS、Fedora 43、ArchのKWin Wayland。",
-      "upstream_findings": "bottomへの変更提案は後続コメントで失敗し、提案元も再試験で無効と訂正。現行WaylandOutputViewportは4層と入力領域切替を持つが、アイコン共存の証拠ではない。KDEプラグインの試作とBazziteでの成功報告はあるが外部実装は未取得。",
-      "wait_reason": "KWinの壁紙・FolderViewと出力面の重なりを再現し、renderer分離を利用したプラグイン統合の範囲を決める。単なる層変更で解決済みにしない。",
-      "review_basis": {
-        "source_sha256": "b847d36e342d4deb167790630c0f03cb103cf1b67bf5bb0714d79cf3d768a217",
-        "comment_count": 24,
-        "local_only": true,
-        "unavailable_references": [
-          "添付画像、KDE議論、vibe/glavaの外部Issue、Actersのfork、CaptSilverのKDEプラグイン実装（保存対象外）"
-        ]
-      },
-      "related_issues": [
-        8,
-        685
-      ],
-      "selection": {
-        "status": "included",
-        "category": "reproducible_bug",
-        "reason": "Plasma/KWin Waylandの複数バージョンでアイコン消失を追試し、bottom変更の改善説も後続で撤回されている。",
-        "basis": "upstream_reproduction_and_current_code",
-        "local_reproduction": "not_run_in_this_selection"
-      }
-    },
-    {
       "number": 438,
       "title": "Wallpaper disappears under hyprland from time to time: Compositor closed our LS, freeing data...",
       "url": "https://github.com/Almamu/linux-wallpaperengine/issues/438",
@@ -364,7 +294,8 @@
       "acceptance": "FPS によらず音声解析が遅延を蓄積せず、10ms/750ms の捕捉設定を測定値で確認できる。",
       "evidence": [
         "本文の計測表と両修正の提案",
-        "Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp の buffer attrs・update、git show a0ddce5"
+        "Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp の buffer attrs・update、git show a0ddce5",
+        "2026-11-13: src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp の Capture::update（maxEventsPerUpdate = 32）と selectMonitor の buffer attrs を確認。現行遅延は未測定。"
       ],
       "source_sha256": "73d02d4c83bc66d05cb552ab7c1c4030aa7f377dff762f850ffd2526612ca1f9",
       "comment_count": 0,
@@ -372,7 +303,7 @@
       "present_in_snapshot": true,
       "reproduction": "スペクトラム反応素材に急な音を入力し、同一時計で音の開始と輝度の30%閾値を測り、30/60fps で捕捉キューと描画時間を比較する。",
       "environment": "Arch/Omarchy 7.1.8、Hyprland Wayland、PipeWire 1.6.8、Focusrite Scarlett 18i16、r627。",
-      "upstream_findings": "現行 recorder は /100 のため 100ms と7.5秒の値になり、update は非ブロッキング iterate 1回。報告の146ms、fragsizeのみ2287ms、両方30msは作者計測。#694 は再接続でありこの処理を修正していない。",
+      "upstream_findings": "報告時のmainloop処理は描画フレームごとに非ブロッキングiterate 1回。現行Capture::updateは最大32回の非ブロッキング反復へ変更済み。fragsizeはpa_bytes_per_second / 10（100ms）、maxlengthはfragsize + pa_bytes_per_second * 750 / 100（合計7.6秒相当）のままで、10ms/750msの受け入れ条件は未達。報告の146ms、fragsizeのみ2287ms、両方30msは報告者の計測であり、現行実装の遅延・backlogは未検証。",
       "wait_reason": "時刻同期で音声捕捉と per-frame 平滑化を分け、負荷と長時間の backlog を P2 で確認する。",
       "review_basis": {
         "source_sha256": "73d02d4c83bc66d05cb552ab7c1c4030aa7f377dff762f850ffd2526612ca1f9",
@@ -387,7 +318,7 @@
       "selection": {
         "status": "included",
         "category": "reproducible_bug",
-        "reason": "録音バッファとmainloop処理を変えた比較測定があり、現行にも該当するfragsize計算と1回のみのiterateが残る。",
+        "reason": "録音バッファとmainloop処理を変えた上流の比較測定がある。現行ではmainloopは上限付き反復へ変更済みだが、fragsize/maxlengthの計算は未修正で、遅延の受け入れ証拠も未取得のため採用を維持する。",
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
       }
@@ -5987,7 +5918,11 @@
     "date": "2026-11-12",
     "criteria": "具体的入力・操作・環境と観測結果があり、上流の再現/追試と現行コードが整合するバグのみ採用。ローカル実測済みとの意味ではない。",
     "excluded": "機能要望・質問・文書、重複、修正/変更後の再現不明、素材/ログ不足、コード上の疑いだけのもの。",
-    "new_issues": "issuesには採用済みと同期で追加された選別待ちが入る。selection.status=includedだけを採用件数・完了条件に数え、未設定は採用未確定とする。"
+    "new_issues": "issuesには採用済みと同期で追加された選別待ちが入る。selection.status=includedだけを採用件数・完了条件に数え、未設定は採用未確定とする。",
+    "scope_decision": {
+      "date": "2026-11-13",
+      "reason": "KDEを必須環境に含めないユーザー判断により#370を完了対象から除外。初回評価の採用17件・除外237件から、採用16件・除外238件へ変更。除外は修正完了と数えない。"
+    }
   },
   "excluded_issues": [
     {
@@ -11086,6 +11021,84 @@
         "reason": "具体的な現行再現を裏付ける証拠が不足するため除外。追加確認事項: ネイティブ PipeWire と Pulse 互換出力の sink-input 可視性、自己 PID 除外と mute 更新を照合する。",
         "basis": "local_assessment",
         "reconsideration": "新しい具体的再現条件と現行での観測結果が得られた場合だけ再選別する。"
+      }
+    },
+    {
+      "number": 370,
+      "title": "Desktop Icons Disappear on KDE Plasma",
+      "url": "https://github.com/Almamu/linux-wallpaperengine/issues/370",
+      "upstream_state": "OPEN",
+      "updated_at": "2026-03-01T02:02:50Z",
+      "labels": [
+        "bug"
+      ],
+      "assessment": "reviewed",
+      "phase": "P2/P5",
+      "acceptance": "KDE上で壁紙とデスクトップのアイコン・右クリック操作が共存する。壁紙の入力可否を別に検証する。",
+      "evidence": [
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3465940212",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3539332210",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3574303682",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3594632803",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3610426323",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3649425528",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3689309277",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3689409916",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3702042364",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3702093876",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3702110079",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3702126459",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3702130459",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3702342026",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3707154559",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3707267558",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3708453327",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3716808286",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3733278007",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3737258655",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3922446013",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3922598458",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3947957697",
+        "https://github.com/Almamu/linux-wallpaperengine/issues/370#issuecomment-3978849305",
+        "../src/WallpaperEngine/Render/Drivers/Output/WaylandOutputViewport.cpp",
+        "https://github.com/CaptSilver/wallpaper-engine-kde-plugin",
+        "https://github.com/Acters/linux-wallpaperengine/tree/wayland-layer-cli"
+      ],
+      "source_sha256": "b847d36e342d4deb167790630c0f03cb103cf1b67bf5bb0714d79cf3d768a217",
+      "comment_count": 24,
+      "needs_review": true,
+      "present_in_snapshot": true,
+      "reproduction": "Plasma 6.3.4〜6.5.4のWaylandでroot出力を起動し、background/bottomとマウス入力の有無を比較する。",
+      "environment": "Kubuntu 25.04/25.10、CachyOS、Fedora 43、ArchのKWin Wayland。",
+      "upstream_findings": "bottomへの変更提案は後続コメントで失敗し、提案元も再試験で無効と訂正。現行WaylandOutputViewportは4層と入力領域切替を持つが、アイコン共存の証拠ではない。KDEプラグインの試作とBazziteでの成功報告はあるが外部実装は未取得。",
+      "wait_reason": "KWinの壁紙・FolderViewと出力面の重なりを再現し、renderer分離を利用したプラグイン統合の範囲を決める。単なる層変更で解決済みにしない。",
+      "review_basis": {
+        "source_sha256": "b847d36e342d4deb167790630c0f03cb103cf1b67bf5bb0714d79cf3d768a217",
+        "comment_count": 24,
+        "local_only": true,
+        "unavailable_references": [
+          "添付画像、KDE議論、vibe/glavaの外部Issue、Actersのfork、CaptSilverのKDEプラグイン実装（保存対象外）"
+        ]
+      },
+      "related_issues": [
+        8,
+        685
+      ],
+      "selection": {
+        "status": "excluded",
+        "category": "outside_required_environment",
+        "date": "2026-11-13",
+        "reason": "KDEを今回の必須環境に含めない方針を優先し、ユーザーの明示判断により今回の完了条件から除外する。修正完了や再現性の否定を意味しない。",
+        "basis": "explicit_user_scope_decision",
+        "local_reproduction": "not_run_in_this_selection",
+        "previous_selection": {
+          "status": "included",
+          "category": "reproducible_bug",
+          "reason": "Plasma/KWin Waylandの複数バージョンでアイコン消失を追試し、bottom変更の改善説も後続で撤回されている。",
+          "basis": "upstream_reproduction_and_current_code",
+          "local_reproduction": "not_run_in_this_selection"
+        }
       }
     },
     {

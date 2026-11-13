@@ -23,6 +23,39 @@ EXCLUDED_SELECTION = {
 
 
 class SyncTests(unittest.TestCase):
+    def test_kde_scope_exclusion_and_original_review_survive_refresh(self):
+        original = {
+            'number': 370, 'assessment': 'reviewed', 'phase': 'P2/P5',
+            'acceptance': 'Wallpaper and desktop icons coexist',
+            'evidence': ['Saved upstream reproduction'],
+            'reproduction': 'Start wallpaper with desktop icons enabled',
+            'environment': 'KDE Wayland',
+            'upstream_findings': 'Changing layers did not resolve the issue',
+            'wait_reason': 'Verify compositor integration',
+            'review_basis': {'local_only': True, 'source_sha256': 'previous digest'},
+            'source_sha256': 'previous digest', 'needs_review': False,
+            'selection': {
+                'status': 'excluded', 'basis': 'explicit_user_scope_decision',
+                'reason': 'KDE is outside the required environment',
+                'date': '2026-11-13',
+                'previous_selection': {
+                    'status': 'included', 'category': 'reproducible_bug',
+                    'reason': 'Repeated upstream reproduction',
+                    'basis': 'upstream_reproduction_and_current_code',
+                },
+            },
+        }
+        inventory = {'issues': [], 'excluded_issues': [original]}
+        refreshed = sync.merge_issues(inventory, [issue(370)], [])
+        self.assertEqual(refreshed['issues'], [])
+        self.assertEqual([item['number'] for item in refreshed['excluded_issues']], [370])
+        excluded = refreshed['excluded_issues'][0]
+        for field in ('selection', 'assessment', 'phase', 'acceptance', 'evidence',
+                      'reproduction', 'environment', 'upstream_findings', 'wait_reason', 'review_basis'):
+            self.assertEqual(excluded[field], original[field], field)
+        self.assertEqual(excluded['upstream_state'], 'OPEN')
+        self.assertTrue(excluded['needs_review'])
+
     def test_changed_excluded_issue_keeps_its_selection_and_assessment(self):
         inventory = {'issues': [], 'excluded_issues': [{
             'number': 2, 'assessment': 'reviewed', 'phase': 'P2',
