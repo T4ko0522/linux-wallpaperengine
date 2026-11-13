@@ -1,0 +1,36 @@
+[
+  {
+    "audio": false,
+    "file": "index.html",
+    "properties": 1,
+    "title": "Ignored ID and properties",
+    "type": "web",
+    "workshopid": null
+  },
+  {
+    "audio": false,
+    "file": "movie.mp4",
+    "properties": 0,
+    "title": "Ignored object ID",
+    "type": "video",
+    "workshopid": null
+  },
+  {
+    "audio": true,
+    "file": "index.html",
+    "properties": 1,
+    "title": "Clock",
+    "type": "web",
+    "workshopid": "123"
+  },
+  {
+    "audio": false,
+    "file": "movie.mp4",
+    "properties": 0,
+    "title": "Movie",
+    "type": "video",
+    "workshopid": "456"
+  },
+  "rejected",
+  "rejected"
+]

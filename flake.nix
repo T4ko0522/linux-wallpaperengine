@@ -63,6 +63,13 @@
             rustfmt
           ];
           packages = {
+            web-host = import ./nix/web-host-package.nix { inherit pkgs cef; };
+            scene = import ./nix/scene-package.nix { inherit pkgs; };
+            rust-app = import ./nix/rust-package.nix {
+              inherit pkgs;
+              scene = packages.scene;
+              webHost = packages.web-host;
+            };
             default = mkPackage {
               src = workspaceSource;
               version = "0-unstable";

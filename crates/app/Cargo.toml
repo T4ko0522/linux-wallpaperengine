@@ -1,0 +1,21 @@
+[package]
+name = "wallpaperengine-app"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+glow = "=0.16.0"
+serde.workspace = true
+serde_json.workspace = true
+wallpaperengine-protocol = { path = "../protocol" }
+wallpaperengine-runtime = { path = "../runtime" }
+libc = "0.2"
+
+wallpaperengine-platform = { path = "../platform" }
+wallpaperengine-media = { path = "../media" }
+wallpaperengine-resources = { path = "../resources" }
+
+wallpaperengine-scene = { path = "../scene" }
+wallpaperengine-legacy-scene = { path = "../legacy-scene" }
+

@@ -1,0 +1,236 @@
+[
+  {
+    "autosize": false,
+    "cropoffset": [
+      0.0,
+      0.0
+    ],
+    "fullscreen": false,
+    "height": null,
+    "material": "missing/material.json",
+    "nopadding": false,
+    "passthrough": false,
+    "puppet": null,
+    "solidlayer": false,
+    "width": null
+  },
+  {
+    "autosize": true,
+    "cropoffset": [
+      1.5,
+      -2.25
+    ],
+    "fullscreen": true,
+    "height": 0,
+    "material": "",
+    "nopadding": true,
+    "passthrough": true,
+    "puppet": "../missing.mdl",
+    "solidlayer": true,
+    "width": -24
+  },
+  {
+    "autosize": false,
+    "cropoffset": [
+      0.0,
+      0.0
+    ],
+    "fullscreen": false,
+    "height": null,
+    "material": "x",
+    "nopadding": false,
+    "passthrough": false,
+    "puppet": null,
+    "solidlayer": false,
+    "width": null
+  },
+  {
+    "autosize": false,
+    "cropoffset": [
+      3.5,
+      3.5
+    ],
+    "fullscreen": false,
+    "height": -16,
+    "material": "x",
+    "nopadding": false,
+    "passthrough": false,
+    "puppet": null,
+    "solidlayer": false,
+    "width": 24
+  },
+  {
+    "autosize": false,
+    "cropoffset": [
+      -0.0,
+      -0.0
+    ],
+    "fullscreen": false,
+    "height": 0,
+    "material": "x",
+    "nopadding": false,
+    "passthrough": false,
+    "puppet": null,
+    "solidlayer": false,
+    "width": 1
+  },
+  {
+    "autosize": false,
+    "cropoffset": [
+      0.0010000000474974513,
+      2.5
+    ],
+    "fullscreen": false,
+    "height": -2147483648,
+    "material": "x",
+    "nopadding": false,
+    "passthrough": false,
+    "puppet": null,
+    "solidlayer": false,
+    "width": 2147483647
+  },
+  {
+    "autosize": false,
+    "cropoffset": [
+      0.0,
+      0.0
+    ],
+    "fullscreen": false,
+    "height": -2147483648,
+    "material": "x",
+    "nopadding": false,
+    "passthrough": false,
+    "puppet": null,
+    "solidlayer": false,
+    "width": 2147483647
+  },
+  {
+    "autosize": false,
+    "cropoffset": [
+      1.0,
+      2.0
+    ],
+    "fullscreen": false,
+    "height": null,
+    "material": "x",
+    "nopadding": false,
+    "passthrough": false,
+    "puppet": null,
+    "solidlayer": false,
+    "width": null
+  },
+  {
+    "autosize": false,
+    "cropoffset": [
+      0.0,
+      0.0
+    ],
+    "fullscreen": false,
+    "height": null,
+    "material": "x",
+    "nopadding": false,
+    "passthrough": false,
+    "puppet": null,
+    "solidlayer": false,
+    "width": null
+  },
+  {
+    "autosize": false,
+    "cropoffset": [
+      0.0,
+      0.0
+    ],
+    "fullscreen": false,
+    "height": 16,
+    "material": "materials/rectangle.json",
+    "nopadding": false,
+    "passthrough": false,
+    "puppet": null,
+    "solidlayer": false,
+    "width": 24
+  },
+  {
+    "autosize": false,
+    "cropoffset": [
+      0.0,
+      0.0
+    ],
+    "fullscreen": false,
+    "height": 32,
+    "material": "materials/card.json",
+    "nopadding": false,
+    "passthrough": false,
+    "puppet": "models/card.mdl",
+    "solidlayer": false,
+    "width": 32
+  },
+  "rejected",
+  "rejected",
+  "rejected",
+  "rejected",
+  "rejected",
+  "rejected",
+  "rejected",
+  "rejected",
+  "rejected",
+  {
+    "autosize": false,
+    "cropoffset": [
+      1.1529216420458004e+18,
+      1.1529216420458004e+18
+    ],
+    "fullscreen": false,
+    "height": null,
+    "material": "x",
+    "nopadding": false,
+    "passthrough": false,
+    "puppet": null,
+    "solidlayer": false,
+    "width": null
+  },
+  {
+    "autosize": false,
+    "cropoffset": [
+      -1.1529216420458004e+18,
+      -1.1529216420458004e+18
+    ],
+    "fullscreen": false,
+    "height": null,
+    "material": "x",
+    "nopadding": false,
+    "passthrough": false,
+    "puppet": null,
+    "solidlayer": false,
+    "width": null
+  },
+  {
+    "autosize": false,
+    "cropoffset": [
+      9.223373136366404e+18,
+      9.223373136366404e+18
+    ],
+    "fullscreen": false,
+    "height": null,
+    "material": "x",
+    "nopadding": false,
+    "passthrough": false,
+    "puppet": null,
+    "solidlayer": false,
+    "width": null
+  },
+  {
+    "autosize": false,
+    "cropoffset": [
+      2.0,
+      -6.0
+    ],
+    "fullscreen": false,
+    "height": null,
+    "material": "x",
+    "nopadding": false,
+    "passthrough": false,
+    "puppet": null,
+    "solidlayer": false,
+    "width": null
+  }
+]

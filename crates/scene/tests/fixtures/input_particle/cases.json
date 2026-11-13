@@ -1,0 +1,241 @@
+[
+  {
+    "name": "inline-defaults",
+    "input": {
+      "particle": {}
+    }
+  },
+  {
+    "name": "null-instance",
+    "input": {
+      "particle": {},
+      "instanceoverride": null
+    }
+  },
+  {
+    "name": "empty-instance",
+    "input": {
+      "particle": {},
+      "instanceoverride": {}
+    }
+  },
+  {
+    "name": "scalar-instance",
+    "input": {
+      "particle": {},
+      "instanceoverride": false
+    }
+  },
+  {
+    "name": "array-instance",
+    "input": {
+      "particle": {},
+      "instanceoverride": []
+    }
+  },
+  {
+    "name": "null-instance-fields",
+    "input": {
+      "particle": {},
+      "instanceoverride": {
+        "enabled": null,
+        "alpha": null,
+        "size": null,
+        "lifetime": null,
+        "rate": null,
+        "speed": null,
+        "count": null,
+        "color": null,
+        "colorn": null
+      }
+    }
+  },
+  {
+    "name": "wrapper-settings",
+    "input": {
+      "particle": {},
+      "scale": {
+        "value": "2 3 4",
+        "user": "scale"
+      },
+      "angles": {
+        "value": "0 90 0",
+        "user": {
+          "name": "rotation",
+          "condition": "enabled"
+        }
+      },
+      "visible": {
+        "value": false,
+        "script": "return value",
+        "scriptproperties": {
+          "show": true
+        }
+      },
+      "parallaxDepth": {
+        "value": "1.5 -2",
+        "user": "depth"
+      },
+      "instanceoverride": {
+        "enabled": {
+          "value": true,
+          "user": {
+            "name": "enabled",
+            "condition": "on"
+          }
+        },
+        "alpha": {
+          "value": 0.5,
+          "script": "return value",
+          "scriptproperties": {
+            "gain": 0.25
+          }
+        },
+        "size": {
+          "value": 5,
+          "user": "size"
+        },
+        "lifetime": 1.5,
+        "rate": 0,
+        "speed": true,
+        "count": 3,
+        "color": "#abc",
+        "colorn": "1 2 3"
+      }
+    }
+  },
+  {
+    "name": "optional-null-wrapper-settings",
+    "input": {
+      "particle": {},
+      "scale": null,
+      "angles": null,
+      "visible": null,
+      "parallaxDepth": null
+    }
+  },
+  {
+    "name": "case-sensitive-fields",
+    "input": {
+      "particle": {},
+      "parallaxdepth": "1 2",
+      "instanceOverride": {
+        "enabled": true
+      }
+    }
+  },
+  {
+    "name": "normal-setting-color-with-conditional",
+    "input": {
+      "particle": {},
+      "instanceoverride": {
+        "color": {
+          "value": "#0f08",
+          "user": {
+            "name": "choice",
+            "condition": "on"
+          }
+        },
+        "colorn": {
+          "value": null
+        }
+      }
+    }
+  },
+  {
+    "name": "reference-defaults",
+    "input": {
+      "particle": "particles/snow.json"
+    },
+    "particle_reads": [
+      "particles/snow.json"
+    ]
+  },
+  {
+    "name": "reference-settings",
+    "input": {
+      "particle": "particles/ snow.json",
+      "parallaxDepth": 0.25,
+      "instanceoverride": {
+        "enabled": false,
+        "colorn": "0.1 0.2 0.3"
+      }
+    },
+    "particle_reads": [
+      "particles/ snow.json"
+    ]
+  },
+  {
+    "name": "inline-keeps-unknown-and-definition-fields",
+    "input": {
+      "particle": {
+        "unknown": {
+          "future": [
+            false,
+            null,
+            {
+              "x": 3
+            }
+          ]
+        },
+        "material": 42,
+        "emitter": "not-array",
+        "maxcount": 17
+      },
+      "instanceoverride": {
+        "enabled": true
+      }
+    }
+  },
+  {
+    "name": "setting-missing-value",
+    "input": {
+      "particle": {},
+      "instanceoverride": {
+        "alpha": {
+          "script": "x"
+        }
+      }
+    },
+    "native_error": "User setting must have a value"
+  },
+  {
+    "name": "setting-wrong-script-type",
+    "input": {
+      "particle": {},
+      "parallaxDepth": {
+        "value": "1 2",
+        "script": false
+      }
+    },
+    "native_error": "type must be string, but is boolean"
+  },
+  {
+    "name": "abi-inline-particle",
+    "input": {
+      "id": 1,
+      "name": "Particle",
+      "origin": "80 48 0",
+      "particle": {
+        "maxcount": 4,
+        "material": "materials/particle.json",
+        "emitter": [
+          {
+            "name": "boxrandom",
+            "instantaneous": 1,
+            "rate": 0,
+            "distancemin": "0 0 0",
+            "distancemax": "0 0 0"
+          }
+        ]
+      }
+    },
+    "source": [
+      "tests/abi/fixtures/particle/scene.json",
+      0
+    ],
+    "material_loads": [
+      "materials/particle.json"
+    ]
+  }
+]

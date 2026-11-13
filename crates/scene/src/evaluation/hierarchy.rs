@@ -1,0 +1,313 @@
+use crate::input::{ObjectKind, SceneInput};
+use glam::{Vec2, Vec3};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HierarchyLimits {
+    pub max_nodes: usize,
+    /// Maximum number of parent edges from a node to its root.
+    pub max_depth: usize,
+}
+
+/// Already-resolved values for a slot in authored object order. The caller
+/// supplies the Image or Text settings for those kinds and the group settings
+/// for other kinds. All coordinates and angles must be finite.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LocalObjectSnapshot {
+    pub origin: Vec3,
+    pub scale: Vec3,
+    /// Radians. Hierarchy composition uses Z and ignores Text's own rotation.
+    pub angles: Vec3,
+    pub visible: bool,
+}
+
+/// Values for Image/Text consumers and for composing ancestor transforms.
+/// Particle render transforms and other per-kind rendering are separate.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedObjectSnapshot {
+    pub origin: Vec3,
+    pub scale: Vec3,
+    pub angle: f32,
+    /// Local visibility and all ancestor visibilities.
+    pub visible: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HierarchyError {
+    Cancelled,
+    Allocation,
+    NodeLimit {
+        count: usize,
+        max: usize,
+    },
+    MissingParent {
+        slot: usize,
+        id: i32,
+        parent_id: i32,
+    },
+    AmbiguousParent {
+        slot: usize,
+        id: i32,
+        parent_id: i32,
+    },
+    SelfParent {
+        slot: usize,
+        id: i32,
+    },
+    Cycle {
+        slot: usize,
+        id: i32,
+    },
+    DepthLimit {
+        slot: usize,
+        id: i32,
+        max: usize,
+    },
+    SnapshotLength {
+        expected: usize,
+        actual: usize,
+    },
+    NonFiniteLocal {
+        slot: usize,
+        id: i32,
+    },
+    NonFiniteResolved {
+        slot: usize,
+        id: i32,
+    },
+}
+
+impl std::fmt::Display for HierarchyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "scene hierarchy: {self:?}")
+    }
+}
+
+impl std::error::Error for HierarchyError {}
+
+#[derive(Debug)]
+struct Node {
+    id: i32,
+    parent: Option<usize>,
+    kind: ObjectKind,
+}
+
+/// Immutable topology. Slots use authored object order and remain stable
+/// when IDs are duplicated without being used as a parent reference.
+#[derive(Debug)]
+pub struct SceneHierarchy {
+    nodes: Vec<Node>,
+    parent_first: Vec<usize>,
+}
+
+impl SceneHierarchy {
+    /// Compile an O(n log n) parent lookup and an iterative evaluation order.
+    /// Cancellation is cooperative, including checks around sorting.
+    pub fn compile(
+        scene: &SceneInput,
+        limits: HierarchyLimits,
+        cancel: &AtomicBool,
+    ) -> Result<Self, HierarchyError> {
+        checkpoint(cancel)?;
+        let count = scene.objects.len();
+        if count > limits.max_nodes {
+            return Err(HierarchyError::NodeLimit {
+                count,
+                max: limits.max_nodes,
+            });
+        }
+        let mut index = reserved(count)?;
+        for (slot, object) in scene.objects.iter().enumerate() {
+            checkpoint(cancel)?;
+            index.push((object.common.id, slot));
+        }
+        index.sort_unstable();
+        checkpoint(cancel)?;
+
+        let mut nodes = reserved(count)?;
+        for (slot, object) in scene.objects.iter().enumerate() {
+            checkpoint(cancel)?;
+            let id = object.common.id;
+            let parent = object
+                .common
+                .parent
+                .map(|parent_id| {
+                    let first = index.partition_point(|(id, _)| *id < parent_id);
+                    let Some(&(_, parent_slot)) =
+                        index.get(first).filter(|(id, _)| *id == parent_id)
+                    else {
+                        return Err(HierarchyError::MissingParent {
+                            slot,
+                            id,
+                            parent_id,
+                        });
+                    };
+                    if index.get(first + 1).is_some_and(|(id, _)| *id == parent_id) {
+                        return Err(HierarchyError::AmbiguousParent {
+                            slot,
+                            id,
+                            parent_id,
+                        });
+                    }
+                    if slot == parent_slot {
+                        return Err(HierarchyError::SelfParent { slot, id });
+                    }
+                    Ok(parent_slot)
+                })
+                .transpose()?;
+            nodes.push(Node {
+                id,
+                parent,
+                kind: object.kind(),
+            });
+        }
+        let parent_first = parent_first(&nodes, limits.max_depth, cancel)?;
+        checkpoint(cancel)?;
+        Ok(Self {
+            nodes,
+            parent_first,
+        })
+    }
+
+    /// Evaluate every slot from a complete frame snapshot in O(n) time.
+    /// The caller owns property/script evaluation and any frame identity.
+    pub fn evaluate(
+        &self,
+        locals: &[LocalObjectSnapshot],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<ResolvedObjectSnapshot>, HierarchyError> {
+        checkpoint(cancel)?;
+        let count = self.nodes.len();
+        if locals.len() != count {
+            return Err(HierarchyError::SnapshotLength {
+                expected: count,
+                actual: locals.len(),
+            });
+        }
+        let mut resolved = reserved(count)?;
+        for (slot, (node, local)) in self.nodes.iter().zip(locals).enumerate() {
+            checkpoint(cancel)?;
+            if !local.origin.is_finite() || !local.scale.is_finite() || !local.angles.is_finite() {
+                return Err(HierarchyError::NonFiniteLocal { slot, id: node.id });
+            }
+            resolved.push(ResolvedObjectSnapshot {
+                origin: local.origin,
+                scale: local.scale,
+                angle: if node.kind == ObjectKind::Text {
+                    0.0
+                } else {
+                    local.angles.z
+                },
+                visible: local.visible,
+            });
+        }
+        for &slot in &self.parent_first {
+            checkpoint(cancel)?;
+            let node = &self.nodes[slot];
+            if let Some(parent) = node.parent {
+                let state = compose(resolved[parent], resolved[slot]);
+                if !state.origin.is_finite() || !state.scale.is_finite() || !state.angle.is_finite()
+                {
+                    return Err(HierarchyError::NonFiniteResolved { slot, id: node.id });
+                }
+                resolved[slot] = state;
+            }
+        }
+        checkpoint(cancel)?;
+        Ok(resolved)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Visit {
+    New,
+    Active,
+    Done(usize),
+}
+
+fn parent_first(
+    nodes: &[Node],
+    max_depth: usize,
+    cancel: &AtomicBool,
+) -> Result<Vec<usize>, HierarchyError> {
+    let mut states = reserved(nodes.len())?;
+    states.resize(nodes.len(), Visit::New);
+    let mut order = reserved(nodes.len())?;
+    let mut path = reserved(nodes.len())?;
+    for slot in 0..nodes.len() {
+        checkpoint(cancel)?;
+        let mut next = Some(slot);
+        while let Some(slot) = next {
+            checkpoint(cancel)?;
+            match states[slot] {
+                Visit::Done(_) => break,
+                Visit::Active => {
+                    return Err(HierarchyError::Cycle {
+                        slot,
+                        id: nodes[slot].id,
+                    });
+                }
+                Visit::New => {
+                    states[slot] = Visit::Active;
+                    path.push(slot);
+                    next = nodes[slot].parent;
+                }
+            }
+        }
+        while let Some(slot) = path.pop() {
+            checkpoint(cancel)?;
+            let depth = if let Some(parent) = nodes[slot].parent {
+                let Visit::Done(parent_depth) = states[parent] else {
+                    unreachable!("acyclic path is processed parent first");
+                };
+                if parent_depth >= max_depth {
+                    return Err(HierarchyError::DepthLimit {
+                        slot,
+                        id: nodes[slot].id,
+                        max: max_depth,
+                    });
+                }
+                parent_depth + 1
+            } else {
+                0
+            };
+            states[slot] = Visit::Done(depth);
+            order.push(slot);
+        }
+    }
+    Ok(order)
+}
+
+fn compose(
+    parent: ResolvedObjectSnapshot,
+    local: ResolvedObjectSnapshot,
+) -> ResolvedObjectSnapshot {
+    let offset = local.origin * parent.scale;
+    let cos = parent.angle.cos();
+    let sin = parent.angle.sin();
+    let xy = Vec2::new(
+        offset.x * cos - offset.y * sin,
+        offset.x * sin + offset.y * cos,
+    );
+    ResolvedObjectSnapshot {
+        origin: parent.origin + xy.extend(offset.z),
+        scale: local.scale * parent.scale,
+        angle: local.angle + parent.angle,
+        visible: local.visible && parent.visible,
+    }
+}
+
+fn checkpoint(cancel: &AtomicBool) -> Result<(), HierarchyError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(HierarchyError::Cancelled);
+    }
+    Ok(())
+}
+
+fn reserved<T>(count: usize) -> Result<Vec<T>, HierarchyError> {
+    let mut items = Vec::new();
+    items
+        .try_reserve_exact(count)
+        .map_err(|_| HierarchyError::Allocation)?;
+    Ok(items)
+}

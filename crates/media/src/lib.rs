@@ -1,0 +1,1360 @@
+//! Session-owned libmpv video playback. The host owns the current GL context/FBO.
+pub mod audio_runtime;
+mod compiler;
+mod control;
+mod preparation;
+mod stream;
+pub mod web;
+pub use compiler::{AllocationKind, CompileOutcome, ShaderSource, VideoCompiler};
+use control::{Action, Queue};
+pub use libmpv2::render::FrameStatus;
+use libmpv2::{
+    Mpv,
+    events::Event,
+    render::{AsyncCompilerV1, OpenGLInitParams, RenderContext, RenderParam, RenderParamApiType},
+};
+pub use preparation::{VideoPreparation, VideoPreparer};
+use std::{ffi::c_void, marker::PhantomData, rc::Rc};
+use std::{
+    sync::{Arc, mpsc},
+    thread::JoinHandle,
+    time::Duration,
+};
+pub use stream::{MemoryAsset, StreamStats};
+
+pub type Result<T> = std::result::Result<T, String>;
+/// Cross-thread notification only. Return promptly without calling libmpv
+/// or unwinding.
+pub type VideoWake = Arc<dyn Fn() + Send + Sync>;
+#[derive(Clone, Copy, Debug)]
+pub struct AudioMix {
+    volume: f64,
+    gain: f64,
+    muted: bool,
+}
+impl AudioMix {
+    pub fn new(volume: f64, muted: bool) -> Result<Self> {
+        unit(volume)?;
+        Ok(Self {
+            volume,
+            gain: 0.0,
+            muted,
+        })
+    }
+    pub fn set_gain(&mut self, gain: f64) -> Result<()> {
+        unit(gain)?;
+        self.gain = gain;
+        Ok(())
+    }
+    pub fn set_muted(&mut self, muted: bool) {
+        self.muted = muted;
+    }
+    pub fn effective_percent(self) -> f64 {
+        if self.muted {
+            0.0
+        } else {
+            self.volume * self.gain * 100.0
+        }
+    }
+}
+fn unit(value: f64) -> Result<()> {
+    if value.is_finite() && (0.0..=1.0).contains(&value) {
+        Ok(())
+    } else {
+        Err("audio value must be finite and in 0..=1".into())
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    Loading,
+    Ready,
+    Running,
+    Paused,
+    Failed,
+    Stopping,
+    Stopped,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum AudioOutput {
+    System,
+    Null,
+}
+struct Loader {
+    data: *const c_void,
+    resolve: unsafe fn(*const c_void, &str) -> *mut c_void,
+}
+fn wake_video(wake: &VideoWake) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
+}
+fn resolve(loader: &Loader, name: &str) -> *mut c_void {
+    unsafe { (loader.resolve)(loader.data, name) }
+}
+
+/// Initialized core with no GL resources. Attach it on the host rendering thread.
+pub struct PreparedVideo {
+    mpv: Arc<Mpv>,
+    shutdown: mpsc::Sender<()>,
+    cleanup: StopReceipt,
+    mix: AudioMix,
+    wake: Option<VideoWake>,
+    accounted: bool,
+}
+
+/// A CPU-only shutdown acknowledgment, independent of the GL context.
+/// Keep and poll it when completion must be observed. Dropping it detaches
+/// the worker; the worker still owns the native core and the pool permit.
+#[derive(Debug)]
+#[must_use = "poll the receipt to observe native CPU cleanup"]
+pub struct StopReceipt {
+    worker: Option<JoinHandle<()>>,
+    failed: bool,
+}
+impl StopReceipt {
+    fn new(worker: JoinHandle<()>) -> Self {
+        Self {
+            worker: Some(worker),
+            failed: false,
+        }
+    }
+
+    /// Join only an already-finished worker. A cleanup panic remains an error
+    /// on all subsequent polls.
+    pub fn poll(&mut self) -> Result<bool> {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.is_finished())
+        {
+            return Ok(false);
+        }
+        if let Some(worker) = self.worker.take() {
+            self.failed = worker.join().is_err();
+        }
+        if self.failed {
+            Err("mpv shutdown worker panicked".into())
+        } else {
+            Ok(true)
+        }
+    }
+}
+
+/// GL attachment failed. Any native renderer has already been freed on the
+/// caller's context; the receipt tracks remaining CPU cleanup.
+#[derive(Debug)]
+pub struct VideoAttachError {
+    pub error: String,
+    pub cleanup: StopReceipt,
+}
+impl std::fmt::Display for VideoAttachError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.error)
+    }
+}
+impl std::error::Error for VideoAttachError {}
+
+fn prepare_core(
+    asset: MemoryAsset,
+    volume: f64,
+    muted: bool,
+    audio: AudioOutput,
+    vo: &str,
+    permit: Option<preparation::Permit>,
+) -> Result<PreparedVideo> {
+    prepare_core_with_wakeup(asset, volume, muted, audio, vo, permit, None)
+}
+
+fn prepare_core_with_wakeup(
+    asset: MemoryAsset,
+    volume: f64,
+    muted: bool,
+    audio: AudioOutput,
+    vo: &str,
+    permit: Option<preparation::Permit>,
+    wake: Option<VideoWake>,
+) -> Result<PreparedVideo> {
+    let mix = AudioMix::new(volume, muted)?;
+    let mut mpv = Mpv::with_initializer(|init| {
+        for (key, value) in [
+            ("config", "no"),
+            ("load-scripts", "no"),
+            ("clipboard-backends", ""),
+            ("input-default-bindings", "no"),
+            ("input-vo-keyboard", "no"),
+            ("terminal", "no"),
+            ("vo", vo),
+            ("hwdec", "no"),
+            ("idle", "yes"),
+            ("keep-open", "yes"),
+            ("pause", "yes"),
+            ("volume", "0"),
+            ("mute", if muted { "yes" } else { "no" }),
+        ] {
+            init.set_option(key, value)?;
+        }
+        if matches!(audio, AudioOutput::Null) {
+            init.set_option("ao", "null")?;
+        }
+        Ok(())
+    })
+    .map_err(|e| e.to_string())?;
+    let version: String = mpv.get_property("mpv-version").map_err(|e| e.to_string())?;
+    if version != "mpv v0.41.0" {
+        return Err(format!("expected fixed mpv 0.41.0, got {version}"));
+    }
+    let accounted = asset.is_accounted();
+    unsafe { stream::register(&mut mpv, asset) }?;
+    if let Some(wake) = wake.clone() {
+        mpv.set_wakeup_callback(move || wake_video(&wake));
+    }
+    let mpv = Arc::new(mpv);
+    let (mpv, shutdown, reaper) = spawn_shutdown(mpv, permit, |task| {
+        std::thread::Builder::new()
+            .name("mpv-shutdown".into())
+            .spawn(task)
+    })?;
+    Ok(PreparedVideo {
+        mpv,
+        shutdown,
+        cleanup: StopReceipt::new(reaper),
+        mix,
+        wake,
+        accounted,
+    })
+}
+
+type ShutdownParts<T> = (Arc<T>, mpsc::Sender<()>, JoinHandle<()>);
+fn spawn_shutdown<T: Send + Sync + 'static>(
+    resource: Arc<T>,
+    permit: Option<preparation::Permit>,
+    spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<JoinHandle<()>>,
+) -> Result<ShutdownParts<T>> {
+    let (shutdown, receive) = mpsc::channel();
+    // This outer reservation survives destruction of the rejected spawn closure.
+    let reservation = Arc::new(permit);
+    let worker_reservation = reservation.clone();
+    let owned = resource.clone();
+    let task = Box::new(move || {
+        let _ = receive.recv();
+        drop(owned);
+        drop(worker_reservation);
+    });
+    match spawn(task) {
+        Ok(worker) => Ok((resource, shutdown, worker)),
+        Err(error) => {
+            drop(resource); // native termination completes while reservation is held
+            drop(reservation);
+            Err(error.to_string())
+        }
+    }
+}
+fn event_signal(event: &Event<'_>) -> u8 {
+    match event {
+        Event::FileLoaded => 1,
+        Event::Shutdown => 2,
+        Event::PlaybackRestart => 3,
+        Event::QueueOverflow => 4,
+        _ => 0,
+    }
+}
+
+/// Not Send/Sync; GL operations and destruction stay on the rendering thread.
+/// Native core initialization and final termination run on workers.
+/// ```compile_fail
+/// fn send<T: Send>() {}
+/// send::<wallpaperengine_media::VideoSession<'static>>();
+/// ```
+pub struct VideoSession<'host> {
+    renderer: Option<RenderContext<'static>>,
+    compiler: Option<(AsyncCompilerV1, compiler::CompilerCallbacks)>,
+    mpv: Option<Arc<Mpv>>,
+    state: State,
+    shutdown: Option<mpsc::Sender<()>>,
+    cleanup: Option<StopReceipt>,
+    loaded: bool,
+    frame_pending: bool,
+    frame_status: FrameStatus,
+    present_credit: bool,
+    stop_requested: bool,
+    mix: AudioMix,
+    error: Option<String>,
+    observed_volume: Option<f64>,
+    controls: Queue,
+    frame_seen: bool,
+    frame_probe_sent: bool,
+    wake: Option<VideoWake>,
+    _host: PhantomData<&'host ()>,
+    _thread: PhantomData<Rc<()>>,
+}
+impl PreparedVideo {
+    /// Cancel an already prepared core and return its CPU shutdown receipt.
+    pub fn shutdown(self) -> StopReceipt {
+        drop(self.mpv);
+        let _ = self.shutdown.send(());
+        self.cleanup
+    }
+
+    /// Attach a loader borrowed from an existing GL host.
+    ///
+    /// ```compile_fail
+    /// use std::ffi::c_void;
+    /// use wallpaperengine_media::{PreparedVideo, VideoSession};
+    /// fn escape(prepared: PreparedVideo, host: &()) -> VideoSession<'static> {
+    ///     unsafe { prepared.attach(host, |_, _| std::ptr::null_mut::<c_void>()).unwrap() }
+    /// }
+    /// ```
+    ///
+    /// # Safety
+    /// The caller must make the same OpenGL context current on this thread for
+    /// attachment and every operation that can access or release the renderer,
+    /// including drop while the renderer is live. `host` and the GL library must
+    /// outlive the renderer. `get_proc` must return valid addresses for that
+    /// context, or null for unavailable functions.
+    pub unsafe fn attach<'host, H>(
+        self,
+        host: &'host H,
+        get_proc: unsafe fn(*const c_void, &str) -> *mut c_void,
+    ) -> std::result::Result<VideoSession<'host>, VideoAttachError> {
+        unsafe {
+            self.attach_with_loader(
+                Loader {
+                    data: host as *const H as *const c_void,
+                    resolve: get_proc,
+                },
+                resolve,
+                None,
+            )
+        }
+    }
+
+    /// Attach with a loader owned by the renderer until native GL destruction.
+    ///
+    /// ```compile_fail
+    /// use wallpaperengine_media::PreparedVideo;
+    /// fn attach(prepared: PreparedVideo, borrowed: &()) {
+    ///     unsafe { prepared.attach_owned(borrowed, |_, _| std::ptr::null_mut()) };
+    /// }
+    /// ```
+    ///
+    /// # Safety
+    /// The exact same OpenGL context must be current on this thread during
+    /// attachment, update, render, presentation reporting and any operation that
+    /// may release the renderer (including controls that fail, stop and drop).
+    /// The caller owns the GL context and must keep it valid until native GL
+    /// destruction. Data accessed by `resolve` must remain valid until then.
+    /// `resolve` must return valid GL addresses for this context, or null for
+    /// unavailable functions. Between calls the host may switch surfaces or
+    /// contexts.
+    pub unsafe fn attach_owned<L: 'static>(
+        self,
+        loader: L,
+        resolve: fn(&L, &str) -> *mut c_void,
+    ) -> std::result::Result<VideoSession<'static>, VideoAttachError> {
+        unsafe { self.attach_with_loader(loader, resolve, None) }
+    }
+
+    /// Attach the product renderer. A compatible patched libmpv is required.
+    ///
+    /// # Safety
+    /// Same OpenGL requirements as `attach_owned`. The compiler may only
+    /// return live, synchronized programs from the caller's share group.
+    /// The asset must hold its encoded-byte reservation. Cancel and drain
+    /// compiler work before releasing an attached renderer, including after a
+    /// playback failure. Compiler callbacks must not reenter libmpv.
+    pub unsafe fn attach_owned_with_compiler<L: 'static>(
+        self,
+        loader: L,
+        resolve: fn(&L, &str) -> *mut c_void,
+        compiler: impl VideoCompiler + 'static,
+    ) -> std::result::Result<VideoSession<'static>, VideoAttachError> {
+        if !self.accounted {
+            return Err(VideoAttachError {
+                error: "async video requires an accounted encoded asset".into(),
+                cleanup: self.shutdown(),
+            });
+        }
+        let abi = match AsyncCompilerV1::load() {
+            Ok(abi) => abi,
+            Err(error) => {
+                return Err(VideoAttachError {
+                    error,
+                    cleanup: self.shutdown(),
+                });
+            }
+        };
+        let callbacks = compiler::CompilerCallbacks::new(compiler);
+        unsafe { self.attach_with_loader(loader, resolve, Some((abi, callbacks))) }
+    }
+
+    unsafe fn attach_with_loader<'host, L: 'static>(
+        self,
+        loader: L,
+        resolve: fn(&L, &str) -> *mut c_void,
+        compiler: Option<(AsyncCompilerV1, compiler::CompilerCallbacks)>,
+    ) -> std::result::Result<VideoSession<'host>, VideoAttachError> {
+        let mut session = VideoSession::from_prepared(self);
+        session.compiler = compiler;
+        let mpv = session.mpv.as_ref().unwrap().clone();
+        // Transfer the extra Arc even on error, so final core destruction stays
+        // on the reaper after the session drops its own Arc and signals it.
+        let create = || unsafe {
+            mpv.create_owned_render_context([
+                RenderParam::ApiType(RenderParamApiType::OpenGl),
+                RenderParam::InitParams(OpenGLInitParams {
+                    ctx: loader,
+                    get_proc_address: resolve,
+                }),
+            ])
+            .map_err(|error| error.to_string())
+        };
+        let created = match &mut session.compiler {
+            Some((abi, compiler)) => {
+                unsafe { compiler.register(*abi, create) }.and_then(|result| result)
+            }
+            None => create(),
+        };
+        let renderer = match created {
+            Ok(renderer) => renderer,
+            Err(error) => {
+                let error = session.compiler_error().unwrap_or(error);
+                return Err(session.attach_failure(error));
+            }
+        };
+        session.renderer = Some(renderer);
+        if let Some(error) = session.compiler_error() {
+            return Err(session.attach_failure(error));
+        }
+        if let Some(wake) = session.wake.clone() {
+            session
+                .renderer
+                .as_mut()
+                .unwrap()
+                .set_update_callback(move || wake_video(&wake));
+        }
+        match session.load() {
+            Ok(()) => Ok(session),
+            Err(error) => Err(session.attach_failure(error)),
+        }
+    }
+}
+impl<'host> VideoSession<'host> {
+    fn from_prepared(prepared: PreparedVideo) -> Self {
+        Self {
+            renderer: None,
+            compiler: None,
+            mpv: Some(prepared.mpv),
+            state: State::Loading,
+            shutdown: Some(prepared.shutdown),
+            cleanup: Some(prepared.cleanup),
+            loaded: false,
+            frame_pending: false,
+            frame_status: FrameStatus::NoFrame,
+            present_credit: false,
+            stop_requested: false,
+            mix: prepared.mix,
+            error: None,
+            observed_volume: None,
+            controls: Queue::default(),
+            frame_seen: false,
+            frame_probe_sent: false,
+            wake: prepared.wake,
+            _host: PhantomData,
+            _thread: PhantomData,
+        }
+    }
+    #[cfg(test)]
+    fn base(
+        asset: MemoryAsset,
+        volume: f64,
+        muted: bool,
+        audio: AudioOutput,
+        vo: &str,
+    ) -> Result<Self> {
+        Ok(Self::from_prepared(prepare_core(
+            asset, volume, muted, audio, vo, None,
+        )?))
+    }
+    fn load(&mut self) -> Result<()> {
+        self.enqueue([Action::Load])
+    }
+    fn enqueue<const N: usize>(&mut self, actions: [Action; N]) -> Result<()> {
+        self.active()?;
+        self.controls.enqueue(actions)?;
+        self.dispatch()
+    }
+    fn dispatch(&mut self) -> Result<()> {
+        let Some((id, action)) = self.controls.next() else {
+            return Ok(());
+        };
+        let mpv = self.active()?;
+        let result = match action {
+            Action::Load => mpv.command_async(id, "loadfile", &["asset://video"]),
+            Action::Mute(value) => mpv.set_property_async(id, "mute", value),
+            Action::Volume(value) => mpv.set_property_async(id, "volume", value),
+            Action::Pause(value) => mpv.set_property_async(id, "pause", value),
+            Action::GetVolume => mpv.get_property_async(id, "volume", libmpv2::Format::Double),
+            Action::GetFrame => {
+                mpv.get_property_async(id, "video-frame-info/interlaced", libmpv2::Format::Flag)
+            }
+        }
+        .map_err(|e| e.to_string());
+        self.checked(result)
+    }
+    fn checked<T>(&mut self, result: Result<T>) -> Result<T> {
+        if let Err(error) = &result {
+            self.error.get_or_insert_with(|| error.clone());
+            self.controls.cancel();
+            self.present_credit = false;
+            self.frame_status = FrameStatus::Failed;
+            self.state = State::Failed;
+        }
+        result
+    }
+    fn active(&self) -> Result<&Mpv> {
+        if matches!(self.state, State::Failed | State::Stopping | State::Stopped) {
+            return Err(self
+                .error
+                .clone()
+                .unwrap_or_else(|| "session is stopped".into()));
+        }
+        self.mpv
+            .as_deref()
+            .ok_or_else(|| "session is stopped or failed".into())
+    }
+    pub fn state(&self) -> State {
+        self.state
+    }
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+    /// Whether a GL context is still required to release this session.
+    pub fn has_renderer(&self) -> bool {
+        self.renderer.is_some()
+    }
+    pub fn frame_status(&self) -> FrameStatus {
+        self.frame_status
+    }
+    /// Drain queued events without waiting. FileLoaded alone never signals Ready.
+    pub fn update(&mut self) -> Result<bool> {
+        const MAX_EVENTS: usize = 256;
+        for index in 0..MAX_EVENTS {
+            let mut volume = None;
+            let mut reply = None;
+            let mut current_frame = false;
+            let event = self.active()?.wait_event(0.0).map(|event| {
+                event
+                    .map(|e| match e {
+                        Event::GetPropertyReply {
+                            result: libmpv2::events::PropertyData::Flag(_),
+                            reply_userdata,
+                            ..
+                        } => {
+                            current_frame = true;
+                            reply = Some(reply_userdata);
+                            0
+                        }
+                        Event::GetPropertyReply {
+                            result: libmpv2::events::PropertyData::Double(value),
+                            reply_userdata,
+                            ..
+                        } => {
+                            volume = Some(value);
+                            reply = Some(reply_userdata);
+                            0
+                        }
+                        Event::SetPropertyReply(id) | Event::CommandReply(id) => {
+                            reply = Some(id);
+                            0
+                        }
+                        _ => event_signal(&e),
+                    })
+                    .map_err(|e| e.to_string())
+            });
+            if let Some(action) = reply.and_then(|id| self.controls.complete(id)) {
+                match action {
+                    Action::GetVolume => self.observed_volume = volume,
+                    Action::GetFrame if current_frame => {
+                        self.frame_seen = true;
+                        self.frame_pending = true;
+                    }
+                    Action::Pause(false) => self.state = State::Running,
+                    Action::Pause(true) if self.state == State::Running => {
+                        self.state = State::Paused
+                    }
+                    _ => {}
+                }
+                self.dispatch()?;
+            }
+            match event {
+                None => break,
+                Some(Ok(signal)) => self.handle_signal(signal)?,
+                Some(Err(e)) => return self.checked(Err(e)),
+            }
+            if let (true, Some(wake)) = (index == MAX_EVENTS - 1, &self.wake) {
+                wake_video(wake);
+            }
+        }
+        if let Some(renderer) = &self.renderer {
+            let update = renderer.update().map_err(|e| e.to_string());
+            self.frame_pending |=
+                self.checked(update)? & libmpv2::render::mpv_render_update::Frame != 0;
+        }
+        if self.compiler.is_none() && self.loaded && self.frame_pending && !self.frame_seen {
+            let info = self
+                .renderer
+                .as_ref()
+                .map(|r| r.frame_target_time().map_err(|e| e.to_string()))
+                .transpose();
+            self.frame_seen = self.checked(info)?.flatten().is_some();
+        }
+        Ok(self.loaded && (self.frame_pending || self.frame_status == FrameStatus::Pending))
+    }
+    fn handle_signal(&mut self, signal: u8) -> Result<()> {
+        match signal {
+            1 => self.loaded = true,
+            2 => return self.checked(Err("mpv shutdown".into())),
+            3 if self.compiler.is_none() && self.renderer.is_some() && !self.frame_probe_sent => {
+                self.frame_probe_sent = true;
+                self.enqueue([Action::GetFrame])?;
+            }
+            4 => {
+                return self.checked(Err(
+                    "mpv event queue overflow: session state was lost".into()
+                ));
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    /// Comparison convenience. Use `render_frame` to distinguish a pending
+    /// candidate from a frame that was never available.
+    ///
+    /// # Safety
+    /// FBO must belong to the retained current context and have the supplied extent.
+    /// The host must restore its GL state after this call.
+    pub unsafe fn render(&mut self, fbo: i32, width: i32, height: i32, flip: bool) -> Result<bool> {
+        unsafe { self.render_frame(fbo, width, height, flip) }
+            .map(|status| status == FrameStatus::Complete)
+    }
+
+    /// Attempt to render into a private candidate FBO. Only Complete allows
+    /// the candidate to be used for present. A pending candidate may be
+    /// retried on a compiler wake or a later frame notification.
+    ///
+    /// # Safety
+    /// FBO must belong to the current renderer context and match its extent.
+    /// The caller must restore the host's GL state.
+    pub unsafe fn render_frame(
+        &mut self,
+        fbo: i32,
+        width: i32,
+        height: i32,
+        flip: bool,
+    ) -> Result<FrameStatus> {
+        self.active()?;
+        if width <= 0 || height <= 0 {
+            return Err("invalid render extent".into());
+        }
+        if !self.loaded {
+            return self.apply_frame_status(FrameStatus::NoFrame);
+        }
+        let renderer = self.renderer.as_ref().ok_or("no renderer")?;
+        let target = renderer.frame_target_time().map_err(|e| e.to_string());
+        let target = self.checked(target)?;
+        if self.compiler.is_none() {
+            self.frame_seen |= target.is_some();
+            // Stock comparison only. Without native status, a retained frame
+            // requires proof of an earlier PRESENT or an actual current image.
+            if !self.frame_seen {
+                return self.apply_frame_status(FrameStatus::NoFrame);
+            }
+        }
+        if target.is_some_and(|target| target > self.active().unwrap().get_time_ns()) {
+            // A future frame leaves the prior candidate status intact. The
+            // caller uses next_frame_delay() to schedule the next attempt.
+            return Ok(FrameStatus::NoFrame);
+        }
+        let result = self
+            .renderer
+            .as_ref()
+            .unwrap()
+            .render::<()>(fbo, width, height, flip)
+            .map_err(|e| e.to_string());
+        // Read the thread-local result immediately, before any other renderer
+        // call. On a native error prefer the compiler callback diagnostic.
+        let status = self.compiler.as_ref().map(|(abi, _)| abi.frame_status());
+        if let Err(error) = result {
+            return self.checked(Err(self.compiler_error().unwrap_or(error)));
+        }
+        if let Some(error) = self.compiler_error() {
+            return self.checked(Err(error));
+        }
+        let status = self.checked(status.unwrap_or(Ok(FrameStatus::Complete)))?;
+        self.apply_frame_status(status)
+    }
+
+    fn compiler_error(&self) -> Option<String> {
+        self.compiler
+            .as_ref()
+            .and_then(|(_, compiler)| compiler.error().map(str::to_owned))
+    }
+
+    fn apply_frame_status(&mut self, status: FrameStatus) -> Result<FrameStatus> {
+        self.frame_status = status;
+        self.present_credit = status == FrameStatus::Complete;
+        self.frame_pending = false;
+        match status {
+            FrameStatus::Complete if self.state == State::Loading => self.state = State::Ready,
+            FrameStatus::Failed => {
+                let error = self
+                    .compiler_error()
+                    .unwrap_or_else(|| "libmpv could not render the frame".into());
+                return self.checked(Err(error));
+            }
+            _ => {}
+        }
+        Ok(status)
+    }
+
+    /// Delay until mpv's next target. An event loop may schedule a timer
+    /// rather than spinning while an advertised frame's PTS is in the future.
+    pub fn next_frame_delay(&self) -> Result<Option<Duration>> {
+        let mpv = self.active()?;
+        self.renderer
+            .as_ref()
+            .map(|renderer| {
+                renderer
+                    .frame_target_time()
+                    .map_err(|error| error.to_string())
+            })
+            .transpose()
+            .map(|target| {
+                target.flatten().map(|target| {
+                    Duration::from_nanos(target.saturating_sub(mpv.get_time_ns()).max(0) as u64)
+                })
+            })
+    }
+    pub fn play(&mut self) -> Result<()> {
+        if !matches!(self.state, State::Ready | State::Paused | State::Running) {
+            return Err("video is not ready".into());
+        }
+        self.enqueue([Action::Pause(false)])
+    }
+    pub fn pause(&mut self) -> Result<()> {
+        self.enqueue([Action::Pause(true)])
+    }
+    pub fn set_audio(&mut self, volume: f64, gain: f64, muted: bool) -> Result<()> {
+        let mut mix = AudioMix::new(volume, muted)?;
+        mix.set_gain(gain)?;
+        if self.state == State::Loading && gain != 0.0 {
+            return Err("preparing video must retain zero session gain".into());
+        }
+        self.enqueue([
+            Action::Mute(true),
+            Action::Volume(mix.effective_percent()),
+            Action::Mute(muted),
+        ])?;
+        self.mix = mix;
+        Ok(())
+    }
+    /// Query after all earlier controls have acknowledged completion.
+    pub fn request_volume(&mut self) -> Result<()> {
+        self.enqueue([Action::GetVolume])?;
+        self.observed_volume = None;
+        Ok(())
+    }
+    pub fn observed_volume(&self) -> Option<f64> {
+        self.observed_volume
+    }
+    /// Report only after the host actually presents a rendered frame.
+    pub fn report_presented(&mut self) {
+        if self.take_present_credit() {
+            let renderer = self.renderer.as_ref().expect("completed native render");
+            renderer.report_swap();
+        }
+    }
+
+    fn take_present_credit(&mut self) -> bool {
+        std::mem::take(&mut self.present_credit)
+    }
+
+    /// Close playback and control admission before the host cancels and drains
+    /// compiler jobs. No renderer or callback owner is freed here.
+    pub fn begin_stop(&mut self) -> Result<()> {
+        if self.stop_requested || self.mpv.is_none() {
+            return Ok(());
+        }
+        self.stop_requested = true;
+        self.controls.cancel();
+        self.present_credit = false;
+        if self.state != State::Failed {
+            self.state = State::Stopping;
+        }
+        // The host must still release this core if the stop cannot be queued.
+        // Reserve a request ID outside Queue's monotonically increasing IDs.
+        self.mpv
+            .as_ref()
+            .unwrap()
+            .command_async(0, "stop", &[])
+            .map_err(|error| error.to_string())
+    }
+    /// Stop a comparison session, or close playback admission for an async
+    /// session. For async sessions call begin_stop to observe queue errors,
+    /// then drain compiler work and use into_stop_receipt to finish shutdown.
+    pub fn stop(&mut self) {
+        if self.compiler.is_some() {
+            let _ = self.begin_stop();
+            return;
+        }
+        if self.cleanup.as_ref().is_some_and(|cleanup| cleanup.failed)
+            || self.state == State::Stopped
+        {
+            return;
+        }
+        self.release();
+        self.state = State::Stopping;
+        self.poll_stop();
+    }
+    /// True only after decoder callbacks and the mpv core have been reclaimed.
+    pub fn poll_stop(&mut self) -> bool {
+        if self.mpv.is_some() {
+            return false;
+        }
+        match self.cleanup.as_mut().unwrap().poll() {
+            Ok(false) => false,
+            Ok(true) => {
+                if self.state == State::Stopping {
+                    self.state = State::Stopped;
+                }
+                true
+            }
+            Err(error) => {
+                self.error = Some(error);
+                self.state = State::Failed;
+                false
+            }
+        }
+    }
+    /// Free any remaining renderer on the attaching current GL context and
+    /// return the independent CPU shutdown receipt. For async sessions, call
+    /// begin_stop and drain the compiler's outstanding jobs before this.
+    pub fn into_stop_receipt(mut self) -> StopReceipt {
+        self.release();
+        self.cleanup.take().unwrap()
+    }
+    fn attach_failure(self, error: String) -> VideoAttachError {
+        VideoAttachError {
+            error,
+            cleanup: self.into_stop_receipt(),
+        }
+    }
+    fn release(&mut self) {
+        self.controls.cancel();
+        drop(self.renderer.take());
+        drop(self.compiler.take());
+        drop(self.mpv.take());
+        if let Some(shutdown) = self.shutdown.take() {
+            let _ = shutdown.send(());
+        }
+    }
+}
+impl Drop for VideoSession<'_> {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        sync::{Arc, atomic::Ordering},
+        time::{Duration, Instant},
+    };
+
+    fn wait_receipt(mut receipt: StopReceipt) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !receipt.poll().unwrap() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+    }
+    #[test]
+    fn render_pending_preserves_loading_and_cannot_credit_a_present() {
+        let mut session = VideoSession::base(
+            MemoryAsset::new(wav()),
+            1.0,
+            true,
+            AudioOutput::Null,
+            "null",
+        )
+        .unwrap();
+        assert_eq!(
+            session.apply_frame_status(FrameStatus::Pending).unwrap(),
+            FrameStatus::Pending
+        );
+        assert_eq!(session.state(), State::Loading);
+        assert!(!session.take_present_credit());
+        assert_eq!(
+            session.apply_frame_status(FrameStatus::Complete).unwrap(),
+            FrameStatus::Complete
+        );
+        assert_eq!(session.state(), State::Ready);
+        assert!(session.take_present_credit());
+        assert!(!session.take_present_credit());
+        session.state = State::Running;
+        session.apply_frame_status(FrameStatus::Pending).unwrap();
+        assert_eq!(session.state(), State::Running);
+        assert!(!session.take_present_credit());
+    }
+    #[test]
+    fn unaccounted_video_cannot_attach_to_the_product_renderer() {
+        struct UnreachableCompiler;
+        impl VideoCompiler for UnreachableCompiler {
+            fn compile(&mut self, _: ShaderSource<'_>) -> CompileOutcome {
+                panic!("unaccounted asset cannot compile shaders")
+            }
+            fn release(&mut self, _: std::num::NonZeroU64) {
+                panic!("unaccounted asset cannot have a shader lease")
+            }
+            fn reserve(&mut self, _: AllocationKind, _: u64) -> Option<std::num::NonZeroU64> {
+                panic!("unaccounted asset cannot reserve GPU memory")
+            }
+            fn release_allocation(&mut self, _: std::num::NonZeroU64) {
+                panic!("unaccounted asset cannot have a GPU reservation")
+            }
+        }
+        let prepared = prepare_core(
+            MemoryAsset::new(wav()),
+            1.0,
+            true,
+            AudioOutput::Null,
+            "null",
+            None,
+        )
+        .unwrap();
+        // This guard runs before ABI lookup or touching a renderer context.
+        let Err(error) = (unsafe {
+            prepared.attach_owned_with_compiler(
+                (),
+                |_, _| panic!("unaccounted asset cannot resolve GL"),
+                UnreachableCompiler,
+            )
+        }) else {
+            panic!("product attach accepted unaccounted bytes");
+        };
+        assert!(error.error.contains("accounted encoded asset"));
+        wait_receipt(error.cleanup);
+    }
+    #[test]
+    fn real_core_wakes_for_file_loaded_and_begin_stop_closes_playback() {
+        use wallpaperengine_resources::Budget;
+
+        let (notify, notifications) = mpsc::sync_channel(1);
+        let wake: VideoWake = Arc::new(move || {
+            let _ = notify.try_send(());
+        });
+        let encoded = wav();
+        let budget = Budget::new(encoded.len()).unwrap();
+        let asset = MemoryAsset::read_accounted(&encoded[..], encoded.len(), &budget).unwrap();
+        let stats = asset.stats();
+        let prepared = prepare_core_with_wakeup(
+            asset,
+            1.0,
+            true,
+            AudioOutput::Null,
+            "null",
+            None,
+            Some(wake),
+        )
+        .unwrap();
+        let mut session = VideoSession::from_prepared(prepared);
+        session.load().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.loaded {
+            notifications
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            session.update().unwrap();
+        }
+        assert_eq!(session.state(), State::Loading);
+        session.apply_frame_status(FrameStatus::Complete).unwrap();
+        session.play().unwrap();
+        while session.state() != State::Running {
+            notifications
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            session.update().unwrap();
+        }
+        session.begin_stop().unwrap();
+        session.begin_stop().unwrap();
+        assert_eq!(session.state(), State::Stopping);
+        assert!(!session.take_present_credit());
+        assert!(session.update().is_err());
+        assert!(session.play().is_err());
+        assert!(session.set_audio(1.0, 1.0, false).is_err());
+        assert!(!session.poll_stop());
+        assert_eq!(budget.used(), encoded.len());
+        wait_receipt(session.into_stop_receipt());
+        assert_eq!(budget.used(), 0);
+        assert!(stats.opens.load(Ordering::SeqCst) > 0);
+        assert_eq!(
+            stats.opens.load(Ordering::SeqCst),
+            stats.closes.load(Ordering::SeqCst),
+        );
+    }
+    #[test]
+    fn stop_receipt_does_not_wait_for_an_unfinished_worker() {
+        let (release, wait) = mpsc::channel();
+        let worker = std::thread::spawn(move || wait.recv_timeout(Duration::from_secs(3)).unwrap());
+        let mut receipt = StopReceipt::new(worker);
+        assert!(!receipt.poll().unwrap());
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !receipt.poll().unwrap() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        assert!(receipt.poll().unwrap());
+    }
+    pub(crate) fn wav() -> Arc<[u8]> {
+        let mut bytes = Vec::from(&b"RIFF"[..]);
+        let samples = 8000u32;
+        bytes.extend((36 + samples * 2).to_le_bytes());
+        bytes.extend(b"WAVEfmt ");
+        bytes.extend(16u32.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(1u16.to_le_bytes());
+        bytes.extend(8000u32.to_le_bytes());
+        bytes.extend(16000u32.to_le_bytes());
+        bytes.extend(2u16.to_le_bytes());
+        bytes.extend(16u16.to_le_bytes());
+        bytes.extend(b"data");
+        bytes.extend((samples * 2).to_le_bytes());
+        for i in 0..samples {
+            bytes.extend((if i % 16 < 8 { 12000i16 } else { -12000i16 }).to_le_bytes());
+        }
+        bytes.into()
+    }
+    #[test]
+    fn delayed_core_preparation_allows_old_frame_work_to_continue() {
+        let (release, wait) = mpsc::channel();
+        let pool = VideoPreparer::new(std::num::NonZeroUsize::new(1).unwrap());
+        let mut preparing = pool
+            .start_job(move |permit| {
+                wait.recv().unwrap();
+                prepare_core(
+                    MemoryAsset::new(wav()),
+                    1.0,
+                    false,
+                    AudioOutput::Null,
+                    "null",
+                    Some(permit),
+                )
+            })
+            .unwrap();
+        let mut old_frames = 0;
+        for _ in 0..16 {
+            assert!(preparing.poll().unwrap().is_none());
+            old_frames += 1;
+        }
+        assert_eq!(old_frames, 16);
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(prepared) = preparing.poll().unwrap() {
+                drop(prepared);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    #[test]
+    #[ignore = "requires the actual Xwayland EGL desktop"]
+    fn delayed_core_preparation_keeps_existing_gl_frames_presenting() {
+        use wallpaperengine_platform::{Extent, X11Output};
+        let output = X11Output::open_smoke_window(Extent::new(96, 64).unwrap()).unwrap();
+        let (release, wait) = mpsc::channel();
+        let pool = VideoPreparer::new(std::num::NonZeroUsize::new(1).unwrap());
+        let mut preparing = pool
+            .start_job(move |permit| {
+                wait.recv().unwrap();
+                prepare_core(
+                    MemoryAsset::new(wav()),
+                    1.0,
+                    false,
+                    AudioOutput::Null,
+                    "null",
+                    Some(permit),
+                )
+            })
+            .unwrap();
+        for frame in 0..16 {
+            assert!(preparing.poll().unwrap().is_none());
+            let red = frame % 2 == 0;
+            output
+                .clear(if red {
+                    [1.0, 0.0, 0.0, 1.0]
+                } else {
+                    [0.0, 1.0, 0.0, 1.0]
+                })
+                .unwrap();
+            assert_eq!(
+                output.read_center().unwrap(),
+                if red {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 255, 0, 255]
+                }
+            );
+            output.present().unwrap();
+        }
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(prepared) = preparing.poll().unwrap() {
+                drop(prepared);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    #[test]
+    #[ignore = "requires Xwayland and LWE_MEDIA_FIXTURE generated red AVI"]
+    fn retained_frame_without_observed_present_reaches_ready() {
+        use wallpaperengine_platform::{Extent, GlResolver, X11Output};
+        unsafe fn address(data: *const c_void, name: &str) -> *mut c_void {
+            let resolver = unsafe { &*data.cast::<GlResolver<'_>>() };
+            resolver.resolve(&std::ffi::CString::new(name).unwrap())
+        }
+        let bytes = std::fs::read(std::env::var("LWE_MEDIA_FIXTURE").unwrap()).unwrap();
+        let pool = VideoPreparer::new(std::num::NonZeroUsize::new(1).unwrap());
+        let mut job = pool
+            .start(
+                MemoryAsset::new(bytes.into()),
+                1.0,
+                false,
+                AudioOutput::Null,
+            )
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let prepared = loop {
+            if let Some(p) = job.poll().unwrap() {
+                break p;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let mut output = X11Output::open_smoke_window(Extent::new(96, 64).unwrap()).unwrap();
+        let borrowed = output.borrow_gl().unwrap();
+        let resolver = borrowed.resolver();
+        let mut video = unsafe { prepared.attach(&resolver, address).unwrap() };
+        // Deterministically move the actual engine's next frame to current,
+        // without letting VideoSession observe PRESENT (equivalent retained state).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while video
+            .renderer
+            .as_ref()
+            .unwrap()
+            .frame_target_time()
+            .unwrap()
+            .is_none()
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let extent = borrowed.drawable_extent().unwrap();
+        video
+            .renderer
+            .as_ref()
+            .unwrap()
+            .render::<()>(0, extent.width().into(), extent.height().into(), true)
+            .unwrap();
+        video.renderer.as_ref().unwrap().report_swap();
+        std::thread::sleep(Duration::from_millis(350));
+        assert!(
+            video
+                .renderer
+                .as_ref()
+                .unwrap()
+                .frame_target_time()
+                .unwrap()
+                .is_none()
+        );
+        assert!(!video.frame_seen);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while video.state() != State::Ready {
+            video.update().unwrap();
+            unsafe {
+                video
+                    .render(0, extent.width().into(), extent.height().into(), true)
+                    .unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "retained frame never became ready"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        use glow::HasContext;
+        let mut pixel = [0; 4];
+        unsafe {
+            borrowed.gl().read_pixels(
+                i32::from(extent.width()) / 2,
+                i32::from(extent.height()) / 2,
+                1,
+                1,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut pixel)),
+            );
+        }
+        assert!(pixel[0] > 240 && pixel[1] < 10 && pixel[2] < 10);
+        video.stop();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !video.poll_stop() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(pool.occupied(), 0);
+    }
+    #[test]
+    fn shutdown_panic_never_becomes_success_on_later_polls() {
+        let mut session = VideoSession::base(
+            MemoryAsset::new(wav()),
+            1.0,
+            false,
+            AudioOutput::Null,
+            "null",
+        )
+        .unwrap();
+        session.stop();
+        while !session.poll_stop() {
+            std::thread::yield_now();
+        }
+        let worker = std::thread::spawn(|| panic!("injected cleanup failure"));
+        while !worker.is_finished() {
+            std::thread::yield_now();
+        }
+        session.cleanup = Some(StopReceipt::new(worker));
+        session.state = State::Stopping;
+        assert!(!session.poll_stop());
+        for _ in 0..3 {
+            session.stop();
+            assert!(!session.poll_stop());
+            assert_eq!(session.state(), State::Failed);
+        }
+    }
+    #[test]
+    fn event_loss_fails_and_leaves_release_under_host_control() {
+        let mut session = VideoSession::base(
+            MemoryAsset::new(wav()),
+            1.0,
+            false,
+            AudioOutput::Null,
+            "null",
+        )
+        .unwrap();
+        session.load().unwrap();
+        assert!(
+            session
+                .handle_signal(event_signal(&Event::QueueOverflow))
+                .is_err()
+        );
+        assert_eq!(session.state(), State::Failed);
+        assert!(session.error().unwrap().contains("overflow"));
+        assert!(!session.poll_stop());
+        assert!(session.mpv.is_some());
+        session.begin_stop().unwrap();
+        assert!(session.update().is_err());
+        assert_eq!(session.state(), State::Failed);
+        wait_receipt(session.into_stop_receipt());
+    }
+    fn volume(session: &mut VideoSession<'_>) -> f64 {
+        session.request_volume().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            session.update().unwrap();
+            if let Some(v) = session.observed_volume() {
+                return v;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+    #[test]
+    fn actual_mpv_stream_is_silent_prepared_and_closed_before_stop_returns() {
+        let bytes = wav();
+        let weak = Arc::downgrade(&bytes);
+        let asset = MemoryAsset::new(bytes);
+        let stats = asset.stats();
+        let mut session = VideoSession::base(asset, 0.8, false, AudioOutput::Null, "null").unwrap();
+        assert_eq!(volume(&mut session), 0.0);
+        session.load().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.loaded {
+            session.update().unwrap();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.state(), State::Loading);
+        assert_eq!(volume(&mut session), 0.0);
+        assert!(session.set_audio(0.8, 0.5, false).is_err());
+        assert_eq!(volume(&mut session), 0.0);
+        // This headless unit tests the audio seam; the GL example establishes Ready.
+        session.state = State::Ready;
+        session.set_audio(0.8, 0.5, false).unwrap();
+        assert_eq!(volume(&mut session), 40.0);
+        session.set_audio(0.8, 1.0, true).unwrap();
+        assert_eq!(volume(&mut session), 0.0);
+        session
+            .mpv
+            .as_ref()
+            .unwrap()
+            .command("seek", &["0.5", "absolute"])
+            .unwrap();
+        session.stop();
+        session.stop();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !session.poll_stop() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(session.state(), State::Stopped);
+        assert!(weak.upgrade().is_none());
+        assert!(stats.reads.load(Ordering::SeqCst) > 0);
+        assert!(stats.sizes.load(Ordering::SeqCst) > 0);
+        assert!(stats.seeks.load(Ordering::SeqCst) > 0);
+        assert_eq!(
+            stats.opens.load(Ordering::SeqCst),
+            stats.closes.load(Ordering::SeqCst)
+        );
+    }
+    #[test]
+    fn bad_media_fails_only_its_session_and_releases_buffers() {
+        let bytes: Arc<[u8]> = b"invalid media".to_vec().into();
+        let weak = Arc::downgrade(&bytes);
+        let mut session = VideoSession::base(
+            MemoryAsset::new(bytes),
+            1.0,
+            false,
+            AudioOutput::Null,
+            "null",
+        )
+        .unwrap();
+        session.load().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while session.update().is_ok() {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(session.state(), State::Failed);
+        assert!(session.error().is_some());
+        assert!(session.play().is_err());
+        assert!(!session.poll_stop());
+        session.begin_stop().unwrap();
+        wait_receipt(session.into_stop_receipt());
+        assert!(weak.upgrade().is_none());
+    }
+}

@@ -1,0 +1,1924 @@
+//! Settings/transition integration for one independent output. Multi-output
+//! routing and native backends are intentionally separate.
+use super::{Clock, Execution};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    time::Instant,
+};
+use wallpaperengine_protocol::*;
+use wallpaperengine_runtime::{
+    session::{
+        self, Action, AttemptGeneration, Persistence, Request, SaveResult, SaveToken,
+        SavedPlayback, SessionLease, Transition,
+    },
+    settings::{AcceptedChange, Change, SettingsStore, StoreError},
+    *,
+};
+type NativeId = session::SessionId;
+// Two complete assignments (saved/displayed) plus a reserved 64 KiB for the
+// single output, at most two sessions, diagnostic text and every wire envelope.
+const MAX_ASSIGNMENT_BYTES: usize = (MAX_BODY_BYTES - 64 * 1024) / 2;
+const MAX_OUTPUT_JSON_BYTES: usize = 4096;
+const CAPACITY: usize = 160; // all queued + executing Ledger lanes
+
+/// When installed in SettingsExecution, methods run on control and must not block,
+/// except terminal shutdown after serving ends.
+/// Native implementations may instead run inside ThreadedBackend. Ready means a renderable
+/// first frame; Presented acknowledges the final frame/gain; Released means all
+/// callbacks and native resources have been reclaimed, including failed loads.
+/// IDs are process-unique. Delayed events for retired IDs are ignored.
+pub trait Backend {
+    /// Terminal owner reclamation after serving; unlike tick, this may block.
+    /// Repeated calls must not repeat reclamation or lose a failed outcome.
+    fn shutdown(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+    /// Whether a live output has actually been observed (independent of routing eligibility).
+    fn output_observed(&self) -> bool {
+        true
+    }
+    /// Side-effect-free health check; known owner loss forbids new apply/save work.
+    fn restart_required(&self) -> bool {
+        false
+    }
+    fn supports(&self, operation: &Operation) -> bool;
+    /// Current durable settings, supplied before Prepare; must not perform I/O.
+    fn configure(&mut self, _: &settings::GeneralSettings) {}
+    fn command(&mut self, command: BackendCommand);
+    /// Publish one complete control tick; default backends execute commands inline.
+    fn flush(&mut self) {}
+    fn tick(&mut self);
+    fn poll(&mut self) -> Option<BackendEvent>;
+}
+#[derive(Debug)]
+pub enum BackendCommand {
+    Prepare {
+        session: NativeId,
+        generation: RequestGeneration,
+        wallpaper: Box<Wallpaper>,
+    },
+    Stop {
+        session: NativeId,
+    },
+    Mix {
+        session: NativeId,
+        mix: session::Mix,
+    },
+    Pause {
+        session: NativeId,
+        paused: bool,
+    },
+    Present {
+        session: NativeId,
+    },
+}
+#[derive(Debug)]
+pub enum BackendEvent {
+    /// Must precede events for sessions retired by this loss.
+    OutputsLost,
+    /// Old cleanup and new surface configure have both completed.
+    OutputsReconnected,
+    /// Owner cannot prove cleanup. Stop this execution and restart with a new boot ID.
+    OwnerLost,
+    Ready {
+        session: NativeId,
+    },
+    Presented {
+        session: NativeId,
+    },
+    Failed {
+        session: NativeId,
+    },
+    Released {
+        session: NativeId,
+    },
+}
+#[derive(Debug)]
+enum Ticket {
+    Local(RequestKey),
+    Follow(AttemptGeneration),
+}
+enum Job {
+    Bind(OutputId),
+    Read,
+    Latest(RequestKey),
+    Reconnect(u64),
+    FollowGate(RequestKey, ConfigGeneration, Arc<AcceptedChange>),
+    Accept(RequestKey, Change),
+    Check(AttemptGeneration, Arc<AcceptedChange>),
+    CheckFollow(AttemptGeneration, SavedPlayback),
+    CheckStop(RequestKey, Arc<AcceptedChange>),
+    Save(SaveToken, Arc<AcceptedChange>),
+}
+enum Reply {
+    Initial(Result<settings::Snapshot, StoreError>),
+    Latest(RequestKey, Result<settings::Snapshot, StoreError>),
+    Reconnect(u64, Result<settings::Snapshot, StoreError>),
+    FollowGate(RequestKey, ConfigGeneration, Result<bool, StoreError>),
+    StopChecked(RequestKey, Result<bool, StoreError>),
+    Accepted(
+        RequestKey,
+        Result<Arc<AcceptedChange>, StoreError>,
+        Option<Result<settings::Snapshot, StoreError>>,
+    ),
+    Checked(AttemptGeneration, Result<bool, StoreError>),
+    Saved(Box<SaveReply>),
+}
+struct SaveReply {
+    token: SaveToken,
+    result: Result<settings::Snapshot, StoreError>,
+    visible: Option<Result<settings::Snapshot, StoreError>>,
+    committed: Option<Box<settings::Snapshot>>,
+}
+struct Worker {
+    send: Option<mpsc::SyncSender<Job>>,
+    receive: Option<mpsc::Receiver<Reply>>,
+    stopping: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+    failed: bool,
+}
+impl Worker {
+    fn new(store: SettingsStore, mut output: OutputId) -> io::Result<Self> {
+        let (send, jobs) = mpsc::sync_channel(CAPACITY);
+        let (results, receive) = mpsc::sync_channel(CAPACITY);
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stopped = stopping.clone();
+        let thread = std::thread::Builder::new()
+            .name("settings-control".into())
+            .spawn(move || {
+                if stopped.load(Ordering::Acquire)
+                    || results.send(Reply::Initial(store.read())).is_err()
+                {
+                    return;
+                }
+                while let Ok(job) = jobs.recv() {
+                    // Passing this check starts a job. Already started I/O is
+                    // allowed to finish; queued jobs do not gain new side effects.
+                    if stopped.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let reply = match job {
+                        Job::Bind(next) => {
+                            output = next;
+                            continue;
+                        }
+                        Job::FollowGate(key, g, token) => {
+                            Reply::FollowGate(key, g, store.is_current(&token))
+                        }
+                        Job::Reconnect(epoch) => Reply::Reconnect(epoch, store.read()),
+                        Job::Latest(key) => Reply::Latest(key, store.read()),
+                        Job::Read => Reply::Initial(store.read()),
+                        Job::Accept(key, change) => {
+                            let resume = matches!(change, Change::Resume { .. });
+                            let result = store
+                                .accept_within(
+                                    change,
+                                    &std::collections::BTreeSet::from([output.clone()]),
+                                )
+                                .map(Arc::new);
+                            let visible = matches!(result, Err(StoreError::DurabilityUnknown(_)))
+                                .then(|| store.read());
+                            if resume && result.is_ok() {
+                                if results
+                                    .send(Reply::Accepted(key.clone(), result, visible))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                Reply::Latest(key, store.read())
+                            } else {
+                                Reply::Accepted(key, result, visible)
+                            }
+                        }
+                        Job::CheckStop(key, token) => {
+                            Reply::StopChecked(key, store.is_current(&token))
+                        }
+                        Job::CheckFollow(g, expected) => Reply::Checked(
+                            g,
+                            store.read().map(|s| {
+                                let actual = playback(&s, &output);
+                                actual.generation >= expected.generation
+                                    && same_saved_target(&actual, &expected)
+                            }),
+                        ),
+                        Job::Check(g, token) => Reply::Checked(g, store.is_current(&token)),
+                        Job::Save(save, token) => {
+                            let (result, committed) = match store.persist_with_receipt(&token) {
+                                Ok(snapshot) => (Ok(snapshot), None),
+                                Err(settings::PersistFailure { error, committed }) => {
+                                    (Err(error), committed)
+                                }
+                            };
+                            // The receipt is captured under the committing flock.
+                            // A later read is always external, even for equal content.
+                            let visible = matches!(result, Err(StoreError::DurabilityUnknown(_)))
+                                .then(|| store.read());
+                            Reply::Saved(Box::new(SaveReply {
+                                token: save,
+                                result,
+                                visible,
+                                committed,
+                            }))
+                        }
+                    };
+                    if results.send(reply).is_err() {
+                        break;
+                    }
+                }
+            })?;
+        Ok(Self {
+            send: Some(send),
+            receive: Some(receive),
+            stopping,
+            thread: Some(thread),
+            failed: false,
+        })
+    }
+    fn stop(&mut self) {
+        self.stopping.store(true, Ordering::Release);
+        // Disconnect both ends before joining: a full reply queue or idle job
+        // receive must not prevent the worker from leaving its loop.
+        self.send.take();
+        self.receive.take();
+    }
+    fn finish(&mut self) -> io::Result<()> {
+        self.stop();
+        if let Some(thread) = self.thread.take() {
+            self.failed = thread.join().is_err();
+        }
+        if self.failed {
+            Err(io::Error::other(
+                "settings worker panicked; pending operation results are unknown",
+            ))
+        } else {
+            Ok(())
+        }
+    }
+    fn poll(&self) -> Option<Reply> {
+        self.receive.as_ref()?.try_recv().ok()
+    }
+    fn submit(&self, job: Job) -> Result<(), Box<Job>> {
+        let Some(send) = &self.send else {
+            return Err(Box::new(job));
+        };
+        send.try_send(job).map_err(|e| match e {
+            mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => Box::new(job),
+        })
+    }
+}
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if self.thread.is_some() {
+            if let Err(error) = self.finish() {
+                eprintln!("{error}");
+            }
+        }
+    }
+}
+struct Work {
+    key: RequestKey,
+    operation: Operation,
+    token: Option<CompletionToken>,
+    accepted: Option<Arc<AcceptedChange>>,
+    attempt: Option<AttemptGeneration>,
+    error: Option<ErrorCode>,
+    saved: Option<ConfigGeneration>,
+    stop_check: Option<bool>,
+    stop_check_sent: bool,
+    diagnostic: Option<String>,
+    durability_unknown: bool,
+    playback: Option<SavedPlayback>,
+}
+struct RetrySave {
+    key: RequestKey,
+    attempt: AttemptGeneration,
+    accepted: Arc<AcceptedChange>,
+}
+struct Follow {
+    saved: SavedPlayback,
+    local_frontier: Option<RequestKey>,
+}
+struct Lease {
+    lease: SessionLease,
+    attempt: AttemptGeneration,
+    stopping: bool,
+    checking: bool,
+    assignment: Assignment,
+    protocol_id: wallpaperengine_protocol::SessionId,
+    error: Option<ProtocolError>,
+}
+/// Opt-in adapter; Server::bind still rejects every production mutation.
+/// This owner handles only the configured independent output. Span/All/preview
+/// operations are rejected rather than claiming unimplemented work.
+pub struct SettingsExecution<B, C = Clock> {
+    output: OutputId,
+    backend: B,
+    worker: Worker,
+    transition: Transition<Ticket, C>,
+    clock: C,
+    work: Vec<Work>,
+    leases: BTreeMap<NativeId, Lease>,
+    latest: Option<RequestKey>,
+    completions: Vec<ValidatedMessage>,
+    terminal: Vec<(RequestKey, TerminalOutcome)>,
+    visible: settings::Snapshot,
+    initialized: bool,
+    initial_read_pending: bool,
+    next_initial_read: BootTimeMs,
+    publication_error: Option<ProtocolError>,
+    request_generation: RequestGeneration,
+    error: Option<ProtocolError>,
+    current_intent: PlaybackIntent,
+    follow_cursor: settings::FollowCursor,
+    following: BTreeMap<AttemptGeneration, Follow>,
+    deferred_snapshot: Option<(settings::Snapshot, bool)>,
+    pending_follow: Option<(SavedPlayback, bool)>,
+    follow_gate: Option<(RequestKey, ConfigGeneration)>,
+    saving: bool,
+    connected: bool,
+    retry_save: Option<RetrySave>,
+    observed: Option<SavedPlayback>,
+    read_error: Option<ProtocolError>,
+    loss_pending: bool,
+    reconnect_pending: bool,
+    connection_epoch: u64,
+    reconnect_read: Option<u64>,
+    reconnect_wanted: bool,
+    reconnect_origin: Option<RequestKey>,
+    owner_lost: bool,
+    follow_enabled: bool,
+    restore_single: bool,
+    restore_selected: bool,
+}
+impl<B, C> Drop for SettingsExecution<B, C> {
+    fn drop(&mut self) {
+        // Startup failures and unwinding can bypass explicit shutdown. Stop
+        // admission before field drops begin potentially slow backend cleanup.
+        self.worker.stop();
+    }
+}
+impl<B: Backend> SettingsExecution<B> {
+    /// Open/validate the store before constructing the render loop. All subsequent
+    /// flock/read/fsync operations run on the bounded, single settings worker.
+    pub fn new(output: OutputId, store: SettingsStore, backend: B) -> io::Result<Self> {
+        Self::with_clock(output, store, backend, Clock(Instant::now()))
+    }
+    /// Seed metadata without restoring playback. The store was read before the loop.
+    pub(crate) fn dormant(
+        output: OutputId,
+        store: SettingsStore,
+        backend: B,
+        snapshot: settings::Snapshot,
+    ) -> io::Result<Self> {
+        let mut execution = Self::new(output, store, backend)?;
+        execution.observed = Some(playback(&snapshot, &execution.output));
+        execution.visible = snapshot;
+        execution.initialized = true;
+        execution.publication_error = None;
+        execution.follow_enabled = false;
+        Ok(execution)
+    }
+}
+impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
+    /// Use one monotonic clock for transition time and settings polling deadlines.
+    /// Clones must observe the same nondecreasing timeline.
+    pub fn with_clock(
+        output: OutputId,
+        store: SettingsStore,
+        backend: B,
+        clock: C,
+    ) -> io::Result<Self> {
+        if serde_json::to_vec(&output).map_or(true, |bytes| bytes.len() > MAX_OUTPUT_JSON_BYTES) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "output ID exceeds 4096 JSON bytes of execution-state metadata",
+            ));
+        }
+        let now = clock.now();
+        Ok(Self {
+            output: output.clone(),
+            backend,
+            worker: Worker::new(store, output)?,
+            transition: Transition::new(clock.clone()),
+            clock,
+            work: vec![],
+            leases: BTreeMap::new(),
+            latest: None,
+            completions: vec![],
+            terminal: vec![],
+            visible: settings::Snapshot::default(),
+            initialized: false,
+            initial_read_pending: true,
+            next_initial_read: now,
+            publication_error: Some(ProtocolError {
+                code: ErrorCode::Io,
+                message: "initial settings read is pending; execution state is not yet available"
+                    .into(),
+            }),
+            request_generation: RequestGeneration(0),
+            error: None,
+            current_intent: PlaybackIntent::Stopped,
+            follow_cursor: settings::FollowCursor::default(),
+            following: BTreeMap::new(),
+            deferred_snapshot: None,
+            pending_follow: None,
+            follow_gate: None,
+            saving: false,
+            connected: true,
+            retry_save: None,
+            observed: None,
+            read_error: None,
+            loss_pending: false,
+            reconnect_pending: false,
+            connection_epoch: 0,
+            reconnect_read: None,
+            reconnect_wanted: false,
+            reconnect_origin: None,
+            owner_lost: false,
+            follow_enabled: true,
+            restore_single: false,
+            restore_selected: false,
+        })
+    }
+    pub(crate) fn restored_output(&self) -> Option<OutputId> {
+        self.restore_selected.then(|| self.output.clone())
+    }
+    pub(crate) fn require_single_restore(&mut self) {
+        self.restore_single = true;
+    }
+    pub(crate) fn visible_snapshot(&self) -> &settings::Snapshot {
+        &self.visible
+    }
+    pub(crate) fn idle(&self) -> bool {
+        self.work.is_empty() && self.leases.is_empty() && !self.saving && self.following.is_empty()
+    }
+    pub(crate) fn can_retarget_dormant(&self) -> bool {
+        self.initialized && self.publication_error.is_none() && !self.follow_enabled && self.idle()
+    }
+    /// Only dormant Stop-only execution may be rebound before the first Select.
+    pub(crate) fn retarget_dormant(
+        &mut self,
+        output: OutputId,
+        bind: impl FnOnce(&mut B),
+    ) -> Result<(), ErrorCode> {
+        if output == self.output {
+            return Ok(());
+        }
+        if !self.can_retarget_dormant() {
+            return Err(ErrorCode::CapacityExceeded);
+        }
+        self.worker
+            .submit(Job::Bind(output.clone()))
+            .map_err(|_| ErrorCode::CapacityExceeded)?;
+        bind(&mut self.backend);
+        self.output = output;
+        self.transition = Transition::new(self.clock.clone());
+        self.current_intent = PlaybackIntent::Stopped;
+        self.request_generation = RequestGeneration(0);
+        self.latest = None;
+        self.retry_save = None;
+        self.error = None;
+        self.observed = Some(playback(&self.visible, &self.output));
+        Ok(())
+    }
+    /// A supervisor must retire this daemon boot; pending results remain unknown
+    /// after restart, never synthetic success or resource-release acknowledgments.
+    pub fn restart_required(&self) -> bool {
+        self.owner_lost || self.backend.restart_required()
+    }
+    fn check_owner(&mut self) -> Result<(), ErrorCode> {
+        if self.restart_required() {
+            self.owner_lost = true;
+            self.publication_error = Some(ProtocolError {
+                code: ErrorCode::Io,
+                message: "render owner lost; restart required; pending results are unknown".into(),
+            });
+            Err(ErrorCode::Io)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Queue loss on the control loop; native release acknowledgments still gate recovery.
+    pub fn notify_outputs_lost(&mut self) {
+        if self.loss_pending
+            || (!self.connected
+                && !self.reconnect_pending
+                && !self.reconnect_wanted
+                && self.reconnect_read.is_none())
+        {
+            return;
+        }
+        self.loss_pending = true;
+        self.reconnect_pending = false;
+        self.reconnect_wanted = false;
+        if let Some((_, explicit)) = &mut self.pending_follow {
+            *explicit = false;
+        }
+        if let Some((_, explicit)) = &mut self.deferred_snapshot {
+            *explicit = false;
+        }
+        // Exhausting a 64-bit event counter is outside a process lifetime.
+        self.connection_epoch = self
+            .connection_epoch
+            .checked_add(1)
+            .expect("connection epoch exhausted");
+    }
+    /// Physical discovery is supplied by the caller, not performed by this adapter.
+    pub fn notify_outputs_reconnected(&mut self) {
+        if self.connected && !self.loss_pending {
+            return;
+        }
+        self.reconnect_pending = true;
+    }
+    fn index(&self, key: &RequestKey) -> Option<usize> {
+        self.work.iter().position(|w| &w.key == key)
+    }
+    fn attempt_index(&self, g: AttemptGeneration) -> Option<usize> {
+        self.work.iter().position(|w| w.attempt == Some(g))
+    }
+    fn finish(&mut self, key: &RequestKey, mut outcome: TerminalOutcome, _: &mut Ledger<Clock>) {
+        let Some(i) = self.index(key) else { return };
+        if self.work[i].token.is_none() || self.terminal.iter().any(|(k, _)| k == key) {
+            return;
+        }
+        if let TerminalOutcome::Failed { error, effect } = &mut outcome {
+            if self.work[i].durability_unknown {
+                error.code = ErrorCode::DurabilityUnknown;
+                if *effect == FailureEffect::AppliedNotSaved {
+                    *effect = FailureEffect::AppliedDurabilityUnknown;
+                }
+            }
+            if let Some(diagnostic) = &self.work[i].diagnostic {
+                error.message = diagnostic.clone();
+            }
+        }
+        if self.latest.as_ref() == Some(key) {
+            self.error = match &outcome {
+                TerminalOutcome::Failed { error, .. } => Some(error.clone()),
+                _ => None,
+            };
+        }
+        self.terminal.push((key.clone(), outcome));
+    }
+    fn saved_assignment(&self) -> Option<Assignment> {
+        self.visible.assignments.get(&self.output).map(|a| {
+            let target = match a.ownership {
+                settings::Ownership::Independent => SelectionTarget::Independent {
+                    outputs: vec![self.output.clone()],
+                },
+                settings::Ownership::Span { id } => SelectionTarget::Span {
+                    outputs: self
+                        .visible
+                        .assignments
+                        .iter()
+                        .filter(|(_, a)| a.ownership == settings::Ownership::Span { id })
+                        .map(|(o, _)| o.clone())
+                        .collect(),
+                },
+            };
+            Assignment {
+                target,
+                wallpaper: a.wallpaper.clone(),
+            }
+        })
+    }
+    fn publish(&self, hub: &mut StateHub) -> Result<(), ErrorCode> {
+        if !self.initialized {
+            return Ok(());
+        }
+        let displayed = self
+            .transition
+            .displayed()
+            .and_then(|g| self.leases.values().find(|l| l.attempt == g))
+            .map(|l| l.assignment.clone());
+        let saved = self.saved_assignment();
+        if saved.as_ref().is_some_and(|a| !assignment_fits(a))
+            || displayed.as_ref().is_some_and(|a| !assignment_fits(a))
+            || self.leases.len() > 2
+        {
+            return Err(ErrorCode::CapacityExceeded);
+        }
+        let saved_intent = match self.visible.intents.get(&self.output) {
+            Some(settings::PlaybackIntent::Stopped) => PlaybackIntent::Stopped,
+            _ => PlaybackIntent::Playing,
+        };
+        let outputs = vec![OutputState {
+            output_id: self.output.clone(),
+            connected: self.connected && self.backend.output_observed(),
+            saved,
+            displayed,
+            saved_intent,
+            current_intent: self.current_intent,
+            request_generation: self.request_generation,
+            error: self.error.clone(),
+        }];
+        let sessions = self
+            .leases
+            .values()
+            .filter_map(|l| {
+                self.transition
+                    .lifecycle(l.lease.id())
+                    .map(|lifecycle| SessionState {
+                        session_id: l.protocol_id.clone(),
+                        purpose: SessionPurpose::Production,
+                        outputs: vec![self.output.clone()],
+                        lifecycle,
+                        error: l.error.clone(),
+                    })
+            })
+            .collect::<Vec<_>>();
+        let current = hub.snapshot();
+        if current.config_generation != self.visible.generation
+            || current.outputs != outputs
+            || current.sessions != sessions
+        {
+            super::publish_state(hub, self.visible.generation, outputs, sessions)?;
+        }
+        Ok(())
+    }
+    fn actions(&mut self, actions: Vec<Action<Ticket>>, ledger: &mut Ledger<Clock>) {
+        let mut actions: VecDeque<_> = actions.into();
+        while let Some(action) = actions.pop_front() {
+            if self.check_owner().is_err() {
+                return;
+            }
+            match action {
+                Action::Prepare { lease, generation } => {
+                    let (assignment, request_generation) = if let Some(i) =
+                        self.attempt_index(generation)
+                    {
+                        let assignment = if let Some(saved) = &self.work[i].playback {
+                            Assignment {
+                                target: SelectionTarget::Independent {
+                                    outputs: vec![self.output.clone()],
+                                },
+                                wallpaper: saved.assignment.as_ref().unwrap().wallpaper.clone(),
+                            }
+                        } else {
+                            let Operation::Select { target, wallpaper } = &self.work[i].operation
+                            else {
+                                unreachable!()
+                            };
+                            Assignment {
+                                target: target.clone(),
+                                wallpaper: wallpaper.clone(),
+                            }
+                        };
+                        (
+                            assignment,
+                            self.work[i].accepted.as_ref().map_or_else(
+                                || {
+                                    self.work[i]
+                                        .playback
+                                        .as_ref()
+                                        .map_or(RequestGeneration(0), |s| s.request_generation)
+                                },
+                                |t| t.generation(),
+                            ),
+                        )
+                    } else {
+                        let saved = &self.following[&generation].saved;
+                        (
+                            Assignment {
+                                target: SelectionTarget::Independent {
+                                    outputs: vec![self.output.clone()],
+                                },
+                                wallpaper: saved.assignment.as_ref().unwrap().wallpaper.clone(),
+                            },
+                            saved.request_generation,
+                        )
+                    };
+                    let command = BackendCommand::Prepare {
+                        session: lease.id(),
+                        generation: request_generation,
+                        wallpaper: Box::new(assignment.wallpaper.clone()),
+                    };
+                    self.leases.insert(
+                        lease.id(),
+                        Lease {
+                            lease,
+                            attempt: generation,
+                            stopping: false,
+                            checking: false,
+                            assignment,
+                            protocol_id: wallpaperengine_protocol::SessionId::new(format!(
+                                "control-{}",
+                                generation.0
+                            ))
+                            .expect("bounded generated ID"),
+                            error: None,
+                        },
+                    );
+                    self.backend.configure(&self.visible.general);
+                    self.backend.command(command);
+                }
+                Action::Stop { session } => {
+                    if let Some(l) = self.leases.get_mut(&session) {
+                        l.stopping = true;
+                    }
+                    self.backend.command(BackendCommand::Stop { session });
+                }
+                Action::Mix { session, mix } => {
+                    self.backend.command(BackendCommand::Mix { session, mix })
+                }
+                Action::Pause { session, paused } => self
+                    .backend
+                    .command(BackendCommand::Pause { session, paused }),
+                Action::Present { session } => {
+                    self.backend.command(BackendCommand::Present { session })
+                }
+                Action::Lifecycle { .. } => {} // published from Transition::lifecycle below
+                Action::Persist { token } => {
+                    let i = self.attempt_index(token.generation).expect("save ticket");
+                    let accepted = self.work[i].accepted.as_ref().unwrap().clone();
+                    self.saving = true;
+                    if let Err(job) = self.worker.submit(Job::Save(token, accepted)) {
+                        self.saving = false;
+                        let Job::Save(token, _) = *job else {
+                            unreachable!()
+                        };
+                        actions.extend(self.transition.saved(token, SaveResult::Failed));
+                    }
+                }
+                Action::Terminal { ticket, outcome } => {
+                    let ticket = match ticket {
+                        Ticket::Local(key) => key,
+                        Ticket::Follow(g) => {
+                            self.following.remove(&g);
+                            if outcome == session::Outcome::Success {
+                                self.error = None;
+                            }
+                            if outcome == session::Outcome::Failed {
+                                self.error = Some(ProtocolError {
+                                    code: ErrorCode::LoadFailed,
+                                    message:
+                                        "shared settings follow failed; explicit retry is required"
+                                            .into(),
+                                });
+                            }
+                            continue;
+                        }
+                    };
+                    let i = self.index(&ticket).expect("terminal ticket");
+                    let outcome = match outcome {
+                        session::Outcome::Success => TerminalOutcome::Success {
+                            result: SuccessResult::Applied {
+                                generation: self.work[i]
+                                    .saved
+                                    .or_else(|| {
+                                        self.work[i].playback.as_ref().map(|s| s.generation)
+                                    })
+                                    .expect("successful persistence or follow response"),
+                            },
+                        },
+                        session::Outcome::Cancelled(reason) => {
+                            TerminalOutcome::Cancelled { reason }
+                        }
+                        session::Outcome::Failed => failure(
+                            self.work[i].error.unwrap_or(ErrorCode::LoadFailed),
+                            FailureEffect::Unchanged,
+                        ),
+                        session::Outcome::AppliedNotSaved => {
+                            failure(ErrorCode::SaveFailed, FailureEffect::AppliedNotSaved)
+                        }
+                    };
+                    self.finish(&ticket, outcome, ledger);
+                }
+            }
+        }
+    }
+    fn launch(&mut self, ledger: &mut Ledger<Clock>) {
+        // The worker returns acceptance in submission order. A dispatch may arrive
+        // later; never reorder those accepted changes by the priority lane.
+        let keys: Vec<_> = self
+            .work
+            .iter()
+            .filter(|w| w.token.is_some() && w.attempt.is_none())
+            .map(|w| w.key.clone())
+            .collect();
+        for key in keys {
+            let Some(i) = self.index(&key) else { continue };
+            if self.terminal.iter().any(|(k, _)| k == &key) {
+                continue;
+            }
+            if ledger.phase(self.work[i].token.as_ref().unwrap()) == Some(Phase::Cancelling) {
+                self.finish(
+                    &key,
+                    TerminalOutcome::Cancelled {
+                        reason: CancellationReason::Requested,
+                    },
+                    ledger,
+                );
+                continue;
+            }
+            if !matches!(self.work[i].operation, Operation::Cancel { .. })
+                && self.work.iter().any(|w| {
+                    w.token.is_some()
+                        && matches!(&w.operation,Operation::Cancel{target} if target==&key)
+                        && w.key != key
+                })
+            {
+                continue;
+            }
+            if let Operation::Cancel { target } = self.work[i].operation.clone() {
+                self.cancel(&key, &target, ledger);
+                continue;
+            }
+            if let Some(code) = self.work[i].error {
+                self.finish(&key, failure(code, FailureEffect::Unchanged), ledger);
+                continue;
+            }
+            if let Operation::RetrySave {
+                ref target,
+                generation,
+            } = self.work[i].operation
+            {
+                let Some(retry) = self
+                    .retry_save
+                    .as_ref()
+                    .filter(|r| &r.key == target && r.accepted.generation() == generation)
+                else {
+                    self.finish(
+                        &key,
+                        failure(ErrorCode::StaleGeneration, FailureEffect::Unchanged),
+                        ledger,
+                    );
+                    continue;
+                };
+                if self.work[i].stop_check.is_none() {
+                    if !self.work[i].stop_check_sent {
+                        self.work[i].stop_check_sent = true;
+                        self.work[i].accepted = Some(retry.accepted.clone());
+                        if self
+                            .worker
+                            .submit(Job::CheckStop(key.clone(), retry.accepted.clone()))
+                            .is_err()
+                        {
+                            self.work[i].error = Some(ErrorCode::CapacityExceeded);
+                        }
+                    }
+                    continue;
+                }
+                if self.work[i].stop_check == Some(false) || self.latest.as_ref() != Some(&key) {
+                    self.finish(
+                        &key,
+                        failure(ErrorCode::StaleGeneration, FailureEffect::Unchanged),
+                        ledger,
+                    );
+                    continue;
+                }
+                let attempt = retry.attempt;
+                if !ledger.begin_apply(self.work[i].token.as_ref().unwrap()) {
+                    continue;
+                }
+                self.work[i].attempt = Some(attempt);
+                match self
+                    .transition
+                    .retry_save(Ticket::Local(key.clone()), attempt)
+                {
+                    Ok(actions) => self.actions(actions, ledger),
+                    Err(_) => self.finish(
+                        &key,
+                        failure(ErrorCode::StaleGeneration, FailureEffect::Unchanged),
+                        ledger,
+                    ),
+                }
+                continue;
+            }
+            if matches!(self.work[i].operation, Operation::Retry { .. }) {
+                if let Some(saved) = self.work[i].playback.clone() {
+                    if self.latest.as_ref() != Some(&key) {
+                        self.finish(
+                            &key,
+                            TerminalOutcome::Cancelled {
+                                reason: CancellationReason::Superseded,
+                            },
+                            ledger,
+                        );
+                        continue;
+                    }
+                    if !self.follow_cursor.claim(&self.visible, true) {
+                        self.finish(
+                            &key,
+                            failure(ErrorCode::StaleGeneration, FailureEffect::Unchanged),
+                            ledger,
+                        );
+                        continue;
+                    }
+                    let Ok(generation) = self.transition.next_attempt() else {
+                        self.finish(
+                            &key,
+                            failure(ErrorCode::CapacityExceeded, FailureEffect::Unchanged),
+                            ledger,
+                        );
+                        continue;
+                    };
+                    self.work[i].attempt = Some(generation);
+                    let request = Request {
+                        ticket: Ticket::Local(key.clone()),
+                        generation,
+                        persistence: Persistence::Follow(Box::new(saved.clone())),
+                    };
+                    let result = if saved.intent == PlaybackIntent::Stopped {
+                        if !ledger.begin_apply(self.work[i].token.as_ref().unwrap()) {
+                            continue;
+                        }
+                        self.current_intent = PlaybackIntent::Stopped;
+                        self.transition.stop(request)
+                    } else {
+                        self.transition.replace(request)
+                    };
+                    match result {
+                        Ok(actions) => {
+                            self.observed = Some(saved);
+                            self.actions(actions, ledger)
+                        }
+                        Err(_) => self.finish(
+                            &key,
+                            failure(ErrorCode::StaleGeneration, FailureEffect::Unchanged),
+                            ledger,
+                        ),
+                    }
+                }
+                continue;
+            }
+            if matches!(self.work[i].operation, Operation::Resume { .. })
+                && self.work[i].playback.is_none()
+            {
+                continue;
+            }
+            let Some(accepted) = self.work[i].accepted.as_ref() else {
+                continue;
+            };
+            if accepted.outputs().len() != 1 || !accepted.outputs().contains(&self.output) {
+                self.finish(
+                    &key,
+                    failure(ErrorCode::UnsupportedOperation, FailureEffect::Unchanged),
+                    ledger,
+                );
+                continue;
+            }
+            // A newer admitted local operation fences an old worker response.
+            if self.latest.as_ref() != Some(&key) {
+                self.finish(
+                    &key,
+                    TerminalOutcome::Cancelled {
+                        reason: CancellationReason::Superseded,
+                    },
+                    ledger,
+                );
+                continue;
+            }
+            if matches!(self.work[i].operation, Operation::Stop { .. })
+                && self.work[i].stop_check.is_none()
+            {
+                if !self.work[i].stop_check_sent {
+                    let accepted = self.work[i].accepted.as_ref().unwrap().clone();
+                    self.work[i].stop_check_sent = true;
+                    if self
+                        .worker
+                        .submit(Job::CheckStop(key.clone(), accepted))
+                        .is_err()
+                    {
+                        self.work[i].error = Some(ErrorCode::CapacityExceeded);
+                    }
+                }
+                continue;
+            }
+            if self.work[i].stop_check == Some(false) {
+                self.finish(
+                    &key,
+                    TerminalOutcome::Cancelled {
+                        reason: CancellationReason::Superseded,
+                    },
+                    ledger,
+                );
+                continue;
+            }
+            let generation = match self.transition.next_attempt() {
+                Ok(g) => g,
+                Err(_) => {
+                    self.finish(
+                        &key,
+                        failure(ErrorCode::ResourceExhausted, FailureEffect::Unchanged),
+                        ledger,
+                    );
+                    continue;
+                }
+            };
+            self.work[i].attempt = Some(generation);
+            let request = Request {
+                ticket: Ticket::Local(key.clone()),
+                generation,
+                persistence: Persistence::Save,
+            };
+            let result = if matches!(self.work[i].operation, Operation::Stop { .. }) {
+                if !ledger.begin_apply(self.work[i].token.as_ref().unwrap()) {
+                    continue;
+                }
+                self.current_intent = PlaybackIntent::Stopped;
+                self.transition.stop(request)
+            } else {
+                self.transition.replace(request)
+            };
+            match result {
+                Ok(actions) => self.actions(actions, ledger),
+                Err((_, _request)) => self.finish(
+                    &key,
+                    failure(ErrorCode::CapacityExceeded, FailureEffect::Unchanged),
+                    ledger,
+                ),
+            }
+        }
+    }
+    fn cancel(&mut self, key: &RequestKey, target: &RequestKey, ledger: &mut Ledger<Clock>) {
+        let actions = if let Some(i) = self.index(target) {
+            // A pending reservation may already be blocked inside flock. Do not
+            // report cancellation until that possible write has settled.
+            if self.work[i].accepted.is_none()
+                && self.work[i].error.is_none()
+                && matches!(
+                    self.work[i].operation,
+                    Operation::Select { .. } | Operation::Stop { .. } | Operation::Resume { .. }
+                )
+            {
+                return;
+            }
+            if let Some(g) = self.work[i].attempt {
+                match self.transition.cancel(g) {
+                    Ok(actions) => actions,
+                    Err(_) => {
+                        self.finish(
+                            key,
+                            failure(ErrorCode::ApplyStarted, FailureEffect::Unchanged),
+                            ledger,
+                        );
+                        return;
+                    }
+                }
+            } else {
+                vec![]
+            }
+        } else {
+            vec![]
+        };
+        let outcome = match ledger.request_cancel(target) {
+            Ok(decision) => {
+                if let Some(done) = decision.completion {
+                    self.completions.push(done);
+                    if let Some(i) = self.index(target) {
+                        self.work.remove(i);
+                    }
+                }
+                TerminalOutcome::Success {
+                    result: match decision.status {
+                        CancelStatus::Requested => SuccessResult::CancelRequested {
+                            target: target.clone(),
+                        },
+                        CancelStatus::AlreadyCompleted => SuccessResult::AlreadyCompleted {
+                            target: target.clone(),
+                        },
+                    },
+                }
+            }
+            Err(code) => failure(code, FailureEffect::Unchanged),
+        };
+        self.actions(actions, ledger);
+        // Self-cancel must not strand its own cancellation acknowledgment.
+        if key == target {
+            self.finish(
+                key,
+                TerminalOutcome::Cancelled {
+                    reason: CancellationReason::Requested,
+                },
+                ledger,
+            );
+        } else {
+            self.finish(key, outcome, ledger);
+        }
+    }
+    fn observe_local_snapshot(&mut self, token: &SaveToken, snapshot: settings::Snapshot) {
+        self.transition
+            .observe_local_save(token, &playback(&snapshot, &self.output));
+        if snapshot.generation >= self.visible.generation {
+            self.observed = Some(playback(&snapshot, &self.output));
+            self.follow_cursor.claim(&snapshot, false);
+            self.visible = snapshot;
+        }
+        self.initialized = true;
+    }
+    fn reply(&mut self, reply: Reply, ledger: &mut Ledger<Clock>) {
+        match reply {
+            Reply::FollowGate(key, g, result) => {
+                if self.follow_gate.as_ref() == Some(&(key.clone(), g)) {
+                    self.follow_gate = None;
+                }
+                if self
+                    .pending_follow
+                    .as_ref()
+                    .is_some_and(|(saved, _)| saved.generation == g)
+                    && self.latest.as_ref() == Some(&key)
+                {
+                    match result {
+                        Ok(true) => {
+                            self.pending_follow = None;
+                        }
+                        Ok(false)
+                            if !self.saving
+                                && self.reconnect_read.is_none()
+                                && !self.reconnect_wanted =>
+                        {
+                            if let Some(i) = self.index(&key) {
+                                self.work[i].stop_check = Some(false);
+                            }
+                            let (saved, explicit) = self.pending_follow.take().unwrap();
+                            self.start_follow(saved, explicit, ledger);
+                        }
+                        Ok(false) => {}
+                        Err(e) => {
+                            self.pending_follow = None;
+                            self.error = Some(ProtocolError {
+                                code: store_code(&e),
+                                message:
+                                    "shared follow ordering check failed; explicit retry required"
+                                        .into(),
+                            });
+                        }
+                    }
+                }
+            }
+            Reply::Reconnect(epoch, result) => {
+                if self.reconnect_read == Some(epoch) {
+                    self.reconnect_read = None;
+                }
+                if epoch == self.connection_epoch && self.connected && !self.loss_pending {
+                    match result {
+                        Ok(snapshot) => {
+                            let explicit = self.latest == self.reconnect_origin
+                                && self.transition.reconnect_intent() == PlaybackIntent::Playing;
+                            self.observe_external_with(snapshot, ledger, explicit);
+                        }
+                        Err(e) => {
+                            self.error = Some(ProtocolError {
+                                code: store_code(&e),
+                                message: "reconnect settings read failed; explicit retry required"
+                                    .into(),
+                            })
+                        }
+                    }
+                }
+            }
+            Reply::Latest(key, result) => {
+                if let Some(i) = self.index(&key) {
+                    match result {
+                        Ok(snapshot) => {
+                            let mut saved = playback(&snapshot, &self.output);
+                            if matches!(self.work[i].operation, Operation::Resume { .. }) {
+                                saved.intent = PlaybackIntent::Playing;
+                            }
+                            let assignment = saved.assignment.as_ref().map(|a| Assignment {
+                                target: SelectionTarget::Independent {
+                                    outputs: vec![self.output.clone()],
+                                },
+                                wallpaper: a.wallpaper.clone(),
+                            });
+                            if saved
+                                .assignment
+                                .as_ref()
+                                .is_some_and(|a| a.ownership != settings::Ownership::Independent)
+                            {
+                                self.work[i].error = Some(ErrorCode::UnsupportedOperation);
+                            } else if assignment.as_ref().is_some_and(|a| !assignment_fits(a)) {
+                                self.work[i].error = Some(ErrorCode::CapacityExceeded);
+                            } else if saved.intent == PlaybackIntent::Playing
+                                && assignment.is_none()
+                            {
+                                self.work[i].error = Some(ErrorCode::LoadFailed);
+                            } else if !self.supports_playback(&saved) {
+                                self.work[i].error = Some(ErrorCode::UnsupportedOperation);
+                            } else {
+                                self.work[i].playback = Some(saved);
+                            }
+                            if snapshot.generation >= self.visible.generation {
+                                self.visible = snapshot;
+                            }
+                        }
+                        Err(e) => self.work[i].error = Some(store_code(&e)),
+                    }
+                }
+            }
+            Reply::Initial(Ok(snapshot)) => {
+                if std::mem::take(&mut self.restore_single) {
+                    let playing = snapshot
+                        .assignments
+                        .iter()
+                        .filter(|(id, _)| {
+                            snapshot.intents.get(*id) != Some(&settings::PlaybackIntent::Stopped)
+                        })
+                        .collect::<Vec<_>>();
+                    if !matches!(playing.as_slice(), [(id, a)] if **id == self.output && a.ownership == settings::Ownership::Independent && self.supports_playback(&playback(&snapshot, &self.output)))
+                    {
+                        self.follow_enabled = false;
+                    } else {
+                        self.restore_selected = true;
+                    }
+                }
+                self.initial_read_pending = false;
+                self.read_error = None;
+                self.initialized = true;
+                self.next_initial_read = BootTimeMs(self.clock.now().0.saturating_add(100));
+                self.observe_external(snapshot, ledger);
+            }
+            Reply::Initial(Err(error)) => {
+                self.initial_read_pending = false;
+                self.next_initial_read = BootTimeMs(self.clock.now().0.saturating_add(100));
+                self.read_error = Some(ProtocolError {
+                    code: store_code(&error),
+                    message: "settings read failed; execution state is unavailable; retrying read"
+                        .into(),
+                });
+                self.publication_error = self.read_error.clone();
+            }
+            Reply::StopChecked(key, result) => {
+                if let Some(i) = self.index(&key) {
+                    match result {
+                        Ok(current) => self.work[i].stop_check = Some(current),
+                        Err(e) => self.work[i].error = Some(store_code(&e)),
+                    }
+                }
+            }
+            Reply::Accepted(key, result, readback) => {
+                if let Some(i) = self.index(&key) {
+                    match result {
+                        Ok(token) => {
+                            self.request_generation =
+                                self.request_generation.max(token.generation());
+                            self.work[i].accepted = Some(token);
+                        }
+                        Err(e) => {
+                            self.work[i].error = Some(store_code(&e));
+                            if let Some(visible) = readback {
+                                self.work[i].durability_unknown = true;
+                                self.work[i].diagnostic=Some(match visible {
+                                    Ok(snapshot)=>{self.visible=snapshot; "request ordering may have changed; directory fsync failed; durability unknown (readback succeeded)".into()},
+                                    Err(_)=>"request ordering and saved visibility unknown; directory fsync and readback failed".into(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Reply::Checked(g, result) => {
+                if self.following.contains_key(&g) {
+                    if let Some(l) = self.leases.values().find(|l| l.attempt == g && !l.stopping) {
+                        let actions = if result.is_err() {
+                            self.transition.failed(&l.lease)
+                        } else {
+                            self.transition.begin_fade(
+                                &l.lease,
+                                matches!(result, Ok(true))
+                                    && self.following[&g].local_frontier == self.latest,
+                            )
+                        };
+                        self.actions(actions, ledger);
+                    }
+                    return;
+                }
+                let Some(i) = self.attempt_index(g) else {
+                    return;
+                };
+                let Some(l) = self.leases.values().find(|l| l.attempt == g && !l.stopping) else {
+                    return;
+                };
+                let current =
+                    matches!(result, Ok(true)) && self.latest.as_ref() == Some(&self.work[i].key);
+                let actions = if let Err(e) = result {
+                    self.work[i].error = Some(store_code(&e));
+                    self.transition.failed(&l.lease)
+                } else if current && ledger.begin_apply(self.work[i].token.as_ref().unwrap()) {
+                    self.transition.begin_fade(&l.lease, true)
+                } else {
+                    self.transition.begin_fade(&l.lease, false)
+                };
+                self.actions(actions, ledger);
+            }
+            Reply::Saved(reply) => {
+                let SaveReply {
+                    token,
+                    result,
+                    visible: readback,
+                    committed,
+                } = *reply;
+                let Some(i) = self.attempt_index(token.generation) else {
+                    return;
+                };
+                if let Some(snapshot) = committed {
+                    self.observe_local_snapshot(&token, *snapshot);
+                }
+                if let Some(visible) = readback {
+                    self.work[i].durability_unknown = true;
+                    self.work[i].diagnostic = Some(match visible {
+                        Ok(snapshot) => {
+                            self.observe_external(snapshot, ledger);
+                            "applied; visible settings were read back after rename; directory fsync failed; durability unknown".into()
+                        }
+                        Err(_) => {
+                            self.read_error=Some(ProtocolError{code:ErrorCode::DurabilityUnknown,message:"saved visibility and durability unknown; waiting for settings reread".into()});
+                            "applied; directory fsync and readback failed; saved visibility and durability unknown".into()
+                        }
+                    });
+                }
+                let status = match result {
+                    Ok(snapshot) => {
+                        self.work[i].saved = Some(snapshot.generation);
+                        self.observe_local_snapshot(&token, snapshot);
+                        SaveResult::Saved
+                    }
+                    Err(StoreError::Stale) => SaveResult::Stale,
+                    Err(_) => SaveResult::Failed,
+                };
+                self.saving = false;
+                let actions = self.transition.saved(token, status);
+                self.actions(actions, ledger);
+                if !self.saving {
+                    if let Some((snapshot, explicit)) = self.deferred_snapshot.take() {
+                        self.observe_external_with(snapshot, ledger, explicit);
+                    }
+                }
+            }
+        }
+    }
+    fn supports_playback(&self, saved: &SavedPlayback) -> bool {
+        if saved.intent == PlaybackIntent::Stopped {
+            self.backend.supports(&Operation::Stop {
+                targets: Targets::Outputs {
+                    outputs: vec![self.output.clone()],
+                },
+            })
+        } else {
+            saved.assignment.as_ref().is_some_and(|a| {
+                self.backend.supports(&Operation::Select {
+                    target: SelectionTarget::Independent {
+                        outputs: vec![self.output.clone()],
+                    },
+                    wallpaper: a.wallpaper.clone(),
+                })
+            })
+        }
+    }
+    fn observe_external(&mut self, snapshot: settings::Snapshot, ledger: &mut Ledger<Clock>) {
+        self.observe_external_with(snapshot, ledger, false);
+    }
+    fn observe_external_with(
+        &mut self,
+        snapshot: settings::Snapshot,
+        ledger: &mut Ledger<Clock>,
+        explicit: bool,
+    ) {
+        if snapshot.generation < self.visible.generation {
+            return;
+        }
+        if self.saving {
+            if self
+                .deferred_snapshot
+                .as_ref()
+                .is_none_or(|(s, _)| s.generation <= snapshot.generation)
+            {
+                let explicit = explicit || self.deferred_snapshot.as_ref().is_some_and(|(_, e)| *e);
+                self.deferred_snapshot = Some((snapshot, explicit));
+            }
+            return;
+        }
+        let saved = playback(&snapshot, &self.output);
+        self.visible = snapshot;
+        let changed = self
+            .observed
+            .as_ref()
+            .is_none_or(|old| !same_saved_target(old, &saved));
+        self.observed = Some(saved.clone());
+        if !self.follow_enabled {
+            return;
+        }
+        if let Some((pending, _)) = &mut self.pending_follow {
+            if same_saved_target(pending, &saved) {
+                *pending = saved.clone();
+            } else {
+                self.pending_follow = None;
+            }
+        }
+        if !changed && !explicit {
+            return;
+        }
+        if self
+            .saved_assignment()
+            .as_ref()
+            .is_some_and(|a| !assignment_fits(a))
+        {
+            return;
+        }
+        if saved
+            .assignment
+            .as_ref()
+            .is_some_and(|a| a.ownership != settings::Ownership::Independent)
+        {
+            self.error = Some(ProtocolError {
+                code: ErrorCode::UnsupportedOperation,
+                message: "shared span requires a multi-output router".into(),
+            });
+            return;
+        }
+        if saved.intent == PlaybackIntent::Playing && saved.assignment.is_none() {
+            return;
+        }
+        if !self.supports_playback(&saved) {
+            self.error = Some(ProtocolError {
+                code: ErrorCode::UnsupportedOperation,
+                message: "backend does not support saved playback".into(),
+            });
+            return;
+        }
+        self.pending_follow = Some((saved, explicit));
+        self.try_follow(ledger);
+    }
+    fn try_follow(&mut self, ledger: &mut Ledger<Clock>) {
+        if self.saving
+            || self.follow_gate.is_some()
+            || self.reconnect_read.is_some()
+            || self.reconnect_wanted
+        {
+            return;
+        }
+        let Some((saved, _explicit)) = self.pending_follow.as_ref() else {
+            return;
+        };
+        {
+            if let Some(i) = self.latest.as_ref().and_then(|key| self.index(key)) {
+                let Some(token) = self.work[i].accepted.as_ref() else {
+                    return;
+                };
+                let key = self.work[i].key.clone();
+                let generation = saved.generation;
+                if self
+                    .worker
+                    .submit(Job::FollowGate(key.clone(), generation, token.clone()))
+                    .is_ok()
+                {
+                    self.follow_gate = Some((key, generation));
+                }
+                return;
+            }
+        }
+        let (saved, explicit) = self.pending_follow.take().unwrap();
+        self.start_follow(saved, explicit, ledger);
+    }
+    fn start_follow(&mut self, saved: SavedPlayback, explicit: bool, ledger: &mut Ledger<Clock>) {
+        if self.saving || saved.generation != self.visible.generation {
+            return;
+        }
+        // Only an ordering-authorized external target change may alter recovery.
+        self.transition.observe_saved_intent(&saved);
+        if !self.connected {
+            return;
+        }
+        if !self.follow_cursor.claim(&self.visible, explicit) {
+            return;
+        }
+        let Ok(generation) = self.transition.next_attempt() else {
+            return;
+        };
+        self.retry_save = None;
+        self.following.insert(
+            generation,
+            Follow {
+                saved: saved.clone(),
+                local_frontier: self.latest.clone(),
+            },
+        );
+        let request = Request {
+            ticket: Ticket::Follow(generation),
+            generation,
+            persistence: Persistence::Follow(Box::new(saved.clone())),
+        };
+        let result = if saved.intent == PlaybackIntent::Stopped {
+            self.current_intent = PlaybackIntent::Stopped;
+            self.transition.stop(request)
+        } else {
+            self.transition.replace(request)
+        };
+        match result {
+            Ok(actions) => self.actions(actions, ledger),
+            Err(_) => {
+                self.following.remove(&generation);
+            }
+        }
+    }
+    fn event(&mut self, event: BackendEvent, ledger: &mut Ledger<Clock>) {
+        match &event {
+            BackendEvent::OutputsLost => {
+                self.notify_outputs_lost();
+                self.loss_pending = false;
+                self.connected = false;
+                let actions = self.transition.outputs_lost();
+                self.actions(actions, ledger);
+                return;
+            }
+            BackendEvent::OutputsReconnected => {
+                self.notify_outputs_reconnected();
+                return;
+            }
+            BackendEvent::OwnerLost => {
+                self.owner_lost = true;
+                self.publication_error = Some(ProtocolError { code: ErrorCode::Io, message: "render owner lost; daemon restart with a new boot ID is required; pending results are unknown".into() });
+                return;
+            }
+            _ => {}
+        }
+        let id = match &event {
+            BackendEvent::Ready { session }
+            | BackendEvent::Presented { session }
+            | BackendEvent::Failed { session }
+            | BackendEvent::Released { session } => *session,
+            _ => unreachable!(),
+        };
+        let Some(l) = self.leases.get_mut(&id) else {
+            return;
+        };
+        let actions = match event {
+            BackendEvent::OutputsLost
+            | BackendEvent::OutputsReconnected
+            | BackendEvent::OwnerLost => unreachable!(),
+            BackendEvent::Ready { .. } => {
+                if l.stopping || l.checking || !self.transition.first_frame(&l.lease) {
+                    return;
+                }
+                l.checking = true;
+                let g = l.attempt;
+                let job = if let Some(saved) =
+                    self.following.get(&g).map(|f| &f.saved).or_else(|| {
+                        self.attempt_index(g).and_then(|i| {
+                            self.work[i]
+                                .playback
+                                .as_ref()
+                                .filter(|_| self.work[i].accepted.is_none())
+                        })
+                    }) {
+                    Job::CheckFollow(g, saved.clone())
+                } else {
+                    let i = self.attempt_index(g).expect("ready ticket");
+                    Job::Check(g, self.work[i].accepted.as_ref().unwrap().clone())
+                };
+                if self.worker.submit(job).is_err() {
+                    let l = &self.leases[&id];
+                    self.transition.failed(&l.lease)
+                } else {
+                    vec![]
+                }
+            }
+            BackendEvent::Presented { .. } => {
+                let actions = self.transition.presented(&l.lease);
+                if self.transition.displayed() == Some(l.attempt) {
+                    self.current_intent = PlaybackIntent::Playing;
+                }
+                actions
+            }
+            BackendEvent::Failed { .. } => {
+                l.error = Some(ProtocolError {
+                    code: ErrorCode::LoadFailed,
+                    message: "backend session failed".into(),
+                });
+                self.transition.failed(&l.lease)
+            }
+            BackendEvent::Released { .. } => {
+                if !l.stopping {
+                    return;
+                }
+                let l = self.leases.remove(&id).unwrap();
+                self.transition
+                    .released(l.lease)
+                    .expect("stop issued by transition")
+            }
+        };
+        self.actions(actions, ledger);
+    }
+}
+impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C> {
+    fn shutdown(&mut self) -> io::Result<()> {
+        // Stop new settings work before potentially slow render reclamation.
+        // Already started I/O finishes without synthesizing an operation result.
+        self.worker.stop();
+        let lost = self.restart_required();
+        let render = self.backend.shutdown();
+        let settings = self.worker.finish();
+        let result = render.and(settings);
+        if lost {
+            Err(io::Error::other(
+                "render owner lost; cleanup success is not confirmed",
+            ))
+        } else {
+            result
+        }
+    }
+    fn restart_required(&self) -> bool {
+        SettingsExecution::restart_required(self)
+    }
+    fn supports(&self, operation: &Operation) -> bool {
+        let supported = match operation {
+            Operation::Select {
+                target: SelectionTarget::Independent { outputs },
+                ..
+            }
+            | Operation::Stop {
+                targets: Targets::Outputs { outputs },
+            }
+            | Operation::Retry {
+                targets: Targets::Outputs { outputs },
+            }
+            | Operation::Resume {
+                targets: Targets::Outputs { outputs },
+            } => outputs.as_slice() == [self.output.clone()],
+            Operation::Cancel { .. } | Operation::RetrySave { .. } => true,
+            _ => false,
+        };
+        supported
+            && (matches!(operation, Operation::Cancel { .. }) || self.backend.supports(operation))
+    }
+    fn admission(&self, operation: &Operation) -> Result<(), ErrorCode> {
+        if self.restart_required() {
+            return Err(ErrorCode::Io);
+        }
+        if let Operation::RetrySave { target, generation } = operation {
+            if !self
+                .retry_save
+                .as_ref()
+                .is_some_and(|r| &r.key == target && r.accepted.generation() == *generation)
+            {
+                return Err(ErrorCode::StaleGeneration);
+            }
+        }
+        if matches!(operation, Operation::Cancel { .. }) {
+            return Ok(());
+        }
+        if !self.initialized
+            || self.publication_error.is_some()
+            || self
+                .saved_assignment()
+                .as_ref()
+                .is_some_and(|a| !assignment_fits(a))
+        {
+            return Err(ErrorCode::CapacityExceeded);
+        }
+        if let Operation::Select { target, wallpaper } = operation {
+            if !assignment_fits(&Assignment {
+                target: target.clone(),
+                wallpaper: wallpaper.clone(),
+            }) {
+                return Err(ErrorCode::CapacityExceeded);
+            }
+        }
+        Ok(())
+    }
+    fn state_error(&self) -> Option<ProtocolError> {
+        self.publication_error.clone()
+    }
+    fn admitted(&mut self, key: RequestKey, operation: Operation) {
+        if matches!(
+            operation,
+            Operation::Select { .. } | Operation::Resume { .. } | Operation::Retry { .. }
+        ) {
+            self.follow_enabled = true;
+        }
+        if !matches!(operation, Operation::Cancel { .. }) {
+            if let Some((_, explicit)) = &mut self.pending_follow {
+                *explicit = false;
+            }
+            if let Some((_, explicit)) = &mut self.deferred_snapshot {
+                *explicit = false;
+            }
+        }
+        let change = match &operation {
+            Operation::Select { target, wallpaper } => Some(Change::Switch {
+                target: target.clone(),
+                wallpaper: Box::new(wallpaper.clone()),
+            }),
+            Operation::Resume { .. } => Some(Change::Resume {
+                outputs: vec![self.output.clone()],
+            }),
+            Operation::Stop { .. } => Some(Change::Stop {
+                outputs: vec![self.output.clone()],
+            }),
+            _ => None,
+        };
+        let error = if matches!(operation, Operation::RetrySave { .. }) {
+            self.latest = Some(key.clone());
+            None
+        } else if matches!(operation, Operation::Retry { .. }) {
+            self.retry_save = None;
+            self.latest = Some(key.clone());
+            self.worker
+                .submit(Job::Latest(key.clone()))
+                .err()
+                .map(|_| ErrorCode::CapacityExceeded)
+        } else if let Some(change) = change {
+            self.retry_save = None;
+            self.latest = Some(key.clone());
+            if !self.transition.can_accept()
+                || self
+                    .worker
+                    .submit(Job::Accept(key.clone(), change))
+                    .is_err()
+            {
+                Some(ErrorCode::CapacityExceeded)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        self.work.push(Work {
+            key,
+            operation,
+            token: None,
+            accepted: None,
+            attempt: None,
+            error,
+            saved: None,
+            stop_check: None,
+            stop_check_sent: false,
+            diagnostic: None,
+            durability_unknown: false,
+            playback: None,
+        });
+    }
+    fn start(&mut self, dispatch: Dispatch) {
+        if let Some(i) = self.index(&dispatch.key) {
+            self.work[i].token = Some(dispatch.token);
+        }
+    }
+    fn tick(
+        &mut self,
+        ledger: &mut Ledger<Clock>,
+        hub: &mut StateHub,
+    ) -> Result<Vec<ValidatedMessage>, ErrorCode> {
+        if self.restart_required() {
+            return Err(ErrorCode::Io);
+        }
+        if !self.initial_read_pending && self.clock.now().0 >= self.next_initial_read.0 {
+            self.next_initial_read = BootTimeMs(self.clock.now().0.saturating_add(100));
+            self.initial_read_pending = self.worker.submit(Job::Read).is_ok();
+        }
+        self.backend.tick();
+        self.check_owner()?;
+        if self.loss_pending {
+            self.loss_pending = false;
+            self.connected = false;
+            let actions = self.transition.outputs_lost();
+            self.actions(actions, ledger);
+        }
+        if self.reconnect_pending && self.transition.live_count() == 0 {
+            self.reconnect_pending = false;
+            self.connected = true;
+            self.reconnect_wanted = self.transition.reconnect();
+        }
+        if self.connected
+            && self.reconnect_wanted
+            && self.reconnect_read.is_none()
+            && self
+                .worker
+                .submit(Job::Reconnect(self.connection_epoch))
+                .is_ok()
+        {
+            self.reconnect_origin = self.latest.clone();
+            self.reconnect_read = Some(self.connection_epoch);
+            self.reconnect_wanted = false;
+        }
+        self.launch(ledger);
+        self.check_owner()?;
+        for _ in 0..CAPACITY {
+            self.check_owner()?;
+            let Some(reply) = self.worker.poll() else {
+                break;
+            };
+            self.reply(reply, ledger);
+            self.check_owner()?;
+        }
+        self.launch(ledger);
+        for _ in 0..CAPACITY {
+            self.check_owner()?;
+            let Some(event) = self.backend.poll() else {
+                break;
+            };
+            self.event(event, ledger);
+            if self.owner_lost {
+                return Err(ErrorCode::Io);
+            }
+        }
+        let actions = self.transition.tick();
+        self.actions(actions, ledger);
+        if !self.saving {
+            if let Some((snapshot, explicit)) = self.deferred_snapshot.take() {
+                self.observe_external_with(snapshot, ledger, explicit);
+            }
+        }
+        self.try_follow(ledger);
+        self.check_owner()?;
+        self.backend.flush();
+        if self.initialized {
+            self.publication_error=self.read_error.clone().or_else(||self.publish(hub).err().map(|code|ProtocolError {
+            code,
+            message: "execution state exceeds publication capacity; Status and Resync are unavailable; settings have not been truncated".into(),
+        }));
+        }
+        for (key, outcome) in std::mem::take(&mut self.terminal) {
+            if let Some(i) = self.index(&key) {
+                if matches!(
+                    &outcome,
+                    TerminalOutcome::Failed {
+                        effect: FailureEffect::AppliedNotSaved
+                            | FailureEffect::AppliedDurabilityUnknown,
+                        ..
+                    }
+                ) && self.latest.as_ref() == Some(&key)
+                {
+                    if let (Some(attempt), Some(accepted)) =
+                        (self.work[i].attempt, self.work[i].accepted.clone())
+                    {
+                        let original =
+                            if let Operation::RetrySave { target, .. } = &self.work[i].operation {
+                                target.clone()
+                            } else {
+                                key.clone()
+                            };
+                        self.retry_save = Some(RetrySave {
+                            key: original,
+                            attempt,
+                            accepted,
+                        });
+                    }
+                }
+                if let Some(done) = ledger.complete(
+                    self.work[i].token.as_ref().expect("dispatched terminal"),
+                    outcome,
+                ) {
+                    self.completions.push(done);
+                    self.work.remove(i);
+                }
+            }
+        }
+        Ok(std::mem::take(&mut self.completions))
+    }
+}
+fn store_code(error: &StoreError) -> ErrorCode {
+    match error {
+        StoreError::Stale => ErrorCode::StaleGeneration,
+        StoreError::CapacityExceeded => ErrorCode::CapacityExceeded,
+        StoreError::UnsupportedTargets => ErrorCode::UnsupportedOperation,
+        _ => ErrorCode::Io,
+    }
+}
+fn failure(code: ErrorCode, effect: FailureEffect) -> TerminalOutcome {
+    TerminalOutcome::Failed {
+        error: ProtocolError {
+            code,
+            message: format!("control execution: {code:?}"),
+        },
+        effect,
+    }
+}
+
+pub(super) fn assignment_fits(assignment: &Assignment) -> bool {
+    serde_json::to_vec(assignment).is_ok_and(|bytes| bytes.len() <= MAX_ASSIGNMENT_BYTES)
+}
+
+fn playback(snapshot: &settings::Snapshot, output: &OutputId) -> SavedPlayback {
+    SavedPlayback {
+        generation: snapshot.generation,
+        request_generation: snapshot
+            .saved_requests
+            .get(output)
+            .copied()
+            .unwrap_or(RequestGeneration(0)),
+        assignment: snapshot.assignments.get(output).cloned(),
+        intent: if snapshot.intents.get(output) == Some(&settings::PlaybackIntent::Stopped) {
+            PlaybackIntent::Stopped
+        } else {
+            PlaybackIntent::Playing
+        },
+    }
+}
+
+fn same_saved_target(a: &SavedPlayback, b: &SavedPlayback) -> bool {
+    a.request_generation == b.request_generation
+        && a.assignment == b.assignment
+        && a.intent == b.intent
+}
+
+#[cfg(test)]
+#[path = "execution_worker_tests.rs"]
+mod worker_tests;

@@ -1,0 +1,237 @@
+[
+  {
+    "name": "primitive-objects-number",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {},
+      "objects": 3
+    },
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "objects",
+          0,
+          "common",
+          "id"
+        ],
+        -1
+      ],
+      [
+        [
+          "objects",
+          0,
+          "kind"
+        ],
+        "base"
+      ]
+    ],
+    "reason": "Native JSON primitive iteration yields one element and ObjectParser returns fallback base metadata. Rust requires each object value to be an object."
+  },
+  {
+    "name": "primitive-objects-string",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {},
+      "objects": "text"
+    },
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "objects",
+          0,
+          "common",
+          "id"
+        ],
+        -1
+      ],
+      [
+        [
+          "objects",
+          0,
+          "kind"
+        ],
+        "base"
+      ]
+    ],
+    "reason": "Native JSON primitive iteration yields one element and ObjectParser returns fallback base metadata. Rust requires each object value to be an object."
+  },
+  {
+    "name": "primitive-objects-boolean",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {},
+      "objects": false
+    },
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "objects",
+          0,
+          "common",
+          "id"
+        ],
+        -1
+      ],
+      [
+        [
+          "objects",
+          0,
+          "kind"
+        ],
+        "base"
+      ]
+    ],
+    "reason": "Native JSON primitive iteration yields one element and ObjectParser returns fallback base metadata. Rust requires each object value to be an object."
+  },
+  {
+    "name": "null-object-array-element",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {},
+      "objects": [
+        null
+      ]
+    },
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "objects",
+          0,
+          "common",
+          "name"
+        ],
+        "unknown"
+      ]
+    ],
+    "reason": "Native parses a null element inside an array as a fallback base object. Rust requires object elements."
+  },
+  {
+    "name": "nonobject-value-in-object-map",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {},
+      "objects": {
+        "a": []
+      }
+    },
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "objects",
+          0,
+          "kind"
+        ],
+        "base"
+      ]
+    ],
+    "reason": "Native parses the array value as fallback base metadata. Rust requires object values."
+  },
+  {
+    "name": "null-general",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": null,
+      "objects": []
+    },
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "settings",
+          "projection"
+        ],
+        [
+          0,
+          0,
+          true
+        ]
+      ],
+      [
+        [
+          "objects"
+        ],
+        []
+      ]
+    ],
+    "reason": "Native treats present null general as missing optional fields. Rust requires a general object."
+  },
+  {
+    "name": "nonobject-general",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": false,
+      "objects": []
+    },
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "settings",
+          "projection"
+        ],
+        [
+          0,
+          0,
+          true
+        ]
+      ],
+      [
+        [
+          "objects"
+        ],
+        []
+      ]
+    ],
+    "reason": "Native treats primitive general as missing optional fields. Rust requires a general object."
+  },
+  {
+    "name": "wrong-camera-preview-type",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {
+        "camerapreview": 1
+      },
+      "objects": []
+    },
+    "rust": "rejected",
+    "native_abort": "type must be boolean, but is number",
+    "reason": "Native converts typed optional camerapreview inside noexcept and terminates on a wrong type. Rust returns an error."
+  }
+]

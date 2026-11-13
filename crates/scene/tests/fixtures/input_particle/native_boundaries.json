@@ -1,0 +1,52 @@
+[
+  {
+    "name": "reference-file-read-failure",
+    "input": {
+      "particle": "particles/missing.json"
+    },
+    "fail_reference": true,
+    "particle_reads": [
+      "particles/missing.json"
+    ],
+    "native_log": "fixture particle read failure",
+    "native_fields": [
+      [
+        [
+          "particle_file"
+        ],
+        "particles/missing.json"
+      ]
+    ],
+    "reason": "The native parser reads the reference and falls back to an empty definition after a load failure. The Rust wrapper leaves the reference unresolved."
+  },
+  {
+    "name": "reference-loads-supplied-definition",
+    "input": {
+      "particle": "particles/linked.json"
+    },
+    "particle_reads": [
+      "particles/linked.json"
+    ],
+    "reference_definition": {
+      "material": "materials/from-linked.json"
+    },
+    "material_loads": [
+      "materials/from-linked.json"
+    ],
+    "reason": "The material load observes the definition returned by the particle read stub."
+  },
+  {
+    "name": "inline-invalid-native-definition",
+    "input": {
+      "particle": {
+        "renderer": [
+          {
+            "length": "invalid"
+          }
+        ]
+      }
+    },
+    "native_abort": "type must be number, but is string",
+    "reason": "Native parses inline definition immediately and terminates on a bad typed renderer optional. The Rust wrapper retains the inline JSON before definition validation."
+  }
+]

@@ -1,0 +1,15 @@
+[package]
+name = "wallpaperengine-scene"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+wallpaperengine-resources = { path = "../resources" }
+wallpaperengine-legacy-scene = { path = "../legacy-scene" }
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+serde.workspace = true
+sha2 = "0.10.9"
+lz4_flex = { version = "=0.11.6", default-features = false, features = ["std", "safe-decode", "safe-encode", "checked-decode"] }
+glam = { version = "=0.30.9", default-features = false, features = ["std"] }

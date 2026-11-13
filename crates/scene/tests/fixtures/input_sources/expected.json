@@ -1,0 +1,10 @@
+[
+  ["project", "scene", "gifscene", "common", "caller", null],
+  ["project pkg", "package child", "caller root", null],
+  ["common pkg", "common only", null],
+  ["scene dir", "gif dir", "scene wins"],
+  ["gif fallback", "common"],
+  ["common fallback", null],
+  ["title case", "lowercase", null, "first"],
+  ["", "nonempty"]
+]

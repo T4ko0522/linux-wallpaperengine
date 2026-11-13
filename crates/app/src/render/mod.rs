@@ -1,0 +1,17 @@
+//! Render-thread adapters. Runtime owns CPU preparation and release completion.
+mod video;
+pub use video::{OwnedVideo, VideoCleanup};
+#[cfg(test)]
+mod live;
+
+mod compositor;
+pub mod scene;
+pub mod scene_backend;
+pub mod scene_clock;
+
+mod scene_audio;
+mod scene_evaluation;
+
+mod presentation_trace;
+mod project;
+mod web_session;

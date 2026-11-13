@@ -1,0 +1,123 @@
+[
+  {
+    "current_dump": "flag - boolean\n\tText: Flag\n\tValue: 1\n",
+    "current_string": "",
+    "default_dump": "flag - boolean\n\tText: Flag\n\tValue: 0\n",
+    "default_string": "",
+    "name": "flag"
+  },
+  {
+    "current_dump": "case_sensitive - boolean\n\tText: \n\tValue: 0\n",
+    "current_string": "",
+    "default_dump": "case_sensitive - boolean\n\tText: \n\tValue: 1\n",
+    "default_string": "",
+    "name": "case_sensitive"
+  },
+  {
+    "current_dump": "level - slider\n\tText: Level\n\tMin: 0\n\tMax: 1.23457e+07\n\tStep: 1e-08\n\tValue: -0.350000\n",
+    "current_string": "",
+    "default_dump": "level - slider\n\tText: Level\n\tMin: 0\n\tMax: 1.23457e+07\n\tStep: 1e-08\n\tValue: 0.125000\n",
+    "default_string": "",
+    "name": "level"
+  },
+  {
+    "current_dump": "short_exponent - slider\n\tText: \n\tMin: 0\n\tMax: 0\n\tStep: 0\n\tValue: 2.000000\n",
+    "current_string": "",
+    "default_dump": "short_exponent - slider\n\tText: \n\tMin: 0\n\tMax: 0\n\tStep: 0\n\tValue: 0.000000\n",
+    "default_string": "",
+    "name": "short_exponent"
+  },
+  {
+    "current_dump": "hex_slider - slider\n\tText: \n\tMin: 0\n\tMax: 0\n\tStep: 0\n\tValue: -3.000000\n",
+    "current_string": "",
+    "default_dump": "hex_slider - slider\n\tText: \n\tMin: 0\n\tMax: 0\n\tStep: 0\n\tValue: 0.000000\n",
+    "default_string": "",
+    "name": "hex_slider"
+  },
+  {
+    "current_dump": "rejected",
+    "default_dump": "small_slider - slider\n\tText: \n\tMin: 0\n\tMax: 0\n\tStep: 0\n\tValue: 0.000000\n",
+    "default_string": "",
+    "name": "small_slider"
+  },
+  {
+    "current_dump": "color - color\n\tText: \n\tValue: 0.070588, 0.670588, 0.203922, 0.501961\n",
+    "current_string": "",
+    "default_dump": "color - color\n\tText: \n\tValue: 1.000000, 1.000000, 1.000000, 1.000000\n",
+    "default_string": "",
+    "name": "color"
+  },
+  {
+    "current_dump": "text - text\n\tText: Caption\n\tValue: Caption\n",
+    "current_string": "{day}, {month} {date}",
+    "default_dump": "text - text\n\tText: Caption\n\tValue: Caption\n",
+    "default_string": "",
+    "name": "text"
+  },
+  {
+    "current_dump": "input - textinput\n\tText: \n\tValue: \n",
+    "current_string": "1 2 3",
+    "default_dump": "input - textinput\n\tText: \n\tValue: \n",
+    "default_string": "start",
+    "name": "input"
+  },
+  {
+    "current_dump": "shortcut - textinput\n\tText: \n\tValue: \n",
+    "current_string": "{day}, {month} {date}",
+    "default_dump": "shortcut - textinput\n\tText: \n\tValue: \n",
+    "default_string": "start",
+    "name": "shortcut"
+  },
+  {
+    "current_dump": "directory - file\n\tText: \n\tValue: \n",
+    "current_string": "/override",
+    "default_dump": "directory - file\n\tText: \n\tValue: \n",
+    "default_string": "/default",
+    "name": "directory"
+  },
+  {
+    "current_dump": "file - file\n\tText: \n\tValue: \n",
+    "current_string": "/override",
+    "default_dump": "file - file\n\tText: \n\tValue: \n",
+    "default_string": "/default",
+    "name": "file"
+  },
+  {
+    "current_dump": "texture - scene texture\n\tText: \n\tValue: \n",
+    "current_string": "replacement",
+    "default_dump": "texture - scene texture\n\tText: \n\tValue: \n",
+    "default_string": "original",
+    "name": "texture"
+  },
+  {
+    "current_dump": "combo - combo\n\tText: \n\tValue: 18446744073709551615\nValues: \n\t\t-9223372036854775808 = Smallest\n\t\t18446744073709551615 = Largest\n\t\t2 = String\n\t\t2 = Number\n\t\t9007199254740993 = Default\n",
+    "current_string": "18446744073709551615",
+    "default_dump": "combo - combo\n\tText: \n\tValue: 9007199254740993\nValues: \n\t\t-9223372036854775808 = Smallest\n\t\t18446744073709551615 = Largest\n\t\t2 = String\n\t\t2 = Number\n\t\t9007199254740993 = Default\n",
+    "default_string": "9007199254740993",
+    "name": "combo",
+    "selected": 18446744073709551615
+  },
+  {
+    "current_dump": "first_match - combo\n\tText: \n\tValue: 2\nValues: \n\t\t2 = String\n\t\t2 = Number\n",
+    "current_string": "2",
+    "default_dump": "first_match - combo\n\tText: \n\tValue: 2\nValues: \n\t\t2 = String\n\t\t2 = Number\n",
+    "default_string": "2",
+    "name": "first_match",
+    "selected": "2"
+  },
+  {
+    "current_dump": "missing - combo\n\tText: \n\tValue: 2\nValues: \n\t\t2 = Number\n",
+    "current_string": "2",
+    "default_dump": "missing - combo\n\tText: \n\tValue: 2\nValues: \n\t\t2 = Number\n",
+    "default_string": "2",
+    "name": "missing",
+    "selected": 2
+  },
+  {
+    "current_dump": "no_default - combo\n\tText: \n\tValue: Unknown conversion for dynamic value of type: 0\nValues: \n",
+    "current_string": "",
+    "default_dump": "no_default - combo\n\tText: \n\tValue: Unknown conversion for dynamic value of type: 0\nValues: \n",
+    "default_string": "",
+    "name": "no_default"
+  }
+]

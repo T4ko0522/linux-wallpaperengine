@@ -1,0 +1,15 @@
+<!doctype html><meta charset="utf-8"><title>PCM 440 Hz fixture</title>
+<script>
+const audio = new AudioContext({sampleRate: 48000});
+const oscillator = audio.createOscillator();
+const gain = audio.createGain();
+oscillator.frequency.value = 440;
+gain.gain.value = 0.25;
+oscillator.connect(gain).connect(audio.destination);
+oscillator.start();
+audio.resume();
+window.wallpaperPropertyListener = { applyUserProperties(p) {
+  if (p.paused?.value === true) audio.suspend();
+  if (p.paused?.value === false) audio.resume();
+}};
+</script>

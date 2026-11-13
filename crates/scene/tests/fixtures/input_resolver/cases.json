@@ -1,0 +1,894 @@
+[
+  {
+    "name": "mixed-root-relative-references-and-object-order",
+    "scene_name": "scenes/main.json",
+    "project": {
+      "directory": {
+        "scenes/main.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 1,
+              "name": "image 1",
+              "image": "models/card.json",
+              "effects": [
+                {
+                  "file": "effects/fx.json"
+                },
+                {
+                  "file": "effects/fx.json"
+                }
+              ],
+              "size": {
+                "value": "64 36 12 1",
+                "user": "size"
+              }
+            },
+            {
+              "id": 9,
+              "name": "sound",
+              "sound": [
+                "sound/missing.wav"
+              ]
+            },
+            {
+              "id": 2,
+              "name": "particle 2",
+              "particle": "particles/external.json"
+            },
+            {
+              "id": 1,
+              "name": "image 1",
+              "image": "models/common.json",
+              "parent": 1
+            },
+            {
+              "id": 4,
+              "name": "particle 4",
+              "particle": {
+                "material": "materials/part.json",
+                "maxcount": 9,
+                "children": [
+                  {
+                    "particle": "particles/not-read.json"
+                  }
+                ]
+              }
+            },
+            {
+              "id": 8,
+              "name": "text",
+              "text": "sample",
+              "font": "fonts/not-read.ttf"
+            },
+            {
+              "id": 5,
+              "name": "base",
+              "parent": 999
+            }
+          ]
+        },
+        "materials/base.json": {
+          "passes": [
+            {
+              "shader": "project-base"
+            },
+            {
+              "shader": "project-2"
+            }
+          ]
+        },
+        "models/materials/base.json": {
+          "passes": [
+            {
+              "shader": "model-relative-decoy"
+            }
+          ]
+        },
+        "effects/materials/fx.json": {
+          "passes": [
+            {
+              "shader": "effect-relative-decoy"
+            }
+          ]
+        },
+        "particles/materials/part.json": {
+          "passes": [
+            {
+              "shader": "particle-relative-decoy"
+            }
+          ]
+        }
+      }
+    },
+    "common": {
+      "directory": {
+        "models/common.json": {
+          "material": "materials/common.json"
+        },
+        "materials/common.json": {
+          "passes": [
+            {
+              "shader": "common-base"
+            }
+          ]
+        }
+      }
+    },
+    "scene_pkg": {
+      "package": [
+        [
+          "models/card.json",
+          {
+            "material": "materials/base.json",
+            "puppet": "models/mixed.mdl"
+          }
+        ],
+        [
+          "effects/fx.json",
+          {
+            "name": "effect from scene pkg",
+            "dependencies": [
+              "effects/not-read.json"
+            ],
+            "passes": [
+              {
+                "material": "materials/fx.json"
+              },
+              {},
+              {
+                "command": "copy",
+                "source": "a",
+                "target": "b",
+                "material": "materials/base.json"
+              }
+            ]
+          }
+        ],
+        [
+          "materials/base.json",
+          {
+            "passes": [
+              {
+                "shader": "lower-base"
+              }
+            ]
+          }
+        ],
+        [
+          "materials/fx.json",
+          {
+            "passes": [
+              {
+                "shader": "scene-fx"
+              }
+            ]
+          }
+        ],
+        [
+          "models/mixed.mdl",
+          {
+            "fixture_bytes": "tests/rewrite/fixtures/puppet-effects/models/card.mdl"
+          }
+        ]
+      ]
+    },
+    "gifscene_pkg": {
+      "package": [
+        [
+          "particles/external.json",
+          {
+            "material": "materials/part.json",
+            "maxcount": 7,
+            "children": [
+              {
+                "particle": "particles/not-read.json"
+              }
+            ]
+          }
+        ],
+        [
+          "effects/fx.json",
+          {
+            "name": "ignored",
+            "passes": []
+          }
+        ]
+      ]
+    },
+    "caller": {
+      "materials/part.json": {
+        "passes": [
+          {
+            "shader": "caller-part"
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "package-project-and-package-common",
+    "scene_name": "scene.json",
+    "project": {
+      "package": [
+        [
+          "scene.json",
+          {
+            "camera": {
+              "center": "0 0 0",
+              "eye": "0 0 1",
+              "up": "0 1 0"
+            },
+            "general": {},
+            "objects": [
+              {
+                "id": 3,
+                "name": "image 3",
+                "image": "card.json"
+              }
+            ]
+          }
+        ],
+        [
+          "card.json",
+          {
+            "material": "external.json"
+          }
+        ]
+      ]
+    },
+    "common": {
+      "package": [
+        [
+          "external.json",
+          {
+            "passes": [
+              {
+                "shader": "common-pkg-shader"
+              }
+            ]
+          }
+        ]
+      ]
+    }
+  },
+  {
+    "name": "shared-model-instance-boundary",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 1,
+              "name": "image 1",
+              "image": "models/card.json",
+              "instance": {
+                "textures": [
+                  "collision",
+                  "first-only"
+                ],
+                "usertextures": [
+                  "user-first"
+                ]
+              }
+            },
+            {
+              "id": 2,
+              "name": "image 2",
+              "image": "models/card.json",
+              "instance": {
+                "textures": [
+                  "collision",
+                  "second-only"
+                ],
+                "usertextures": [
+                  "user-second"
+                ]
+              }
+            },
+            {
+              "id": 3,
+              "name": "image 3",
+              "image": "models/card.json"
+            }
+          ]
+        },
+        "models/card.json": {
+          "material": "materials/base.json"
+        },
+        "materials/base.json": {
+          "passes": [
+            {
+              "shader": "pass-0",
+              "textures": [
+                "base"
+              ]
+            },
+            {
+              "shader": "pass-1",
+              "textures": [
+                "pass-1-base"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "native_texture_fields": [
+      {
+        "object": 0,
+        "passes": [
+          {
+            "textures": {
+              "0": "base",
+              "1": "first-only"
+            },
+            "usertextures": {
+              "0": "user-first"
+            }
+          },
+          {
+            "textures": {
+              "0": "pass-1-base"
+            },
+            "usertextures": {}
+          }
+        ]
+      },
+      {
+        "object": 1,
+        "passes": [
+          {
+            "textures": {
+              "0": "base",
+              "1": "second-only"
+            },
+            "usertextures": {
+              "0": "user-second"
+            }
+          },
+          {
+            "textures": {
+              "0": "pass-1-base"
+            },
+            "usertextures": {}
+          }
+        ]
+      },
+      {
+        "object": 2,
+        "passes": [
+          {
+            "textures": {
+              "0": "base"
+            },
+            "usertextures": {}
+          },
+          {
+            "textures": {
+              "0": "pass-1-base"
+            },
+            "usertextures": {}
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "required-model-missing",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 1,
+              "name": "image 1",
+              "image": "models/card.json"
+            }
+          ]
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "native_error": "Cannot find requested file in any of the mountpoints"
+  },
+  {
+    "name": "required-model-material-missing",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 1,
+              "name": "image 1",
+              "image": "models/card.json"
+            }
+          ]
+        },
+        "models/card.json": {
+          "material": "materials/base.json"
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "native_error": "Cannot find requested file in any of the mountpoints"
+  },
+  {
+    "name": "required-effect-missing",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 1,
+              "name": "image 1",
+              "image": "models/card.json",
+              "effects": [
+                {
+                  "file": "effects/missing.json",
+                  "visible": false
+                }
+              ]
+            }
+          ]
+        },
+        "models/card.json": {
+          "material": "materials/base.json"
+        },
+        "materials/base.json": {
+          "passes": [
+            {
+              "shader": "base"
+            }
+          ]
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "native_error": "Cannot find requested file in any of the mountpoints"
+  },
+  {
+    "name": "required-effect-material-missing",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 1,
+              "name": "image 1",
+              "image": "models/card.json",
+              "effects": [
+                {
+                  "file": "effects/fx.json"
+                }
+              ]
+            }
+          ]
+        },
+        "models/card.json": {
+          "material": "materials/base.json"
+        },
+        "materials/base.json": {
+          "passes": [
+            {
+              "shader": "base"
+            }
+          ]
+        },
+        "effects/fx.json": {
+          "passes": [
+            {
+              "material": "materials/missing.json"
+            }
+          ]
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "native_error": "Cannot find requested file in any of the mountpoints"
+  },
+  {
+    "name": "bad-json-in-first-model-source-does-not-fall-through",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 1,
+              "name": "image 1",
+              "image": "models/card.json"
+            }
+          ]
+        },
+        "models/card.json": "{broken"
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "scene_pkg": {
+      "package": [
+        [
+          "models/card.json",
+          {
+            "material": "materials/base.json"
+          }
+        ],
+        [
+          "materials/base.json",
+          {
+            "passes": [
+              {
+                "shader": "must-not-read"
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    "native_error": "parse_error"
+  },
+  {
+    "name": "bad-json-in-first-material-source-does-not-fall-through",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 1,
+              "name": "image 1",
+              "image": "models/card.json"
+            }
+          ]
+        },
+        "models/card.json": {
+          "material": "materials/base.json"
+        },
+        "materials/base.json": "{broken"
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "scene_pkg": {
+      "package": [
+        [
+          "materials/base.json",
+          {
+            "passes": [
+              {
+                "shader": "must-not-read"
+              }
+            ]
+          }
+        ]
+      ]
+    },
+    "native_error": "parse_error"
+  },
+  {
+    "name": "empty-material-pass-array",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 1,
+              "name": "image 1",
+              "image": "models/card.json",
+              "instance": {
+                "textures": [
+                  "never-apply"
+                ]
+              }
+            }
+          ]
+        },
+        "models/card.json": {
+          "material": "materials/base.json"
+        },
+        "materials/base.json": {
+          "passes": []
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "native_texture_fields": [
+      {
+        "object": 0,
+        "passes": []
+      }
+    ]
+  },
+  {
+    "name": "authored-size",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {
+            "orthogonalprojection": {
+              "width": 160,
+              "height": 96
+            },
+            "clearcolor": "0.2 0.4 0.8"
+          },
+          "objects": [
+            {
+              "id": 1,
+              "name": "Authored rectangle",
+              "image": "models/rectangle.json",
+              "origin": "80 48 0",
+              "size": "64 36"
+            }
+          ]
+        },
+        "models/rectangle.json": {
+          "material": "materials/rectangle.json",
+          "width": 24,
+          "height": 16
+        },
+        "materials/rectangle.json": {
+          "passes": [
+            {
+              "shader": "rectangle",
+              "textures": [
+                "rectangle"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "source": "tests/rewrite/fixtures/authored-size"
+  },
+  {
+    "name": "puppet-effects",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {
+            "orthogonalprojection": {
+              "width": 160,
+              "height": 96
+            },
+            "clearcolor": "0.2 0.4 0.8"
+          },
+          "objects": [
+            {
+              "id": 1,
+              "name": "Animated puppet",
+              "image": "models/card.json",
+              "origin": "80 48 0",
+              "size": "32 32",
+              "animationlayers": [
+                {
+                  "id": 1,
+                  "animation": 7,
+                  "blend": 0.5,
+                  "visible": true
+                },
+                {
+                  "id": 2,
+                  "animation": 256,
+                  "blend": 0.5,
+                  "visible": true
+                }
+              ],
+              "effects": [
+                {
+                  "id": 1,
+                  "file": "effects/mirror.json"
+                }
+              ]
+            },
+            {
+              "id": 2,
+              "name": "Hidden animation layer",
+              "image": "models/card.json",
+              "origin": "40 48 0",
+              "size": "32 32",
+              "animationlayers": [
+                {
+                  "id": 1,
+                  "animation": 7,
+                  "visible": false
+                }
+              ],
+              "effects": [
+                {
+                  "id": 1,
+                  "file": "effects/mirror.json"
+                }
+              ]
+            }
+          ]
+        },
+        "models/card.json": {
+          "material": "materials/card.json",
+          "puppet": "models/card.mdl",
+          "width": 32,
+          "height": 32
+        },
+        "materials/card.json": {
+          "passes": [
+            {
+              "shader": "passthrough",
+              "textures": [
+                "stripes"
+              ]
+            }
+          ]
+        },
+        "materials/mirror.json": {
+          "passes": [
+            {
+              "shader": "passthrough",
+              "combos": {
+                "MIRROR": 1
+              }
+            }
+          ]
+        },
+        "effects/mirror.json": {
+          "passes": [
+            {
+              "material": "materials/mirror.json"
+            }
+          ]
+        },
+        "models/card.mdl": {
+          "fixture_bytes": "tests/rewrite/fixtures/puppet-effects/models/card.mdl"
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "source": "tests/rewrite/fixtures/puppet-effects"
+  },
+  {
+    "name": "abi-particle",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {
+            "orthogonalprojection": {
+              "width": 160,
+              "height": 96
+            },
+            "clearcolor": "0.2 0.4 0.8"
+          },
+          "objects": [
+            {
+              "id": 1,
+              "name": "Particle",
+              "origin": "80 48 0",
+              "particle": {
+                "maxcount": 4,
+                "material": "materials/particle.json",
+                "emitter": [
+                  {
+                    "name": "boxrandom",
+                    "instantaneous": 1,
+                    "rate": 0,
+                    "distancemin": "0 0 0",
+                    "distancemax": "0 0 0"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "materials/particle.json": {
+          "passes": [
+            {
+              "shader": "particle",
+              "textures": [
+                "rectangle"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "source": "tests/abi/fixtures/particle"
+  }
+]

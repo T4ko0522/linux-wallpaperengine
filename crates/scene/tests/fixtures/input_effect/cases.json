@@ -1,0 +1,455 @@
+[
+  {
+    "name": "missing-passes",
+    "input": {},
+    "native_error": "Effect file must have passes"
+  },
+  {
+    "name": "null-passes",
+    "input": {
+      "passes": null
+    }
+  },
+  {
+    "name": "empty-passes",
+    "input": {
+      "passes": []
+    }
+  },
+  {
+    "name": "nonarray-passes",
+    "input": {
+      "passes": {
+        "ignored": true
+      }
+    }
+  },
+  {
+    "name": "nonobject-root",
+    "input": [],
+    "native_error": "Effect file must have passes"
+  },
+  {
+    "name": "null-optional-fields",
+    "input": {
+      "passes": [],
+      "name": null,
+      "description": null,
+      "group": null,
+      "preview": null,
+      "dependencies": null,
+      "fbos": null
+    }
+  },
+  {
+    "name": "string-metadata-and-ordered-dependencies",
+    "input": {
+      "passes": [],
+      "name": "Blur",
+      "description": "Softens edges",
+      "group": "Filter",
+      "preview": "preview.json",
+      "dependencies": [
+        "dep-b",
+        "dep-a",
+        "dep-b",
+        ""
+      ]
+    }
+  },
+  {
+    "name": "nonarray-dependencies-and-fbos",
+    "input": {
+      "passes": [],
+      "dependencies": "ignored",
+      "fbos": {}
+    }
+  },
+  {
+    "name": "nonstring-dependency",
+    "input": {
+      "passes": [],
+      "dependencies": [
+        "valid",
+        42
+      ]
+    },
+    "native_error": "type must be string, but is number"
+  },
+  {
+    "name": "pass-defaults-and-order",
+    "input": {
+      "passes": [
+        {
+          "material": "materials/first.json"
+        },
+        0,
+        null,
+        [],
+        {},
+        "scalar",
+        {
+          "material": "",
+          "source": "",
+          "target": "later"
+        },
+        {
+          "material": null,
+          "bind": null,
+          "command": null,
+          "source": null,
+          "target": null
+        }
+      ]
+    }
+  },
+  {
+    "name": "nonarray-binds",
+    "input": {
+      "passes": [
+        {
+          "bind": {
+            "index": 0,
+            "name": "ignored"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "bind-coercion-and-duplicates",
+    "input": {
+      "passes": [
+        {
+          "bind": [
+            {
+              "index": 2.9,
+              "name": "first at 2"
+            },
+            {
+              "index": 2,
+              "name": "duplicate at 2"
+            },
+            {
+              "index": true,
+              "name": "first at 1"
+            },
+            {
+              "index": 1.5,
+              "name": "duplicate at 1"
+            },
+            {
+              "index": -1.9,
+              "name": "negative at -1"
+            },
+            {
+              "index": false,
+              "name": ""
+            },
+            {
+              "index": -2147483648,
+              "name": "min"
+            },
+            {
+              "index": 2147483647,
+              "name": "max"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "bind-index-missing",
+    "input": {
+      "passes": [
+        {
+          "bind": [
+            {
+              "name": "fbo"
+            }
+          ]
+        }
+      ]
+    },
+    "native_error": "Texture binds must have an index"
+  },
+  {
+    "name": "bind-name-missing",
+    "input": {
+      "passes": [
+        {
+          "bind": [
+            {
+              "index": 0
+            }
+          ]
+        }
+      ]
+    },
+    "native_error": "Texture bind must name the FBO"
+  },
+  {
+    "name": "bind-index-invalid",
+    "input": {
+      "passes": [
+        {
+          "bind": [
+            {
+              "index": "0",
+              "name": "fbo"
+            }
+          ]
+        }
+      ]
+    },
+    "native_error": "type must be number, but is string"
+  },
+  {
+    "name": "duplicate-bind-name-still-validated",
+    "input": {
+      "passes": [
+        {
+          "bind": [
+            {
+              "index": 0,
+              "name": "valid"
+            },
+            {
+              "index": 0,
+              "name": 5
+            }
+          ]
+        }
+      ]
+    },
+    "native_error": "type must be string, but is number"
+  },
+  {
+    "name": "command-copy-with-material-and-route",
+    "input": {
+      "passes": [
+        {
+          "command": "copy",
+          "source": "A",
+          "target": "B",
+          "material": "materials/step.json",
+          "bind": [
+            {
+              "index": 0,
+              "name": "FBO"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "noncopy-commands-swap",
+    "input": {
+      "passes": [
+        {
+          "command": "swap",
+          "source": "",
+          "target": "dst"
+        },
+        {
+          "command": "COPY",
+          "source": "",
+          "target": "dst"
+        },
+        {
+          "command": "",
+          "source": "",
+          "target": "dst"
+        },
+        {
+          "command": false,
+          "source": "",
+          "target": "dst"
+        },
+        {
+          "command": 7,
+          "source": "",
+          "target": "dst"
+        },
+        {
+          "command": [],
+          "source": "",
+          "target": "dst"
+        },
+        {
+          "command": {},
+          "source": "",
+          "target": "dst"
+        }
+      ]
+    }
+  },
+  {
+    "name": "null-command-preserves-optional-route",
+    "input": {
+      "passes": [
+        {
+          "command": null,
+          "source": "src",
+          "target": "dst"
+        }
+      ]
+    }
+  },
+  {
+    "name": "command-source-required",
+    "input": {
+      "passes": [
+        {
+          "command": "copy",
+          "target": "dst"
+        }
+      ]
+    },
+    "native_error": "Effect command must have a source"
+  },
+  {
+    "name": "command-target-required-for-nonstring-command",
+    "input": {
+      "passes": [
+        {
+          "command": false,
+          "source": "src"
+        }
+      ]
+    },
+    "native_error": "Effect command must have a target"
+  },
+  {
+    "name": "command-source-null",
+    "input": {
+      "passes": [
+        {
+          "command": "copy",
+          "source": null,
+          "target": "dst"
+        }
+      ]
+    },
+    "native_error": "type must be string, but is null"
+  },
+  {
+    "name": "command-target-invalid",
+    "input": {
+      "passes": [
+        {
+          "command": "swap",
+          "source": "src",
+          "target": 0
+        }
+      ]
+    },
+    "native_error": "type must be string, but is number"
+  },
+  {
+    "name": "material-reference-invalid",
+    "input": {
+      "passes": [
+        {
+          "material": {}
+        }
+      ]
+    },
+    "native_error": "type must be string, but is object"
+  },
+  {
+    "name": "fbo-defaults-order-and-numbers",
+    "input": {
+      "passes": [],
+      "fbos": [
+        {
+          "name": "default"
+        },
+        {
+          "name": "",
+          "format": "",
+          "scale": 0.5,
+          "unique": true
+        },
+        {
+          "name": "nulls",
+          "format": null,
+          "scale": null,
+          "unique": null
+        },
+        {
+          "name": "integer",
+          "format": "unknown-format",
+          "scale": -2
+        },
+        {
+          "name": "boolean true",
+          "scale": true
+        },
+        {
+          "name": "boolean false",
+          "scale": false
+        },
+        {
+          "name": "direct integer to f32",
+          "scale": 9223372586610589697
+        }
+      ]
+    }
+  },
+  {
+    "name": "fbo-missing-name",
+    "input": {
+      "passes": [],
+      "fbos": [
+        {}
+      ]
+    },
+    "native_error": "FBO must have a name"
+  },
+  {
+    "name": "fbo-invalid-name",
+    "input": {
+      "passes": [],
+      "fbos": [
+        {
+          "name": 0
+        }
+      ]
+    },
+    "native_error": "type must be string, but is number"
+  },
+  {
+    "name": "ignored-fields",
+    "input": {
+      "passes": [
+        {
+          "shader": "ignored"
+        }
+      ],
+      "fbos": [
+        {
+          "name": "buf",
+          "width": 640
+        }
+      ],
+      "material": "ignored",
+      "script": {
+        "ignored": true
+      }
+    }
+  },
+  {
+    "name": "puppet-effects-mirror",
+    "input": {
+      "passes": [
+        {
+          "material": "materials/mirror.json"
+        }
+      ]
+    },
+    "source": "tests/rewrite/fixtures/puppet-effects/effects/mirror.json"
+  }
+]

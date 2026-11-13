@@ -1,0 +1,127 @@
+[
+  {
+    "material": "missing/material.json"
+  },
+  {
+    "material": "",
+    "puppet": "../missing.mdl",
+    "solidlayer": true,
+    "fullscreen": true,
+    "passthrough": true,
+    "autosize": true,
+    "nopadding": true,
+    "width": -24,
+    "height": 0,
+    "cropoffset": "1.5 -2.25"
+  },
+  {
+    "material": "x",
+    "solidlayer": null,
+    "fullscreen": null,
+    "passthrough": null,
+    "autosize": null,
+    "nopadding": null,
+    "width": null,
+    "height": null,
+    "puppet": null,
+    "cropoffset": null
+  },
+  {
+    "material": "x",
+    "width": 24.9,
+    "height": -16.9,
+    "cropoffset": 3.5
+  },
+  {
+    "material": "x",
+    "width": true,
+    "height": false,
+    "cropoffset": -0.0
+  },
+  {
+    "material": "x",
+    "width": 2147483647,
+    "height": -2147483648,
+    "cropoffset": "1e-3 +2.5"
+  },
+  {
+    "material": "x",
+    "width": 2147483647.9,
+    "height": -2147483648.9
+  },
+  {
+    "material": "x",
+    "cropoffset": "\t1 2\n"
+  },
+  {
+    "material": "x",
+    "unknown": {
+      "script": "throw new Error()",
+      "array": [
+        1,
+        null
+      ]
+    }
+  },
+  {
+    "material": "materials/rectangle.json",
+    "width": 24,
+    "height": 16
+  },
+  {
+    "material": "materials/card.json",
+    "puppet": "models/card.mdl",
+    "width": 32,
+    "height": 32
+  },
+  {},
+  {
+    "material": null
+  },
+  {
+    "material": 24
+  },
+  {
+    "material": "x",
+    "width": "24"
+  },
+  {
+    "material": "x",
+    "solidlayer": 1
+  },
+  {
+    "material": "x",
+    "puppet": []
+  },
+  {
+    "material": "x",
+    "cropoffset": [
+      1,
+      2
+    ]
+  },
+  {
+    "material": "x",
+    "cropoffset": "1"
+  },
+  {
+    "material": "x",
+    "cropoffset": "1  2"
+  },
+  {
+    "material": "x",
+    "cropoffset": 1152921573326323713
+  },
+  {
+    "material": "x",
+    "cropoffset": -1152921573326323713
+  },
+  {
+    "material": "x",
+    "cropoffset": 9223372586610589697
+  },
+  {
+    "material": "x",
+    "cropoffset": "0x1p+1 -0x1.8p+2"
+  }
+]

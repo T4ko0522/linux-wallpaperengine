@@ -1,0 +1,782 @@
+use glam::Vec3;
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+};
+use wallpaperengine_scene::{
+    evaluation::{
+        AnimationLayerSnapshot, AssetLayout, EvaluatedFrame, FrameEvaluationError,
+        FrameEvaluationLimits, FrameKey, FrameObjectInput, FrameSnapshot, HierarchyLimits,
+        LocalObjectSnapshot, PuppetLimits, SceneFrameEvaluator, SceneIdentity, TransportError,
+        TransportLimits, decode_frame, decode_frame_input, encode_frame, encode_frame_input,
+    },
+    input::{
+        AssetName, InputLimits, MdlLimits, ObjectKind, ReadBudget, ResolveLimits, SceneAssetGraph,
+        SceneAssetSources, load_scene_assets,
+    },
+};
+
+fn transport_limits() -> TransportLimits {
+    TransportLimits {
+        max_bytes: 2 << 20,
+        max_objects: 128,
+        max_layers: 128,
+        max_pose_vertices: 10000,
+    }
+}
+
+#[test]
+fn canonical_empty_layout_has_explicit_little_endian_header() {
+    let mut packet = b"LWET\x01\0\x01\0".to_vec();
+    packet.extend(36u64.to_le_bytes());
+    packet.extend(7u64.to_le_bytes());
+    packet.extend(9u64.to_le_bytes());
+    packet.extend(0u32.to_le_bytes());
+    let cancel = AtomicBool::new(false);
+    let layout = AssetLayout::decode(&packet, transport_limits(), &cancel).unwrap();
+    assert_eq!(layout.identity().scene_id, 7);
+    assert_eq!(layout.identity().generation, 9);
+    assert!(layout.objects().is_empty());
+    assert_eq!(layout.encode(transport_limits(), &cancel).unwrap(), packet);
+}
+
+const CARD: &[u8] =
+    include_bytes!("../../../tests/rewrite/fixtures/puppet-effects/models/card.mdl");
+const KEY: FrameKey = FrameKey {
+    scene: SceneIdentity {
+        scene_id: 7,
+        generation: 9,
+    },
+    frame_id: 17,
+    revision: 3,
+};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "lwe-wire-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir(&path).unwrap();
+        fs::create_dir(path.join("project")).unwrap();
+        fs::create_dir(path.join("common")).unwrap();
+        let fixture = Self(path);
+        fixture.put("m.json", br#"{"material":"a.json","puppet":"card.mdl"}"#);
+        fixture.put("a.json", br#"{"passes":[]}"#);
+        fixture
+    }
+
+    fn put(&self, name: &str, bytes: &[u8]) {
+        fs::write(self.0.join("project").join(name), bytes).unwrap();
+    }
+
+    fn graph(&self, parent: Option<i32>, additive: bool, mdl: &[u8]) -> SceneAssetGraph {
+        self.put("card.mdl", mdl);
+        self.put("scene.json", &serde_json::to_vec(&json!({
+            "camera":{"center":"0 0 0","eye":"0 0 1","up":"0 1 0"}, "general":{},
+            "objects":[
+                {"id":-3,"parent":parent,"image":"m.json","animationlayers":[{"id":4,"additive":additive}]},
+                {"id":2},
+                {"id":-3,"parent":2,"text":"label"},
+                {"id":4,"parent":2,"image":"m.json"}
+            ]
+        })).unwrap());
+        let cancel = AtomicBool::new(false);
+        let mut budget = ReadBudget::new(64 << 10, &cancel);
+        let input = InputLimits {
+            max_entries: 1000,
+            max_string_bytes: 4096,
+            max_asset_bytes: 16 << 10,
+            max_table_bytes: 16 << 10,
+            max_index_bytes: 64 << 10,
+        };
+        let mut sources = SceneAssetSources::open(
+            &self.0.join("project"),
+            &self.0.join("common"),
+            None,
+            input,
+            &mut budget,
+        )
+        .unwrap();
+        load_scene_assets(
+            &mut sources,
+            AssetName::new("scene.json").unwrap(),
+            ResolveLimits {
+                input,
+                mdl: MdlLimits::default(),
+                max_json_bytes: 16 << 20,
+                max_mdl_output_bytes: 16 << 20,
+                max_documents: 8,
+                max_references: 8,
+            },
+            &mut budget,
+        )
+        .unwrap()
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn evaluation_limits() -> FrameEvaluationLimits {
+    FrameEvaluationLimits {
+        hierarchy: HierarchyLimits {
+            max_nodes: 64,
+            max_depth: 32,
+        },
+        puppet: PuppetLimits {
+            max_vertices: 128,
+            max_indices: 512,
+            max_bones: 32,
+            max_clips: 32,
+            max_frames: 1000,
+            max_layers: 16,
+            max_frame_work: 1024,
+            max_output_bytes: 2048,
+        },
+        max_pose_vertices: 16,
+        max_layers: 8,
+        // Two Image occurrences share the same source and charge this once.
+        max_mdl_hash_bytes: CARD.len(),
+    }
+}
+
+fn example_snapshot() -> FrameSnapshot<'static> {
+    const OBJECTS: [FrameObjectInput<'static>; 4] = [
+        object(
+            3.,
+            4.,
+            Vec3::ONE,
+            0.25,
+            true,
+            &[AnimationLayerSnapshot {
+                animation_id: 7,
+                rate: 1.0,
+                blend: 0.5,
+                visible: true,
+            }],
+        ),
+        object(11., -7., Vec3::new(2., 3., 1.), 0., false, &[]),
+        object(0., 1., Vec3::ONE, 2., true, &[]),
+        object(1., 2., Vec3::ONE, 0., false, &[]),
+    ];
+    const fn object(
+        x: f32,
+        y: f32,
+        scale: Vec3,
+        angle: f32,
+        visible: bool,
+        layers: &[AnimationLayerSnapshot],
+    ) -> FrameObjectInput<'_> {
+        FrameObjectInput {
+            local: LocalObjectSnapshot {
+                origin: Vec3::new(x, y, -0.0),
+                scale,
+                angles: Vec3::new(0., 0., angle),
+                visible,
+            },
+            layers,
+        }
+    }
+    FrameSnapshot {
+        key: KEY,
+        time: 0.25,
+        objects: &OBJECTS,
+    }
+}
+
+fn evaluated(evaluator: &SceneFrameEvaluator<'_>, cancel: &AtomicBool) -> EvaluatedFrame {
+    evaluator.evaluate(example_snapshot(), cancel).unwrap()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn export_projection(layout: &AssetLayout, frame: &EvaluatedFrame) -> Value {
+    let objects: Vec<_> = frame
+        .objects()
+        .iter()
+        .zip(layout.objects())
+        .map(|(object, descriptor)| {
+            let transform = object.transform();
+            let kind = match descriptor.kind {
+                ObjectKind::Base => 0,
+                ObjectKind::Image => 1,
+                ObjectKind::Sound => 2,
+                ObjectKind::Particle => 3,
+                ObjectKind::Text => 4,
+                ObjectKind::Light => 5,
+                ObjectKind::Shape => 6,
+            };
+            json!({
+                "slot":object.slot(), "id":object.id(), "kind":kind,
+                "parent":descriptor.parent, "layer_additive":descriptor.layer_additive(),
+                "mdl_sha256":descriptor.puppet.map(|puppet| hex(&puppet.mdl_sha256)),
+                "origin":transform.origin.to_array(), "scale":transform.scale.to_array(),
+                "angle":transform.angle, "visible":transform.visible,
+                "puppet_positions":object.puppet_positions().map(|points| {
+                    points.iter().map(|point| point.to_array()).collect::<Vec<_>>()
+                }),
+            })
+        })
+        .collect();
+    json!({
+        "scene_id":frame.key().scene.scene_id,
+        "generation":frame.key().scene.generation,
+        "frame_id":frame.key().frame_id,
+        "revision":frame.key().revision,
+        "objects":objects,
+    })
+}
+
+#[test]
+fn owned_evaluated_frame_round_trips_and_exports_for_cpp() {
+    use sha2::{Digest, Sha256};
+    let graph = Fixture::new().graph(Some(2), true, CARD);
+    let cancel = AtomicBool::new(false);
+    let evaluator =
+        SceneFrameEvaluator::compile(&graph, KEY.scene, evaluation_limits(), &cancel).unwrap();
+    let layout = evaluator.assets();
+    let frame = evaluated(&evaluator, &cancel);
+    let mut layout_bytes = layout.encode(transport_limits(), &cancel).unwrap();
+    let mut frame_bytes = encode_frame(&frame, layout, KEY, transport_limits(), &cancel).unwrap();
+    let original_layout = layout_bytes.clone();
+    let original_frame = frame_bytes.clone();
+    let expected = export_projection(layout, &frame);
+    if let Some(dir) = std::env::var_os("LWE_EVALUATION_TRANSPORT_FIXTURE_DIR") {
+        let path = PathBuf::from(dir);
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("layout.bin"), &layout_bytes).unwrap();
+        fs::write(path.join("frame.bin"), &frame_bytes).unwrap();
+        let input =
+            encode_frame_input(example_snapshot(), layout, KEY, transport_limits(), &cancel)
+                .unwrap();
+        fs::write(path.join("input.bin"), input).unwrap();
+        fs::write(
+            path.join("expected.json"),
+            serde_json::to_vec_pretty(&expected).unwrap(),
+        )
+        .unwrap();
+    }
+
+    let owned_layout = AssetLayout::decode(&layout_bytes, transport_limits(), &cancel).unwrap();
+    let owned_frame = decode_frame(
+        &frame_bytes,
+        &owned_layout,
+        KEY,
+        transport_limits(),
+        &cancel,
+    )
+    .unwrap();
+    layout_bytes.fill(0);
+    frame_bytes.fill(0);
+    drop(evaluator);
+    drop(graph);
+
+    let descriptor = &owned_layout.objects()[0];
+    assert_eq!(descriptor.id, -3);
+    assert_eq!(descriptor.kind, ObjectKind::Image);
+    assert_eq!(descriptor.parent, Some(2));
+    assert_eq!(descriptor.layer_additive(), [true]);
+    assert_eq!(descriptor.puppet.unwrap().vertex_count, 4);
+    let digest: [u8; 32] = Sha256::digest(CARD).into();
+    assert_eq!(descriptor.puppet.unwrap().mdl_sha256, digest);
+    assert_eq!(owned_layout.objects()[3].puppet.unwrap().mdl_sha256, digest);
+    assert_eq!(owned_frame.objects()[2].id(), -3);
+    assert_eq!(
+        owned_frame.objects()[2].transform().origin,
+        Vec3::new(11., -4., 0.)
+    );
+    assert!(!owned_frame.objects()[0].transform().visible);
+    assert_eq!(export_projection(&owned_layout, &owned_frame), expected);
+    assert_eq!(
+        owned_layout.encode(transport_limits(), &cancel).unwrap(),
+        original_layout
+    );
+    assert_eq!(
+        encode_frame(
+            &owned_frame,
+            &owned_layout,
+            KEY,
+            transport_limits(),
+            &cancel
+        )
+        .unwrap(),
+        original_frame
+    );
+}
+
+#[test]
+fn same_roster_ids_do_not_hide_static_or_mdl_content_mismatches() {
+    let fixture = Fixture::new();
+    let graph = fixture.graph(Some(2), true, CARD);
+    let cancel = AtomicBool::new(false);
+    let evaluator =
+        SceneFrameEvaluator::compile(&graph, KEY.scene, evaluation_limits(), &cancel).unwrap();
+    let frame = evaluated(&evaluator, &cancel);
+    let packet =
+        encode_frame(&frame, evaluator.assets(), KEY, transport_limits(), &cancel).unwrap();
+    let mut changed = CARD.to_vec();
+    // Retained unused padding alters source identity without changing pose shape.
+    *changed.last_mut().unwrap() ^= 1;
+    for foreign in [
+        fixture.graph(None, true, CARD),
+        fixture.graph(Some(2), false, CARD),
+        fixture.graph(Some(2), true, &changed),
+    ] {
+        let other = SceneFrameEvaluator::compile(&foreign, KEY.scene, evaluation_limits(), &cancel)
+            .unwrap();
+        let layout = other.assets();
+        assert_ne!(layout.digest(), evaluator.assets().digest());
+        assert_eq!(layout.objects()[0].id, -3);
+        assert_eq!(layout.objects()[0].puppet.unwrap().vertex_count, 4);
+        assert_eq!(
+            encode_frame(&frame, layout, KEY, transport_limits(), &cancel).unwrap_err(),
+            TransportError::WrongLayout
+        );
+        assert_eq!(
+            decode_frame(&packet, layout, KEY, transport_limits(), &cancel).unwrap_err(),
+            TransportError::WrongLayout
+        );
+    }
+    let wrong_key = FrameKey {
+        frame_id: KEY.frame_id + 1,
+        ..KEY
+    };
+    assert_eq!(
+        decode_frame(
+            &packet,
+            evaluator.assets(),
+            wrong_key,
+            transport_limits(),
+            &cancel
+        )
+        .unwrap_err(),
+        TransportError::WrongFrame {
+            expected: wrong_key,
+            actual: KEY
+        }
+    );
+    let wrong_scene = SceneIdentity {
+        generation: KEY.scene.generation + 1,
+        ..KEY.scene
+    };
+    let other =
+        SceneFrameEvaluator::compile(&graph, wrong_scene, evaluation_limits(), &cancel).unwrap();
+    assert_eq!(
+        decode_frame(&packet, other.assets(), KEY, transport_limits(), &cancel).unwrap_err(),
+        TransportError::WrongScene
+    );
+}
+
+#[test]
+fn resolved_input_packet_owns_snapshot_and_rejects_another_evaluator_layout() {
+    let fixture = Fixture::new();
+    let graph = fixture.graph(Some(2), true, CARD);
+    let cancel = AtomicBool::new(false);
+    let evaluator =
+        SceneFrameEvaluator::compile(&graph, KEY.scene, evaluation_limits(), &cancel).unwrap();
+    let mut packet = encode_frame_input(
+        example_snapshot(),
+        evaluator.assets(),
+        KEY,
+        transport_limits(),
+        &cancel,
+    )
+    .unwrap();
+    let owned = decode_frame_input(
+        &packet,
+        evaluator.assets(),
+        KEY,
+        transport_limits(),
+        &cancel,
+    )
+    .unwrap();
+    assert_eq!(owned.key(), KEY);
+    assert_eq!(owned.time(), 0.25);
+    packet.fill(0);
+    let result = owned.evaluate(&evaluator, &cancel).unwrap();
+    assert_eq!(
+        export_projection(evaluator.assets(), &result),
+        export_projection(evaluator.assets(), &evaluated(&evaluator, &cancel))
+    );
+
+    let foreign_graph = fixture.graph(None, true, CARD);
+    let foreign =
+        SceneFrameEvaluator::compile(&foreign_graph, KEY.scene, evaluation_limits(), &cancel)
+            .unwrap();
+    assert!(matches!(
+        owned.evaluate(&foreign, &cancel),
+        Err(FrameEvaluationError::Transport(TransportError::WrongLayout))
+    ));
+}
+
+#[test]
+fn rejects_noncanonical_headers_lengths_layout_rows_and_output_rows() {
+    let graph = Fixture::new().graph(Some(2), true, CARD);
+    let cancel = AtomicBool::new(false);
+    let evaluator =
+        SceneFrameEvaluator::compile(&graph, KEY.scene, evaluation_limits(), &cancel).unwrap();
+    let limits = transport_limits();
+    let layout = evaluator.assets();
+    let descriptor = layout.encode(limits, &cancel).unwrap();
+    let frame = encode_frame(
+        &evaluated(&evaluator, &cancel),
+        layout,
+        KEY,
+        limits,
+        &cancel,
+    )
+    .unwrap();
+
+    for (offset, byte, expected) in [
+        (0, b'X', TransportError::InvalidHeader),
+        (4, 2, TransportError::UnsupportedVersion(2)),
+        (
+            6,
+            2,
+            TransportError::WrongPacketType {
+                expected: 1,
+                actual: 2,
+            },
+        ),
+        (40, 7, TransportError::InvalidLayout { slot: 0 }), // kind
+        (41, 2, TransportError::InvalidLayout { slot: 0 }), // has MDL
+        (42, 2, TransportError::InvalidLayout { slot: 0 }), // has parent
+        (43, 1, TransportError::InvalidLayout { slot: 0 }), // reserved
+        (48, 0, TransportError::InvalidLayout { slot: 0 }), // invalid zero vertices
+        (88, 2, TransportError::InvalidLayout { slot: 0 }), // authored layer flag
+    ] {
+        let mut packet = descriptor.clone();
+        packet[offset] = byte;
+        assert_eq!(
+            AssetLayout::decode(&packet, limits, &cancel).unwrap_err(),
+            expected,
+            "{offset}"
+        );
+    }
+    for (offset, byte, expected) in [
+        (4, 2, TransportError::UnsupportedVersion(2)),
+        (
+            6,
+            1,
+            TransportError::WrongPacketType {
+                expected: 2,
+                actual: 1,
+            },
+        ),
+        (48, frame[48] ^ 1, TransportError::WrongLayout), // descriptor digest
+        (84, 1, TransportError::InvalidObject { slot: 0 }), // explicit slot
+        (88, 9, TransportError::InvalidObject { slot: 0 }), // signed id
+        (120, 2, TransportError::InvalidObject { slot: 0 }), // visible
+        (121, 0, TransportError::InvalidObject { slot: 0 }), // pose presence
+        (122, 1, TransportError::InvalidObject { slot: 0 }), // reserved
+        (124, 3, TransportError::InvalidObject { slot: 0 }), // pose count
+    ] {
+        let mut packet = frame.clone();
+        packet[offset] = byte;
+        assert_eq!(
+            decode_frame(&packet, layout, KEY, limits, &cancel).unwrap_err(),
+            expected,
+            "{offset}"
+        );
+    }
+    let mut invalid = frame.clone();
+    invalid[92..96].copy_from_slice(&f32::INFINITY.to_le_bytes());
+    assert_eq!(
+        decode_frame(&invalid, layout, KEY, limits, &cancel).unwrap_err(),
+        TransportError::InvalidObject { slot: 0 }
+    );
+    for z in [1.0, f32::NAN] {
+        let mut invalid = frame.clone();
+        invalid[136..140].copy_from_slice(&z.to_le_bytes());
+        assert_eq!(
+            decode_frame(&invalid, layout, KEY, limits, &cancel).unwrap_err(),
+            TransportError::InvalidPose { slot: 0, vertex: 0 }
+        );
+    }
+
+    for bytes in [&descriptor[..], &frame[..]] {
+        let mut extra = bytes.to_vec();
+        extra.push(0);
+        let len = extra.len() as u64;
+        extra[8..16].copy_from_slice(&len.to_le_bytes());
+        if bytes[6] == 1 {
+            assert_eq!(
+                AssetLayout::decode(&extra, limits, &cancel).unwrap_err(),
+                TransportError::Length
+            );
+            assert_eq!(
+                AssetLayout::decode(&bytes[..bytes.len() - 1], limits, &cancel).unwrap_err(),
+                TransportError::Length
+            );
+        } else {
+            assert_eq!(
+                decode_frame(&extra, layout, KEY, limits, &cancel).unwrap_err(),
+                TransportError::Length
+            );
+            assert_eq!(
+                decode_frame(&bytes[..bytes.len() - 1], layout, KEY, limits, &cancel).unwrap_err(),
+                TransportError::Length
+            );
+        }
+    }
+}
+
+#[test]
+fn rejects_bad_resolved_input_values_counts_and_tags() {
+    let graph = Fixture::new().graph(Some(2), true, CARD);
+    let cancel = AtomicBool::new(false);
+    let evaluator =
+        SceneFrameEvaluator::compile(&graph, KEY.scene, evaluation_limits(), &cancel).unwrap();
+    let layout = evaluator.assets();
+    let limits = transport_limits();
+    let input = encode_frame_input(example_snapshot(), layout, KEY, limits, &cancel).unwrap();
+    for (offset, byte, expected) in [
+        (
+            6,
+            2,
+            TransportError::WrongPacketType {
+                expected: 3,
+                actual: 2,
+            },
+        ),
+        (48, input[48] ^ 1, TransportError::WrongLayout),
+        (84, 3, TransportError::WrongLayout), // object count
+        (88, 1, TransportError::InvalidObject { slot: 0 }), // slot
+        (132, 2, TransportError::InvalidObject { slot: 0 }), // visible
+        (135, 1, TransportError::InvalidObject { slot: 0 }), // reserved
+        (136, 0, TransportError::InvalidObject { slot: 0 }), // layer count
+        (152, 2, TransportError::InvalidLayer { slot: 0, layer: 0 }), // layer visible
+        (155, 1, TransportError::InvalidLayer { slot: 0, layer: 0 }), // reserved
+    ] {
+        let mut invalid = input.clone();
+        invalid[offset] = byte;
+        assert_eq!(
+            decode_frame_input(&invalid, layout, KEY, limits, &cancel).unwrap_err(),
+            expected,
+            "{offset}"
+        );
+    }
+    for (offset, value, expected) in [
+        (80, -1.0, TransportError::InvalidTime),
+        (80, f32::NAN, TransportError::InvalidTime),
+        (
+            120,
+            f32::INFINITY,
+            TransportError::InvalidObject { slot: 0 },
+        ), // angles
+        (
+            144,
+            f32::NAN,
+            TransportError::InvalidLayer { slot: 0, layer: 0 },
+        ), // rate
+        (
+            148,
+            f32::INFINITY,
+            TransportError::InvalidLayer { slot: 0, layer: 0 },
+        ), // blend
+    ] {
+        let mut invalid = input.clone();
+        invalid[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        assert_eq!(
+            decode_frame_input(&invalid, layout, KEY, limits, &cancel).unwrap_err(),
+            expected,
+            "{offset}"
+        );
+    }
+    let mut extra = input.clone();
+    extra.push(0);
+    let len = extra.len() as u64;
+    extra[8..16].copy_from_slice(&len.to_le_bytes());
+    assert_eq!(
+        decode_frame_input(&extra, layout, KEY, limits, &cancel).unwrap_err(),
+        TransportError::Length
+    );
+    assert_eq!(
+        decode_frame_input(&input[..input.len() - 1], layout, KEY, limits, &cancel).unwrap_err(),
+        TransportError::Length
+    );
+    assert_eq!(
+        encode_frame_input(
+            FrameSnapshot {
+                time: f32::NAN,
+                ..example_snapshot()
+            },
+            layout,
+            KEY,
+            limits,
+            &cancel
+        )
+        .unwrap_err(),
+        TransportError::InvalidTime
+    );
+    let wrong = FrameKey {
+        frame_id: KEY.frame_id + 1,
+        ..KEY
+    };
+    assert_eq!(
+        decode_frame_input(&input, layout, wrong, limits, &cancel).unwrap_err(),
+        TransportError::WrongFrame {
+            expected: wrong,
+            actual: KEY
+        }
+    );
+}
+
+#[test]
+fn enforces_wire_totals_hash_limits_and_cancellation() {
+    let graph = Fixture::new().graph(Some(2), true, CARD);
+    let cancel = AtomicBool::new(false);
+    let limits = transport_limits();
+    let mut evaluation = evaluation_limits();
+    evaluation.max_mdl_hash_bytes -= 1;
+    assert!(matches!(
+        SceneFrameEvaluator::compile(&graph, KEY.scene, evaluation, &cancel),
+        Err(FrameEvaluationError::LimitExceeded)
+    ));
+    let evaluator =
+        SceneFrameEvaluator::compile(&graph, KEY.scene, evaluation_limits(), &cancel).unwrap();
+    let layout = evaluator.assets();
+    let frame = evaluated(&evaluator, &cancel);
+    let frame_packet = encode_frame(&frame, layout, KEY, limits, &cancel).unwrap();
+    let layout_packet = layout.encode(limits, &cancel).unwrap();
+    let input_packet =
+        encode_frame_input(example_snapshot(), layout, KEY, limits, &cancel).unwrap();
+    for bounds in [
+        TransportLimits {
+            max_bytes: 15,
+            ..limits
+        },
+        TransportLimits {
+            max_objects: 3,
+            ..limits
+        },
+        TransportLimits {
+            max_layers: 0,
+            ..limits
+        },
+        TransportLimits {
+            max_pose_vertices: 7,
+            ..limits
+        },
+    ] {
+        assert_eq!(
+            layout.encode(bounds, &cancel).unwrap_err(),
+            TransportError::LimitExceeded
+        );
+        assert_eq!(
+            AssetLayout::decode(&layout_packet, bounds, &cancel).unwrap_err(),
+            TransportError::LimitExceeded
+        );
+        assert_eq!(
+            encode_frame(&frame, layout, KEY, bounds, &cancel).unwrap_err(),
+            TransportError::LimitExceeded
+        );
+        assert_eq!(
+            decode_frame(&frame_packet, layout, KEY, bounds, &cancel).unwrap_err(),
+            TransportError::LimitExceeded
+        );
+        assert_eq!(
+            encode_frame_input(example_snapshot(), layout, KEY, bounds, &cancel).unwrap_err(),
+            TransportError::LimitExceeded
+        );
+        assert_eq!(
+            decode_frame_input(&input_packet, layout, KEY, bounds, &cancel).unwrap_err(),
+            TransportError::LimitExceeded
+        );
+    }
+    let exact = |len| TransportLimits {
+        max_bytes: len,
+        max_objects: 4,
+        max_layers: 1,
+        max_pose_vertices: 8,
+    };
+    AssetLayout::decode(&layout_packet, exact(layout_packet.len()), &cancel).unwrap();
+    decode_frame(
+        &frame_packet,
+        layout,
+        KEY,
+        exact(frame_packet.len()),
+        &cancel,
+    )
+    .unwrap();
+    decode_frame_input(
+        &input_packet,
+        layout,
+        KEY,
+        exact(input_packet.len()),
+        &cancel,
+    )
+    .unwrap();
+
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(
+        layout.encode(limits, &cancel).unwrap_err(),
+        TransportError::Cancelled
+    );
+    assert_eq!(
+        AssetLayout::decode(&layout_packet, limits, &cancel).unwrap_err(),
+        TransportError::Cancelled
+    );
+    assert_eq!(
+        encode_frame(&frame, layout, KEY, limits, &cancel).unwrap_err(),
+        TransportError::Cancelled
+    );
+    assert_eq!(
+        decode_frame(&frame_packet, layout, KEY, limits, &cancel).unwrap_err(),
+        TransportError::Cancelled
+    );
+    assert_eq!(
+        encode_frame_input(example_snapshot(), layout, KEY, limits, &cancel).unwrap_err(),
+        TransportError::Cancelled
+    );
+    assert_eq!(
+        decode_frame_input(&input_packet, layout, KEY, limits, &cancel).unwrap_err(),
+        TransportError::Cancelled
+    );
+}
+
+#[test]
+fn rejects_an_older_revision_of_the_same_frame() {
+    use wallpaperengine_scene::evaluation::decode_frame_input_for_layout;
+    let graph = Fixture::new().graph(Some(2), true, CARD);
+    let cancel = AtomicBool::new(false);
+    let evaluator =
+        SceneFrameEvaluator::compile(&graph, KEY.scene, evaluation_limits(), &cancel).unwrap();
+    let layout = evaluator.assets();
+    let limits = transport_limits();
+    let newer = FrameKey {
+        revision: KEY.revision + 1,
+        ..KEY
+    };
+    let input = encode_frame_input(example_snapshot(), layout, KEY, limits, &cancel).unwrap();
+    let owned = decode_frame_input_for_layout(&input, layout, limits, &cancel).unwrap();
+    assert_eq!(owned.key(), KEY);
+    let old = owned.evaluate(&evaluator, &cancel).unwrap();
+    let old = encode_frame(&old, layout, KEY, limits, &cancel).unwrap();
+    assert_eq!(
+        decode_frame(&old, layout, newer, limits, &cancel).unwrap_err(),
+        TransportError::WrongFrame {
+            expected: newer,
+            actual: KEY
+        }
+    );
+    assert_eq!(
+        decode_frame_input(&input, layout, newer, limits, &cancel).unwrap_err(),
+        TransportError::WrongFrame {
+            expected: newer,
+            actual: KEY
+        }
+    );
+}

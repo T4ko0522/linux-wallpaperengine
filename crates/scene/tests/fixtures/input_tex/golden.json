@@ -1,0 +1,463 @@
+{
+  "b1-raw.tex": {
+    "animation": null,
+    "container": 1,
+    "fif": -1,
+    "flags": 3,
+    "format": 9,
+    "height": 3,
+    "images": [
+      [
+        {
+          "compression": 0,
+          "data_hex": "0001020304050607000102030405060700010203040506070001020304050607",
+          "height": 4,
+          "json": "",
+          "stored_size": 32,
+          "width": 8
+        }
+      ]
+    ],
+    "is_video_mp4": false,
+    "texture_height": 4,
+    "texture_width": 8,
+    "width": 6
+  },
+  "b2-mixed.tex": {
+    "animation": null,
+    "container": 2,
+    "fif": -1,
+    "flags": 0,
+    "format": 9,
+    "height": 4,
+    "images": [
+      [
+        {
+          "compression": 1,
+          "data_hex": "0001020304050607000102030405060700010203040506070001020304050607",
+          "height": 4,
+          "json": "",
+          "stored_size": 18,
+          "width": 8
+        },
+        {
+          "compression": 0,
+          "data_hex": "736d616c6c657221",
+          "height": 2,
+          "json": "",
+          "stored_size": 8,
+          "width": 4
+        }
+      ],
+      [
+        {
+          "compression": 0,
+          "data_hex": "0706050403020100070605040302010007060504030201000706050403020100",
+          "height": 4,
+          "json": "",
+          "stored_size": 32,
+          "width": 8
+        },
+        {
+          "compression": 1,
+          "data_hex": "4142414241424142",
+          "height": 2,
+          "json": "",
+          "stored_size": 9,
+          "width": 4
+        }
+      ]
+    ],
+    "is_video_mp4": false,
+    "texture_height": 4,
+    "texture_width": 8,
+    "width": 8
+  },
+  "b3-png.tex": {
+    "animation": null,
+    "container": 3,
+    "fif": 13,
+    "flags": 0,
+    "format": 4294967295,
+    "height": 2,
+    "images": [
+      [
+        {
+          "compression": 1,
+          "data_hex": "89504e470d0a1a0a0000000d494844520000000200000002080000000057dd52f80000000e49444154789c63107dc0e0540f0004f201b742a39e400000000049454e44ae426082",
+          "height": 2,
+          "json": "",
+          "stored_size": 72,
+          "width": 2
+        }
+      ]
+    ],
+    "is_video_mp4": false,
+    "texture_height": 2,
+    "texture_width": 2,
+    "width": 2
+  },
+  "b4-mp4.tex": {
+    "animation": null,
+    "container": 4,
+    "fif": 35,
+    "flags": 32,
+    "format": 4294967295,
+    "height": 4,
+    "images": [
+      [
+        {
+          "compression": 0,
+          "data_hex": "00000010667479706d70343200000000",
+          "height": 4,
+          "json": "{\"source\":\"synthetic\",\"frameRate\":30}",
+          "stored_size": 16,
+          "width": 8
+        }
+      ]
+    ],
+    "is_video_mp4": true,
+    "texture_height": 4,
+    "texture_width": 8,
+    "width": 8
+  },
+  "b4-png.tex": {
+    "animation": null,
+    "container": 3,
+    "fif": 13,
+    "flags": 0,
+    "format": 4294967295,
+    "height": 2,
+    "images": [
+      [
+        {
+          "compression": 0,
+          "data_hex": "89504e470d0a1a0a0000000d494844520000000200000002080000000057dd52f80000000e49444154789c63107dc0e0540f0004f201b742a39e400000000049454e44ae426082",
+          "height": 2,
+          "json": "",
+          "stored_size": 71,
+          "width": 2
+        }
+      ]
+    ],
+    "is_video_mp4": false,
+    "texture_height": 2,
+    "texture_width": 2,
+    "width": 2
+  },
+  "b4-webp.tex": {
+    "animation": null,
+    "container": 4,
+    "fif": 35,
+    "flags": 0,
+    "format": 4294967295,
+    "height": 4,
+    "images": [
+      [
+        {
+          "compression": 0,
+          "data_hex": "524946460400000057454250",
+          "height": 4,
+          "json": "{}",
+          "stored_size": 12,
+          "width": 8
+        }
+      ]
+    ],
+    "is_video_mp4": false,
+    "texture_height": 4,
+    "texture_width": 8,
+    "width": 8
+  },
+  "rectangle.tex": {
+    "animation": null,
+    "container": 1,
+    "fif": -1,
+    "flags": 0,
+    "format": 0,
+    "height": 4,
+    "images": [
+      [
+        {
+          "compression": 0,
+          "data_hex": "e05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ffe05020ff",
+          "height": 4,
+          "json": "",
+          "stored_size": 128,
+          "width": 8
+        }
+      ]
+    ],
+    "is_video_mp4": false,
+    "texture_height": 4,
+    "texture_width": 8,
+    "width": 8
+  },
+  "s1.tex": {
+    "animation": {
+      "frames": [
+        {
+          "frame_number": 0,
+          "frametime": 0.125,
+          "height1": 2.0,
+          "height2": 0.0,
+          "width1": 4.0,
+          "width2": 0.0,
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "frame_number": 1,
+          "frametime": 0.25,
+          "height1": 2.0,
+          "height2": 0.0,
+          "width1": 4.0,
+          "width2": 0.0,
+          "x": 4.0,
+          "y": 2.0
+        }
+      ],
+      "gif_height": 2,
+      "gif_width": 4,
+      "spritesheet": {
+        "cols": 2,
+        "duration": 0.375,
+        "frames": 2,
+        "rows": 2
+      },
+      "version": 1
+    },
+    "container": 1,
+    "fif": -1,
+    "flags": 4,
+    "format": 9,
+    "height": 4,
+    "images": [
+      [
+        {
+          "compression": 0,
+          "data_hex": "0001020304050607000102030405060700010203040506070001020304050607",
+          "height": 4,
+          "json": "",
+          "stored_size": 32,
+          "width": 8
+        }
+      ],
+      [
+        {
+          "compression": 0,
+          "data_hex": "0706050403020100070605040302010007060504030201000706050403020100",
+          "height": 4,
+          "json": "",
+          "stored_size": 32,
+          "width": 8
+        }
+      ]
+    ],
+    "is_video_mp4": false,
+    "texture_height": 4,
+    "texture_width": 8,
+    "width": 8
+  },
+  "s2.tex": {
+    "animation": {
+      "frames": [
+        {
+          "frame_number": 0,
+          "frametime": 0.25,
+          "height1": 2.5,
+          "height2": 0.75,
+          "width1": 3.5,
+          "width2": -0.25,
+          "x": 0.5,
+          "y": 0.25
+        },
+        {
+          "frame_number": 1,
+          "frametime": 0.375,
+          "height1": 2.5,
+          "height2": 0.75,
+          "width1": 3.5,
+          "width2": -0.25,
+          "x": 3.75,
+          "y": 1.5
+        }
+      ],
+      "gif_height": 2,
+      "gif_width": 3,
+      "spritesheet": {
+        "cols": 2,
+        "duration": 0.625,
+        "frames": 2,
+        "rows": 2
+      },
+      "version": 2
+    },
+    "container": 1,
+    "fif": -1,
+    "flags": 4,
+    "format": 9,
+    "height": 4,
+    "images": [
+      [
+        {
+          "compression": 0,
+          "data_hex": "0001020304050607000102030405060700010203040506070001020304050607",
+          "height": 4,
+          "json": "",
+          "stored_size": 32,
+          "width": 8
+        }
+      ],
+      [
+        {
+          "compression": 0,
+          "data_hex": "0706050403020100070605040302010007060504030201000706050403020100",
+          "height": 4,
+          "json": "",
+          "stored_size": 32,
+          "width": 8
+        }
+      ]
+    ],
+    "is_video_mp4": false,
+    "texture_height": 4,
+    "texture_width": 8,
+    "width": 8
+  },
+  "s3-empty.tex": {
+    "animation": {
+      "frames": [],
+      "gif_height": 3,
+      "gif_width": 6,
+      "spritesheet": {
+        "cols": 0,
+        "duration": 0.0,
+        "frames": 0,
+        "rows": 0
+      },
+      "version": 3
+    },
+    "container": 1,
+    "fif": -1,
+    "flags": 4,
+    "format": 9,
+    "height": 4,
+    "images": [
+      [
+        {
+          "compression": 0,
+          "data_hex": "0001020304050607000102030405060700010203040506070001020304050607",
+          "height": 4,
+          "json": "",
+          "stored_size": 32,
+          "width": 8
+        }
+      ],
+      [
+        {
+          "compression": 0,
+          "data_hex": "0706050403020100070605040302010007060504030201000706050403020100",
+          "height": 4,
+          "json": "",
+          "stored_size": 32,
+          "width": 8
+        }
+      ]
+    ],
+    "is_video_mp4": false,
+    "texture_height": 4,
+    "texture_width": 8,
+    "width": 8
+  },
+  "s3.tex": {
+    "animation": {
+      "frames": [
+        {
+          "frame_number": 0,
+          "frametime": 0.5,
+          "height1": 4.0,
+          "height2": 0.0,
+          "width1": 8.0,
+          "width2": 0.0,
+          "x": 0.0,
+          "y": 0.0
+        },
+        {
+          "frame_number": 1,
+          "frametime": 0.25,
+          "height1": 4.0,
+          "height2": 0.0,
+          "width1": 8.0,
+          "width2": 0.0,
+          "x": 0.0,
+          "y": 0.0
+        }
+      ],
+      "gif_height": 3,
+      "gif_width": 6,
+      "spritesheet": {
+        "cols": 0,
+        "duration": 0.0,
+        "frames": 0,
+        "rows": 0
+      },
+      "version": 3
+    },
+    "container": 1,
+    "fif": -1,
+    "flags": 4,
+    "format": 9,
+    "height": 4,
+    "images": [
+      [
+        {
+          "compression": 0,
+          "data_hex": "0001020304050607000102030405060700010203040506070001020304050607",
+          "height": 4,
+          "json": "",
+          "stored_size": 32,
+          "width": 8
+        }
+      ],
+      [
+        {
+          "compression": 0,
+          "data_hex": "0706050403020100070605040302010007060504030201000706050403020100",
+          "height": 4,
+          "json": "",
+          "stored_size": 32,
+          "width": 8
+        }
+      ]
+    ],
+    "is_video_mp4": false,
+    "texture_height": 4,
+    "texture_width": 8,
+    "width": 8
+  },
+  "stripes.tex": {
+    "animation": null,
+    "container": 1,
+    "fif": -1,
+    "flags": 0,
+    "format": 0,
+    "height": 4,
+    "images": [
+      [
+        {
+          "compression": 0,
+          "data_hex": "e05020ffe05020ffe05020ffe05020ff20b890ff20b890ff20b890ff20b890ffe05020ffe05020ffe05020ffe05020ff20b890ff20b890ff20b890ff20b890ffe05020ffe05020ffe05020ffe05020ff20b890ff20b890ff20b890ff20b890ffe05020ffe05020ffe05020ffe05020ff20b890ff20b890ff20b890ff20b890ff",
+          "height": 4,
+          "json": "",
+          "stored_size": 128,
+          "width": 8
+        }
+      ]
+    ],
+    "is_video_mp4": false,
+    "texture_height": 4,
+    "texture_width": 8,
+    "width": 8
+  }
+}

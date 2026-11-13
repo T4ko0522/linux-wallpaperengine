@@ -1,0 +1,589 @@
+use glow::{HasContext, NativeFramebuffer, NativeProgram, NativeTexture, NativeUniformLocation};
+use std::{num::NonZeroU32, sync::Arc};
+use wallpaperengine_platform::{
+    Result,
+    gpu_cache::{ProgramArtifact, ProgramLease},
+    reflection::{ProgramReflection, ProgramStorage},
+    wayland::{BufferSize, RenderBinding, RenderContext},
+};
+use wallpaperengine_scene::{Budget, Reservation};
+
+pub(super) const VERTEX: &str = "#version 330 core
+layout(location = 0) in vec2 position;
+out vec2 uv;
+void main() {
+    uv = (position + 1.0) * 0.5;
+    gl_Position = vec4(position, 0.0, 1.0);
+}
+";
+pub(super) const FRAGMENT: &str = "#version 330 core
+in vec2 uv;
+uniform sampler2D first_layer;
+uniform sampler2D second_layer;
+uniform vec2 weights;
+uniform vec2 top_left;
+layout(location = 0) out vec4 color;
+void main() {
+    vec3 rgb = vec3(0.0);
+    // CEF already premultiplies RGB. Each weighted layer is over black.
+    if (weights.x > 0.0) {
+        vec2 coord = vec2(uv.x, mix(uv.y, 1.0 - uv.y, top_left.x));
+        rgb += texture(first_layer, coord).rgb * weights.x;
+    }
+    if (weights.y > 0.0) {
+        vec2 coord = vec2(uv.x, mix(uv.y, 1.0 - uv.y, top_left.y));
+        rgb += texture(second_layer, coord).rgb * weights.y;
+    }
+    color = vec4(rgb, 1.0);
+}
+";
+
+fn program_key() -> String {
+    wallpaperengine_scene::content_key(VERTEX, FRAGMENT)
+}
+
+/// The cache prepares this program on the shared worker, just like Scene
+/// programs. It has no legacy conversion payload.
+pub(super) fn artifact(cpu: &Budget) -> Result<Arc<ProgramArtifact>> {
+    // content_key is a 64-byte hex digest. Charge owned string and array
+    // storage before creating them. ProgramArtifact checks actual capacities.
+    let charge =
+        cpu.reserve(64 + VERTEX.len() + FRAGMENT.len() + "color".len() + size_of::<String>())?;
+    ProgramArtifact::new(
+        cpu,
+        program_key(),
+        VERTEX.into(),
+        FRAGMENT.into(),
+        String::new(),
+        vec!["color".into()],
+        charge,
+    )
+}
+
+fn texture_bytes((width, height): (i32, i32)) -> Result<usize> {
+    if width <= 0 || height <= 0 {
+        return Err("invalid texture dimensions".into());
+    }
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| "texture byte count overflow".into())
+}
+
+fn reserve_target(budget: &Budget, pixels: (i32, i32)) -> Result<Reservation> {
+    Ok(budget.reserve(texture_bytes(pixels)?)?)
+}
+
+pub(super) struct Texture {
+    binding: RenderBinding,
+    pixels: (i32, i32),
+    name: Option<NativeTexture>,
+    top_left: bool,
+    _charge: Reservation,
+}
+
+impl Texture {
+    fn new(
+        proof: &RenderContext<'_>,
+        pixels: (i32, i32),
+        bgra: Option<&[u8]>,
+        budget: &Budget,
+    ) -> Result<Self> {
+        let binding = proof.binding();
+        binding.validate(proof)?;
+        let charge = reserve_target(budget, pixels)?;
+        let gl = proof.gl();
+        let (width, height) = pixels;
+        check_gl(gl, "before texture allocation")?;
+        let name = unsafe { gl.create_texture() };
+        if let Err(error) = check_gl(gl, "create texture") {
+            if let Ok(name) = name {
+                unsafe { gl.delete_texture(name) };
+            }
+            return Err(error);
+        }
+        let name = name?;
+        // The proof supplies the current context. The validated extent and
+        // tight BGRA slice determine the upload length, without unpack offsets.
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(name));
+            unpack_tight(gl);
+            for (parameter, value) in [
+                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+            ] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
+            }
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA8 as i32,
+                width,
+                height,
+                0,
+                if bgra.is_some() {
+                    glow::BGRA
+                } else {
+                    glow::RGBA
+                },
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(bgra),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        if let Err(error) = check_gl(gl, "texture allocation") {
+            unsafe { gl.delete_texture(name) };
+            return Err(error);
+        }
+        Ok(Self {
+            binding,
+            pixels,
+            name: Some(name),
+            top_left: bgra.is_some(),
+            _charge: charge,
+        })
+    }
+
+    pub(super) fn web(
+        proof: &RenderContext<'_>,
+        frame: &wallpaperengine_media::web::Frame,
+        budget: &Budget,
+    ) -> Result<Self> {
+        let (pixels, bytes) = web_pixels(frame)?;
+        Self::new(proof, pixels, Some(bytes), budget)
+    }
+
+    pub(super) fn pixels(&self) -> (i32, i32) {
+        self.pixels
+    }
+
+    pub(super) fn update_web(
+        &self,
+        proof: &RenderContext<'_>,
+        frame: &wallpaperengine_media::web::Frame,
+    ) -> Result<()> {
+        self.binding.validate(proof)?;
+        let (pixels, bytes) = web_pixels(frame)?;
+        if !self.top_left || self.pixels != pixels {
+            return Err("Web frame does not match texture".into());
+        }
+        let gl = proof.gl();
+        check_gl(gl, "before Web texture upload")?;
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, self.name);
+            unpack_tight(gl);
+            gl.tex_sub_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                0,
+                0,
+                pixels.0,
+                pixels.1,
+                glow::BGRA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(bytes)),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        check_gl(gl, "Web texture upload")
+    }
+
+    pub(super) fn release(mut self, proof: &RenderContext<'_>) {
+        if self.binding.validate(proof).is_err() {
+            fatal_release("wallpaper texture");
+        }
+        unsafe { proof.delete_texture(self.name.take().unwrap()) };
+    }
+
+    /// A texture has no native owner and dies with its lost GL context.
+    pub(super) fn abandon(mut self) {
+        self.name.take();
+    }
+}
+
+impl Drop for Texture {
+    fn drop(&mut self) {
+        if self.name.is_some() {
+            fatal_release("wallpaper texture");
+        }
+    }
+}
+
+fn web_pixels(frame: &wallpaperengine_media::web::Frame) -> Result<((i32, i32), &[u8])> {
+    let extent = frame.extent();
+    let pixels = (
+        i32::try_from(extent.width())?,
+        i32::try_from(extent.height())?,
+    );
+    let bytes = frame.pixels();
+    if bytes.len() != texture_bytes(pixels)? {
+        return Err("Web frame has an invalid BGRA8 byte count".into());
+    }
+    Ok((pixels, bytes))
+}
+
+unsafe fn unpack_tight(gl: &glow::Context) {
+    unsafe {
+        gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+        gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+        gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+        gl.pixel_store_i32(glow::UNPACK_SKIP_PIXELS, 0);
+        gl.pixel_store_i32(glow::UNPACK_SKIP_ROWS, 0);
+    }
+}
+
+pub(super) struct Target {
+    size: BufferSize,
+    framebuffer: Option<NativeFramebuffer>,
+    texture: Texture,
+}
+
+impl Target {
+    pub(super) fn new(
+        proof: &RenderContext<'_>,
+        size: BufferSize,
+        budget: &Budget,
+    ) -> Result<Self> {
+        let texture = Texture::new(proof, size.pixels, None, budget)?;
+        let gl = proof.gl();
+        let result = (|| {
+            let framebuffer = unsafe { gl.create_framebuffer() };
+            if let Err(error) = check_gl(gl, "create Scene framebuffer") {
+                if let Ok(framebuffer) = framebuffer {
+                    unsafe { gl.delete_framebuffer(framebuffer) };
+                }
+                return Err(error);
+            }
+            let framebuffer = framebuffer?;
+            let status = unsafe {
+                gl.bind_framebuffer(glow::FRAMEBUFFER, Some(framebuffer));
+                gl.framebuffer_texture_2d(
+                    glow::FRAMEBUFFER,
+                    glow::COLOR_ATTACHMENT0,
+                    glow::TEXTURE_2D,
+                    texture.name,
+                    0,
+                );
+                let status = gl.check_framebuffer_status(glow::FRAMEBUFFER);
+                gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+                status
+            };
+            let result = check_gl(gl, "Scene framebuffer allocation").and_then(|()| {
+                if status == glow::FRAMEBUFFER_COMPLETE {
+                    Ok(())
+                } else {
+                    Err(format!("Scene framebuffer incomplete: {status:#x}").into())
+                }
+            });
+            if let Err(error) = result {
+                unsafe { gl.delete_framebuffer(framebuffer) };
+                return Err(error);
+            }
+            Ok(framebuffer)
+        })();
+        match result {
+            Ok(framebuffer) => Ok(Self {
+                size,
+                framebuffer: Some(framebuffer),
+                texture,
+            }),
+            Err(error) => {
+                texture.release(proof);
+                Err(error)
+            }
+        }
+    }
+
+    pub(super) fn size(&self) -> BufferSize {
+        self.size
+    }
+
+    pub(super) fn framebuffer(&self) -> u32 {
+        self.framebuffer.unwrap().0.get()
+    }
+
+    pub(super) fn texture(&self) -> &Texture {
+        &self.texture
+    }
+
+    /// Restore raster state before a Scene call and initialize its target.
+    pub(super) fn begin_scene(&self, proof: &RenderContext<'_>) -> Result<()> {
+        self.texture.binding.validate(proof)?;
+        reset_raster_state(proof);
+        let gl = proof.gl();
+        unsafe {
+            gl.enable(glow::DITHER);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, self.framebuffer);
+            gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 1.0]);
+        }
+        check_gl(gl, "prepare Scene target")
+    }
+
+    pub(super) fn release(mut self, proof: &RenderContext<'_>) {
+        if self.texture.binding.validate(proof).is_err() {
+            fatal_release("Scene framebuffer");
+        }
+        unsafe { proof.delete_framebuffer(self.framebuffer.take().unwrap()) };
+        self.texture.release(proof);
+    }
+}
+
+pub(super) struct Compositor {
+    binding: RenderBinding,
+    lease: ProgramLease,
+    vao: Option<glow::NativeVertexArray>,
+    vertices: Option<glow::NativeBuffer>,
+    _vertices_charge: Reservation,
+    samplers: [NativeUniformLocation; 2],
+    weights: NativeUniformLocation,
+    top_left: NativeUniformLocation,
+}
+
+impl Compositor {
+    pub(super) fn new(
+        proof: &RenderContext<'_>,
+        lease: ProgramLease,
+        budget: &Budget,
+    ) -> Result<Self> {
+        let binding = proof.binding();
+        let completed = binding.completed_program(proof, &lease)?;
+        if lease.key() != program_key() {
+            return Err("foreign compositor program".into());
+        }
+        let reflection = completed.reflection();
+        let samplers = [
+            uniform(reflection, "first_layer", glow::SAMPLER_2D)?,
+            uniform(reflection, "second_layer", glow::SAMPLER_2D)?,
+        ];
+        let weights = uniform(reflection, "weights", glow::FLOAT_VEC2)?;
+        let top_left = uniform(reflection, "top_left", glow::FLOAT_VEC2)?;
+        if !reflection
+            .fragment_outputs()
+            .iter()
+            .any(|output| output.name == "color" && output.location == 0)
+        {
+            return Err("compositor program has no color output at location 0".into());
+        }
+        let gl = proof.gl();
+        let charge = budget.reserve(24)?;
+        check_gl(gl, "before compositor VAO allocation")?;
+        let vao = unsafe { gl.create_vertex_array()? };
+        if let Err(error) = check_gl(gl, "compositor VAO allocation") {
+            unsafe { gl.delete_vertex_array(vao) };
+            return Err(error);
+        }
+        let vertices = match unsafe { gl.create_buffer() } {
+            Ok(vertices) => vertices,
+            Err(error) => {
+                unsafe {
+                    gl.delete_vertex_array(vao);
+                }
+                return Err(error.into());
+            }
+        };
+        let values: [f32; 6] = [-1., -1., 3., -1., -1., 3.];
+        let bytes: Vec<u8> = values.into_iter().flat_map(f32::to_ne_bytes).collect();
+        unsafe {
+            gl.bind_vertex_array(Some(vao));
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vertices));
+            gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, &bytes, glow::STATIC_DRAW);
+            gl.enable_vertex_attrib_array(0);
+            gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 8, 0);
+            gl.bind_vertex_array(None);
+            gl.bind_buffer(glow::ARRAY_BUFFER, None);
+        }
+        if let Err(error) = check_gl(gl, "compositor vertex buffer allocation") {
+            unsafe {
+                gl.delete_buffer(vertices);
+                gl.delete_vertex_array(vao);
+            }
+            return Err(error);
+        }
+        Ok(Self {
+            binding,
+            lease,
+            vao: Some(vao),
+            vertices: Some(vertices),
+            _vertices_charge: charge,
+            samplers,
+            weights,
+            top_left,
+        })
+    }
+
+    /// Draw a weighted sum in one pass. A retained older target can be sampled
+    /// across a resized output while replacement texture admission is pending.
+    pub(super) fn draw(
+        &mut self,
+        proof: &RenderContext<'_>,
+        size: BufferSize,
+        layers: &[(&Texture, f32)],
+    ) -> Result<()> {
+        let completed = self.binding.completed_program(proof, &self.lease)?;
+        let program =
+            NativeProgram(NonZeroU32::new(completed.program()?).ok_or("zero GL program")?);
+        let (width, height) = size.pixels;
+        if width <= 0 || height <= 0 || layers.len() > self.samplers.len() {
+            return Err("invalid compositor output or layer count".into());
+        }
+        let mut weights = [0.0; 2];
+        let mut textures = [None; 2];
+        let mut top_left = [0.0; 2];
+        for (index, &(texture, opacity)) in layers.iter().enumerate() {
+            texture.binding.validate(proof)?;
+            if !(0.0..=1.0).contains(&opacity) {
+                return Err("invalid wallpaper opacity".into());
+            }
+            weights[index] = opacity;
+            top_left[index] = if texture.top_left { 1.0 } else { 0.0 };
+            textures[index] = texture.name;
+        }
+        let gl = proof.gl();
+        check_gl(gl, "before wallpaper compositing")?;
+        reset_raster_state(proof);
+        unsafe {
+            gl.disable(glow::DITHER);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.viewport(0, 0, width, height);
+            if layers.is_empty() {
+                gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 1.0]);
+            } else {
+                gl.use_program(Some(program));
+                gl.bind_vertex_array(self.vao);
+                for (unit, sampler) in self.samplers.iter().enumerate() {
+                    gl.active_texture(glow::TEXTURE0 + unit as u32);
+                    gl.bind_sampler(unit as u32, None);
+                    gl.bind_texture(glow::TEXTURE_2D, textures[unit].or(textures[0]));
+                    gl.uniform_1_i32(Some(sampler), unit as i32);
+                }
+                gl.uniform_2_f32(Some(&self.weights), weights[0], weights[1]);
+                gl.uniform_2_f32(Some(&self.top_left), top_left[0], top_left[1]);
+                gl.draw_arrays(glow::TRIANGLES, 0, 3);
+                for unit in [1, 0] {
+                    gl.active_texture(glow::TEXTURE0 + unit);
+                    gl.bind_texture(glow::TEXTURE_2D, None);
+                }
+                gl.use_program(None);
+                gl.bind_vertex_array(None);
+            }
+        }
+        check_gl(gl, "wallpaper compositing")
+    }
+
+    pub(super) fn release(mut self, proof: &RenderContext<'_>) {
+        if self.binding.validate(proof).is_err() {
+            fatal_release("compositor VAO");
+        }
+        unsafe { proof.delete_vertex_array(self.vao.take().unwrap()) };
+        unsafe { proof.delete_buffer(self.vertices.take().unwrap()) };
+    }
+
+    /// WaylandHost owns context-loss teardown. A render-only VAO has no native
+    /// destructor or callbacks and disappears with its context.
+    pub(super) fn abandon(mut self) {
+        self.vao.take();
+        self.vertices.take();
+    }
+}
+
+impl Drop for Compositor {
+    fn drop(&mut self) {
+        if self.vao.is_some() {
+            fatal_release("compositor VAO");
+        }
+    }
+}
+
+fn uniform(
+    reflection: &ProgramReflection,
+    name: &str,
+    gl_type: u32,
+) -> Result<NativeUniformLocation> {
+    let uniform = reflection
+        .connections()
+        .iter()
+        .find(|connection| {
+            connection.storage == ProgramStorage::Uniform
+                && connection.name == name
+                && connection.gl_type == gl_type
+                && connection.array_size == 1
+                && connection.location >= 0
+        })
+        .ok_or_else(|| format!("missing compositor uniform: {name}"))?;
+    Ok(NativeUniformLocation(uniform.location as u32))
+}
+
+fn reset_raster_state(proof: &RenderContext<'_>) {
+    let gl = proof.gl();
+    unsafe {
+        for state in [
+            glow::RASTERIZER_DISCARD,
+            glow::SCISSOR_TEST,
+            glow::FRAMEBUFFER_SRGB,
+            glow::BLEND,
+            glow::DEPTH_TEST,
+            glow::CULL_FACE,
+            glow::STENCIL_TEST,
+            glow::COLOR_LOGIC_OP,
+            glow::SAMPLE_ALPHA_TO_COVERAGE,
+            glow::SAMPLE_COVERAGE,
+            glow::SAMPLE_MASK,
+        ] {
+            gl.disable(state);
+        }
+        gl.color_mask(true, true, true, true);
+        gl.depth_mask(true);
+        gl.polygon_mode(glow::FRONT_AND_BACK, glow::FILL);
+    }
+}
+
+fn check_gl(gl: &glow::Context, operation: &str) -> Result<()> {
+    let mut first = None;
+    loop {
+        match unsafe { gl.get_error() } {
+            glow::NO_ERROR => break,
+            glow::CONTEXT_LOST => return Err(wallpaperengine_platform::wayland::ContextLost.into()),
+            error => {
+                first.get_or_insert(error);
+            }
+        }
+    }
+    match first {
+        None => Ok(()),
+        Some(error) => Err(format!("{operation}: GL error {error:#x}").into()),
+    }
+}
+
+fn fatal_release(resource: &str) -> ! {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr(),
+        "fatal: {resource} was not released on its render context"
+    );
+    std::process::abort()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rgba8_resize_reserves_both_textures_until_the_old_one_is_released() {
+        let budget = Budget::new(40).unwrap();
+        let small = BufferSize::new((2, 2), 1).unwrap();
+        let large = BufferSize::new((3, 3), 1).unwrap();
+        let old = reserve_target(&budget, small.pixels).unwrap();
+        assert_eq!(budget.used(), 16);
+        assert!(reserve_target(&budget, large.pixels).is_err());
+        assert_eq!(budget.used(), 16);
+        drop(old);
+        let new = reserve_target(&budget, large.pixels).unwrap();
+        assert_eq!(budget.used(), 36);
+        drop(new);
+        assert_eq!(budget.used(), 0);
+    }
+}

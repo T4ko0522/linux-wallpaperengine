@@ -1,0 +1,144 @@
+[
+  {
+    "name": "effect-name-wrong-type",
+    "input": {
+      "passes": [],
+      "name": 1
+    },
+    "reason": "Native typed optional string conversion terminates. Rust returns a parse error.",
+    "rust": "rejected",
+    "native_abort": "type must be string, but is number"
+  },
+  {
+    "name": "optional-source-wrong-type",
+    "input": {
+      "passes": [
+        {
+          "source": 0
+        }
+      ]
+    },
+    "reason": "Without a command, native uses noexcept typed optional source conversion.",
+    "rust": "rejected",
+    "native_abort": "type must be string, but is number"
+  },
+  {
+    "name": "optional-target-wrong-type",
+    "input": {
+      "passes": [
+        {
+          "target": false
+        }
+      ]
+    },
+    "reason": "Without a command, native uses noexcept typed optional target conversion.",
+    "rust": "rejected",
+    "native_abort": "type must be string, but is boolean"
+  },
+  {
+    "name": "fbo-format-wrong-type",
+    "input": {
+      "passes": [],
+      "fbos": [
+        {
+          "name": "frame",
+          "format": 2
+        }
+      ]
+    },
+    "reason": "Native typed optional format conversion terminates. Rust returns a parse error.",
+    "rust": "rejected",
+    "native_abort": "type must be string, but is number"
+  },
+  {
+    "name": "fbo-scale-wrong-type",
+    "input": {
+      "passes": [],
+      "fbos": [
+        {
+          "name": "frame",
+          "scale": "1"
+        }
+      ]
+    },
+    "reason": "Native typed optional scale conversion terminates. Rust returns a parse error.",
+    "rust": "rejected",
+    "native_abort": "type must be number, but is string"
+  },
+  {
+    "name": "fbo-unique-wrong-type",
+    "input": {
+      "passes": [],
+      "fbos": [
+        {
+          "name": "frame",
+          "unique": 1
+        }
+      ]
+    },
+    "reason": "Native typed optional boolean conversion terminates. Rust returns a parse error.",
+    "rust": "rejected",
+    "native_abort": "type must be boolean, but is number"
+  },
+  {
+    "name": "bind-index-integer-overflow",
+    "input": {
+      "passes": [
+        {
+          "bind": [
+            {
+              "index": 2147483648,
+              "name": "wrap"
+            }
+          ]
+        }
+      ]
+    },
+    "reason": "Native narrows the integral index. Rust checks its range.",
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "passes",
+          0,
+          "bind",
+          "-2147483648"
+        ],
+        "wrap"
+      ]
+    ]
+  },
+  {
+    "name": "bind-index-float-overflow",
+    "input": {
+      "passes": [
+        {
+          "bind": [
+            {
+              "index": 1e+100,
+              "name": "overflow"
+            }
+          ]
+        }
+      ]
+    },
+    "reason": "Rust checks the integer range after truncation.",
+    "rust": "rejected",
+    "native_skip": "Out-of-range floating-point to int conversion"
+  },
+  {
+    "name": "fbo-scale-float-overflow",
+    "input": {
+      "passes": [],
+      "fbos": [
+        {
+          "name": "frame",
+          "scale": 1e+100
+        }
+      ]
+    },
+    "reason": "Rust checks that the converted f32 is finite.",
+    "rust": "rejected",
+    "native_skip": "Scale is outside the finite float range"
+  }
+]

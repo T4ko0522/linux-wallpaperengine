@@ -1,0 +1,818 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::PathBuf,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InputError(pub String);
+impl fmt::Display for InputError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+impl std::error::Error for InputError {}
+fn invalid(message: impl Into<String>) -> InputError {
+    InputError(message.into())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wallpaper {
+    WorkshopId(String),
+    Path(PathBuf),
+    PlaylistFirst(String),
+}
+impl Wallpaper {
+    fn parse(value: &str) -> Result<Self, InputError> {
+        if value.is_empty() {
+            return Err(invalid("wallpaper must not be empty"));
+        }
+        Ok(if value.contains('/') {
+            Self::Path(value.into())
+        } else {
+            Self::WorkshopId(value.into())
+        })
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Scaling {
+    #[default]
+    Default,
+    Stretch,
+    Fit,
+    Fill,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Clamp {
+    #[default]
+    Clamp,
+    Border,
+    Repeat,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layer {
+    Background,
+    Bottom,
+    Top,
+    Overlay,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardwareDecoder {
+    Auto,
+    NvdecCopy,
+    No,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenderDebug {
+    BaseOnly,
+    NoSolidFinal,
+    PassLog,
+    Object(i32),
+    SkipObject(i32),
+    SkipEffect(i32),
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Geometry {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Screenshot {
+    /// Capture geometry from --window; does not start a separate window session.
+    pub geometry: Option<Geometry>,
+    pub elapsed_ms: u64,
+    pub output: PathBuf,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Operation {
+    Window(Option<Geometry>),
+    Desktop,
+    Screenshot(Screenshot),
+    ListProperties,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Selection {
+    pub wallpaper: Option<Wallpaper>,
+    pub playlist: Option<String>,
+    pub scaling: Scaling,
+    pub clamp: Clamp,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub screens: Vec<String>,
+    pub selection: Selection,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaybackOptions {
+    pub fps: u32,
+    pub hwdec: HardwareDecoder,
+    pub layer: Layer,
+    pub pause_on_fullscreen: bool,
+    pub fullscreen_pause_only_active: bool,
+    pub fullscreen_pause_ignore_app_ids: Vec<String>,
+    pub audio_enabled: bool,
+    pub volume: u8,
+    pub automute: bool,
+    pub audio_processing: bool,
+    pub mouse_enabled: bool,
+    pub parallax_enabled: bool,
+    pub particles_enabled: bool,
+    pub dump_structure: bool,
+    pub render_debug: Vec<RenderDebug>,
+    pub properties: BTreeMap<String, String>,
+}
+impl Default for PlaybackOptions {
+    fn default() -> Self {
+        Self {
+            fps: 30,
+            hwdec: HardwareDecoder::Auto,
+            layer: Layer::Bottom,
+            pause_on_fullscreen: true,
+            fullscreen_pause_only_active: false,
+            fullscreen_pause_ignore_app_ids: vec![],
+            audio_enabled: true,
+            volume: 15,
+            automute: true,
+            audio_processing: true,
+            mouse_enabled: true,
+            parallax_enabled: true,
+            particles_enabled: true,
+            dump_structure: false,
+            render_debug: vec![],
+            properties: BTreeMap::new(),
+        }
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliOptions {
+    pub operation: Operation,
+    pub default: Selection,
+    pub targets: Vec<Target>,
+    pub assets_dir: Option<PathBuf>,
+    pub playback: PlaybackOptions,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
+    Help,
+    Run(Box<CliOptions>),
+}
+
+fn unsigned<T: std::str::FromStr>(value: &str, option: &str) -> Result<T, InputError> {
+    if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid(format!("{option} requires a non-negative integer")));
+    }
+    value
+        .parse()
+        .map_err(|_| invalid(format!("{option} is out of range")))
+}
+fn geometry(value: &str) -> Result<Geometry, InputError> {
+    let parts: Vec<_> = value.split('x').collect();
+    if parts.len() != 4 {
+        return Err(invalid("--window requires XxYxWxH"));
+    }
+    let result = Geometry {
+        x: parts[0].parse().map_err(|_| invalid("invalid window X"))?,
+        y: parts[1].parse().map_err(|_| invalid("invalid window Y"))?,
+        width: unsigned(parts[2], "window width")?,
+        height: unsigned(parts[3], "window height")?,
+    };
+    if result.width == 0
+        || result.height == 0
+        || result.width > i32::MAX as u32
+        || result.height > i32::MAX as u32
+    {
+        return Err(invalid(
+            "window dimensions must be between 1 and 2147483647",
+        ));
+    }
+    Ok(result)
+}
+
+/// Parses arguments excluding argv[0]. Does not inspect the filesystem or start playback.
+/// Long options accept `--name=value`. Short options may cluster, consuming
+/// required values from following arguments in order. `--` ends option parsing.
+pub fn parse_args(args: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Command, InputError> {
+    let args: Vec<String> = args.into_iter().map(|a| a.as_ref().to_owned()).collect();
+    let screenshot_requested = args.iter().take_while(|a| a.as_str() != "--").any(|arg| {
+        matches!(
+            arg.split('=').next(),
+            Some("--screenshot" | "--screenshot-output" | "--screenshot-delay")
+        )
+    });
+    parse(&args).map_err(|mut error| {
+        const SYNTAX: &str = "--screenshot <ms> --screenshot-output <path>";
+        if screenshot_requested && !error.0.contains(SYNTAX) {
+            error.0.push_str("; use ");
+            error.0.push_str(SYNTAX);
+        }
+        error
+    })
+}
+
+// Legacy argparse clusters consume each required value from following arguments,
+// even when another option follows within the cluster (-fs 60 => -f 60 -s).
+// Validate every letter before consuming anything: unknown suffixes are errors,
+// not attached values or partially applied options.
+fn expand_short(token: &str, following: &[String]) -> Result<(Vec<String>, usize), InputError> {
+    let letters: Vec<char> = token.chars().skip(1).collect();
+    for option in &letters {
+        if !matches!(option, 'h' | 's' | 'l' | 'z' | 'w' | 'r' | 'b' | 'f' | 'v') {
+            return Err(invalid(format!(
+                "unknown short option: -{option} in {token}; pass short-option values as separate arguments"
+            )));
+        }
+    }
+    let mut expanded = Vec::new();
+    let mut consumed = 0;
+    for option in letters {
+        expanded.push(format!("-{option}"));
+        if matches!(option, 'w' | 'r' | 'b' | 'f' | 'v') {
+            let value = following
+                .get(consumed)
+                .ok_or_else(|| invalid(format!("missing value for -{option} in {token}")))?;
+            expanded.push(value.clone());
+            consumed += 1;
+        }
+    }
+    Ok((expanded, consumed))
+}
+
+fn parse(input: &[String]) -> Result<Command, InputError> {
+    let mut args = input.to_vec();
+    let mut cli = CliOptions {
+        operation: Operation::Window(None),
+        default: Selection::default(),
+        targets: vec![],
+        assets_dir: None,
+        playback: PlaybackOptions::default(),
+    };
+    let mut window = None;
+    let mut screenshot_ms = None;
+    let mut screenshot_output = None;
+    let mut list = false;
+    let mut volume_set = false;
+    let mut silent_set = false;
+    let mut positional = false;
+    let mut options = true;
+    let mut index = 0;
+    let mut seen = BTreeSet::new();
+    while index < args.len() {
+        let token = &args[index];
+        if options
+            && token.starts_with('-')
+            && !token.starts_with("--")
+            && token.len() > 2
+            && token.as_bytes().get(2) != Some(&b'=')
+        {
+            let (expanded, consumed) = expand_short(token, &args[index + 1..])?;
+            args.splice(index..index + 1 + consumed, expanded);
+        }
+        let raw = &args[index];
+        index += 1;
+        if options && raw == "--" {
+            options = false;
+            continue;
+        }
+        if !options || !raw.starts_with('-') {
+            if positional {
+                return Err(invalid("only one positional wallpaper is allowed"));
+            }
+            cli.default.wallpaper = Some(Wallpaper::parse(raw)?);
+            positional = true;
+            continue;
+        }
+        let (key, inline) = raw
+            .split_once('=')
+            .map_or((raw.as_str(), None), |(k, v)| (k, Some(v)));
+        let canonical = match key {
+            "-h" => "--help",
+            "-f" => "--fps",
+            "-v" => "--volume",
+            "-s" => "--silent",
+            "-l" => "--list-properties",
+            "-z" => "--dump-structure",
+            _ => key,
+        };
+        let repeatable = matches!(
+            key,
+            "-w" | "--window"
+                | "-r"
+                | "--screen-root"
+                | "--screen-span"
+                | "-b"
+                | "--bg"
+                | "--playlist"
+                | "--scaling"
+                | "--clamp"
+                | "--fullscreen-pause-ignore-appid"
+                | "--set-property"
+                | "--property"
+                | "--render-debug"
+        );
+        if !repeatable && !seen.insert(canonical.to_owned()) {
+            return Err(invalid(format!("duplicate argument: {canonical}")));
+        }
+        let flag = matches!(
+            key,
+            "-h" | "--help"
+                | "--no-fullscreen-pause"
+                | "--fullscreen-pause-only-active"
+                | "-s"
+                | "--silent"
+                | "--noautomute"
+                | "--no-audio-processing"
+                | "--disable-particles"
+                | "--disable-mouse"
+                | "--disable-parallax"
+                | "-l"
+                | "--list-properties"
+                | "-z"
+                | "--dump-structure"
+        );
+        if flag && inline.is_some() {
+            return Err(invalid(format!("{key} takes no value")));
+        }
+        if key == "--screenshot-delay" {
+            return Err(invalid(
+                "--screenshot-delay was removed; use --screenshot <ms> --screenshot-output <path>",
+            ));
+        }
+        let mut value = || -> Result<&str, InputError> {
+            let value = match inline {
+                Some(v) => v,
+                None => {
+                    let v = args
+                        .get(index)
+                        .ok_or_else(|| invalid(format!("missing value for {key}")))?;
+                    index += 1;
+                    v.as_str()
+                }
+            };
+            if value.is_empty()
+                || (inline.is_none()
+                    && value.starts_with('-')
+                    && !value.as_bytes().get(1).is_some_and(u8::is_ascii_digit))
+            {
+                return Err(invalid(format!("missing value for {key}")));
+            }
+            Ok(value)
+        };
+        match key {
+            "-h" | "--help" => return Ok(Command::Help),
+            "-w" | "--window" => {
+                if window.is_some() || !cli.targets.is_empty() {
+                    return Err(invalid(
+                        "--window cannot repeat or combine with desktop targets",
+                    ));
+                }
+                window = Some(geometry(value()?)?);
+            }
+            "-r" | "--screen-root" | "--screen-span" => {
+                if window.is_some() {
+                    return Err(invalid("desktop targets cannot combine with --window"));
+                }
+                let v = value()?;
+                let screens: Vec<String> = if key == "--screen-span" {
+                    v.split(',').map(str::to_owned).collect()
+                } else {
+                    vec![v.into()]
+                };
+                if (key == "--screen-span" && screens.len() < 2)
+                    || screens.iter().any(|s| s.trim().is_empty())
+                {
+                    return Err(invalid(
+                        "screen-span requires at least two non-empty screens",
+                    ));
+                }
+                for (i, screen) in screens.iter().enumerate() {
+                    if screens[..i].contains(screen)
+                        || cli.targets.iter().any(|t| t.screens.contains(screen))
+                    {
+                        return Err(invalid(format!(
+                            "screen specified more than once: {screen}"
+                        )));
+                    }
+                }
+                cli.targets.push(Target {
+                    screens,
+                    selection: Selection {
+                        scaling: cli.default.scaling,
+                        clamp: cli.default.clamp,
+                        ..Selection::default()
+                    },
+                });
+            }
+            "-b" | "--bg" => {
+                let wallpaper = Wallpaper::parse(value()?)?;
+                if let Some(target) = cli.targets.last_mut() {
+                    target.selection.wallpaper = Some(wallpaper.clone());
+                }
+                cli.default.wallpaper = Some(wallpaper);
+            }
+            "--playlist" => {
+                let name = value()?.to_owned();
+                if cli.default.wallpaper.is_none() {
+                    cli.default.wallpaper = Some(Wallpaper::PlaylistFirst(name.clone()));
+                }
+                match cli.targets.last_mut() {
+                    Some(t) => {
+                        // Legacy span loading uses its explicit background or the final default,
+                        // not the synthetic screen's playlist-first background.
+                        if t.screens.len() == 1 {
+                            t.selection.wallpaper = Some(Wallpaper::PlaylistFirst(name.clone()));
+                        }
+                        t.selection.playlist = Some(name);
+                    }
+                    None => cli.default.playlist = Some(name),
+                }
+            }
+            "--scaling" => {
+                let scaling = match value()? {
+                    "default" => Scaling::Default,
+                    "stretch" => Scaling::Stretch,
+                    "fit" => Scaling::Fit,
+                    "fill" => Scaling::Fill,
+                    _ => return Err(invalid("invalid scaling")),
+                };
+                match cli.targets.last_mut() {
+                    Some(t) => t.selection.scaling = scaling,
+                    None => cli.default.scaling = scaling,
+                }
+            }
+            "--clamp" => {
+                let clamp = match value()? {
+                    "clamp" => Clamp::Clamp,
+                    "border" => Clamp::Border,
+                    "repeat" => Clamp::Repeat,
+                    _ => return Err(invalid("invalid clamp")),
+                };
+                match cli.targets.last_mut() {
+                    Some(t) => t.selection.clamp = clamp,
+                    None => cli.default.clamp = clamp,
+                }
+            }
+            "--layer" => {
+                cli.playback.layer = match value()? {
+                    "background" => Layer::Background,
+                    "bottom" => Layer::Bottom,
+                    "top" => Layer::Top,
+                    "overlay" => Layer::Overlay,
+                    _ => return Err(invalid("invalid layer")),
+                }
+            }
+            "-f" | "--fps" => {
+                cli.playback.fps = unsigned(value()?, key)?;
+                if cli.playback.fps == 0 || cli.playback.fps > i32::MAX as u32 {
+                    return Err(invalid("fps must be between 1 and 2147483647"));
+                }
+            }
+            "--hwdec" => {
+                cli.playback.hwdec = match value()? {
+                    "auto" => HardwareDecoder::Auto,
+                    "nvdec-copy" => HardwareDecoder::NvdecCopy,
+                    "no" => HardwareDecoder::No,
+                    _ => return Err(invalid("invalid hardware decoder")),
+                }
+            }
+            "--no-fullscreen-pause" => cli.playback.pause_on_fullscreen = false,
+            "--fullscreen-pause-only-active" => cli.playback.fullscreen_pause_only_active = true,
+            "--fullscreen-pause-ignore-appid" => cli
+                .playback
+                .fullscreen_pause_ignore_app_ids
+                .push(value()?.into()),
+            "-v" | "--volume" => {
+                let volume: i32 = value()?
+                    .parse()
+                    .map_err(|_| invalid("volume requires an integer"))?;
+                cli.playback.volume = volume.clamp(0, 128) as u8;
+                volume_set = true;
+            }
+            "-s" | "--silent" => {
+                cli.playback.audio_enabled = false;
+                silent_set = true;
+            }
+            "--noautomute" => cli.playback.automute = false,
+            "--no-audio-processing" => cli.playback.audio_processing = false,
+            "--disable-particles" => cli.playback.particles_enabled = false,
+            "--disable-mouse" => cli.playback.mouse_enabled = false,
+            "--disable-parallax" => cli.playback.parallax_enabled = false,
+            "-z" | "--dump-structure" => cli.playback.dump_structure = true,
+            "-l" | "--list-properties" => {
+                if list {
+                    return Err(invalid("--list-properties repeated"));
+                }
+                list = true;
+            }
+            "--assets-dir" => cli.assets_dir = Some(value()?.into()),
+            "--screenshot" => {
+                if screenshot_ms.is_some() {
+                    return Err(invalid("--screenshot repeated"));
+                }
+                screenshot_ms = Some(unsigned(
+                    value()?,
+                    "--screenshot <ms> --screenshot-output <path>",
+                )?);
+            }
+            "--screenshot-output" => {
+                if screenshot_output.is_some() {
+                    return Err(invalid("--screenshot-output repeated"));
+                }
+                screenshot_output = Some(PathBuf::from(value()?));
+            }
+            "--set-property" | "--property" => {
+                let property = value()?;
+                let (name, value) = property.split_once('=').unwrap_or((property, "1"));
+                if name.is_empty() {
+                    return Err(invalid("property name must not be empty"));
+                }
+                cli.playback.properties.insert(name.into(), value.into());
+            }
+            "--render-debug" => {
+                let v = value()?;
+                let debug = match v {
+                    "base-only" => RenderDebug::BaseOnly,
+                    "no-solid-final" => RenderDebug::NoSolidFinal,
+                    "pass-log" => RenderDebug::PassLog,
+                    _ => {
+                        let (name, id) = v
+                            .split_once('=')
+                            .ok_or_else(|| invalid("invalid render debug mode"))?;
+                        let id = id
+                            .parse()
+                            .map_err(|_| invalid("render debug ID requires an integer"))?;
+                        match name {
+                            "object" => RenderDebug::Object(id),
+                            "skip-object" => RenderDebug::SkipObject(id),
+                            "skip-effect" => RenderDebug::SkipEffect(id),
+                            _ => return Err(invalid("invalid render debug mode")),
+                        }
+                    }
+                };
+                cli.playback.render_debug.push(debug);
+            }
+            _ => return Err(invalid(format!("unknown option: {key}"))),
+        }
+    }
+    if volume_set && silent_set {
+        return Err(invalid("--volume and --silent are mutually exclusive"));
+    }
+    if screenshot_ms.is_some() != screenshot_output.is_some() {
+        return Err(invalid(
+            "use --screenshot <ms> with --screenshot-output <path>",
+        ));
+    }
+    if (screenshot_ms.is_some() || list) && !cli.targets.is_empty()
+        || list && window.is_some()
+        || screenshot_ms.is_some() && list
+    {
+        return Err(invalid(
+            "list-properties cannot combine with window, screenshot or desktop targets; screenshot cannot combine with desktop targets; use --screenshot <ms> --screenshot-output <path> for a standalone capture",
+        ));
+    }
+    cli.operation = if let (Some(elapsed_ms), Some(output)) = (screenshot_ms, screenshot_output) {
+        if !matches!(
+            output.extension().and_then(|v| v.to_str()),
+            Some("png" | "bmp" | "jpg" | "jpeg")
+        ) {
+            return Err(invalid(
+                "screenshot output must have .png, .bmp, .jpg or .jpeg extension",
+            ));
+        }
+        cli.playback.audio_enabled = false;
+        Operation::Screenshot(Screenshot {
+            elapsed_ms,
+            output,
+            geometry: window,
+        })
+    } else if list {
+        Operation::ListProperties
+    } else if !cli.targets.is_empty() {
+        Operation::Desktop
+    } else {
+        Operation::Window(window)
+    };
+    if cli.default.wallpaper.is_none()
+        && cli.default.playlist.is_none()
+        && !cli.targets.iter().any(|t| t.selection.playlist.is_some())
+    {
+        return Err(invalid(
+            "at least one wallpaper or named playlist is required",
+        ));
+    }
+    if matches!(cli.operation, Operation::Screenshot(_)) && cli.default.playlist.is_some() {
+        return Err(invalid(
+            "special operations require one wallpaper, not a playlist",
+        ));
+    }
+    if matches!(
+        cli.operation,
+        Operation::Window(_) | Operation::ListProperties
+    ) {
+        if let Some(name) = &cli.default.playlist {
+            cli.default.wallpaper = Some(Wallpaper::PlaylistFirst(name.clone()));
+        }
+    }
+    Ok(Command::Run(Box::new(cli)))
+}
+
+/// Resolve CLI paths in the caller's cwd before crossing the daemon boundary.
+/// Playlist lookup is needed only when the CLI selected its first item.
+pub fn property_query(
+    options: &CliOptions,
+    cwd: &std::path::Path,
+    discovery: Option<&crate::discovery::SteamDiscovery>,
+) -> Result<wallpaperengine_protocol::ProjectQuery, Box<dyn std::error::Error>> {
+    use std::io::Read;
+    use wallpaperengine_protocol::{
+        FilePath, ProjectQuery, ProjectSource, PropertyName, RawProperty, WorkshopId,
+    };
+    let absolute = |path: &std::path::Path| -> Result<FilePath, InputError> {
+        let path = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            cwd.join(path)
+        };
+        FilePath::new(path.to_str().ok_or_else(|| invalid("path must be UTF-8"))?)
+            .map_err(|e| invalid(e.to_string()))
+    };
+    let source = match options
+        .default
+        .wallpaper
+        .as_ref()
+        .ok_or_else(|| invalid("missing project"))?
+    {
+        Wallpaper::Path(path) => ProjectSource::Path {
+            path: absolute(path)?,
+        },
+        Wallpaper::WorkshopId(id) => ProjectSource::Workshop {
+            id: WorkshopId::new(id.clone())?,
+        },
+        Wallpaper::PlaylistFirst(name) => {
+            let name = options.default.playlist.as_ref().unwrap_or(name);
+            let discovery =
+                discovery.ok_or_else(|| invalid("HOME is required for playlist discovery"))?;
+            // Catalog loading precedes IPC and cannot block the daemon loop.
+            let mut bytes = Vec::new();
+            std::fs::File::open(discovery.config_path()?)?
+                .take((wallpaperengine_protocol::MAX_BODY_BYTES + 1) as u64)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > wallpaperengine_protocol::MAX_BODY_BYTES {
+                return Err(invalid("playlist catalog exceeds 1 MiB").into());
+            }
+            let catalog = crate::playlist::PlaylistCatalog::parse(std::str::from_utf8(&bytes)?)?;
+            let path =
+                discovery.wallpaper_path(&Wallpaper::PlaylistFirst(name.clone()), &catalog)?;
+            ProjectSource::Path {
+                path: absolute(&path)?,
+            }
+        }
+    };
+    Ok(ProjectQuery {
+        caller_directory: absolute(cwd)?,
+        source,
+        assets_override: options.assets_dir.as_deref().map(absolute).transpose()?,
+        raw_properties: options
+            .playback
+            .properties
+            .iter()
+            .map(|(name, value)| {
+                Ok(RawProperty {
+                    name: PropertyName::new(name.clone())?,
+                    value: value.clone(),
+                })
+            })
+            .collect::<Result<_, wallpaperengine_protocol::Error>>()?,
+    })
+}
+
+/// Map one explicit desktop output without changing legacy option defaults.
+/// Capability rejection belongs to the daemon, before ledger admission.
+pub fn desktop_operation(
+    options: &CliOptions,
+    cwd: &std::path::Path,
+    discovery: Option<&crate::discovery::SteamDiscovery>,
+) -> Result<wallpaperengine_protocol::Operation, Box<dyn std::error::Error>> {
+    use wallpaperengine_protocol as p;
+    if options.operation != Operation::Desktop
+        || options.targets.len() != 1
+        || options.targets[0].screens.len() != 1
+    {
+        return Err(
+            invalid("unsupported_operation: one explicit --screen-root is required").into(),
+        );
+    }
+    let target = &options.targets[0];
+    if options.default.playlist.is_some() || target.selection.playlist.is_some() {
+        return Err(invalid("unsupported_operation: desktop playlists are not connected").into());
+    }
+    let selected = target
+        .selection
+        .wallpaper
+        .as_ref()
+        .or(options.default.wallpaper.as_ref())
+        .ok_or_else(|| invalid("missing wallpaper"))?;
+    let absolute = |path: &std::path::Path| -> Result<p::FilePath, InputError> {
+        if !cwd.is_absolute() {
+            return Err(invalid("caller directory must be absolute"));
+        }
+        let path = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            cwd.join(path)
+        };
+        p::FilePath::new(path.to_str().ok_or_else(|| invalid("path must be UTF-8"))?)
+            .map_err(|e| invalid(e.to_string()))
+    };
+    let path = match selected {
+        Wallpaper::Path(path) => path.clone(),
+        Wallpaper::WorkshopId(id) => discovery
+            .ok_or_else(|| invalid("HOME is required for Steam discovery"))?
+            .workshop_directory(id)?,
+        Wallpaper::PlaylistFirst(_) => {
+            return Err(invalid("unsupported_operation: playlists are not connected").into());
+        }
+    };
+    let mut wallpaper = p::Wallpaper::new(p::WallpaperSource::Path {
+        path: absolute(&path)?,
+    });
+    let assets = match options.assets_dir.as_deref() {
+        Some(path) => absolute(path)?,
+        None => absolute(
+            &discovery
+                .ok_or_else(|| invalid("--assets-dir is required without Steam discovery"))?
+                .assets_directory(None),
+        )?,
+    };
+    wallpaper.assets_override = Some(assets);
+    wallpaper.raw_properties = options
+        .playback
+        .properties
+        .iter()
+        .map(|(name, value)| {
+            Ok(p::RawProperty {
+                name: p::PropertyName::new(name.clone())?,
+                value: value.clone(),
+            })
+        })
+        .collect::<Result<_, p::Error>>()?;
+    wallpaper.presentation = p::PresentationOptions {
+        scaling: match target.selection.scaling {
+            Scaling::Default => p::Scaling::Default,
+            Scaling::Stretch => p::Scaling::Stretch,
+            Scaling::Fit => p::Scaling::Fit,
+            Scaling::Fill => p::Scaling::Fill,
+        },
+        clamp: match target.selection.clamp {
+            Clamp::Clamp => p::Clamp::Clamp,
+            Clamp::Border => p::Clamp::Border,
+            Clamp::Repeat => p::Clamp::Repeat,
+        },
+    };
+    let b = &options.playback;
+    wallpaper.playback = p::PlaybackOptions {
+        fps: p::FrameRate::new(b.fps)?,
+        volume: p::Volume::new(b.volume)?,
+        layer: match b.layer {
+            Layer::Background => p::Layer::Background,
+            Layer::Bottom => p::Layer::Bottom,
+            Layer::Top => p::Layer::Top,
+            Layer::Overlay => p::Layer::Overlay,
+        },
+        hwdec: match b.hwdec {
+            HardwareDecoder::Auto => p::HardwareDecoder::Auto,
+            HardwareDecoder::NvdecCopy => p::HardwareDecoder::NvdecCopy,
+            HardwareDecoder::No => p::HardwareDecoder::No,
+        },
+        pause_on_fullscreen: b.pause_on_fullscreen,
+        fullscreen_pause_only_active: b.fullscreen_pause_only_active,
+        fullscreen_pause_ignore_app_ids: b.fullscreen_pause_ignore_app_ids.clone(),
+        audio_enabled: b.audio_enabled,
+        automute: b.automute,
+        audio_processing: b.audio_processing,
+        mouse_enabled: b.mouse_enabled,
+        parallax_enabled: b.parallax_enabled,
+        particles_enabled: b.particles_enabled,
+        dump_structure: b.dump_structure,
+        render_debug: b
+            .render_debug
+            .iter()
+            .map(|d| match *d {
+                RenderDebug::BaseOnly => p::RenderDebug::BaseOnly {},
+                RenderDebug::NoSolidFinal => p::RenderDebug::NoSolidFinal {},
+                RenderDebug::PassLog => p::RenderDebug::PassLog {},
+                RenderDebug::Object(id) => p::RenderDebug::Object { id },
+                RenderDebug::SkipObject(id) => p::RenderDebug::SkipObject { id },
+                RenderDebug::SkipEffect(id) => p::RenderDebug::SkipEffect { id },
+            })
+            .collect(),
+    };
+    wallpaper.validate()?;
+    Ok(p::Operation::Select {
+        target: p::SelectionTarget::Independent {
+            outputs: vec![p::OutputId::new(target.screens[0].clone())?],
+        },
+        wallpaper,
+    })
+}

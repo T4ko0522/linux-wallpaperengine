@@ -13,3 +13,5 @@ packaging/archlinux/*
 AGENTS.md
 
 __pycache__/
+
+/target/

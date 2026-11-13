@@ -1,0 +1,251 @@
+[
+  {
+    "name": "date-in-size-value",
+    "input": {
+      "image": "models/stub.json",
+      "size": {
+        "value": "YYYY MM DD"
+      },
+      "brightness": "YYYY MM DD"
+    },
+    "reason": "Native's shared setting parser converts the date format to a zero Vec3, observed in brightness. Native size exposes only the projected Vec2. Rust preserves both strings in their unbound settings.",
+    "rust": "date string",
+    "native_fields": [
+      [
+        [
+          "initial_size"
+        ],
+        [
+          0.0,
+          0.0
+        ]
+      ],
+      [
+        [
+          "brightness",
+          "type"
+        ],
+        5
+      ],
+      [
+        [
+          "brightness",
+          "value"
+        ],
+        [
+          0.0,
+          0.0,
+          0.0
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "color-comma-plus-whitespace",
+    "input": {
+      "image": "models/stub.json",
+      "color": "255, 128, 0"
+    },
+    "reason": "Native counts comma and space as separate separators and interprets a fourth component. Rust shares the color parser that ignores empty components.",
+    "rust": "normalized color",
+    "native_fields": [
+      [
+        [
+          "color",
+          "value"
+        ],
+        [
+          1.0,
+          0.501960813999176,
+          0.501960813999176,
+          0.0
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "fallback-alignment-wrong-type",
+    "input": {
+      "image": "models/stub.json",
+      "alignment": false,
+      "horizontalalign": "right"
+    },
+    "reason": "Native evaluates the inner alignment fallback inside optional's noexcept conversion, which terminates on a wrong type.",
+    "native_abort": "type_error",
+    "rust": "rejected"
+  },
+  {
+    "name": "effect-id-wrong-type",
+    "input": {
+      "image": "models/stub.json",
+      "effects": [
+        {
+          "id": "1",
+          "file": "effects/fx.json"
+        }
+      ]
+    },
+    "reason": "Native's typed optional conversion is noexcept. Rust returns a parse error.",
+    "native_abort": "type_error",
+    "rust": "rejected"
+  },
+  {
+    "name": "layer-additive-wrong-type",
+    "input": {
+      "image": "models/stub.json",
+      "animationlayers": [
+        {
+          "id": 1,
+          "additive": 1
+        }
+      ]
+    },
+    "reason": "Native's typed optional conversion is noexcept. Rust returns a parse error.",
+    "native_abort": "type_error",
+    "rust": "rejected"
+  },
+  {
+    "name": "effect-missing-file",
+    "input": {
+      "image": "models/stub.json",
+      "effects": [
+        {}
+      ]
+    },
+    "reason": "Both parsers require a file reference.",
+    "native_error": "Image effect must have an effect",
+    "rust": "rejected"
+  },
+  {
+    "name": "animation-layer-missing-id",
+    "input": {
+      "image": "models/stub.json",
+      "animationlayers": [
+        {}
+      ]
+    },
+    "reason": "Both parsers require a layer id.",
+    "native_error": "Animation layer must have an id",
+    "rust": "rejected"
+  },
+  {
+    "name": "combo-integer-overflow",
+    "input": {
+      "image": "models/stub.json",
+      "effects": [
+        {
+          "file": "effects/fx.json",
+          "passes": [
+            {
+              "combos": {
+                "A": 2147483648
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "reason": "Native narrows this integer to int. Rust checks its range.",
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "effects",
+          0,
+          "passes",
+          0,
+          "combos",
+          "A"
+        ],
+        -2147483648
+      ]
+    ]
+  },
+  {
+    "name": "combo-float-overflow",
+    "input": {
+      "image": "models/stub.json",
+      "effects": [
+        {
+          "file": "effects/fx.json",
+          "passes": [
+            {
+              "combos": {
+                "A": 1e+100
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "reason": "Rust checks the range after truncation.",
+    "native_skip": "Out-of-range float-to-int cast in native combo conversion",
+    "rust": "rejected"
+  },
+  {
+    "name": "brightness-float-overflow",
+    "input": {
+      "image": "models/stub.json",
+      "brightness": 1e+100
+    },
+    "reason": "Rust rejects this value because it cannot represent it as a finite f32.",
+    "native_skip": "Out-of-range float-to-int cast in DynamicValue::update",
+    "rust": "rejected"
+  },
+  {
+    "name": "size-nonfinite",
+    "input": {
+      "image": "models/stub.json",
+      "size": "NaN 12"
+    },
+    "reason": "Rust rejects non-finite vector components.",
+    "native_skip": "NaN-to-int cast in DynamicValue::update",
+    "rust": "rejected"
+  },
+  {
+    "name": "constant-array-value",
+    "input": {
+      "image": "models/stub.json",
+      "effects": [
+        {
+          "file": "effects/fx.json",
+          "passes": [
+            {
+              "constantshadervalues": {
+                "c": []
+              }
+            }
+          ]
+        }
+      ]
+    },
+    "reason": "Native leaves an array's DynamicValue at its default Null. Rust rejects unsupported setting values.",
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "effects",
+          0,
+          "passes",
+          0,
+          "constantshadervalues",
+          "c",
+          "type"
+        ],
+        0
+      ],
+      [
+        [
+          "effects",
+          0,
+          "passes",
+          0,
+          "constantshadervalues",
+          "c",
+          "value"
+        ],
+        null
+      ]
+    ]
+  }
+]

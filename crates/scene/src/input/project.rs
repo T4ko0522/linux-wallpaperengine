@@ -1,0 +1,228 @@
+//! File JSON is bounded before allocation and kept separate from validated metadata.
+use super::property::{PropertyDefinition, parse_properties};
+use super::{CheckedReader, ErrorKind, InputLimits, ParseError, ReadBudget};
+use serde_json::Value;
+use std::io::Cursor;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectKind {
+    Scene,
+    Video,
+    Web,
+}
+#[derive(Debug, PartialEq)]
+pub struct ProjectMetadata {
+    pub kind: ProjectKind,
+    pub title: String,
+    pub file: String,
+    /// Missing IDs remain absent; runtime identity generation is not parsing.
+    pub workshop_id: Option<String>,
+    pub supports_audio_processing: bool,
+    pub properties: Vec<PropertyDefinition>,
+}
+/// Owned file representation, including unknown fields and script source as data.
+/// Construction goes through bounded parsing; validation consumes the raw document.
+#[derive(Debug)]
+pub struct RawProject(Value);
+impl RawProject {
+    pub fn parse(
+        bytes: &[u8],
+        limits: InputLimits,
+        budget: &mut ReadBudget<'_>,
+    ) -> Result<Self, ParseError> {
+        parse_json(bytes, limits, budget).map(Self)
+    }
+    pub fn as_json(&self) -> &Value {
+        &self.0
+    }
+    pub fn validate(self) -> Result<ProjectMetadata, ParseError> {
+        let mut data = object(self.0)?;
+        let kind = match string(required(&mut data, "type")?)?
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "scene" => ProjectKind::Scene,
+            "video" => ProjectKind::Video,
+            "web" => ProjectKind::Web,
+            _ => return Err(invalid()),
+        };
+        let title = string(required(&mut data, "title")?)?;
+        let file = string(required(&mut data, "file")?)?;
+        let workshop_id = match optional(&mut data, "workshopid") {
+            None => None,
+            Some(Value::String(s)) => Some(s),
+            Some(Value::Number(n)) if n.is_i64() || n.is_u64() => Some(n.to_string()),
+            Some(Value::Number(_)) => return Err(invalid()),
+            // C++ logs an unsupported ID shape and keeps the generated runtime ID.
+            // Metadata leaves runtime identity generation to its caller.
+            Some(_) => None,
+        };
+        let mut general = match optional(&mut data, "general") {
+            None => serde_json::Map::new(),
+            Some(v) => object(v)?,
+        };
+        let supports_audio_processing = match optional(&mut general, "supportsaudioprocessing") {
+            None => false,
+            Some(Value::Bool(v)) => v,
+            _ => return Err(invalid()),
+        };
+        let properties = parse_properties(optional(&mut general, "properties"))?;
+        Ok(ProjectMetadata {
+            kind,
+            title,
+            file,
+            workshop_id,
+            supports_audio_processing,
+            properties,
+        })
+    }
+}
+pub(crate) fn invalid() -> ParseError {
+    ParseError::new(0, ErrorKind::InvalidHeader)
+}
+pub(crate) fn object(v: Value) -> Result<serde_json::Map<String, Value>, ParseError> {
+    if let Value::Object(m) = v {
+        Ok(m)
+    } else {
+        Err(invalid())
+    }
+}
+pub(crate) fn optional(m: &mut serde_json::Map<String, Value>, key: &str) -> Option<Value> {
+    m.remove(key).filter(|v| !v.is_null())
+}
+pub(crate) fn required(
+    m: &mut serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<Value, ParseError> {
+    optional(m, key).ok_or_else(invalid)
+}
+pub(crate) fn string(v: Value) -> Result<String, ParseError> {
+    if let Value::String(s) = v {
+        Ok(s)
+    } else {
+        Err(invalid())
+    }
+}
+
+/// JSON uses max_asset/table_bytes for source bytes, max_entries for total lexical
+/// values/keys, max_string_bytes for encoded string payloads, max_index_bytes for
+/// a conservative payload estimate (128 bytes/token plus source bytes). This is
+/// not an allocator/RSS accounting guarantee. Escapes count in their file form.
+pub(crate) fn parse_json(
+    bytes: &[u8],
+    limits: InputLimits,
+    budget: &mut ReadBudget<'_>,
+) -> Result<Value, ParseError> {
+    budget.checkpoint(0)?;
+    let len = bytes.len() as u64;
+    if len > limits.max_asset_bytes || len > limits.max_table_bytes {
+        return Err(ParseError::new(0, ErrorKind::LimitExceeded));
+    }
+    // Charge the caller's cumulative read budget without allocating another input copy.
+    let mut reader = CheckedReader::new(Cursor::new(bytes), budget)?;
+    reader.check_available(len)?;
+    let mut scratch = [0; 4096];
+    while reader.position() < len {
+        let n = (len - reader.position()).min(scratch.len() as u64) as usize;
+        reader.read_exact(&mut scratch[..n])?;
+    }
+    decode_json(bytes, limits, budget)
+}
+
+// The caller already charged the source bytes through the asset reader.
+pub(super) fn decode_json(
+    bytes: &[u8],
+    limits: InputLimits,
+    budget: &ReadBudget<'_>,
+) -> Result<Value, ParseError> {
+    budget.checkpoint(0)?;
+    let len = bytes.len() as u64;
+    if len > limits.max_asset_bytes || len > limits.max_table_bytes {
+        return Err(ParseError::new(0, ErrorKind::LimitExceeded));
+    }
+    let mut i = 0;
+    let mut tokens = 0u64;
+    let mut depth = 0u32;
+    while i < bytes.len() {
+        if i % 4096 == 0 {
+            budget.checkpoint(len)?;
+        }
+        let start = i;
+        match bytes[i] {
+            b' ' | b'\n' | b'\r' | b'\t' | b',' | b':' => {
+                i += 1;
+                continue;
+            }
+            b'}' | b']' => {
+                depth = depth.checked_sub(1).ok_or_else(invalid)?;
+                i += 1;
+                continue;
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                if depth > 64 {
+                    return Err(ParseError::new(i as u64, ErrorKind::LimitExceeded));
+                }
+                i += 1;
+            }
+            b'"' => {
+                i += 1;
+                let payload = i;
+                while i < bytes.len() && bytes[i] != b'"' {
+                    budget.checkpoint(len)?;
+                    if bytes[i] == b'\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                    if i - payload > limits.max_string_bytes as usize {
+                        return Err(ParseError::new(start as u64, ErrorKind::LimitExceeded));
+                    }
+                }
+                if i >= bytes.len() {
+                    return Err(invalid());
+                }
+                i += 1;
+            }
+            _ => {
+                while i < bytes.len()
+                    && !matches!(
+                        bytes[i],
+                        b' ' | b'\n' | b'\r' | b'\t' | b',' | b':' | b']' | b'}'
+                    )
+                {
+                    if i % 4096 == 0 {
+                        budget.checkpoint(len)?;
+                    }
+                    i += 1;
+                }
+                let token = std::str::from_utf8(&bytes[start..i]).map_err(|_| invalid())?;
+                if matches!(bytes[start], b'-' | b'0'..=b'9') {
+                    if token.contains(['.', 'e', 'E']) {
+                        if !token.parse::<f64>().map_err(|_| invalid())?.is_finite() {
+                            return Err(invalid());
+                        }
+                    } else if token.starts_with('-') {
+                        token.parse::<i64>().map_err(|_| invalid())?;
+                    } else {
+                        token.parse::<u64>().map_err(|_| invalid())?;
+                    }
+                }
+            }
+        }
+        tokens += 1;
+        if tokens > u64::from(limits.max_entries)
+            || tokens
+                .checked_mul(128)
+                .and_then(|n| n.checked_add(len))
+                .is_none_or(|n| n > limits.max_index_bytes)
+        {
+            return Err(ParseError::new(start as u64, ErrorKind::LimitExceeded));
+        }
+    }
+    budget.checkpoint(len)?;
+    // This is the stored JSON decoding boundary. serde_json's float_roundtrip
+    // feature is required: its default significand path can change combo keys.
+    let value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    budget.checkpoint(len)?;
+    Ok(value)
+}

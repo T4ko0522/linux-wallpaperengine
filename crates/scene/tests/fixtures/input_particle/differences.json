@@ -1,0 +1,115 @@
+[
+  {
+    "name": "date-setting",
+    "input": {
+      "particle": {},
+      "instanceoverride": {
+        "color": "YYYY MM DD"
+      }
+    },
+    "rust": "date string",
+    "native_fields": [
+      [
+        [
+          "instanceoverride",
+          "color",
+          "type"
+        ],
+        5
+      ],
+      [
+        [
+          "instanceoverride",
+          "color",
+          "value"
+        ],
+        [
+          0.0,
+          0.0,
+          0.0
+        ]
+      ]
+    ],
+    "reason": "Native treats the date format as a zero Vec3. Rust preserves the authored string as an unbound setting."
+  },
+  {
+    "name": "array-setting",
+    "input": {
+      "particle": {},
+      "instanceoverride": {
+        "alpha": []
+      }
+    },
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "instanceoverride",
+          "alpha",
+          "type"
+        ],
+        0
+      ],
+      [
+        [
+          "instanceoverride",
+          "alpha",
+          "value"
+        ],
+        null
+      ]
+    ],
+    "reason": "Native leaves the DynamicValue at Null for array input. Rust rejects unsupported setting values."
+  },
+  {
+    "name": "integer-setting-overflow",
+    "input": {
+      "particle": {},
+      "instanceoverride": {
+        "count": 2147483648
+      }
+    },
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "instanceoverride",
+          "count",
+          "type"
+        ],
+        8
+      ],
+      [
+        [
+          "instanceoverride",
+          "count",
+          "value"
+        ],
+        -2147483648
+      ]
+    ],
+    "reason": "Native narrows the integer. Rust checks the range."
+  },
+  {
+    "name": "nonfinite-vector-setting",
+    "input": {
+      "particle": {},
+      "parallaxDepth": "NaN 2"
+    },
+    "rust": "rejected",
+    "native_skip": "NaN-to-int conversion inside DynamicValue::update",
+    "reason": "Rust rejects non-finite vector components."
+  },
+  {
+    "name": "float-setting-overflow",
+    "input": {
+      "particle": {},
+      "instanceoverride": {
+        "rate": 1e+100
+      }
+    },
+    "rust": "rejected",
+    "native_skip": "Out-of-range float-to-int cast in DynamicValue::update",
+    "reason": "Rust rejects values that cannot convert to finite f32."
+  }
+]

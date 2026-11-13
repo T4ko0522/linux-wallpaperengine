@@ -1,0 +1,662 @@
+[
+  {
+    "name": "loop-origin-keyframe-and-weight-normalization",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_positions": [
+      [
+        1,
+        -2,
+        0
+      ],
+      [
+        -3,
+        -4,
+        0
+      ],
+      [
+        8,
+        1,
+        0
+      ]
+    ]
+  },
+  {
+    "name": "first-clip-fallback",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.25,
+    "layers": []
+  },
+  {
+    "name": "missing-layer-falls-back-to-first-clip",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 1234,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "first-clip-fallback"
+  },
+  {
+    "name": "duplicate-id-matches-first-clip",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "first-clip-fallback",
+    "native_differs_from": "loop-origin-keyframe-and-weight-normalization"
+  },
+  {
+    "name": "matched-hidden-prevents-fallback",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 1234,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      },
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 1,
+        "visible": false,
+        "additive": false
+      }
+    ],
+    "native_positions": [
+      [
+        1,
+        -2,
+        0
+      ],
+      [
+        -3,
+        -4,
+        0
+      ],
+      [
+        8,
+        1,
+        0
+      ]
+    ]
+  },
+  {
+    "name": "visible-zero-blend-is-applied-no-fallback",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 0,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_positions": [
+      [
+        1,
+        -2,
+        0
+      ],
+      [
+        -3,
+        -4,
+        0
+      ],
+      [
+        8,
+        1,
+        0
+      ]
+    ]
+  },
+  {
+    "name": "visible-negative-blend-clamps-to-zero",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": -5,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "visible-zero-blend-is-applied-no-fallback"
+  },
+  {
+    "name": "over-one-blend-clamps",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 2,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "first-clip-fallback"
+  },
+  {
+    "name": "loop-wrap-at-span",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 1,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "loop-origin-keyframe-and-weight-normalization"
+  },
+  {
+    "name": "loop-after-wrap",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 1.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "first-clip-fallback"
+  },
+  {
+    "name": "loop-forward-reference-for-reverse",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.75,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ]
+  },
+  {
+    "name": "loop-negative-rate",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": -1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "loop-forward-reference-for-reverse"
+  },
+  {
+    "name": "loop-negative-time",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": -0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "loop-forward-reference-for-reverse"
+  },
+  {
+    "name": "once-start",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0,
+    "layers": [
+      {
+        "animation_id": 8,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ]
+  },
+  {
+    "name": "once-negative-position-clamps",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 12,
+    "layers": [
+      {
+        "animation_id": 8,
+        "rate": -1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "once-start"
+  },
+  {
+    "name": "once-end",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 1,
+    "layers": [
+      {
+        "animation_id": 8,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ]
+  },
+  {
+    "name": "once-positive-position-clamps",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 24,
+    "layers": [
+      {
+        "animation_id": 8,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "once-end"
+  },
+  {
+    "name": "once-shortest-path-interpolation",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 8,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_differs_from": "once-start"
+  },
+  {
+    "name": "single-frame",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0,
+    "layers": [
+      {
+        "animation_id": 9,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ]
+  },
+  {
+    "name": "single-frame-ignores-time-and-rate",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 500,
+    "layers": [
+      {
+        "animation_id": 9,
+        "rate": -20,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "single-frame"
+  },
+  {
+    "name": "blend-then-additive-zero-near-zero-negative-reference-scale",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.5,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 0.6,
+        "visible": true,
+        "additive": false
+      },
+      {
+        "animation_id": 8,
+        "rate": 1,
+        "blend": 0.5,
+        "visible": true,
+        "additive": true
+      }
+    ]
+  },
+  {
+    "name": "additive-then-blend-is-distinct",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.5,
+    "layers": [
+      {
+        "animation_id": 8,
+        "rate": 1,
+        "blend": 0.5,
+        "visible": true,
+        "additive": true
+      },
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 0.6,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_differs_from": "blend-then-additive-zero-near-zero-negative-reference-scale"
+  },
+  {
+    "name": "two-additive-layers-ordered-rotations",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.5,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 0.6,
+        "visible": true,
+        "additive": true
+      },
+      {
+        "animation_id": 8,
+        "rate": 1,
+        "blend": 0.5,
+        "visible": true,
+        "additive": true
+      }
+    ]
+  },
+  {
+    "name": "reverse-additive-order-is-distinct",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.5,
+    "layers": [
+      {
+        "animation_id": 8,
+        "rate": 1,
+        "blend": 0.5,
+        "visible": true,
+        "additive": true
+      },
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 0.6,
+        "visible": true,
+        "additive": true
+      }
+    ],
+    "native_differs_from": "two-additive-layers-ordered-rotations"
+  },
+  {
+    "name": "mesh-without-rig-y-up-and-flat",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/mesh-only.mdl",
+    "time": 12,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": true
+      }
+    ],
+    "native_positions": [
+      [
+        1,
+        -2,
+        0
+      ],
+      [
+        -3,
+        -4,
+        0
+      ],
+      [
+        8,
+        1,
+        0
+      ]
+    ]
+  },
+  {
+    "name": "existing-parented-mdl",
+    "mdl": "crates/scene/tests/fixtures/input_mdl/0013-0001-0001.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ]
+  },
+  {
+    "name": "existing-transformed-mdl-bind-pose",
+    "mdl": "crates/scene/tests/fixtures/input_mdl/transformed.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 0,
+        "visible": true,
+        "additive": false
+      }
+    ]
+  },
+  {
+    "name": "existing-transformed-mdl-layered",
+    "mdl": "crates/scene/tests/fixtures/input_mdl/transformed.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 0.25,
+        "visible": true,
+        "additive": false
+      },
+      {
+        "animation_id": 256,
+        "rate": 1,
+        "blend": 0.75,
+        "visible": true,
+        "additive": true
+      }
+    ],
+    "native_differs_from": "existing-transformed-mdl-bind-pose"
+  },
+  {
+    "name": "puppet-effects-card-layered",
+    "mdl": "tests/rewrite/fixtures/puppet-effects/models/card.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 0.5,
+        "visible": true,
+        "additive": false
+      },
+      {
+        "animation_id": 256,
+        "rate": 1,
+        "blend": 0.5,
+        "visible": true,
+        "additive": false
+      }
+    ]
+  },
+  {
+    "name": "puppet-effects-card-hidden-match",
+    "mdl": "tests/rewrite/fixtures/puppet-effects/models/card.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 1,
+        "visible": false,
+        "additive": false
+      }
+    ]
+  },
+  {
+    "name": "mdls0003-reverse-additive-with-hidden-layer",
+    "mdl": "crates/scene/tests/fixtures/input_mdl/transformed.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 0.25,
+        "visible": true,
+        "additive": false
+      },
+      {
+        "animation_id": 256,
+        "rate": -2,
+        "blend": 0.75,
+        "visible": true,
+        "additive": true
+      },
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 1,
+        "visible": false,
+        "additive": false
+      }
+    ]
+  },
+  {
+    "name": "mdls0003-additive-forward-rate-control",
+    "mdl": "crates/scene/tests/fixtures/input_mdl/transformed.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 0.25,
+        "visible": true,
+        "additive": false
+      },
+      {
+        "animation_id": 256,
+        "rate": 1,
+        "blend": 0.75,
+        "visible": true,
+        "additive": true
+      },
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 1,
+        "visible": false,
+        "additive": false
+      }
+    ],
+    "native_differs_from": "mdls0003-reverse-additive-with-hidden-layer"
+  },
+  {
+    "name": "mdls0003-reverse-ordinary-blend-control",
+    "mdl": "crates/scene/tests/fixtures/input_mdl/transformed.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 0.25,
+        "visible": true,
+        "additive": false
+      },
+      {
+        "animation_id": 256,
+        "rate": -2,
+        "blend": 0.75,
+        "visible": true,
+        "additive": false
+      },
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 1,
+        "visible": false,
+        "additive": false
+      }
+    ],
+    "native_differs_from": "mdls0003-reverse-additive-with-hidden-layer"
+  },
+  {
+    "name": "mdls0003-reverse-additive-visible-layer-control",
+    "mdl": "crates/scene/tests/fixtures/input_mdl/transformed.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 0.25,
+        "visible": true,
+        "additive": false
+      },
+      {
+        "animation_id": 256,
+        "rate": -2,
+        "blend": 0.75,
+        "visible": true,
+        "additive": true
+      },
+      {
+        "animation_id": 7,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_differs_from": "mdls0003-reverse-additive-with-hidden-layer"
+  }
+]

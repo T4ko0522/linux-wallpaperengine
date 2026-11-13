@@ -1,0 +1,385 @@
+[
+  {
+    "name": "no-sequences",
+    "input": {
+      "ignored": {
+        "frames": 2
+      }
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "nonobject-root-null",
+    "input": null,
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "nonobject-root-array",
+    "input": [
+      {
+        "spritesheetsequences": [
+          {
+            "frames": 6,
+            "width": 32,
+            "height": 16
+          }
+        ]
+      }
+    ],
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "nonobject-root-primitive",
+    "input": true,
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "sequence-field-not-array",
+    "input": {
+      "spritesheetsequences": {
+        "frames": 6,
+        "width": 32,
+        "height": 16
+      }
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "sequence-field-null",
+    "input": {
+      "spritesheetsequences": null
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "sequence-array-empty",
+    "input": {
+      "spritesheetsequences": []
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "positive-sequence-default-duration",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": 32,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "later-sequences-ignored",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": 32,
+          "height": 16,
+          "duration": 2.25,
+          "author": "future"
+        },
+        null,
+        {
+          "frames": "ignored",
+          "width": {},
+          "height": []
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "first-empty-sequence-prevents-later-update",
+    "input": {
+      "spritesheetsequences": [
+        {},
+        {
+          "frames": 6,
+          "width": 32,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "missing-frames",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "width": 32,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "missing-width",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "missing-height",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": 32
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "zero-frame-count",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 0,
+          "width": 32,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "negative-frame-count",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": -5.75,
+          "width": 32,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "negative-fraction-truncates-to-zero",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": -0.75,
+          "width": 32,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "negative-frame-width",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": -16,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "zero-frame-height",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": 32,
+          "height": 0
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "zero-texture-width",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": 32,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 0,
+    "texture_height": 48
+  },
+  {
+    "name": "zero-texture-height",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": 32,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 0
+  },
+  {
+    "name": "rounding-ties-positive",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": 4,
+          "height": 2
+        }
+      ]
+    },
+    "texture_width": 10,
+    "texture_height": 5
+  },
+  {
+    "name": "ratio-rounds-to-zero",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": 100,
+          "height": 200
+        }
+      ]
+    },
+    "texture_width": 49,
+    "texture_height": 99
+  },
+  {
+    "name": "boolean-and-float-conversions",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": true,
+          "width": true,
+          "height": 2.5,
+          "duration": false
+        }
+      ]
+    },
+    "texture_width": 9,
+    "texture_height": 13
+  },
+  {
+    "name": "false-width-keeps-existing-sheet",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": false,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "fractional-frame-count-and-negative-duration",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 7.75,
+          "width": 32,
+          "height": 16,
+          "duration": -2.5
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "largest-i32-frame-count",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 2147483647,
+          "width": 32,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48
+  },
+  {
+    "name": "rounding-at-largest-f32-in-u32-range",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": 1,
+          "height": 1
+        }
+      ]
+    },
+    "texture_width": 4294967040,
+    "texture_height": 1
+  },
+  {
+    "name": "no-grid-capacity-check",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 1000,
+          "width": 32,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 32,
+    "texture_height": 16
+  },
+  {
+    "name": "abi-generated-particle-bloom-sidecar",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 2,
+          "width": 4,
+          "height": 4
+        }
+      ]
+    },
+    "texture_width": 8,
+    "texture_height": 4,
+    "abi_generated": true
+  }
+]

@@ -1,0 +1,87 @@
+[
+  {
+    "name": "nonfinite-time-native-uses-frame-zero",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": "nan",
+    "layers": [
+      {
+        "animation_id": 8,
+        "rate": 1,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "once-start",
+    "rust": "NonFiniteTime",
+    "reason": "Native samples the first frame if the frame position is nonfinite."
+  },
+  {
+    "name": "nonfinite-rate-native-uses-frame-zero",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.5,
+    "layers": [
+      {
+        "animation_id": 8,
+        "rate": "inf",
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "once-start",
+    "rust": "NonFiniteLayer",
+    "reason": "Native samples the first frame if the frame position is nonfinite."
+  },
+  {
+    "name": "nonfinite-blend-native-matched-layer-skipped",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.5,
+    "layers": [
+      {
+        "animation_id": 8,
+        "rate": 1,
+        "blend": "nan",
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "matched-hidden-prevents-fallback",
+    "rust": "NonFiniteLayer",
+    "reason": "Native marks the clip matched then skips a nonfinite blend."
+  },
+  {
+    "name": "nonfinite-unknown-layer-native-falls-back",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 0.25,
+    "layers": [
+      {
+        "animation_id": 999,
+        "rate": "nan",
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "first-clip-fallback",
+    "rust": "NonFiniteLayer",
+    "reason": "Native ignores unknown layers before reading their values."
+  },
+  {
+    "name": "overflowed-frame-position-native-uses-frame-zero",
+    "mdl": "crates/scene/tests/fixtures/evaluation_puppet/layered.mdl",
+    "time": 3e+38,
+    "layers": [
+      {
+        "animation_id": 8,
+        "rate": 2,
+        "blend": 1,
+        "visible": true,
+        "additive": false
+      }
+    ],
+    "native_same_as": "once-start",
+    "rust": "NonFiniteFramePosition",
+    "reason": "Finite time and rate overflow in f32 native multiplication, then the frame-zero guard applies."
+  }
+]

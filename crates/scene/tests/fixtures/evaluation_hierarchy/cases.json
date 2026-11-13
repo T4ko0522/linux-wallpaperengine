@@ -1,0 +1,489 @@
+[
+  {
+    "name": "parented-text-fixture",
+    "objects": [
+      {
+        "id": 1,
+        "kind": "base",
+        "parent": null,
+        "origin": [
+          110.0,
+          36.0,
+          0.0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 1.5707963267948966,
+        "visible": true
+      },
+      {
+        "id": 2,
+        "kind": "text",
+        "parent": 1,
+        "origin": [
+          10.0,
+          0.0,
+          0.0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 3,
+        "kind": "text",
+        "parent": null,
+        "origin": [
+          34.0,
+          66.0,
+          0.0
+        ],
+        "scale": [
+          1.5,
+          2.0,
+          1.0
+        ],
+        "angle": 0,
+        "visible": true
+      }
+    ],
+    "rust_visibility": [
+      [
+        true,
+        true,
+        true
+      ]
+    ],
+    "source": "tests/rewrite/fixtures/parented-text/scene.json",
+    "authored_objects": [
+      {
+        "id": 1,
+        "name": "Rotated parent",
+        "solid": true,
+        "origin": "110 36 0",
+        "angles": "0 0 1.5707963267948966"
+      },
+      {
+        "id": 2,
+        "name": "Offset F glyph",
+        "text": "F",
+        "font": "materials/fonts/fixture.ttf",
+        "pointsize": 16,
+        "parent": 1,
+        "origin": "10 0 0"
+      },
+      {
+        "id": 3,
+        "name": "Scaled upright F glyph",
+        "text": "F",
+        "font": "materials/fonts/fixture.ttf",
+        "pointsize": 16,
+        "origin": "34 66 0",
+        "scale": "1.5 2 1"
+      }
+    ]
+  },
+  {
+    "name": "parent-after-child-and-multiple-roots",
+    "objects": [
+      {
+        "id": 20,
+        "kind": "image",
+        "parent": 10,
+        "origin": [
+          2,
+          3,
+          4
+        ],
+        "scale": [
+          0.5,
+          1.5,
+          2
+        ],
+        "angle": 0.25,
+        "visible": true
+      },
+      {
+        "id": -5,
+        "kind": "sound",
+        "parent": null,
+        "origin": [
+          13,
+          -4,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": false
+      },
+      {
+        "id": 10,
+        "kind": "base",
+        "parent": null,
+        "origin": [
+          10,
+          20,
+          30
+        ],
+        "scale": [
+          2,
+          3,
+          4
+        ],
+        "angle": 1.5707963267948966,
+        "visible": false
+      },
+      {
+        "id": 21,
+        "kind": "text",
+        "parent": -5,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 7,
+        "visible": true
+      },
+      {
+        "id": 99,
+        "kind": "base",
+        "parent": null,
+        "origin": [
+          3,
+          4,
+          5
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      }
+    ],
+    "rust_visibility": [
+      [
+        false,
+        false,
+        false,
+        false,
+        true
+      ]
+    ]
+  },
+  {
+    "name": "three-level-composition-with-nonuniform-and-negative-scale",
+    "objects": [
+      {
+        "id": 1,
+        "kind": "base",
+        "parent": null,
+        "origin": [
+          5,
+          -2,
+          10
+        ],
+        "scale": [
+          2,
+          -3,
+          4
+        ],
+        "angle": 0.65,
+        "visible": true
+      },
+      {
+        "id": 2,
+        "kind": "image",
+        "parent": 1,
+        "origin": [
+          3,
+          2,
+          -2
+        ],
+        "scale": [
+          -0.5,
+          2,
+          0.25
+        ],
+        "angle": -1.2,
+        "visible": true
+      },
+      {
+        "id": 3,
+        "kind": "text",
+        "parent": 2,
+        "origin": [
+          4,
+          -2,
+          8
+        ],
+        "scale": [
+          3,
+          1,
+          -4
+        ],
+        "angle": 3.0,
+        "visible": true
+      }
+    ],
+    "rust_visibility": [
+      [
+        true,
+        true,
+        true
+      ]
+    ]
+  },
+  {
+    "name": "typed-image-and-text-fields-override-group-transforms",
+    "objects": [
+      {
+        "id": 1,
+        "kind": "image",
+        "parent": null,
+        "origin": [
+          2,
+          4,
+          8
+        ],
+        "scale": [
+          2,
+          3,
+          4
+        ],
+        "angle": 1.5707963267948966,
+        "visible": true,
+        "group_scale": [
+          30,
+          30,
+          30
+        ],
+        "group_angle": -3.1,
+        "group_visible": false
+      },
+      {
+        "id": 2,
+        "kind": "text",
+        "parent": 1,
+        "origin": [
+          2,
+          0,
+          3
+        ],
+        "scale": [
+          3,
+          4,
+          5
+        ],
+        "angle": 1.0,
+        "visible": true,
+        "group_scale": [
+          20,
+          20,
+          20
+        ],
+        "group_angle": -3.2,
+        "group_visible": false
+      },
+      {
+        "id": 3,
+        "kind": "image",
+        "parent": 2,
+        "origin": [
+          2,
+          1,
+          3
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0.75,
+        "visible": true
+      }
+    ],
+    "rust_visibility": [
+      [
+        true,
+        true,
+        true
+      ]
+    ]
+  },
+  {
+    "name": "visibility-and-transform-change-with-resolved-snapshots",
+    "objects": [
+      {
+        "id": 3,
+        "kind": "text",
+        "parent": 2,
+        "origin": [
+          2,
+          1,
+          3
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 1.25,
+        "visible": true
+      },
+      {
+        "id": 1,
+        "kind": "base",
+        "parent": null,
+        "origin": [
+          10,
+          20,
+          30
+        ],
+        "scale": [
+          2,
+          3,
+          4
+        ],
+        "angle": 0,
+        "visible": false
+      },
+      {
+        "id": 2,
+        "kind": "image",
+        "parent": 1,
+        "origin": [
+          1,
+          -2,
+          3
+        ],
+        "scale": [
+          2,
+          -1,
+          1
+        ],
+        "angle": 0.25,
+        "visible": true
+      },
+      {
+        "id": 4,
+        "kind": "image",
+        "parent": null,
+        "origin": [
+          30,
+          20,
+          10
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": false
+      }
+    ],
+    "rust_visibility": [
+      [
+        false,
+        false,
+        false,
+        false
+      ],
+      [
+        true,
+        true,
+        true,
+        false
+      ],
+      [
+        false,
+        true,
+        false,
+        true
+      ],
+      [
+        true,
+        true,
+        true,
+        true
+      ]
+    ],
+    "snapshots": [
+      {
+        "updates": [
+          {
+            "slot": 1,
+            "origin": [
+              30,
+              0,
+              10
+            ],
+            "angle": 1.5707963267948966,
+            "visible": true
+          }
+        ]
+      },
+      {
+        "updates": [
+          {
+            "slot": 2,
+            "scale": [
+              2,
+              4,
+              -2
+            ],
+            "visible": false
+          },
+          {
+            "slot": 3,
+            "visible": true
+          }
+        ]
+      },
+      {
+        "updates": [
+          {
+            "slot": 2,
+            "angle": 0,
+            "visible": true
+          },
+          {
+            "slot": 0,
+            "visible": true,
+            "origin": [
+              1,
+              2,
+              3
+            ]
+          }
+        ]
+      }
+    ]
+  },
+  {
+    "name": "empty-hierarchy",
+    "objects": [],
+    "rust_visibility": [
+      []
+    ]
+  }
+]

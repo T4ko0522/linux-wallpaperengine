@@ -1,0 +1,313 @@
+[
+  {
+    "name": "defaults",
+    "input": {
+      "text": null
+    }
+  },
+  {
+    "name": "text-0",
+    "input": {
+      "text": "hello"
+    }
+  },
+  {
+    "name": "text-1",
+    "input": {
+      "text": "12"
+    }
+  },
+  {
+    "name": "text-2",
+    "input": {
+      "text": "1 2"
+    }
+  },
+  {
+    "name": "text-3",
+    "input": {
+      "text": {
+        "value": "F",
+        "user": "text",
+        "script": "x",
+        "scriptproperties": {
+          "x": {
+            "value": 2
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "padding-0",
+    "input": {
+      "text": "F",
+      "padding": null
+    }
+  },
+  {
+    "name": "padding-1",
+    "input": {
+      "text": "F",
+      "padding": []
+    }
+  },
+  {
+    "name": "padding-2",
+    "input": {
+      "text": "F",
+      "padding": {}
+    }
+  },
+  {
+    "name": "padding-3",
+    "input": {
+      "text": "F",
+      "padding": true
+    }
+  },
+  {
+    "name": "padding-4",
+    "input": {
+      "text": "F",
+      "padding": 2
+    }
+  },
+  {
+    "name": "padding-5",
+    "input": {
+      "text": "F",
+      "padding": 2.5
+    }
+  },
+  {
+    "name": "padding-6",
+    "input": {
+      "text": "F",
+      "padding": "2"
+    }
+  },
+  {
+    "name": "padding-7",
+    "input": {
+      "text": "F",
+      "padding": "0x1p2"
+    }
+  },
+  {
+    "name": "padding-8",
+    "input": {
+      "text": "F",
+      "padding": "2 3"
+    }
+  },
+  {
+    "name": "padding-9",
+    "input": {
+      "text": "F",
+      "padding": "0x1p2 3"
+    }
+  },
+  {
+    "name": "size-0",
+    "input": {
+      "text": "F",
+      "size": 2
+    }
+  },
+  {
+    "name": "size-1",
+    "input": {
+      "text": "F",
+      "size": "2 3"
+    }
+  },
+  {
+    "name": "color-0",
+    "input": {
+      "text": "F",
+      "color": "#abc"
+    }
+  },
+  {
+    "name": "color-1",
+    "input": {
+      "text": "F",
+      "color": "#abcd"
+    }
+  },
+  {
+    "name": "color-2",
+    "input": {
+      "text": "F",
+      "color": "#abcdef"
+    }
+  },
+  {
+    "name": "color-3",
+    "input": {
+      "text": "F",
+      "color": "#abcdef01"
+    }
+  },
+  {
+    "name": "color-4",
+    "input": {
+      "text": "F",
+      "color": "255 128 0"
+    }
+  },
+  {
+    "name": "color-5",
+    "input": {
+      "text": "F",
+      "color": "1.0,0.5,0.0"
+    }
+  },
+  {
+    "name": "color-6",
+    "input": {
+      "text": "F",
+      "color": 4
+    }
+  },
+  {
+    "name": "color-7",
+    "input": {
+      "text": "F",
+      "color": true
+    }
+  },
+  {
+    "name": "color-8",
+    "input": {
+      "text": "F",
+      "color": {
+        "value": "#fff",
+        "script": "x",
+        "scriptproperties": {
+          "v": {
+            "value": "1 2 3"
+          },
+          "hex": {
+            "value": "#abc"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "horizontalalign-0",
+    "input": {
+      "text": "F",
+      "horizontalalign": null
+    }
+  },
+  {
+    "name": "horizontalalign-1",
+    "input": {
+      "text": "F",
+      "horizontalalign": "future"
+    }
+  },
+  {
+    "name": "verticalalign-0",
+    "input": {
+      "text": "F",
+      "verticalalign": "future"
+    }
+  },
+  {
+    "name": "scale-0",
+    "input": {
+      "text": "F",
+      "scale": {
+        "value": "2 3 4",
+        "user": "scale"
+      }
+    }
+  },
+  {
+    "name": "visible-0",
+    "input": {
+      "text": "F",
+      "visible": {
+        "value": false,
+        "script": "x"
+      }
+    }
+  },
+  {
+    "name": "alignment-fallback",
+    "input": {
+      "text": "F",
+      "horizontalalign": null,
+      "alignment": "left"
+    }
+  },
+  {
+    "name": "horizontal-priority",
+    "input": {
+      "text": "F",
+      "horizontalalign": "right",
+      "alignment": "left"
+    }
+  },
+  {
+    "name": "tests/rewrite/fixtures/parented-text/scene.json-1",
+    "input": {
+      "id": 2,
+      "name": "Offset F glyph",
+      "text": "F",
+      "font": "materials/fonts/fixture.ttf",
+      "pointsize": 16,
+      "parent": 1,
+      "origin": "10 0 0"
+    },
+    "source": [
+      "tests/rewrite/fixtures/parented-text/scene.json",
+      1
+    ]
+  },
+  {
+    "name": "tests/rewrite/fixtures/parented-text/scene.json-2",
+    "input": {
+      "id": 3,
+      "name": "Scaled upright F glyph",
+      "text": "F",
+      "font": "materials/fonts/fixture.ttf",
+      "pointsize": 16,
+      "origin": "34 66 0",
+      "scale": "1.5 2 1"
+    },
+    "source": [
+      "tests/rewrite/fixtures/parented-text/scene.json",
+      2
+    ]
+  },
+  {
+    "name": "integer-rgba",
+    "input": {
+      "text": "F",
+      "color": "1 2 3 4"
+    }
+  },
+  {
+    "name": "clock-0",
+    "input": {
+      "id": 1,
+      "name": "Clock-gated text",
+      "text": {
+        "value": "",
+        "script": "const born = Date.now();\nconst started = engine.runtime;\nconst initialAliases = engine.time === started && thisScene.time === started && thisScene.dt === 0 && thisScene.fps === 60;\nlet ready = false;\nengine.setTimeout(() => { ready = thisScene.currentTime === engine.runtime; }, 1000);\nexport function update(value) {\n    return born === 1704067200123 && started === 10 && initialAliases && ready &&\n        Date.now() === 1704067201123 && new Date().getTime() === 1704067201123 ? 'F' : '';\n}"
+      },
+      "font": "materials/fonts/fixture.ttf",
+      "pointsize": 16,
+      "origin": "80 48 0"
+    },
+    "source": [
+      "tests/abi/fixtures/clock/scene.json",
+      0
+    ]
+  }
+]

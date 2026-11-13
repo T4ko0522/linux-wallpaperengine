@@ -1,0 +1,8 @@
+[
+ {"type":"web","title":"Ignored ID and properties","file":"index.html","workshopid":true,"general":{"properties":{"ignored":17,"valid":{"type":"bool"},"ignored_type":{"type":123}}}},
+ {"type":"video","title":"Ignored object ID","file":"movie.mp4","workshopid":{"foo":"bar"}},
+ {"type":"WeB","title":"Clock","file":"index.html","workshopid":"123","general":{"supportsaudioprocessing":true,"properties":{"format":{"type":"textinput","value":"{day}, {month} {date}"}}}},
+ {"type":"VIDEO","title":"Movie","file":"movie.mp4","workshopid":456},
+ {"type":"invalid","title":"x","file":"x"},
+ {"type":"web","title":"x"}
+]

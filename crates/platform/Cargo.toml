@@ -1,0 +1,15 @@
+[package]
+name = "wallpaperengine-platform"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wallpaperengine-resources = { path = "../resources" }
+glow = "=0.16.0"
+khronos-egl = { version = "=6.0.0", features = ["dynamic"] }
+x11rb = "=0.13.2"
+x11-dl = "=2.21.0"
+wayland-client = "=0.31.11"
+smithay-client-toolkit = { version = "=0.20.0", default-features = false }
+wayland-egl = "=0.32.8"

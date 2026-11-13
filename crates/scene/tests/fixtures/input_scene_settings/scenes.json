@@ -1,0 +1,427 @@
+[
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {},
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "orthogonalprojection": {
+        "width": 1920,
+        "height": 1080
+      }
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "orthogonalprojection": {
+        "auto": true,
+        "width": "ignored"
+      }
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "orthogonalprojection": {
+        "width": true,
+        "height": 10.9
+      }
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "clearcolor": "255 128 0"
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "clearcolor": "#ff8000"
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "ambientcolor": "0.1 0.2 0.3"
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloomstrength": {
+        "value": 2,
+        "user": "strength",
+        "script": "return 3",
+        "scriptproperties": {
+          "clock": "HH:mm",
+          "nested": {
+            "value": true,
+            "user": {
+              "name": "switch",
+              "condition": "on"
+            }
+          }
+        }
+      }
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": {
+        "value": null,
+        "user": {
+          "name": "mode",
+          "condition": "day"
+        }
+      }
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": null
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": {
+        "user": "missing"
+      }
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": "0x1p-2"
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": "text"
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": 2.5
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": false
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": "1 2"
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": "1 2 3 4"
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": {
+        "value": true,
+        "script": "",
+        "scriptproperties": 23
+      }
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": {
+        "value": true,
+        "scriptproperties": {
+          "ignored": {
+            "n": 1
+          }
+        }
+      }
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": "0 0 0",
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "orthogonalprojection": {
+        "width": 160,
+        "height": 96
+      },
+      "clearcolor": "0.2 0.4 0.8"
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": "0 0 0",
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "orthogonalprojection": {
+        "width": 160,
+        "height": 96
+      },
+      "clearcolor": "0.2 0.4 0.8"
+    },
+    "objects": [
+      {
+        "id": 1,
+        "name": "Rotated parent",
+        "solid": true,
+        "origin": "110 36 0",
+        "angles": "0 0 1.5707963267948966"
+      },
+      {
+        "id": 2,
+        "name": "Offset F glyph",
+        "text": "F",
+        "font": "materials/fonts/fixture.ttf",
+        "pointsize": 16,
+        "parent": 1,
+        "origin": "10 0 0"
+      },
+      {
+        "id": 3,
+        "name": "Scaled upright F glyph",
+        "text": "F",
+        "font": "materials/fonts/fixture.ttf",
+        "pointsize": 16,
+        "origin": "34 66 0",
+        "scale": "1.5 2 1"
+      }
+    ]
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": "1e-99"
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": "\t2"
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": "2\t"
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": {
+        "value": 0,
+        "script": null,
+        "user": null,
+        "scriptproperties": null
+      }
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "orthogonalprojection": null
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": {
+        "value": false,
+        "script": "",
+        "scriptproperties": {
+          "a": {
+            "value": "text",
+            "script": "return 1",
+            "scriptproperties": {
+              "b": 2
+            }
+          }
+        }
+      }
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": "0x1p-2 -0x1p1 1e-99",
+      "eye": "0 0 1",
+      "up": "0 1 0",
+      "nearz": {
+        "value": -2,
+        "user": "near"
+      },
+      "farz": 2000.5,
+      "fov": null
+    },
+    "general": {},
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": null,
+      "up": "0 1 0"
+    },
+    "general": {},
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": [
+        0,
+        1,
+        0
+      ]
+    },
+    "general": {},
+    "objects": []
+  }
+]

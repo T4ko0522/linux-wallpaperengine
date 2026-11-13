@@ -1,0 +1,82 @@
+[
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": null,
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": [],
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": 1,
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": {
+        "value": true,
+        "script": "return true",
+        "scriptproperties": {
+          "format": "{day}, {month} {date}"
+        }
+      }
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": {
+        "value": true,
+        "script": "return true",
+        "scriptproperties": {
+          "format": "1foo 2"
+        }
+      }
+    },
+    "objects": []
+  },
+  {
+    "camera": {
+      "center": 0,
+      "eye": "0 0 1",
+      "up": "0 1 0"
+    },
+    "general": {
+      "bloom": {
+        "value": true,
+        "script": "return true",
+        "scriptproperties": {
+          "format": {
+            "value": []
+          }
+        }
+      }
+    },
+    "objects": []
+  }
+]

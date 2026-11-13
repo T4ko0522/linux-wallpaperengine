@@ -1,0 +1,251 @@
+[
+  {
+    "name": "lookup-order-all-five-roots",
+    "queries": [
+      "all",
+      "pkg",
+      "gif",
+      "common",
+      "caller",
+      "absent"
+    ],
+    "project": {
+      "directory": {
+        "all": "project"
+      }
+    },
+    "scene_pkg": {
+      "package": [
+        [
+          "all",
+          "ignored"
+        ],
+        [
+          "pkg",
+          "scene"
+        ]
+      ]
+    },
+    "gifscene_pkg": {
+      "package": [
+        [
+          "all",
+          "ignored"
+        ],
+        [
+          "pkg",
+          "ignored"
+        ],
+        [
+          "gif",
+          "gifscene"
+        ]
+      ]
+    },
+    "common": {
+      "directory": {
+        "all": "ignored",
+        "pkg": "ignored",
+        "gif": "ignored",
+        "common": "common"
+      }
+    },
+    "caller": {
+      "all": "ignored",
+      "pkg": "ignored",
+      "gif": "ignored",
+      "common": "ignored",
+      "caller": "caller"
+    }
+  },
+  {
+    "name": "project-is-package",
+    "queries": [
+      "project.json",
+      "nested/only",
+      "caller",
+      "absent"
+    ],
+    "project": {
+      "package": [
+        [
+          "project.json",
+          "project pkg"
+        ],
+        [
+          "nested/only",
+          "package child"
+        ]
+      ]
+    },
+    "common": {
+      "directory": {
+        "project.json": "ignored"
+      }
+    },
+    "caller": {
+      "caller": "caller root"
+    }
+  },
+  {
+    "name": "common-is-package",
+    "queries": [
+      "nested/common",
+      "only",
+      "absent"
+    ],
+    "project": {
+      "directory": {}
+    },
+    "common": {
+      "package": [
+        [
+          "nested/common",
+          "common pkg"
+        ],
+        [
+          "only",
+          "common only"
+        ]
+      ]
+    },
+    "caller": {
+      "nested/common": "ignored",
+      "only": "ignored"
+    }
+  },
+  {
+    "name": "optional-directory-mounts",
+    "queries": [
+      "scene-only",
+      "gif-only",
+      "shadow"
+    ],
+    "project": {
+      "directory": {}
+    },
+    "scene_pkg": {
+      "directory": {
+        "scene-only": "scene dir",
+        "shadow": "scene wins"
+      }
+    },
+    "gifscene_pkg": {
+      "directory": {
+        "gif-only": "gif dir",
+        "shadow": "ignored"
+      }
+    },
+    "common": {
+      "directory": {}
+    }
+  },
+  {
+    "name": "bad-scene-pkg-magic-continues",
+    "queries": [
+      "asset",
+      "lower"
+    ],
+    "project": {
+      "directory": {}
+    },
+    "scene_pkg": {
+      "bad_magic": true
+    },
+    "gifscene_pkg": {
+      "package": [
+        [
+          "asset",
+          "gif fallback"
+        ]
+      ]
+    },
+    "common": {
+      "directory": {
+        "asset": "ignored",
+        "lower": "common"
+      }
+    }
+  },
+  {
+    "name": "both-optional-pkg-mounts-malformed",
+    "queries": [
+      "asset",
+      "missing"
+    ],
+    "project": {
+      "directory": {}
+    },
+    "scene_pkg": {
+      "bad_magic": true
+    },
+    "gifscene_pkg": {
+      "bad_magic": true
+    },
+    "common": {
+      "directory": {
+        "asset": "common fallback"
+      }
+    }
+  },
+  {
+    "name": "case-sensitive-and-first-package-entry",
+    "queries": [
+      "Nested/Name",
+      "nested/name",
+      "Nested/name",
+      "dupe"
+    ],
+    "project": {
+      "directory": {}
+    },
+    "scene_pkg": {
+      "package": [
+        [
+          "Nested/Name",
+          "title case"
+        ],
+        [
+          "dupe",
+          "first"
+        ],
+        [
+          "dupe",
+          "second"
+        ]
+      ]
+    },
+    "common": {
+      "directory": {
+        "nested/name": "lowercase"
+      }
+    }
+  },
+  {
+    "name": "empty-file-shadows-later-file",
+    "queries": [
+      "asset",
+      "nested/file"
+    ],
+    "project": {
+      "directory": {
+        "asset": ""
+      }
+    },
+    "scene_pkg": {
+      "package": [
+        [
+          "asset",
+          "ignored"
+        ],
+        [
+          "nested/file",
+          "nonempty"
+        ]
+      ]
+    },
+    "common": {
+      "directory": {}
+    }
+  }
+]

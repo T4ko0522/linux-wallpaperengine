@@ -1,0 +1,759 @@
+[
+  {
+    "name": "missing-parent-stops-transform-lookup",
+    "objects": [
+      {
+        "id": 1,
+        "kind": "image",
+        "parent": 100,
+        "origin": [
+          5,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      }
+    ],
+    "native_fields": [
+      [
+        [
+          0,
+          0,
+          "origin"
+        ],
+        [
+          5.0,
+          0.0,
+          0.0
+        ]
+      ]
+    ],
+    "reason": "Native transform lookup ends at a missing registry entry. Rust compilation rejects a missing authored parent."
+  },
+  {
+    "name": "self-parent-cycles-until-depth-cap",
+    "objects": [
+      {
+        "id": 1,
+        "kind": "base",
+        "parent": 1,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      }
+    ],
+    "native_log": "Parent transform chain is too deep",
+    "native_fields": [
+      [
+        [
+          0,
+          0,
+          "origin"
+        ],
+        [
+          33.0,
+          0.0,
+          0.0
+        ]
+      ]
+    ],
+    "reason": "Native transform lookup repeats the node until the 32-edge cap. Rust compilation rejects a cycle. Native render construction also rejects cycles."
+  },
+  {
+    "name": "duplicate-id-lookup-uses-first-object",
+    "objects": [
+      {
+        "id": 10,
+        "kind": "base",
+        "parent": null,
+        "origin": [
+          10,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 10,
+        "kind": "base",
+        "parent": null,
+        "origin": [
+          20,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 11,
+        "kind": "text",
+        "parent": 10,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      }
+    ],
+    "native_fields": [
+      [
+        [
+          0,
+          2,
+          "origin"
+        ],
+        [
+          11.0,
+          0.0,
+          0.0
+        ]
+      ]
+    ],
+    "reason": "The lookup stand-in keeps the first registered object, as unprepared native object creation does. Rust compilation rejects duplicate ids."
+  },
+  {
+    "name": "native-transform-parent-edge-cap",
+    "objects": [
+      {
+        "id": 1,
+        "kind": "base",
+        "parent": 2,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 2,
+        "kind": "base",
+        "parent": 3,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 3,
+        "kind": "base",
+        "parent": 4,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 4,
+        "kind": "base",
+        "parent": 5,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 5,
+        "kind": "base",
+        "parent": 6,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 6,
+        "kind": "base",
+        "parent": 7,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 7,
+        "kind": "base",
+        "parent": 8,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 8,
+        "kind": "base",
+        "parent": 9,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 9,
+        "kind": "base",
+        "parent": 10,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 10,
+        "kind": "base",
+        "parent": 11,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 11,
+        "kind": "base",
+        "parent": 12,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 12,
+        "kind": "base",
+        "parent": 13,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 13,
+        "kind": "base",
+        "parent": 14,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 14,
+        "kind": "base",
+        "parent": 15,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 15,
+        "kind": "base",
+        "parent": 16,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 16,
+        "kind": "base",
+        "parent": 17,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 17,
+        "kind": "base",
+        "parent": 18,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 18,
+        "kind": "base",
+        "parent": 19,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 19,
+        "kind": "base",
+        "parent": 20,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 20,
+        "kind": "base",
+        "parent": 21,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 21,
+        "kind": "base",
+        "parent": 22,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 22,
+        "kind": "base",
+        "parent": 23,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 23,
+        "kind": "base",
+        "parent": 24,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 24,
+        "kind": "base",
+        "parent": 25,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 25,
+        "kind": "base",
+        "parent": 26,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 26,
+        "kind": "base",
+        "parent": 27,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 27,
+        "kind": "base",
+        "parent": 28,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 28,
+        "kind": "base",
+        "parent": 29,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 29,
+        "kind": "base",
+        "parent": 30,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 30,
+        "kind": "base",
+        "parent": 31,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 31,
+        "kind": "base",
+        "parent": 32,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 32,
+        "kind": "base",
+        "parent": 33,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 33,
+        "kind": "base",
+        "parent": 34,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      },
+      {
+        "id": 34,
+        "kind": "base",
+        "parent": null,
+        "origin": [
+          1,
+          0,
+          0
+        ],
+        "scale": [
+          1,
+          1,
+          1
+        ],
+        "angle": 0,
+        "visible": true
+      }
+    ],
+    "native_log": "Parent transform chain is too deep",
+    "native_fields": [
+      [
+        [
+          0,
+          0,
+          "origin"
+        ],
+        [
+          33.0,
+          0.0,
+          0.0
+        ]
+      ],
+      [
+        [
+          0,
+          1,
+          "origin"
+        ],
+        [
+          33.0,
+          0.0,
+          0.0
+        ]
+      ]
+    ],
+    "reason": "Native transform lookup truncates at 32 parent edges. Rust rejects chains exceeding the configured bound."
+  }
+]

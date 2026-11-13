@@ -1,0 +1,528 @@
+[
+  {
+    "name": "defaults",
+    "input": {
+      "image": "models/stub.json"
+    }
+  },
+  {
+    "name": "empty-model-reference",
+    "input": {
+      "image": ""
+    }
+  },
+  {
+    "name": "optional-null",
+    "input": {
+      "image": "models/stub.json",
+      "scale": null,
+      "angles": null,
+      "visible": null,
+      "alpha": null,
+      "color": null,
+      "alignment": null,
+      "horizontalalign": null,
+      "size": null,
+      "parallaxDepth": null,
+      "colorBlendMode": null,
+      "brightness": null,
+      "effects": null,
+      "animationlayers": null,
+      "instance": null
+    }
+  },
+  {
+    "name": "settings",
+    "input": {
+      "image": "models/stub.json",
+      "scale": {
+        "value": "2 3 4",
+        "user": "scale"
+      },
+      "angles": "30 0 90",
+      "visible": {
+        "value": false,
+        "user": {
+          "name": "show",
+          "condition": "on"
+        }
+      },
+      "alpha": {
+        "value": 0.5,
+        "script": "return value",
+        "scriptproperties": {
+          "gain": 0.25
+        }
+      },
+      "color": {
+        "value": "#0f08",
+        "user": "color"
+      },
+      "alignment": "left",
+      "horizontalalign": "right",
+      "parallaxDepth": "0.25 0.5",
+      "colorBlendMode": 3,
+      "brightness": 0.75
+    }
+  },
+  {
+    "name": "alignment-fallback",
+    "input": {
+      "image": "models/stub.json",
+      "alignment": "left",
+      "horizontalalign": null,
+      "parallaxdepth": "1 2"
+    }
+  },
+  {
+    "name": "size-setting",
+    "input": {
+      "image": "models/stub.json",
+      "size": {
+        "value": "64 36 12 1",
+        "user": {
+          "name": "dimensions",
+          "condition": "large"
+        },
+        "script": "return value",
+        "scriptproperties": {
+          "multiplier": {
+            "value": 0.5,
+            "user": "scale"
+          }
+        }
+      }
+    }
+  },
+  {
+    "name": "size-boolean",
+    "input": {
+      "image": "models/stub.json",
+      "size": true
+    }
+  },
+  {
+    "name": "size-integer",
+    "input": {
+      "image": "models/stub.json",
+      "size": 17
+    }
+  },
+  {
+    "name": "size-float",
+    "input": {
+      "image": "models/stub.json",
+      "size": 1.5
+    }
+  },
+  {
+    "name": "size-string-scalar",
+    "input": {
+      "image": "models/stub.json",
+      "size": "12"
+    }
+  },
+  {
+    "name": "size-string-label",
+    "input": {
+      "image": "models/stub.json",
+      "size": "large"
+    }
+  },
+  {
+    "name": "size-vec3",
+    "input": {
+      "image": "models/stub.json",
+      "size": "64 36 7"
+    }
+  },
+  {
+    "name": "size-setting-null",
+    "input": {
+      "image": "models/stub.json",
+      "size": {
+        "value": null
+      }
+    }
+  },
+  {
+    "name": "nonarray-effects-and-layers",
+    "input": {
+      "image": "models/stub.json",
+      "effects": {
+        "file": "ignored"
+      },
+      "animationlayers": "ignored"
+    }
+  },
+  {
+    "name": "effect-pass-textures-and-settings",
+    "input": {
+      "image": "models/stub.json",
+      "effects": [
+        {
+          "id": 3.9,
+          "name": "first",
+          "visible": {
+            "value": true,
+            "script": "return value"
+          },
+          "file": "effects/fx.json",
+          "passes": [
+            {
+              "id": true,
+              "shader": "ignored",
+              "shaderOverride": "also ignored",
+              "combos": {
+                "A": true,
+                "B": -2.75,
+                "C": 7
+              },
+              "constantshadervalues": {
+                "value": {
+                  "value": "1 2 3",
+                  "user": {
+                    "name": "vector",
+                    "condition": "on"
+                  },
+                  "script": "return value",
+                  "scriptproperties": {
+                    "hex": {
+                      "value": "#abc"
+                    },
+                    "int": 3
+                  }
+                },
+                "label": "#fff",
+                "scalar": 0.5,
+                "enabled": false,
+                "none": null
+              },
+              "textures": [
+                null,
+                "",
+                {
+                  "name": ""
+                },
+                false,
+                {
+                  "name": "inline"
+                },
+                "path",
+                {
+                  "name": null
+                }
+              ],
+              "usertextures": [
+                null,
+                {
+                  "name": ""
+                },
+                "named",
+                {},
+                12
+              ]
+            },
+            {
+              "combos": [],
+              "constantshadervalues": 0,
+              "textures": {},
+              "usertextures": "not-array"
+            },
+            null
+          ]
+        },
+        {
+          "file": "",
+          "passes": {
+            "ignored": "non-array"
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "animation-order-and-settings",
+    "input": {
+      "image": "models/stub.json",
+      "animationlayers": [
+        {
+          "id": 9,
+          "additive": true,
+          "rate": {
+            "value": 0.5,
+            "user": "speed"
+          },
+          "visible": true,
+          "blend": 0.25,
+          "animation": {
+            "value": 4,
+            "script": "return value"
+          }
+        },
+        {
+          "id": true
+        },
+        {
+          "id": -2.9,
+          "additive": null,
+          "rate": null,
+          "visible": null,
+          "blend": null,
+          "animation": null
+        }
+      ]
+    }
+  },
+  {
+    "name": "instance-absent",
+    "input": {
+      "image": "models/stub.json"
+    },
+    "stub_pass_count": 2,
+    "stub_material_expected": [
+      {
+        "textures": {
+          "0": "first-existing"
+        },
+        "usertextures": {
+          "1": "first-user-existing"
+        }
+      },
+      {
+        "textures": {
+          "0": "second-existing"
+        },
+        "usertextures": {
+          "1": "second-user-existing"
+        }
+      }
+    ]
+  },
+  {
+    "name": "instance-nonobject",
+    "input": {
+      "image": "models/stub.json",
+      "instance": []
+    },
+    "stub_pass_count": 2,
+    "stub_material_expected": [
+      {
+        "textures": {
+          "0": "first-existing"
+        },
+        "usertextures": {
+          "1": "first-user-existing"
+        }
+      },
+      {
+        "textures": {
+          "0": "second-existing"
+        },
+        "usertextures": {
+          "1": "second-user-existing"
+        }
+      }
+    ]
+  },
+  {
+    "name": "instance-empty-candidate",
+    "input": {
+      "image": "models/stub.json",
+      "instance": {
+        "textures": {
+          "ignored": true
+        },
+        "usertextures": null
+      }
+    },
+    "stub_pass_count": 2,
+    "stub_material_expected": [
+      {
+        "textures": {
+          "0": "first-existing"
+        },
+        "usertextures": {
+          "1": "first-user-existing"
+        }
+      },
+      {
+        "textures": {
+          "0": "second-existing"
+        },
+        "usertextures": {
+          "1": "second-user-existing"
+        }
+      }
+    ]
+  },
+  {
+    "name": "instance-candidate-without-material-passes",
+    "input": {
+      "image": "models/stub.json",
+      "instance": {
+        "textures": [
+          "conflicting",
+          null,
+          "third",
+          "",
+          {
+            "name": ""
+          },
+          {
+            "name": 123
+          },
+          45,
+          {
+            "name": "tail"
+          }
+        ],
+        "usertextures": [
+          {
+            "name": "added-user"
+          },
+          "conflicting-user",
+          {},
+          {
+            "name": ""
+          }
+        ]
+      }
+    },
+    "stub_pass_count": 0,
+    "stub_material_expected": []
+  },
+  {
+    "name": "instance-first-pass-inserts-with-existing-slots",
+    "input": {
+      "image": "models/stub.json",
+      "instance": {
+        "textures": [
+          "conflicting",
+          null,
+          "third",
+          "",
+          {
+            "name": ""
+          },
+          {
+            "name": 123
+          },
+          45,
+          {
+            "name": "tail"
+          }
+        ],
+        "usertextures": [
+          {
+            "name": "added-user"
+          },
+          "conflicting-user",
+          {},
+          {
+            "name": ""
+          }
+        ]
+      }
+    },
+    "stub_pass_count": 2,
+    "stub_material_expected": [
+      {
+        "textures": {
+          "0": "first-existing",
+          "2": "third",
+          "4": "",
+          "7": "tail"
+        },
+        "usertextures": {
+          "0": "added-user",
+          "1": "first-user-existing",
+          "3": ""
+        }
+      },
+      {
+        "textures": {
+          "0": "second-existing"
+        },
+        "usertextures": {
+          "1": "second-user-existing"
+        }
+      }
+    ]
+  },
+  {
+    "name": "authored-size-0",
+    "input": {
+      "id": 1,
+      "name": "Authored rectangle",
+      "image": "models/rectangle.json",
+      "origin": "80 48 0",
+      "size": "64 36"
+    },
+    "source": [
+      "tests/rewrite/fixtures/authored-size/scene.json",
+      0
+    ]
+  },
+  {
+    "name": "puppet-effects-0",
+    "input": {
+      "id": 1,
+      "name": "Animated puppet",
+      "image": "models/card.json",
+      "origin": "80 48 0",
+      "size": "32 32",
+      "animationlayers": [
+        {
+          "id": 1,
+          "animation": 7,
+          "blend": 0.5,
+          "visible": true
+        },
+        {
+          "id": 2,
+          "animation": 256,
+          "blend": 0.5,
+          "visible": true
+        }
+      ],
+      "effects": [
+        {
+          "id": 1,
+          "file": "effects/mirror.json"
+        }
+      ]
+    },
+    "source": [
+      "tests/rewrite/fixtures/puppet-effects/scene.json",
+      0
+    ]
+  },
+  {
+    "name": "puppet-effects-1",
+    "input": {
+      "id": 2,
+      "name": "Hidden animation layer",
+      "image": "models/card.json",
+      "origin": "40 48 0",
+      "size": "32 32",
+      "animationlayers": [
+        {
+          "id": 1,
+          "animation": 7,
+          "visible": false
+        }
+      ],
+      "effects": [
+        {
+          "id": 1,
+          "file": "effects/mirror.json"
+        }
+      ]
+    },
+    "source": [
+      "tests/rewrite/fixtures/puppet-effects/scene.json",
+      1
+    ]
+  }
+]

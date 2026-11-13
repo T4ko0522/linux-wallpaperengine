@@ -1,0 +1,189 @@
+[
+  {
+    "name": "empty-puppet-reference",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 1,
+              "name": "image 1",
+              "image": "models/a.json"
+            }
+          ]
+        },
+        "materials/base.json": {
+          "passes": [
+            {
+              "shader": "unused"
+            }
+          ]
+        },
+        "models/a.json": {
+          "material": "materials/base.json",
+          "puppet": ""
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "native_log": "Could not load puppet mesh ",
+    "rust": "rejected",
+    "rust_kind": "InvalidName",
+    "native_fields": [
+      [
+        [
+          "models",
+          0,
+          "puppet_reference"
+        ],
+        ""
+      ],
+      [
+        [
+          "models",
+          0,
+          "mesh"
+        ],
+        null
+      ]
+    ]
+  },
+  {
+    "name": "missing-puppet-reference",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 1,
+              "name": "image 1",
+              "image": "models/a.json"
+            }
+          ]
+        },
+        "materials/base.json": {
+          "passes": [
+            {
+              "shader": "unused"
+            }
+          ]
+        },
+        "models/a.json": {
+          "material": "materials/base.json",
+          "puppet": "rigs/missing.mdl"
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "native_log": "Cannot find requested file in any of the mountpoints",
+    "rust": "rejected",
+    "rust_kind": "NotFound",
+    "native_fields": [
+      [
+        [
+          "models",
+          0,
+          "puppet_reference"
+        ],
+        "rigs/missing.mdl"
+      ],
+      [
+        [
+          "models",
+          0,
+          "mesh"
+        ],
+        null
+      ]
+    ]
+  },
+  {
+    "name": "malformed-upper-mdl-does-not-fall-through",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 1,
+              "name": "image 1",
+              "image": "models/a.json"
+            }
+          ]
+        },
+        "materials/base.json": {
+          "passes": [
+            {
+              "shader": "unused"
+            }
+          ]
+        },
+        "models/a.json": {
+          "material": "materials/base.json",
+          "puppet": "rigs/broken.mdl"
+        },
+        "rigs/broken.mdl": {
+          "bytes_hex": "4e4f50453030303100"
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "scene_pkg": {
+      "package": [
+        [
+          "rigs/broken.mdl",
+          {
+            "fixture_bytes": "tests/rewrite/fixtures/puppet-effects/models/card.mdl"
+          }
+        ]
+      ]
+    },
+    "native_log": "Unsupported MDLV version",
+    "rust": "rejected",
+    "rust_kind": "InvalidHeader",
+    "native_fields": [
+      [
+        [
+          "models",
+          0,
+          "puppet_reference"
+        ],
+        "rigs/broken.mdl"
+      ],
+      [
+        [
+          "models",
+          0,
+          "mesh"
+        ],
+        null
+      ]
+    ]
+  }
+]

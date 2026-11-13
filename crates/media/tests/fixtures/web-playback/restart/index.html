@@ -1,0 +1,3 @@
+<!doctype html><meta charset="utf-8"><style>html,body{margin:0;background:rgb(80,160,40)}</style><script>
+const audio = new AudioContext({sampleRate:48000}); const oscillator=audio.createOscillator(); const gain=audio.createGain(); oscillator.frequency.value=440; gain.gain.value=0.25; oscillator.connect(gain).connect(audio.destination); oscillator.start(); audio.resume(); setTimeout(()=>audio.suspend(),6000); setTimeout(()=>{oscillator.frequency.value=880; audio.resume()},9000);
+</script>

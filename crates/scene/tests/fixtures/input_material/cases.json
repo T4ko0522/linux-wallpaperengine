@@ -1,0 +1,335 @@
+[
+  {
+    "name": "passes-missing",
+    "input": {},
+    "native_error": "Material must have passes to render"
+  },
+  {
+    "name": "passes-null",
+    "input": {
+      "passes": null
+    }
+  },
+  {
+    "name": "passes-nonarray-object",
+    "input": {
+      "passes": {
+        "shader": "ignored"
+      }
+    }
+  },
+  {
+    "name": "passes-nonarray-string",
+    "input": {
+      "passes": "ignored"
+    }
+  },
+  {
+    "name": "passes-empty-array",
+    "input": {
+      "passes": []
+    }
+  },
+  {
+    "name": "shader-missing",
+    "input": {
+      "passes": [
+        {}
+      ]
+    },
+    "native_error": "Material pass must have a shader"
+  },
+  {
+    "name": "shader-null",
+    "input": {
+      "passes": [
+        {
+          "shader": null
+        }
+      ]
+    },
+    "native_error": "type must be string, but is null"
+  },
+  {
+    "name": "shader-nonstring",
+    "input": {
+      "passes": [
+        {
+          "shader": 2
+        }
+      ]
+    },
+    "native_error": "type must be string, but is number"
+  },
+  {
+    "name": "pass-nonobject",
+    "input": {
+      "passes": [
+        false
+      ]
+    },
+    "native_error": "Material pass must have a shader"
+  },
+  {
+    "name": "pass-defaults",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample"
+        }
+      ]
+    }
+  },
+  {
+    "name": "empty-shader",
+    "input": {
+      "passes": [
+        {
+          "shader": ""
+        }
+      ]
+    }
+  },
+  {
+    "name": "pass-optional-null",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "blending": null,
+          "cullmode": null,
+          "depthtest": null,
+          "depthwrite": null,
+          "textures": null,
+          "usertextures": null,
+          "combos": null,
+          "constantshadervalues": null
+        }
+      ]
+    }
+  },
+  {
+    "name": "optional-collections-wrong-shape",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "textures": {
+            "name": "ignore"
+          },
+          "usertextures": 1,
+          "combos": [],
+          "constantshadervalues": "ignore"
+        }
+      ]
+    }
+  },
+  {
+    "name": "pass-order-and-recognized-modes",
+    "input": {
+      "passes": [
+        {
+          "shader": "one",
+          "blending": "additive",
+          "cullmode": "normal",
+          "depthtest": "enabled",
+          "depthwrite": "disabled"
+        },
+        {
+          "shader": "two",
+          "blending": "translucent",
+          "cullmode": "nocull",
+          "depthtest": "disabled",
+          "depthwrite": "enabled"
+        },
+        {
+          "shader": "three",
+          "blending": "normal"
+        }
+      ]
+    }
+  },
+  {
+    "name": "unrecognized-modes",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "blending": "NORMAL",
+          "cullmode": "future",
+          "depthtest": "",
+          "depthwrite": "on"
+        }
+      ]
+    }
+  },
+  {
+    "name": "combo-conversions",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "combos": {
+            "ENABLE": true,
+            "DISABLE": false,
+            "FRACTION": 3.75,
+            "NEGATIVE": -3.75,
+            "MIN": -2147483648,
+            "MAX": 2147483647
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "combo-invalid-string",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "combos": {
+            "INVALID": "1"
+          }
+        }
+      ]
+    },
+    "native_error": "type must be number, but is string"
+  },
+  {
+    "name": "sparse-textures",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "textures": [
+            "base",
+            null,
+            "",
+            {
+              "name": ""
+            },
+            {
+              "name": "authored"
+            },
+            false,
+            {
+              "name": 1
+            },
+            "tail"
+          ],
+          "usertextures": [
+            null,
+            {
+              "name": "user"
+            },
+            "",
+            {
+              "name": ""
+            },
+            {},
+            false
+          ]
+        }
+      ]
+    }
+  },
+  {
+    "name": "shader-constant-settings",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "constantshadervalues": {
+            "bound": {
+              "value": "1 2 3 4",
+              "user": {
+                "name": "vec",
+                "condition": "on"
+              },
+              "script": "return value",
+              "scriptproperties": {
+                "hex": "#abc",
+                "scalar": 0.5
+              }
+            },
+            "bareReference": {
+              "value": 1,
+              "user": "int"
+            },
+            "authoredColorString": "#fff",
+            "rgbString": "1 0 1",
+            "null": null,
+            "bool": true
+          }
+        }
+      ]
+    }
+  },
+  {
+    "name": "ignored-fields",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "material": "ignored",
+          "name": "ignored",
+          "passes": [],
+          "shaderOverride": "ignored"
+        }
+      ]
+    }
+  },
+  {
+    "name": "materials-rectangle",
+    "input": {
+      "passes": [
+        {
+          "shader": "rectangle",
+          "textures": [
+            "rectangle"
+          ]
+        }
+      ]
+    },
+    "source": "tests/rewrite/fixtures/authored-size/materials/rectangle.json"
+  },
+  {
+    "name": "materials-card",
+    "input": {
+      "passes": [
+        {
+          "shader": "passthrough",
+          "textures": [
+            "stripes"
+          ]
+        }
+      ]
+    },
+    "source": "tests/rewrite/fixtures/puppet-effects/materials/card.json"
+  },
+  {
+    "name": "materials-mirror",
+    "input": {
+      "passes": [
+        {
+          "shader": "passthrough",
+          "combos": {
+            "MIRROR": 1
+          }
+        }
+      ]
+    },
+    "source": "tests/rewrite/fixtures/puppet-effects/materials/mirror.json"
+  },
+  {
+    "name": "util-effectpassthrough",
+    "input": {
+      "passes": [
+        {
+          "shader": "passthrough"
+        }
+      ]
+    },
+    "source": "tests/rewrite/fixtures/puppet-effects/materials/util/effectpassthrough.json"
+  }
+]

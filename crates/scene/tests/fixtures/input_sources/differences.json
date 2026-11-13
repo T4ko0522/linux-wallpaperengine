@@ -1,0 +1,154 @@
+[
+  {
+    "name": "common-mount-required-before-reading-project",
+    "queries": [
+      "project.json"
+    ],
+    "project": {
+      "directory": {
+        "project.json": "present"
+      }
+    },
+    "native_expected": "common mount failed",
+    "reason": "The real SceneAssets constructor rejects a missing common mount before any lookup."
+  },
+  {
+    "name": "virtual-file-precedes-physical",
+    "queries": [
+      "models/wpenginelinux.json"
+    ],
+    "project": {
+      "directory": {
+        "models/wpenginelinux.json": "physical file"
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "native_expected": [
+      "{\"material\":\"materials/wpenginelinux.json\"}"
+    ],
+    "reason": "Native seeds a built-in VFS. Rust Sources intentionally covers filesystem mounts only."
+  },
+  {
+    "name": "media-name-has-a-dedicated-mount",
+    "queries": [
+      "$mediaThumbnail"
+    ],
+    "project": {
+      "directory": {
+        "$mediaThumbnail": "physical file"
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "native_expected": [
+      "unavailable media"
+    ],
+    "reason": "Native reserves a dynamic media mount. The empty snapshot has no cover URL."
+  },
+  {
+    "name": "native-normalizes-dot-and-parent-components",
+    "queries": [
+      "nested/../file",
+      "./file",
+      "nested//x"
+    ],
+    "project": {
+      "directory": {
+        "file": "root",
+        "nested/x": "nested"
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "native_expected": [
+      "root",
+      "root",
+      "nested"
+    ],
+    "reason": "Rust requires canonical root-relative asset names."
+  },
+  {
+    "name": "absolute-package-match-does-not-fall-through-after-open-error",
+    "queries": [
+      "/marker",
+      "marker"
+    ],
+    "project": {
+      "directory": {}
+    },
+    "scene_pkg": {
+      "package": [
+        [
+          "marker",
+          "pkg first"
+        ]
+      ]
+    },
+    "common": {
+      "directory": {
+        "marker": "common next"
+      }
+    },
+    "native_expected": [
+      "selected source could not open",
+      "pkg first"
+    ],
+    "reason": "The absolute query matches a relative PKG entry during exists, but open receives the original absolute name. Rust rejects absolute names before search."
+  },
+  {
+    "name": "directory-shadow-is-skipped-in-native",
+    "queries": [
+      "asset"
+    ],
+    "project": {
+      "directory": {
+        "asset": null
+      }
+    },
+    "scene_pkg": {
+      "package": [
+        [
+          "asset",
+          "pkg lower"
+        ]
+      ]
+    },
+    "common": {
+      "directory": {}
+    },
+    "native_expected": [
+      "pkg lower"
+    ],
+    "reason": "Native DirectoryAdapter::exists rejects non-files and tries the next mount. Rust reports the present non-regular path as an error."
+  },
+  {
+    "name": "optional-package-symlink-extension-is-canonical",
+    "queries": [
+      "asset"
+    ],
+    "project": {
+      "directory": {
+        "archive.txt": "not a package"
+      }
+    },
+    "common": {
+      "directory": {
+        "asset": "common fallback"
+      }
+    },
+    "links": [
+      [
+        "project/scene.pkg",
+        "archive.txt"
+      ]
+    ],
+    "native_expected": [
+      "common fallback"
+    ],
+    "reason": "The native package factory checks the canonical target extension, then ignores an unhandled optional mount."
+  }
+]

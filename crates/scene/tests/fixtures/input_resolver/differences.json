@@ -1,0 +1,165 @@
+[
+  {
+    "name": "missing-particle-definition",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 2,
+              "name": "particle 2",
+              "particle": "particles/external.json"
+            }
+          ]
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "rust": "rejected",
+    "native_log": "Cannot load particle file",
+    "native_fields": [
+      [
+        [
+          "objects",
+          0,
+          "particle",
+          "definition_reference"
+        ],
+        "particles/external.json"
+      ],
+      [
+        [
+          "objects",
+          0,
+          "particle",
+          "max_count"
+        ],
+        100
+      ],
+      [
+        [
+          "objects",
+          0,
+          "particle",
+          "material"
+        ],
+        null
+      ]
+    ],
+    "reason": "Native logs and substitutes an empty definition for a missing particle file. Rust reports the unresolved read failure."
+  },
+  {
+    "name": "missing-external-particle-material",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 2,
+              "name": "particle 2",
+              "particle": "particles/external.json"
+            }
+          ]
+        },
+        "particles/external.json": {
+          "material": "materials/missing.json",
+          "maxcount": 5
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "rust": "rejected",
+    "native_log": "Cannot load particle material",
+    "native_fields": [
+      [
+        [
+          "objects",
+          0,
+          "particle",
+          "max_count"
+        ],
+        5
+      ],
+      [
+        [
+          "objects",
+          0,
+          "particle",
+          "material"
+        ],
+        null
+      ]
+    ],
+    "reason": "Native logs and keeps an external definition without material. Rust reports the material read failure."
+  },
+  {
+    "name": "missing-inline-particle-material",
+    "scene_name": "scene.json",
+    "project": {
+      "directory": {
+        "scene.json": {
+          "camera": {
+            "center": "0 0 0",
+            "eye": "0 0 1",
+            "up": "0 1 0"
+          },
+          "general": {},
+          "objects": [
+            {
+              "id": 2,
+              "name": "particle 2",
+              "particle": {
+                "material": "materials/missing.json",
+                "maxcount": 9
+              }
+            }
+          ]
+        }
+      }
+    },
+    "common": {
+      "directory": {}
+    },
+    "rust": "rejected",
+    "native_log": "Cannot load particle material",
+    "native_fields": [
+      [
+        [
+          "objects",
+          0,
+          "particle",
+          "max_count"
+        ],
+        9
+      ],
+      [
+        [
+          "objects",
+          0,
+          "particle",
+          "material"
+        ],
+        null
+      ]
+    ],
+    "reason": "Native logs and keeps an inline definition without material. Rust reports the material read failure."
+  }
+]

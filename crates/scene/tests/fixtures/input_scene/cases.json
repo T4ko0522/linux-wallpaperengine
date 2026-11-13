@@ -1,0 +1,494 @@
+[
+  {
+    "name": "empty-array",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {},
+      "objects": []
+    }
+  },
+  {
+    "name": "null-objects",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {},
+      "objects": null
+    }
+  },
+  {
+    "name": "empty-object",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {},
+      "objects": {}
+    }
+  },
+  {
+    "name": "array-order-duplicates-and-unresolved-edges",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {},
+      "objects": [
+        {
+          "id": 7,
+          "name": "first",
+          "parent": 9,
+          "dependencies": [
+            12,
+            12,
+            7
+          ]
+        },
+        {
+          "id": 7,
+          "name": "second",
+          "parent": 7,
+          "dependencies": [
+            9
+          ]
+        },
+        {
+          "id": 3,
+          "name": "third",
+          "sound": [
+            "not-loaded.wav"
+          ],
+          "playbackmode": "repeat"
+        }
+      ]
+    }
+  },
+  {
+    "name": "object-ordered-by-key",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {},
+      "objects": {
+        "z": {
+          "id": 1,
+          "name": "Z",
+          "text": "value"
+        },
+        "10": {
+          "id": 2,
+          "name": "ten",
+          "particle": {}
+        },
+        "2": {
+          "id": 3,
+          "name": "two",
+          "sound": []
+        },
+        "A": {
+          "id": 4,
+          "name": "A",
+          "image": "models/a.json"
+        },
+        "a": {
+          "id": 5,
+          "name": "a",
+          "shape": {}
+        },
+        "\u00e9": {
+          "id": 6,
+          "name": "accent",
+          "light": {}
+        }
+      }
+    }
+  },
+  {
+    "name": "dispatch-precedence-inside-scene",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {},
+      "objects": [
+        {
+          "image": "",
+          "sound": [
+            "ignored"
+          ],
+          "particle": {},
+          "text": "ignored"
+        },
+        {
+          "image": 0,
+          "sound": [
+            "x"
+          ],
+          "particle": {}
+        },
+        {
+          "particle": "None",
+          "text": "value"
+        },
+        {
+          "particle": "particles/example.json",
+          "text": "ignored"
+        },
+        {
+          "solid": true
+        }
+      ]
+    }
+  },
+  {
+    "name": "settings-and-object-in-one-scene",
+    "input": {
+      "camera": {
+        "center": 2,
+        "eye": "0 0 1",
+        "up": "0 1 0",
+        "nearz": 0.25,
+        "farz": 1024,
+        "fov": {
+          "value": 48,
+          "user": "zoom"
+        }
+      },
+      "general": {
+        "orthogonalprojection": {
+          "width": 160,
+          "height": 96
+        },
+        "camerapreview": true,
+        "clearcolor": "1 0.5 0.25",
+        "camerashake": {
+          "value": false,
+          "user": {
+            "name": "shake",
+            "condition": "on"
+          }
+        },
+        "bloomstrength": {
+          "value": 0.5,
+          "script": "return value",
+          "scriptproperties": {
+            "level": 0.25
+          }
+        }
+      },
+      "objects": [
+        {
+          "id": 4,
+          "name": "transformed",
+          "origin": "1 2 3",
+          "scale": {
+            "value": "2 3 1",
+            "user": "scale"
+          },
+          "angles": "0 0 90",
+          "visible": false
+        }
+      ],
+      "unknown": {
+        "future": [
+          1,
+          null
+        ]
+      }
+    }
+  },
+  {
+    "name": "missing-camera",
+    "input": {
+      "general": {},
+      "objects": []
+    },
+    "native_error": "Scenes must have a camera section"
+  },
+  {
+    "name": "missing-general",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "objects": []
+    },
+    "native_error": "Scenes must have a general section"
+  },
+  {
+    "name": "missing-objects",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {}
+    },
+    "native_error": "Scenes must have an objects section"
+  },
+  {
+    "name": "nonobject-root",
+    "input": [],
+    "native_error": "Scenes must have a camera section"
+  },
+  {
+    "name": "null-camera",
+    "input": {
+      "camera": null,
+      "general": {},
+      "objects": []
+    },
+    "native_error": "Camera must have a center position"
+  },
+  {
+    "name": "missing-eye",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "up": "0 1 0"
+      },
+      "general": {},
+      "objects": []
+    },
+    "native_error": "Camera must have an eye position"
+  },
+  {
+    "name": "invalid-sound-element",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {},
+      "objects": [
+        {
+          "sound": [
+            "valid",
+            0
+          ]
+        }
+      ]
+    },
+    "native_error": "type must be string, but is number"
+  },
+  {
+    "name": "bad-dependency-after-valid-object",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {},
+      "objects": [
+        {
+          "id": 1
+        },
+        {
+          "id": 2,
+          "dependencies": [
+            "invalid"
+          ]
+        }
+      ]
+    },
+    "native_error": "type must be number, but is string"
+  },
+  {
+    "name": "authored-size",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {
+        "orthogonalprojection": {
+          "width": 160,
+          "height": 96
+        },
+        "clearcolor": "0.2 0.4 0.8"
+      },
+      "objects": [
+        {
+          "id": 1,
+          "name": "Authored rectangle",
+          "image": "models/rectangle.json",
+          "origin": "80 48 0",
+          "size": "64 36"
+        }
+      ]
+    },
+    "source": "tests/rewrite/fixtures/authored-size/scene.json"
+  },
+  {
+    "name": "puppet-effects",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {
+        "orthogonalprojection": {
+          "width": 160,
+          "height": 96
+        },
+        "clearcolor": "0.2 0.4 0.8"
+      },
+      "objects": [
+        {
+          "id": 1,
+          "name": "Animated puppet",
+          "image": "models/card.json",
+          "origin": "80 48 0",
+          "size": "32 32",
+          "animationlayers": [
+            {
+              "id": 1,
+              "animation": 7,
+              "blend": 0.5,
+              "visible": true
+            },
+            {
+              "id": 2,
+              "animation": 256,
+              "blend": 0.5,
+              "visible": true
+            }
+          ],
+          "effects": [
+            {
+              "id": 1,
+              "file": "effects/mirror.json"
+            }
+          ]
+        },
+        {
+          "id": 2,
+          "name": "Hidden animation layer",
+          "image": "models/card.json",
+          "origin": "40 48 0",
+          "size": "32 32",
+          "animationlayers": [
+            {
+              "id": 1,
+              "animation": 7,
+              "visible": false
+            }
+          ],
+          "effects": [
+            {
+              "id": 1,
+              "file": "effects/mirror.json"
+            }
+          ]
+        }
+      ]
+    },
+    "source": "tests/rewrite/fixtures/puppet-effects/scene.json"
+  },
+  {
+    "name": "parented-text",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {
+        "orthogonalprojection": {
+          "width": 160,
+          "height": 96
+        },
+        "clearcolor": "0.2 0.4 0.8"
+      },
+      "objects": [
+        {
+          "id": 1,
+          "name": "Rotated parent",
+          "solid": true,
+          "origin": "110 36 0",
+          "angles": "0 0 1.5707963267948966"
+        },
+        {
+          "id": 2,
+          "name": "Offset F glyph",
+          "text": "F",
+          "font": "materials/fonts/fixture.ttf",
+          "pointsize": 16,
+          "parent": 1,
+          "origin": "10 0 0"
+        },
+        {
+          "id": 3,
+          "name": "Scaled upright F glyph",
+          "text": "F",
+          "font": "materials/fonts/fixture.ttf",
+          "pointsize": 16,
+          "origin": "34 66 0",
+          "scale": "1.5 2 1"
+        }
+      ]
+    },
+    "source": "tests/rewrite/fixtures/parented-text/scene.json"
+  },
+  {
+    "name": "abi-particle",
+    "input": {
+      "camera": {
+        "center": "0 0 0",
+        "eye": "0 0 1",
+        "up": "0 1 0"
+      },
+      "general": {
+        "orthogonalprojection": {
+          "width": 160,
+          "height": 96
+        },
+        "clearcolor": "0.2 0.4 0.8"
+      },
+      "objects": [
+        {
+          "id": 1,
+          "name": "Particle",
+          "origin": "80 48 0",
+          "particle": {
+            "maxcount": 4,
+            "material": "materials/particle.json",
+            "emitter": [
+              {
+                "name": "boxrandom",
+                "instantaneous": 1,
+                "rate": 0,
+                "distancemin": "0 0 0",
+                "distancemax": "0 0 0"
+              }
+            ]
+          }
+        }
+      ]
+    },
+    "source": "tests/abi/fixtures/particle/scene.json"
+  }
+]

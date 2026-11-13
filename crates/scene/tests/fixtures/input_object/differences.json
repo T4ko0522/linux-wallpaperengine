@@ -1,0 +1,9 @@
+[
+  {"name": "native parses lexical negative zero as an integer", "raw_json": "{\"id\":1,\"name\":\"negative zero\",\"origin\":-0}"},
+  {"name": "native reads solid in the Base logging path", "input": {"solid": []}, "native_abort": true},
+  {"name": "native accepts non-object root with base fallback", "input": [1, 2]},
+  {"name": "native ignores unsupported setting array as Null", "input": {"id": 1, "name": "array setting", "visible": [1]}},
+  {"name": "native accepts a nonfinite setting string", "input": {"id": 1, "name": "nonfinite setting", "scale": "NaN"}},
+  {"name": "native truncates out-of-range integer through implementation conversion", "input": {"id": 2147483648, "name": "overflow"}},
+  {"name": "native vector inference changes authored format string", "input": {"id": 1, "name": "format", "origin": "%a %b %d"}}
+]

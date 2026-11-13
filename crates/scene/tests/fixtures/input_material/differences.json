@@ -1,0 +1,210 @@
+[
+  {
+    "name": "blending-wrong-type",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "blending": false
+        }
+      ]
+    },
+    "rust": "rejected",
+    "native_abort": "type_error",
+    "reason": "Native typed optional conversion terminates on a wrong type. Rust returns a parse error."
+  },
+  {
+    "name": "cullmode-wrong-type",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "cullmode": 2
+        }
+      ]
+    },
+    "rust": "rejected",
+    "native_abort": "type_error",
+    "reason": "Native typed optional conversion terminates on a wrong type. Rust returns a parse error."
+  },
+  {
+    "name": "depthtest-wrong-type",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "depthtest": []
+        }
+      ]
+    },
+    "rust": "rejected",
+    "native_abort": "type_error",
+    "reason": "Native typed optional conversion terminates on a wrong type. Rust returns a parse error."
+  },
+  {
+    "name": "depthwrite-wrong-type",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "depthwrite": {}
+        }
+      ]
+    },
+    "rust": "rejected",
+    "native_abort": "type_error",
+    "reason": "Native typed optional conversion terminates on a wrong type. Rust returns a parse error."
+  },
+  {
+    "name": "combo-integer-overflow",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "combos": {
+            "A": 2147483648
+          }
+        }
+      ]
+    },
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "passes",
+          0,
+          "combos",
+          "A"
+        ],
+        -2147483648
+      ]
+    ],
+    "reason": "Native narrows the integer to int. Rust checks its range."
+  },
+  {
+    "name": "combo-float-overflow",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "combos": {
+            "A": 1e+100
+          }
+        }
+      ]
+    },
+    "rust": "rejected",
+    "native_skip": "Out-of-range float-to-int cast in native combo conversion",
+    "reason": "Rust checks the converted integer range."
+  },
+  {
+    "name": "constant-float-overflow",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "constantshadervalues": {
+            "huge": 1e+100
+          }
+        }
+      ]
+    },
+    "rust": "rejected",
+    "native_skip": "Out-of-range float-to-int cast in DynamicValue::update",
+    "reason": "Rust checks that conversion to f32 is finite."
+  },
+  {
+    "name": "constant-nonfinite-vector",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "constantshadervalues": {
+            "vector": "NaN 2"
+          }
+        }
+      ]
+    },
+    "rust": "rejected",
+    "native_skip": "NaN-to-int cast in DynamicValue::update",
+    "reason": "Rust rejects non-finite vector components."
+  },
+  {
+    "name": "constant-array",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "constantshadervalues": {
+            "array": []
+          }
+        }
+      ]
+    },
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "passes",
+          0,
+          "constantshadervalues",
+          "array",
+          "type"
+        ],
+        0
+      ],
+      [
+        [
+          "passes",
+          0,
+          "constantshadervalues",
+          "array",
+          "value"
+        ],
+        null
+      ]
+    ],
+    "reason": "Native leaves an array DynamicValue at its default Null. Rust rejects unsupported setting values."
+  },
+  {
+    "name": "constant-date-string",
+    "input": {
+      "passes": [
+        {
+          "shader": "sample",
+          "constantshadervalues": {
+            "format": "YYYY MM DD"
+          }
+        }
+      ]
+    },
+    "rust": "date string",
+    "native_fields": [
+      [
+        [
+          "passes",
+          0,
+          "constantshadervalues",
+          "format",
+          "type"
+        ],
+        5
+      ],
+      [
+        [
+          "passes",
+          0,
+          "constantshadervalues",
+          "format",
+          "value"
+        ],
+        [
+          0.0,
+          0.0,
+          0.0
+        ]
+      ]
+    ],
+    "reason": "Native coerces the date format to a zero Vec3. Rust preserves the authored String."
+  }
+]

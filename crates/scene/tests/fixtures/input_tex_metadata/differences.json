@@ -1,0 +1,191 @@
+[
+  {
+    "name": "malformed-json",
+    "raw_json": "{\"spritesheetsequences\": [",
+    "texture_width": 96,
+    "texture_height": 48,
+    "rust": "rejected",
+    "rust_stage": "parse",
+    "reason": "Native catches the JSON error and preserves the existing sheet.",
+    "native_expected": null
+  },
+  {
+    "name": "nonobject-first-sequence",
+    "input": {
+      "spritesheetsequences": [
+        false,
+        {
+          "frames": 6,
+          "width": 32,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48,
+    "rust": "rejected",
+    "rust_stage": "validate",
+    "reason": "Native catches its value() type error without reading the later sequence.",
+    "native_expected": null
+  },
+  {
+    "name": "null-first-sequence",
+    "input": {
+      "spritesheetsequences": [
+        null
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48,
+    "rust": "rejected",
+    "rust_stage": "validate",
+    "reason": "Native catches its value() type error and preserves the existing sheet.",
+    "native_expected": null
+  },
+  {
+    "name": "null-frames",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": null,
+          "width": 32,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48,
+    "rust": "rejected",
+    "rust_stage": "validate",
+    "reason": "Native catches its numeric type error and preserves the existing sheet.",
+    "native_expected": null
+  },
+  {
+    "name": "wrong-width-type",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": "32",
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48,
+    "rust": "rejected",
+    "rust_stage": "validate",
+    "reason": "Native catches its numeric type error and preserves the existing sheet.",
+    "native_expected": null
+  },
+  {
+    "name": "wrong-duration-type-on-disabled-sequence",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 0,
+          "width": 32,
+          "height": 16,
+          "duration": []
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48,
+    "rust": "rejected",
+    "rust_stage": "validate",
+    "reason": "Native reads duration before evaluating the no-update condition.",
+    "native_expected": null
+  },
+  {
+    "name": "frames-integer-wraps-negative",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 2147483648,
+          "width": 32,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48,
+    "rust": "rejected",
+    "rust_stage": "validate",
+    "reason": "Native narrows the integer to a negative frame count and preserves the existing sheet.",
+    "native_expected": null
+  },
+  {
+    "name": "frames-float-out-of-range",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 1e+100,
+          "width": 32,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48,
+    "rust": "rejected",
+    "rust_stage": "validate",
+    "reason": "Rust checks the i32 range after truncation.",
+    "native_skip": "Out-of-range floating-point to int conversion"
+  },
+  {
+    "name": "duration-out-of-range",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": 32,
+          "height": 16,
+          "duration": 1e+100
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 48,
+    "rust": "rejected",
+    "rust_stage": "validate",
+    "reason": "Rust requires a finite f32 duration.",
+    "native_skip": "Value outside finite float range"
+  },
+  {
+    "name": "grid-column-rounding-out-of-u32-range",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": 1,
+          "height": 16
+        }
+      ]
+    },
+    "texture_width": 4294967295,
+    "texture_height": 48,
+    "rust": "rejected",
+    "rust_stage": "project",
+    "reason": "Native f32 rounds the texture width up to 2^32 before division.",
+    "native_skip": "Out-of-range floating-point to u32 conversion"
+  },
+  {
+    "name": "grid-row-division-overflows",
+    "input": {
+      "spritesheetsequences": [
+        {
+          "frames": 6,
+          "width": 32,
+          "height": 1e-40
+        }
+      ]
+    },
+    "texture_width": 96,
+    "texture_height": 4294967295,
+    "rust": "rejected",
+    "rust_stage": "project",
+    "reason": "Rust rejects a non-finite grid dimension.",
+    "native_skip": "Non-finite floating-point to u32 conversion"
+  }
+]

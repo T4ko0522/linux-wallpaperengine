@@ -1,0 +1,431 @@
+use wallpaperengine_app::cli::*;
+fn run(args: &[&str]) -> CliOptions {
+    match parse_args(args).unwrap() {
+        Command::Run(options) => *options,
+        _ => panic!("expected operation"),
+    }
+}
+#[test]
+fn screenshot_uses_elapsed_milliseconds_and_separate_output() {
+    let options = run(&[
+        "123",
+        "--screenshot",
+        "0",
+        "--screenshot-output",
+        "shot.png",
+    ]);
+    assert_eq!(
+        options.operation,
+        Operation::Screenshot(Screenshot {
+            elapsed_ms: 0,
+            output: "shot.png".into(),
+            geometry: None
+        })
+    );
+    assert!(!options.playback.audio_enabled);
+}
+#[test]
+fn targets_inherit_defaults_and_following_options_modify_only_latest_target() {
+    let options = run(&[
+        "--scaling",
+        "fit",
+        "-r",
+        "DP-1",
+        "-b",
+        "one",
+        "--scaling",
+        "fill",
+        "--screen-span",
+        "DP-2,DP-3",
+        "--clamp",
+        "repeat",
+        "-b",
+        "two",
+    ]);
+    assert_eq!(options.targets[0].selection.scaling, Scaling::Fill);
+    assert_eq!(options.targets[1].selection.scaling, Scaling::Fit);
+    assert_eq!(options.targets[0].selection.clamp, Clamp::Clamp);
+    assert_eq!(options.targets[1].selection.clamp, Clamp::Repeat);
+    assert_eq!(
+        options.targets[0].selection.wallpaper,
+        Some(Wallpaper::WorkshopId("one".into()))
+    );
+    assert_eq!(
+        options.default.wallpaper,
+        Some(Wallpaper::WorkshopId("two".into()))
+    );
+}
+#[test]
+fn duplicate_screens_and_invalid_arguments_fail() {
+    for args in [
+        vec!["-r", "a", "-r", "a"],
+        vec!["--screen-span", "a,a"],
+        vec!["--screen-span", "a,"],
+        vec!["--screen-span", "a,b", "-r", "b"],
+        vec!["--fps", "0"],
+        vec!["--fps", "-1"],
+        vec!["--fps", "12junk"],
+        vec!["--fps", "4294967296"],
+        vec!["--window", "0x0x0x1"],
+        vec!["--window", "0x0x1x1junk"],
+        vec!["--render-debug", "object=1junk"],
+        vec!["--unknown"],
+        vec!["--silent=false"],
+        vec!["--property", "=value"],
+        vec!["--hwdec", "bad"],
+        vec!["--scaling", "bad"],
+    ] {
+        let mut input = vec!["123"];
+        input.extend(args.clone());
+        assert!(parse_args(input).is_err(), "accepted {args:?}");
+    }
+}
+#[test]
+fn screenshot_migration_and_special_operation_conflicts_are_errors() {
+    for args in [
+        vec!["--screenshot", "old.png"],
+        vec!["--screenshot-delay", "5"],
+        vec!["--screenshot", "-1", "--screenshot-output", "a.png"],
+        vec!["--screenshot", "1"],
+        vec!["--screenshot-output", "a.png"],
+        vec!["--screenshot", "1", "--screenshot-output", "a.gif"],
+        vec![
+            "--screenshot",
+            "1",
+            "--screenshot-output",
+            "a.png",
+            "--list-properties",
+        ],
+        vec!["-r", "a", "--list-properties"],
+        vec!["--window", "0x0x1x1", "--list-properties"],
+        vec!["--silent", "--volume", "1"],
+    ] {
+        let mut input = vec!["123"];
+        input.extend(args.clone());
+        assert!(parse_args(input).is_err(), "accepted {args:?}");
+    }
+}
+#[test]
+fn playback_flags_and_properties_are_retained() {
+    let o = run(&[
+        "./wallpaper",
+        "--fps=60",
+        "--hwdec",
+        "nvdec-copy",
+        "--layer",
+        "overlay",
+        "--volume",
+        "200",
+        "--no-fullscreen-pause",
+        "--fullscreen-pause-only-active",
+        "--fullscreen-pause-ignore-appid",
+        "one",
+        "--fullscreen-pause-ignore-appid",
+        "two",
+        "--noautomute",
+        "--no-audio-processing",
+        "--disable-mouse",
+        "--disable-parallax",
+        "--disable-particles",
+        "-z",
+        "--property",
+        "enabled",
+        "--set-property",
+        "text=a=b",
+        "--render-debug",
+        "skip-effect=42",
+        "--assets-dir",
+        "./assets",
+    ]);
+    assert_eq!(o.playback.fps, 60);
+    assert_eq!(o.playback.volume, 128);
+    assert_eq!(o.playback.hwdec, HardwareDecoder::NvdecCopy);
+    assert_eq!(o.playback.layer, Layer::Overlay);
+    assert!(!o.playback.pause_on_fullscreen);
+    assert!(o.playback.fullscreen_pause_only_active);
+    assert_eq!(o.playback.fullscreen_pause_ignore_app_ids, ["one", "two"]);
+    assert!(!o.playback.automute);
+    assert!(!o.playback.audio_processing);
+    assert!(!o.playback.mouse_enabled);
+    assert!(!o.playback.parallax_enabled);
+    assert!(!o.playback.particles_enabled);
+    assert!(o.playback.dump_structure);
+    assert_eq!(o.playback.properties["enabled"], "1");
+    assert_eq!(o.playback.properties["text"], "a=b");
+    assert_eq!(o.playback.render_debug, [RenderDebug::SkipEffect(42)]);
+    assert_eq!(o.assets_dir.unwrap().to_str(), Some("./assets"));
+}
+#[test]
+fn help_and_double_dash_are_explicit() {
+    assert_eq!(parse_args(["--help"]), Ok(Command::Help));
+    assert_eq!(
+        run(&["--", "-wallpaper"]).default.wallpaper,
+        Some(Wallpaper::WorkshopId("-wallpaper".into()))
+    );
+    assert!(parse_args(["one", "two"]).is_err());
+}
+#[test]
+fn playlist_background_assignment_preserves_argument_order() {
+    let options = run(&[
+        "--playlist",
+        "default",
+        "-r",
+        "a",
+        "--playlist",
+        "first",
+        "-b",
+        "override",
+        "-r",
+        "b",
+        "-b",
+        "before",
+        "--playlist",
+        "second",
+    ]);
+    assert_eq!(
+        options.default.wallpaper,
+        Some(Wallpaper::WorkshopId("before".into()))
+    );
+    assert_eq!(
+        options.targets[0].selection.wallpaper,
+        Some(Wallpaper::WorkshopId("override".into()))
+    );
+    assert_eq!(
+        options.targets[0].selection.playlist.as_deref(),
+        Some("first")
+    );
+    assert_eq!(
+        options.targets[1].selection.wallpaper,
+        Some(Wallpaper::PlaylistFirst("second".into()))
+    );
+}
+#[test]
+fn missing_values_do_not_consume_the_next_short_flag() {
+    for option in [
+        "--screen-root",
+        "--assets-dir",
+        "--playlist",
+        "--bg",
+        "--property",
+    ] {
+        assert!(
+            parse_args(["123", option, "-s"]).is_err(),
+            "{option} consumed -s as a value"
+        );
+    }
+}
+#[test]
+fn latest_window_playlist_supplies_initial_wallpaper() {
+    let o = run(&["--playlist", "old", "--playlist", "new"]);
+    assert_eq!(
+        o.default.wallpaper,
+        Some(Wallpaper::PlaylistFirst("new".into()))
+    );
+    let o = run(&["123", "--playlist", "new", "--bg", "456"]);
+    assert_eq!(
+        o.default.wallpaper,
+        Some(Wallpaper::PlaylistFirst("new".into()))
+    );
+}
+#[test]
+fn nonrepeatable_options_and_signed_render_boundaries_are_validated() {
+    for args in [
+        vec!["-f", "30", "--fps", "60"],
+        vec!["--assets-dir", "./a", "--assets-dir", "./b"],
+        vec!["-s", "--silent"],
+        vec!["-f", "2147483648"],
+        vec!["-w", "0x0x2147483648x1"],
+    ] {
+        let mut input = vec!["123"];
+        input.extend(args.clone());
+        assert!(parse_args(input).is_err(), "accepted {args:?}");
+    }
+}
+#[test]
+fn screenshot_errors_include_the_new_syntax() {
+    for args in [
+        vec!["123", "--screenshot"],
+        vec!["123", "--screenshot-output"],
+        vec!["123", "--screenshot", "1", "--screenshot-output", "out.gif"],
+    ] {
+        let error = parse_args(args).unwrap_err().to_string();
+        assert!(
+            error.contains("--screenshot <ms> --screenshot-output <path>"),
+            "{error}"
+        );
+    }
+}
+#[test]
+fn screenshot_accepts_window_geometry_without_creating_a_window_operation() {
+    for args in [
+        vec![
+            "123",
+            "--window",
+            "-10x20x640x480",
+            "--screenshot",
+            "250",
+            "--screenshot-output",
+            "shot.png",
+        ],
+        vec![
+            "123",
+            "--screenshot",
+            "250",
+            "--screenshot-output",
+            "shot.png",
+            "--window",
+            "-10x20x640x480",
+        ],
+    ] {
+        let options = run(&args);
+        assert_eq!(
+            options.operation,
+            Operation::Screenshot(Screenshot {
+                elapsed_ms: 250,
+                output: "shot.png".into(),
+                geometry: Some(Geometry {
+                    x: -10,
+                    y: 20,
+                    width: 640,
+                    height: 480
+                }),
+            })
+        );
+        assert!(options.targets.is_empty());
+        assert!(!options.playback.audio_enabled);
+    }
+}
+#[test]
+fn span_playlist_preserves_explicit_initial_background_and_default_fallback() {
+    let options = run(&["--screen-span", "A,B", "--bg", "111", "--playlist", "P"]);
+    assert_eq!(
+        options.targets[0].selection.wallpaper,
+        Some(Wallpaper::WorkshopId("111".into()))
+    );
+    assert_eq!(options.targets[0].selection.playlist.as_deref(), Some("P"));
+    let options = run(&[
+        "111",
+        "--screen-span",
+        "A,B",
+        "--playlist",
+        "P",
+        "-r",
+        "C",
+        "--bg",
+        "222",
+    ]);
+    assert_eq!(options.targets[0].selection.wallpaper, None);
+    assert_eq!(
+        options.default.wallpaper,
+        Some(Wallpaper::WorkshopId("222".into()))
+    );
+    let options = run(&["--screen-span", "A,B", "--playlist", "P", "--bg", "111"]);
+    assert_eq!(
+        options.targets[0].selection.wallpaper,
+        Some(Wallpaper::WorkshopId("111".into()))
+    );
+}
+#[test]
+fn legacy_short_clusters_match_separate_options() {
+    for (clustered, separate) in [
+        (vec!["-sz", "123"], vec!["-s", "-z", "123"]),
+        (vec!["-sf", "60", "123"], vec!["-s", "-f", "60", "123"]),
+        (vec!["-fs", "60", "123"], vec!["-f", "60", "-s", "123"]),
+        (
+            vec!["-fvz", "60", "-1", "123"],
+            vec!["-f", "60", "-v", "-1", "-z", "123"],
+        ),
+        (
+            vec!["-zw", "-10x20x640x480", "123"],
+            vec!["-z", "-w", "-10x20x640x480", "123"],
+        ),
+        (vec!["-rb", "DP-1", "123"], vec!["-r", "DP-1", "-b", "123"]),
+        (vec!["-zb", "./壁紙"], vec!["-z", "-b", "./壁紙"]),
+        (
+            vec!["-zf", "2147483647", "123"],
+            vec!["-z", "-f", "2147483647", "123"],
+        ),
+    ] {
+        assert_eq!(
+            parse_args(clustered.clone()).unwrap(),
+            parse_args(separate).unwrap(),
+            "{clustered:?}"
+        );
+    }
+    assert_eq!(
+        run(&["--", "-sf60"]).default.wallpaper,
+        Some(Wallpaper::WorkshopId("-sf60".into()))
+    );
+}
+#[test]
+fn malformed_short_clusters_and_attached_values_are_explicit_errors() {
+    for args in [
+        vec!["123", "-sQ"],
+        vec!["123", "-sλ"],
+        vec!["123", "-ss"],
+        vec!["123", "-sf"],
+        vec!["123", "-sf", "-1"],
+        vec!["123", "-sf", "0"],
+        vec!["123", "-sf", "2147483648"],
+        vec!["123", "-sf60z"],
+        vec!["123", "-sf", "60", "--fps", "30"],
+        vec!["123", "-zw", "-1x0x0x1"],
+        vec!["123", "-sz=true"],
+        vec!["123", "-sv", "20"],
+        vec!["123", "-sf60"],
+        vec!["123", "-f60"],
+        vec!["123", "-v-1"],
+        vec!["123", "-w-10x20x640x480"],
+        vec!["123", "-rb", "DP-1"],
+    ] {
+        assert!(parse_args(args.clone()).is_err(), "accepted {args:?}");
+    }
+}
+
+#[test]
+fn desktop_mapping_preserves_options_and_resolves_caller_paths() {
+    use wallpaperengine_protocol as p;
+    let options = run(&[
+        "--screen-root",
+        "DP-9",
+        "--bg",
+        "./scene",
+        "--assets-dir",
+        "./assets",
+        "--scaling",
+        "fill",
+        "--clamp",
+        "border",
+        "--set-property",
+        "color=0.5 0 1",
+        "--fps",
+        "45",
+    ]);
+    let operation = desktop_operation(&options, std::path::Path::new("/caller"), None).unwrap();
+    let p::Operation::Select { target, wallpaper } = operation else {
+        panic!("select expected")
+    };
+    assert_eq!(
+        target,
+        p::SelectionTarget::Independent {
+            outputs: vec![p::OutputId::new("DP-9").unwrap()]
+        }
+    );
+    assert_eq!(
+        wallpaper.source,
+        p::WallpaperSource::Path {
+            path: p::FilePath::new("/caller/./scene").unwrap()
+        }
+    );
+    assert_eq!(
+        wallpaper.assets_override.unwrap().as_str(),
+        "/caller/./assets"
+    );
+    assert_eq!(wallpaper.presentation.scaling, p::Scaling::Fill);
+    assert_eq!(wallpaper.presentation.clamp, p::Clamp::Border);
+    assert_eq!(wallpaper.playback.fps.get(), 45);
+    assert_eq!(wallpaper.playback.layer, p::Layer::Bottom);
+    assert!(wallpaper.playback.automute && wallpaper.playback.mouse_enabled);
+    assert_eq!(wallpaper.raw_properties[0].value, "0.5 0 1");
+    assert!(wallpaper.properties.is_empty());
+}

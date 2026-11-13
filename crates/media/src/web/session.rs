@@ -1,0 +1,765 @@
+use super::namespace::{Launch, Process};
+use super::pcm::{PcmPacket, PcmPool, PcmStatus};
+use super::reaper::{Reaper, Worker};
+use super::{Extent, Frame, ImagePool, SharedBudget};
+use serde_json::{Value, json};
+use std::{
+    collections::VecDeque,
+    io::{self, Read, Write},
+    os::{fd::AsRawFd, unix::net::UnixStream},
+    path::PathBuf,
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+
+const MAX_MESSAGE: usize = 64 * 1024;
+#[derive(Clone)]
+pub struct SessionConfig {
+    pub host: PathBuf,
+    pub root: PathBuf,
+    pub entry: String,
+    pub extent: Extent,
+    pub slot_capacity: usize,
+    pub fps: i32,
+    pub properties: Value,
+    pub shutdown_timeout: Duration,
+}
+impl SessionConfig {
+    pub fn new(host: PathBuf, root: PathBuf, extent: Extent) -> Self {
+        Self {
+            host,
+            root,
+            entry: "index.html".into(),
+            extent,
+            slot_capacity: extent.byte_len(),
+            fps: 30,
+            properties: json!({}),
+            shutdown_timeout: Duration::from_secs(5),
+        }
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopReason {
+    Graceful,
+    Deadline,
+    ParentGone,
+    WorkerFailure,
+    Forced,
+    Protocol,
+    HostFailure,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Shutdown {
+    pub reason: StopReason,
+    pub worker_status: i32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionStartProgress {
+    /// The startup reaper is still running.
+    Pending,
+    /// The failed start has no outstanding reaper or local reservations.
+    Reclaimed,
+    /// No failed start was recorded, or its reaper exited without cleanup proof.
+    Unverified,
+}
+
+/// Cleanup observation for a failed [Session::spawn_tracked] attempt.
+/// Polling does not join the reaper or perform native operations. A successful
+/// start transfers ownership to the Session, which has its own shutdown proof.
+#[derive(Default)]
+pub struct SessionStartReceipt {
+    worker: Option<Worker>,
+    local_failure: bool,
+}
+
+impl SessionStartReceipt {
+    pub fn poll(&self) -> SessionStartProgress {
+        match &self.worker {
+            Some(worker) => match worker.cleanup_verified() {
+                None => SessionStartProgress::Pending,
+                Some(true) => SessionStartProgress::Reclaimed,
+                Some(false) => SessionStartProgress::Unverified,
+            },
+            None if self.local_failure => SessionStartProgress::Reclaimed,
+            None => SessionStartProgress::Unverified,
+        }
+    }
+}
+
+/// After startup, poll from the runtime's event loop without waiting for paint
+/// or child exit. Drop closes the liveness socket and leaves reaping to the
+/// background owner. Startup waits for that owner's launch reply.
+pub struct Session {
+    control: Option<UnixStream>,
+    supervision: Option<UnixStream>,
+    process: Option<Arc<Process>>,
+    // Field drop order must release this pool before the last session permit.
+    pool: Option<ImagePool>,
+    pcm: Option<PcmPool>,
+    pcm_status: PcmStatus,
+    reaper: Option<Reaper>,
+    extent: Extent,
+    generation: u64,
+    outgoing: VecDeque<u8>,
+    supervisor_out: VecDeque<u8>,
+    incoming: Vec<u8>,
+    status: Vec<u8>,
+    worker_pid: Option<u32>,
+    report: Option<Shutdown>,
+    stopping: bool,
+    complete: bool,
+    timeout_ms: u32,
+    loaded: bool,
+    ready: bool,
+    failure: Option<String>,
+}
+impl Session {
+    pub fn spawn(config: SessionConfig, budget: SharedBudget) -> io::Result<Self> {
+        Self::spawn_tracked(config, budget, &mut SessionStartReceipt::default())
+    }
+
+    /// Records the reaper before waiting for its startup reply. After an error
+    /// or unwind, the caller may retain the receipt and poll it independently.
+    /// Each call replaces the previous observation.
+    pub fn spawn_tracked(
+        config: SessionConfig,
+        budget: SharedBudget,
+        receipt: &mut SessionStartReceipt,
+    ) -> io::Result<Self> {
+        *receipt = SessionStartReceipt::default();
+        let result = Self::spawn_inner(config, budget, receipt);
+        if result.is_err() && receipt.worker.is_none() {
+            // spawn_inner has returned, so every temporary reservation is gone.
+            receipt.local_failure = true;
+        }
+        result
+    }
+
+    fn spawn_inner(
+        config: SessionConfig,
+        budget: SharedBudget,
+        receipt: &mut SessionStartReceipt,
+    ) -> io::Result<Self> {
+        let extent = Extent::new(config.extent.width(), config.extent.height())?;
+        if !config.properties.is_object()
+            || config.entry.len() > 4096
+            || config.entry.contains('\0')
+        {
+            return Err(invalid("invalid init properties/entry"));
+        }
+        let timeout_ms = u32::try_from(config.shutdown_timeout.as_millis())
+            .map_err(|_| invalid("shutdown timeout too large"))?;
+        let root = config.root.canonicalize()?;
+        if !root.is_dir() {
+            return Err(invalid("wallpaper root is not a directory"));
+        }
+        let mut pool = ImagePool::new(config.slot_capacity, budget.clone())?;
+        let pcm = PcmPool::new(&budget)?;
+        pool.retain_pcm(pcm.lease());
+        if extent.byte_len() > pool.capacity() {
+            return Err(invalid("extent exceeds slot capacity"));
+        }
+        let init = packet(
+            &json!({"version":2, "op":"init", "root":root, "entry":config.entry, "width":extent.width(),"height":extent.height(),"generation":1,"pcm_session":pcm.session(),"fps":config.fps.clamp(1,60),"properties":config.properties}),
+        )?;
+        let (control, worker_control) = UnixStream::pair()?;
+        let (supervision, worker_supervision) = UnixStream::pair()?;
+        control.set_nonblocking(true)?;
+        pcm.send_init_byte(control.as_raw_fd(), init[0])?;
+        supervision.set_nonblocking(true)?;
+        let launch = Launch::new(
+            &config.host,
+            worker_control.as_raw_fd(),
+            worker_supervision.as_raw_fd(),
+            pool.fd(),
+        )?;
+        let outgoing = init[1..].iter().copied().collect();
+        let mut reaper = Reaper::start(&pool, &budget)?;
+        receipt.worker = Some(reaper.take_worker());
+        let process = reaper.launch(launch, config.shutdown_timeout)?;
+        drop(worker_control);
+        drop(worker_supervision);
+        reaper.restore_worker(receipt.worker.take().expect("tracked startup worker"));
+        Ok(Self {
+            control: Some(control),
+            supervision: Some(supervision),
+            process: Some(process),
+            reaper: Some(reaper),
+            pool: Some(pool),
+            pcm: Some(pcm),
+            pcm_status: PcmStatus::default(),
+            extent,
+            generation: 1,
+            outgoing,
+            supervisor_out: VecDeque::new(),
+            incoming: Vec::new(),
+            status: Vec::new(),
+            worker_pid: None,
+            report: None,
+            stopping: false,
+            complete: false,
+            timeout_ms,
+            loaded: false,
+            ready: false,
+            failure: None,
+        })
+    }
+    pub fn supervisor_pid(&self) -> Option<u32> {
+        self.process.as_ref().map(|process| process.pid)
+    }
+    /// Diagnostic PID in the private namespace; never use for an external signal.
+    pub fn namespace_worker_pid(&self) -> Option<u32> {
+        self.worker_pid
+    }
+    pub fn loaded(&self) -> bool {
+        self.loaded
+    }
+    pub fn failure(&self) -> Option<&str> {
+        self.failure.as_deref()
+    }
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+    pub fn resize(&mut self, extent: Extent) -> io::Result<()> {
+        let extent = Extent::new(extent.width(), extent.height())?;
+        if extent.byte_len()
+            > self
+                .pool
+                .as_ref()
+                .ok_or_else(|| invalid("session stopped"))?
+                .capacity()
+        {
+            return Err(invalid("resize exceeds reserved slot capacity"));
+        }
+        let generation = self
+            .generation
+            .checked_add(1)
+            .ok_or_else(|| invalid("generation overflow"))?;
+        self.enqueue(json!({"op":"resize","generation":generation,"width":extent.width(),"height":extent.height()}))?;
+        self.extent = extent;
+        self.generation = generation;
+        Ok(())
+    }
+    pub fn reload(&mut self) -> io::Result<()> {
+        self.enqueue(json!({"op":"reload"}))?;
+        self.loaded = false;
+        Ok(())
+    }
+    pub fn set_properties(&mut self, properties: Value) -> io::Result<()> {
+        if !properties.is_object() {
+            return Err(invalid("properties must be an object"));
+        }
+        self.enqueue(json!({"op":"properties","properties":properties}))
+    }
+    /// Coordinates are in view pixels; button is 0=left, 1=middle, 2=right.
+    pub fn pointer(&mut self, x: i32, y: i32, button: Option<(u8, bool)>) -> io::Result<()> {
+        if button.is_some_and(|(b, _)| b > 2) {
+            return Err(invalid("invalid pointer button"));
+        }
+        self.enqueue(json!({"op":"pointer", "x":x,"y":y,"button":button.map(|b| b.0),"down":button.map(|b| b.1)}))
+    }
+    fn enqueue(&mut self, value: Value) -> io::Result<()> {
+        if self.stopping {
+            return Err(invalid("session is stopping"));
+        }
+        let bytes = packet(&value)?;
+        if self.outgoing.len() + bytes.len() > MAX_MESSAGE + 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "control queue full",
+            ));
+        }
+        self.outgoing.extend(bytes);
+        Ok(())
+    }
+    pub fn request_stop(&mut self) -> io::Result<()> {
+        if self.stopping {
+            return Ok(());
+        }
+        self.stopping = true;
+        if let Some(process) = &self.process {
+            process.stop(Duration::from_millis(self.timeout_ms as u64));
+        }
+        self.loaded = false;
+        self.supervisor_out.push_back(b'S');
+        self.supervisor_out.extend(self.timeout_ms.to_le_bytes());
+        // Arm the independent deadline before the worker can acknowledge CloseBrowser.
+        flush(
+            self.supervision
+                .as_mut()
+                .ok_or_else(|| invalid("supervisor closed"))?,
+            &mut self.supervisor_out,
+        )?;
+        self.outgoing.extend(packet(&json!({"op":"stop"}))?);
+        Ok(())
+    }
+    /// Returns completion only after the supervisor reaped all descendants and every Frame and PcmPacket was returned.
+    pub fn poll(&mut self) -> io::Result<Option<Shutdown>> {
+        if self.complete {
+            return Ok(self.report);
+        }
+        let result = self.poll_inner();
+        if let Err(error) = &result {
+            self.failure.get_or_insert_with(|| error.to_string());
+            self.stopping = true;
+            if let Some(process) = &self.process {
+                process.stop(Duration::from_millis(self.timeout_ms as u64));
+            }
+            // Half-close requests forced cleanup while retaining the completion proof from the supervisor.
+            self.control.take();
+            self.supervisor_out.clear();
+            if let Some(stream) = &self.supervision {
+                let _ = stream.shutdown(std::net::Shutdown::Write);
+            }
+        }
+        result
+    }
+    fn read_supervisor(&mut self) -> io::Result<()> {
+        if let Some(stream) = &mut self.supervision {
+            flush(stream, &mut self.supervisor_out)?;
+            read_available(stream, &mut self.status, 20)?;
+            if self.worker_pid.is_none() && self.status.len() >= 8 {
+                if word(&self.status, 0) != 0x53545254 {
+                    return Err(invalid("invalid supervisor greeting"));
+                }
+                if word(&self.status, 4) == 0 {
+                    return Err(invalid("invalid supervisor worker PID"));
+                }
+                self.worker_pid = Some(word(&self.status, 4));
+                self.status.drain(..8);
+            }
+            if self.worker_pid.is_some() && self.report.is_none() && self.status.len() >= 12 {
+                if word(&self.status, 0) != 0x444f4e45 {
+                    return Err(invalid("invalid supervisor completion"));
+                }
+                let reason = match word(&self.status, 4) {
+                    0 => StopReason::Graceful,
+                    1 => StopReason::Deadline,
+                    2 => StopReason::ParentGone,
+                    3 => StopReason::WorkerFailure,
+                    4 => StopReason::Forced,
+                    5 => StopReason::Protocol,
+                    _ => return Err(invalid("unknown supervisor reason")),
+                };
+                self.report = Some(Shutdown {
+                    reason,
+                    worker_status: word(&self.status, 8) as i32,
+                });
+                self.status.drain(..12);
+                self.stopping = true;
+            }
+            if self.report.is_some() && !self.status.is_empty() {
+                return Err(invalid("trailing supervisor data"));
+            }
+        }
+        Ok(())
+    }
+    fn poll_inner(&mut self) -> io::Result<Option<Shutdown>> {
+        if self.failure.is_none() {
+            if let Some(pool) = &self.pool {
+                pool.check()?;
+            }
+        }
+        if let Some(pcm) = &mut self.pcm {
+            self.pcm_status = pcm.status();
+            if self.failure.is_none() {
+                pcm.check()?;
+                if self.stopping {
+                    for _ in 0..16 {
+                        if !pcm.discard_next()? {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Err(error) = self.read_supervisor() {
+            self.status.clear();
+            self.supervision.take();
+            self.report = None;
+            return Err(error);
+        }
+        if let Some(stream) = &mut self.control {
+            // Supervisor arming must finish before any queued stop reaches the worker.
+            if self.supervisor_out.is_empty() {
+                if let Err(e) = flush(stream, &mut self.outgoing) {
+                    if e.kind() != io::ErrorKind::BrokenPipe
+                        && e.kind() != io::ErrorKind::ConnectionReset
+                    {
+                        return Err(e);
+                    }
+                }
+            }
+            read_available(stream, &mut self.incoming, MAX_MESSAGE + 4)?;
+            for _ in 0..8 {
+                if self.incoming.len() < 4 {
+                    break;
+                }
+                let len = word(&self.incoming, 0) as usize;
+                if len == 0 || len > MAX_MESSAGE {
+                    return Err(invalid("worker message too large"));
+                }
+                if self.incoming.len() < len + 4 {
+                    break;
+                }
+                let event: Value = serde_json::from_slice(&self.incoming[4..4 + len])
+                    .map_err(|_| invalid("invalid worker JSON"))?;
+                self.incoming.drain(..4 + len);
+                match event["event"].as_str() {
+                    Some("loaded") => {
+                        if !self.ready {
+                            return Err(invalid("loaded before PCM handshake"));
+                        }
+                        self.loaded = true;
+                    }
+                    Some("loading") => self.loaded = false,
+                    Some("error") => {
+                        self.failure = Some(
+                            event["message"]
+                                .as_str()
+                                .unwrap_or("web host failed")
+                                .to_owned(),
+                        );
+                        self.request_stop()?;
+                    }
+                    Some("ready") => {
+                        validate_ready(&event, self.pcm.as_ref().unwrap().session(), self.ready)?;
+                        self.ready = true;
+                    }
+                    _ => return Err(invalid("unknown worker event")),
+                }
+            }
+        }
+        if let Some(process) = &self.process {
+            if let Some(exit) = process.exit() {
+                let forced = process.forced.load(Ordering::Acquire);
+                self.read_supervisor()?;
+                self.process.take();
+                self.control.take();
+                self.supervision.take();
+                if self.report.is_none() || exit.status != Some(0) {
+                    let message = format!(
+                        "web host init reaped: status={:?}, forced={forced}",
+                        exit.status
+                    );
+                    if let Some(failure) = &mut self.failure {
+                        failure.push_str("; ");
+                        failure.push_str(&message);
+                    } else {
+                        self.failure = Some(message);
+                    }
+                    self.report = Some(Shutdown {
+                        reason: if forced {
+                            StopReason::Deadline
+                        } else {
+                            StopReason::HostFailure
+                        },
+                        worker_status: -1,
+                    });
+                }
+                self.stopping = true;
+                self.loaded = false;
+            }
+        }
+        if self.process.is_none()
+            && self.pcm.as_ref().is_none_or(|pcm| pcm.readers_finished())
+            && self
+                .pool
+                .as_ref()
+                .is_none_or(|pool| pool.readers_finished())
+        {
+            if let Some(reaper) = &mut self.reaper {
+                if !reaper.poll_verified()? {
+                    return Ok(None);
+                }
+            }
+            if let Some(pcm) = &self.pcm {
+                self.pcm_status = pcm.status();
+                if let Err(error) = pcm.check() {
+                    self.failure.get_or_insert_with(|| error.to_string());
+                }
+                if self
+                    .report
+                    .is_some_and(|r| r.reason == StopReason::Graceful)
+                    && self.pcm_status.active
+                {
+                    self.failure.get_or_insert_with(|| {
+                        "PCM capture remained active after graceful shutdown".into()
+                    });
+                }
+            }
+            if self.failure.is_some()
+                && self
+                    .report
+                    .is_some_and(|r| r.reason == StopReason::Graceful)
+            {
+                self.report.as_mut().unwrap().reason = StopReason::HostFailure;
+            }
+            self.pool.take();
+            self.pcm.take();
+            self.reaper.take();
+            self.complete = true;
+            return Ok(self.report);
+        }
+        Ok(None)
+    }
+    /// Audio has its own stream generation; resizing images does not invalidate it.
+    pub fn next_pcm(&mut self) -> io::Result<Option<PcmPacket>> {
+        self.receive_pcm(None, PcmPool::next)
+    }
+    /// Validates and releases one pending PCM slot without allocating a
+    /// snapshot or reserving its CPU budget. Returns whether a slot was drained.
+    pub fn discard_pcm(&mut self) -> io::Result<bool> {
+        self.receive_pcm(false, PcmPool::discard_next)
+    }
+    fn receive_pcm<T>(
+        &mut self,
+        unavailable: T,
+        receive: impl FnOnce(&mut PcmPool) -> io::Result<T>,
+    ) -> io::Result<T> {
+        if self.stopping || !self.ready {
+            return Ok(unavailable);
+        }
+        let result = receive(
+            self.pcm
+                .as_mut()
+                .ok_or_else(|| invalid("session stopped"))?,
+        );
+        if let Err(error) = &result {
+            self.failure = Some(error.to_string());
+            self.request_stop()?;
+        }
+        result
+    }
+    pub fn pcm_status(&self) -> PcmStatus {
+        self.pcm
+            .as_ref()
+            .map_or(self.pcm_status, |pcm| pcm.status())
+    }
+    /// The native owner thread ended without a verified cleanup result.
+    /// Shutdown cannot be reported successfully for this session.
+    pub fn cleanup_unverified(&self) -> bool {
+        self.reaper.as_ref().is_some_and(Reaper::cleanup_unverified)
+    }
+    pub fn latest_frame(&mut self) -> io::Result<Option<Frame>> {
+        if self.stopping || !self.ready {
+            return Ok(None);
+        }
+        let result = self
+            .pool
+            .as_mut()
+            .ok_or_else(|| invalid("session stopped"))?
+            .latest(self.generation, self.extent);
+        if let Err(e) = &result {
+            self.failure = Some(e.to_string());
+            self.request_stop()?;
+        }
+        result
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.control.take();
+        if let Some(stream) = &self.supervision {
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+        }
+        // Reaper::drop arms the independent deadline; its thread retains ownership.
+    }
+}
+
+fn validate_ready(event: &Value, session: u64, already_ready: bool) -> io::Result<()> {
+    if already_ready
+        || event["version"].as_u64() != Some(2)
+        || event["pcm_session"].as_u64() != Some(session)
+    {
+        return Err(invalid("incompatible or duplicate PCM host handshake"));
+    }
+    Ok(())
+}
+fn invalid(message: &str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message)
+}
+fn packet(value: &Value) -> io::Result<Vec<u8>> {
+    let body = serde_json::to_vec(value)?;
+    if body.is_empty() || body.len() > MAX_MESSAGE {
+        return Err(invalid("control message too large"));
+    }
+    let mut bytes = (body.len() as u32).to_le_bytes().to_vec();
+    bytes.extend(body);
+    Ok(bytes)
+}
+fn word(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+}
+fn flush(stream: &mut UnixStream, queue: &mut VecDeque<u8>) -> io::Result<()> {
+    while !queue.is_empty() {
+        match stream.write(queue.as_slices().0) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::BrokenPipe, "socket closed")),
+            Ok(n) => {
+                queue.drain(..n);
+            }
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+fn read_available(stream: &mut UnixStream, buffer: &mut Vec<u8>, limit: usize) -> io::Result<()> {
+    let mut chunk = [0; 4096];
+    for _ in 0..16 {
+        let room = limit.saturating_sub(buffer.len());
+        if room == 0 {
+            break;
+        }
+        match stream.read(&mut chunk[..room.min(4096)]) {
+            Ok(0) => break,
+            Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => break,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn early_spawn_failure_returns_only_its_reservations() {
+        let budget = SharedBudget::default();
+        let unrelated = budget.reserve_pcm(7).unwrap();
+        let config = SessionConfig::new(
+            "/proc/self/no-such-wallpaperengine-host".into(),
+            std::env::temp_dir(),
+            Extent::new(2, 2).unwrap(),
+        );
+        let mut receipt = SessionStartReceipt::default();
+        assert!(Session::spawn_tracked(config, budget.clone(), &mut receipt).is_err());
+        assert_eq!(receipt.poll(), SessionStartProgress::Reclaimed);
+        assert_eq!(budget.cpu_used(), 7);
+        drop(unrelated);
+    }
+    #[test]
+    fn pcm_discard_ignores_input_before_handshake_and_after_stop() {
+        let budget = SharedBudget::default();
+        let config = SessionConfig::new(
+            "/dev/null".into(),
+            std::env::temp_dir(),
+            Extent::new(2, 2).unwrap(),
+        );
+        let mut session = Session::spawn(config, budget).unwrap();
+        assert!(!session.discard_pcm().unwrap());
+        session.ready = true;
+        assert!(!session.discard_pcm().unwrap());
+        // This executable deliberately exits without serving the control
+        // protocol. The write may fail, but stopping must still be sticky.
+        let _ = session.request_stop();
+        assert!(!session.discard_pcm().unwrap());
+    }
+    #[test]
+    fn pcm_handshake_rejects_old_host_mismatched_session_and_duplicate_ready() {
+        assert!(validate_ready(&json!({"event":"ready"}), 42, false).is_err());
+        assert!(
+            validate_ready(
+                &json!({"event":"ready","version":1,"pcm_session":42}),
+                42,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_ready(
+                &json!({"event":"ready","version":2,"pcm_session":41}),
+                42,
+                false
+            )
+            .is_err()
+        );
+        let valid = json!({"event":"ready","version":2,"pcm_session":42});
+        assert!(validate_ready(&valid, 42, false).is_ok());
+        assert!(validate_ready(&valid, 42, true).is_err());
+    }
+    #[test]
+    fn drop_after_reaper_exit_releases_images_before_returning_session_slot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let budget = SharedBudget::default();
+        let config = SessionConfig::new(
+            "/dev/null".into(),
+            std::env::temp_dir(),
+            Extent::new(2, 2).unwrap(),
+        );
+        let mut session = Session::spawn(config, budget.clone()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        // Let the native init and its owning thread finish without polling Session.
+        while !session.reaper.as_mut().unwrap().poll_verified().unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(session.process.as_ref().unwrap().exit().is_some());
+        assert_eq!(budget.sessions(), 1);
+        assert_eq!(budget.used(), 448);
+        let observed = Arc::new(AtomicUsize::new(usize::MAX));
+        let observation = observed.clone();
+        let observed_budget = budget.clone();
+        super::super::image::observe_session_release(move || {
+            assert_eq!(observed_budget.sessions(), 0);
+            observation.store(observed_budget.used(), Ordering::Release);
+        });
+        drop(session);
+        assert_eq!(
+            observed.load(Ordering::Acquire),
+            0,
+            "image reservation must be gone when the session slot becomes available"
+        );
+        assert_eq!(budget.cpu_used(), 0);
+    }
+    #[test]
+    #[ignore = "requires the dedicated CEF host"]
+    fn held_frame_keeps_only_image_budget_after_unpolled_session_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let budget = SharedBudget::default();
+        let host = std::env::var_os("WALLPAPERENGINE_WEB_HOST").unwrap().into();
+        let root =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/rewrite/fixtures/web");
+        let mut session = Session::spawn(
+            SessionConfig::new(host, root, Extent::new(2, 2).unwrap()),
+            budget.clone(),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let frame = loop {
+            assert!(session.poll().unwrap().is_none());
+            if let Some(frame) = session.latest_frame().unwrap() {
+                break frame;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        let pixels = frame.pixels().to_vec();
+        let reserved = frame.pixels().len();
+        session.request_stop().unwrap();
+        flush(session.control.as_mut().unwrap(), &mut session.outgoing).unwrap();
+        while !session.reaper.as_mut().unwrap().poll_verified().unwrap() {
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let observed = Arc::new(AtomicUsize::new(usize::MAX));
+        let observation = observed.clone();
+        let observed_budget = budget.clone();
+        super::super::image::observe_session_release(move || {
+            assert_eq!(observed_budget.sessions(), 0);
+            observation.store(observed_budget.used(), Ordering::Release);
+        });
+        drop(session);
+        assert_eq!(observed.load(Ordering::Acquire), reserved);
+        assert_eq!(budget.cpu_used(), reserved);
+        assert_eq!(frame.pixels(), pixels);
+        drop(frame);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(budget.cpu_used(), 0);
+    }
+}

@@ -1,0 +1,56 @@
+{
+  "badcolor": "rejected",
+  "bool": false,
+  "color": [
+    1.0,
+    0.0,
+    0.0,
+    0.5333333611488342
+  ],
+  "date": "{day}, {month} {date}",
+  "directory": "",
+  "fraction": {
+    "key": "0.0001234",
+    "label": "fraction"
+  },
+  "ignored_array": "ignored",
+  "ignored_null": "ignored",
+  "ignored_scalar": "ignored",
+  "ignored_type": "ignored",
+  "large": {
+    "key": "9007199254740993",
+    "label": "Exact"
+  },
+  "number": {
+    "key": "2",
+    "label": "Number"
+  },
+  "rgb": [
+    1.0,
+    0.0,
+    0.0,
+    1.0
+  ],
+  "roundtrip": {
+    "initial_bits": 4815609009554723964,
+    "key": "90071992547409.94",
+    "label": "Correct"
+  },
+  "slider": 0.25,
+  "small": {
+    "key": "1e-07",
+    "label": "small"
+  },
+  "text_fixed": "0.0001",
+  "text_large": "1e+15",
+  "text_nested": "{\"items\":[1e-07,1e-05,-0.0,1.0,1e+15,100000000000000.0,{\"bool\":true,\"text\":\"line\\ntext\"}]}",
+  "text_small": "1e-07",
+  "tiny": {
+    "key": "5e-324",
+    "label": "tiny"
+  },
+  "zero": {
+    "key": "0",
+    "label": "Number"
+  }
+}

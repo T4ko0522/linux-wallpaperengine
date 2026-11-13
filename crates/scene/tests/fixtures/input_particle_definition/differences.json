@@ -1,0 +1,314 @@
+[
+  {
+    "name": "nonobject-definition",
+    "input": [],
+    "reason": "The Rust standalone definition requires an object. Native inline particle parsing falls back to an empty definition.",
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "max_count"
+        ],
+        100
+      ],
+      [
+        [
+          "renderers",
+          0,
+          "name"
+        ],
+        "sprite"
+      ]
+    ]
+  },
+  {
+    "name": "partial-control-point-offset",
+    "input": {
+      "controlpoint": [
+        {
+          "offset": "1 2 bad"
+        }
+      ]
+    },
+    "reason": "Native stream extraction partially updates the offset. Rust requires three complete numeric components.",
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "control_points",
+          0,
+          "offset"
+        ],
+        [
+          1.0,
+          2.0,
+          0.0
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "control-point-offset-extra-component",
+    "input": {
+      "controlpoint": [
+        {
+          "offset": "1 2 3 4"
+        }
+      ]
+    },
+    "reason": "Native stream extraction ignores further components. Rust requires exactly three.",
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "control_points",
+          0,
+          "offset"
+        ],
+        [
+          1.0,
+          2.0,
+          3.0
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "control-point-offset-array",
+    "input": {
+      "controlpoint": [
+        {
+          "offset": [
+            1,
+            2,
+            3
+          ]
+        }
+      ]
+    },
+    "reason": "Native tries its typed optional GLM conversion and terminates. Rust returns a parse error.",
+    "rust": "rejected",
+    "native_abort": "type must be string, but is array"
+  },
+  {
+    "name": "renderer-wrong-type",
+    "input": {
+      "renderer": [
+        {
+          "length": "long"
+        }
+      ]
+    },
+    "reason": "Native typed optional arithmetic conversion terminates. Rust returns a parse error.",
+    "rust": "rejected",
+    "native_abort": "type must be number, but is string"
+  },
+  {
+    "name": "initializer-name-wrong-type",
+    "input": {
+      "initializer": [
+        {
+          "name": 1
+        }
+      ]
+    },
+    "reason": "Native typed optional string conversion terminates. Rust returns a parse error.",
+    "rust": "rejected",
+    "native_abort": "type must be string, but is number"
+  },
+  {
+    "name": "operator-name-wrong-type",
+    "input": {
+      "operator": [
+        {
+          "name": 1
+        }
+      ]
+    },
+    "reason": "Native typed optional string conversion terminates. Rust returns a parse error.",
+    "rust": "rejected",
+    "native_abort": "type must be string, but is number"
+  },
+  {
+    "name": "root-count-integer-wrap",
+    "input": {
+      "maxcount": -1
+    },
+    "reason": "Native converts signed integer -1 to unsigned u32 and wraps. Rust checks its range.",
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "max_count"
+        ],
+        4294967295
+      ]
+    ]
+  },
+  {
+    "name": "signed-emitter-index-overflow",
+    "input": {
+      "emitter": [
+        {
+          "id": 2147483648
+        }
+      ]
+    },
+    "reason": "Native narrows the integral emitter id. Rust checks its range.",
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "emitters",
+          0,
+          "id"
+        ],
+        -2147483648
+      ]
+    ]
+  },
+  {
+    "name": "out-of-range-float-count",
+    "input": {
+      "starttime": 1e+100
+    },
+    "reason": "Rust rejects a start time that cannot convert to u32.",
+    "rust": "rejected",
+    "native_skip": "Out-of-range float-to-integer cast in native JSON conversion"
+  },
+  {
+    "name": "negative-float-count-out-of-range-after-truncation",
+    "input": {
+      "maxcount": -1.0
+    },
+    "reason": "Rust rejects a negative count whose truncated value remains outside u32.",
+    "rust": "rejected",
+    "native_skip": "Out-of-range float-to-unsigned conversion in native JSON"
+  },
+  {
+    "name": "nonfinite-renderer-length",
+    "input": {
+      "renderer": [
+        {
+          "length": 1e+100
+        }
+      ]
+    },
+    "reason": "Rust checks that the converted float is finite.",
+    "rust": "rejected",
+    "native_skip": "Value outside finite float range"
+  },
+  {
+    "name": "nonfinite-setting-component",
+    "input": {
+      "operator": [
+        {
+          "name": "movement",
+          "gravity": "NaN 0 0"
+        }
+      ]
+    },
+    "reason": "Rust rejects non-finite vector components.",
+    "rust": "rejected",
+    "native_skip": "NaN-to-int cast in DynamicValue::update"
+  },
+  {
+    "name": "array-setting-value",
+    "input": {
+      "initializer": [
+        {
+          "name": "sizerandom",
+          "min": []
+        }
+      ]
+    },
+    "reason": "Native leaves the DynamicValue at Null. Rust rejects arrays as setting values.",
+    "rust": "rejected",
+    "native_fields": [
+      [
+        [
+          "initializers",
+          0,
+          "min",
+          "type"
+        ],
+        0
+      ],
+      [
+        [
+          "initializers",
+          0,
+          "min",
+          "value"
+        ],
+        null
+      ]
+    ]
+  },
+  {
+    "name": "date-string-setting",
+    "input": {
+      "operator": [
+        {
+          "name": "movement",
+          "drag": "YYYY MM DD"
+        }
+      ]
+    },
+    "reason": "Native coerces this string to zero Vec3. Rust preserves the authored String.",
+    "rust": "date string",
+    "native_fields": [
+      [
+        [
+          "operators",
+          0,
+          "drag",
+          "type"
+        ],
+        5
+      ],
+      [
+        [
+          "operators",
+          0,
+          "drag",
+          "value"
+        ],
+        [
+          0.0,
+          0.0,
+          0.0
+        ]
+      ]
+    ]
+  },
+  {
+    "name": "color-comma-and-spaces",
+    "input": {
+      "initializer": [
+        {
+          "name": "colorrandom",
+          "min": "255, 128, 0"
+        }
+      ]
+    },
+    "reason": "Native counts comma and space as separate separators. Rust ignores empty color components.",
+    "rust": "normalized color",
+    "native_fields": [
+      [
+        [
+          "initializers",
+          0,
+          "min",
+          "value"
+        ],
+        [
+          1.0,
+          0.501960813999176,
+          0.501960813999176,
+          0.0
+        ]
+      ]
+    ]
+  }
+]

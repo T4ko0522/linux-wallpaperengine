@@ -1,0 +1,4393 @@
+[
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      1920,
+      1080,
+      false
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      1,
+      10,
+      false
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        255.0,
+        128.0,
+        0.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 10,
+      "value": "#ff8000"
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.10000000149011612,
+        0.20000000298023224,
+        0.30000001192092896
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {
+        "clock": {
+          "condition": null,
+          "properties": {},
+          "script": null,
+          "type": 10,
+          "value": "HH:mm"
+        },
+        "nested": {
+          "condition": {
+            "condition": "on",
+            "name": "switch"
+          },
+          "properties": {},
+          "script": null,
+          "type": 9,
+          "value": true
+        }
+      },
+      "script": "return 3",
+      "type": 8,
+      "value": 2
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": {
+        "condition": "day",
+        "name": "mode"
+      },
+      "properties": {},
+      "script": null,
+      "type": 0,
+      "value": null
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  "rejected",
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.25
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 10,
+      "value": "text"
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 2.5
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 6,
+      "value": [
+        1.0,
+        2.0
+      ]
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 4,
+      "value": [
+        1.0,
+        2.0,
+        3.0,
+        4.0
+      ]
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": "",
+      "type": 9,
+      "value": true
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": true
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.20000000298023224,
+        0.4000000059604645,
+        0.800000011920929
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      160,
+      96,
+      false
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.20000000298023224,
+        0.4000000059604645,
+        0.800000011920929
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      160,
+      96,
+      false
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 10,
+      "value": "1e-99"
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 2.0
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 10,
+      "value": "2\t"
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 8,
+      "value": 0
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {
+        "a": {
+          "condition": null,
+          "properties": {
+            "b": {
+              "condition": null,
+              "properties": {},
+              "script": null,
+              "type": 8,
+              "value": 2
+            }
+          },
+          "script": "return 1",
+          "type": 10,
+          "value": "text"
+        }
+      },
+      "script": "",
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.0,
+      0.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1000.0
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  {
+    "ambientcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "bloom": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "bloomstrength": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "bloomthreshold": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerafade": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallax": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "cameraparallaxamount": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "cameraparallaxdelay": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "cameraparallaxmouseinfluence": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 1.0
+    },
+    "camerapreview": false,
+    "camerashake": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 9,
+      "value": false
+    },
+    "camerashakeamplitude": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakeroughness": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "camerashakespeed": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 0.0
+    },
+    "center": [
+      0.25,
+      -2.0,
+      0.0
+    ],
+    "clearcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        1.0,
+        1.0,
+        1.0
+      ]
+    },
+    "eye": [
+      0.0,
+      0.0,
+      1.0
+    ],
+    "farz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 2000.5
+    },
+    "fov": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 7,
+      "value": 50.0
+    },
+    "nearz": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 8,
+      "value": -2
+    },
+    "projection": [
+      0,
+      0,
+      true
+    ],
+    "skylightcolor": {
+      "condition": null,
+      "properties": {},
+      "script": null,
+      "type": 5,
+      "value": [
+        0.0,
+        0.0,
+        0.0
+      ]
+    },
+    "up": [
+      0.0,
+      1.0,
+      0.0
+    ]
+  },
+  "rejected",
+  "rejected"
+]

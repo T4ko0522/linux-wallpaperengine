@@ -1,0 +1,604 @@
+[
+  {
+    "name": "defaults",
+    "input": {}
+  },
+  {
+    "name": "ignored-nonconforming-root-fields",
+    "input": {
+      "material": false,
+      "animationmode": null,
+      "sequencemultiplier": true,
+      "maxcount": false,
+      "starttime": "ignored",
+      "flags": [],
+      "emitter": false,
+      "initializer": null,
+      "operator": 1,
+      "renderer": {},
+      "controlpoint": "ignored",
+      "children": "ignored",
+      "unknown": {
+        "nested": [
+          true,
+          null
+        ]
+      }
+    }
+  },
+  {
+    "name": "authored-root-fields",
+    "input": {
+      "material": "materials/future.json",
+      "animationmode": "random",
+      "sequencemultiplier": 0.75,
+      "maxcount": 20.75,
+      "starttime": 1.75,
+      "flags": 4294967295
+    }
+  },
+  {
+    "name": "unsigned-negative-fraction-truncates-to-zero",
+    "input": {
+      "maxcount": -0.75,
+      "starttime": -0.75,
+      "flags": -0.75,
+      "emitter": [
+        {
+          "instantaneous": -0.75,
+          "flags": -0.75
+        }
+      ]
+    },
+    "native_fields": [
+      [
+        [
+          "max_count"
+        ],
+        0
+      ],
+      [
+        [
+          "start_time"
+        ],
+        0
+      ],
+      [
+        [
+          "flags"
+        ],
+        0
+      ],
+      [
+        [
+          "emitters",
+          0,
+          "instantaneous"
+        ],
+        0
+      ],
+      [
+        [
+          "emitters",
+          0,
+          "flags"
+        ],
+        0
+      ]
+    ]
+  },
+  {
+    "name": "empty-root-reference-and-mode",
+    "input": {
+      "material": "",
+      "animationmode": ""
+    }
+  },
+  {
+    "name": "empty-renderers-use-sprite",
+    "input": {
+      "renderer": []
+    }
+  },
+  {
+    "name": "emitters-order-and-conversions",
+    "input": {
+      "emitter": [
+        {},
+        false,
+        {
+          "id": true,
+          "name": "boxrandom",
+          "directions": "1 -2 3",
+          "distancemin": 0.5,
+          "distancemax": [
+            4,
+            false,
+            7,
+            "ignored"
+          ],
+          "origin": [
+            1,
+            2
+          ],
+          "sign": [
+            -1.9,
+            true,
+            2,
+            {}
+          ],
+          "instantaneous": 3.75,
+          "speedmin": 1.5,
+          "speedmax": true,
+          "rate": 12.25,
+          "controlpoint": -2.9,
+          "flags": 8,
+          "cone": 0.25,
+          "delay": 0.5,
+          "duration": 0.75,
+          "audioprocessingbounds": [
+            0.25,
+            0.75,
+            false
+          ],
+          "audioprocessingexponent": 3,
+          "audioprocessingfrequencystart": 2,
+          "audioprocessingfrequencyend": 11,
+          "audioprocessingmode": 1,
+          "minperiodicdelay": 0.125,
+          "maxperiodicdelay": 0.25,
+          "minperiodicduration": 0.5,
+          "maxperiodicduration": 1.75
+        },
+        {
+          "name": 2,
+          "sign": "1 -1 1",
+          "audioprocessingbounds": "0.5 0.625",
+          "flags": false
+        },
+        {
+          "name": "future",
+          "audioprocessingbounds": 0.75,
+          "distancemin": null,
+          "distancemax": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "renderer-order-and-kind-defaults",
+    "input": {
+      "renderer": [
+        {
+          "name": "rope"
+        },
+        {
+          "name": "ropetrail"
+        },
+        {},
+        null,
+        {
+          "name": "custom",
+          "length": 2.25,
+          "maxlength": 12.5,
+          "minlength": 0.75,
+          "subdivision": 3,
+          "segments": 7,
+          "uvscale": 1.5,
+          "uvscrolling": true,
+          "uvsmoothing": false,
+          "fadealpha": true,
+          "fadesize": true
+        }
+      ]
+    }
+  },
+  {
+    "name": "control-points-and-children",
+    "input": {
+      "controlpoint": [
+        {},
+        false,
+        {
+          "id": 2.75,
+          "flags": 4,
+          "offset": " 1  2\t3 ",
+          "locktopointer": true
+        },
+        {
+          "id": true,
+          "offset": 2
+        },
+        {
+          "offset": null
+        }
+      ],
+      "children": [
+        {},
+        [],
+        {
+          "particle": "particles/child.json",
+          "type": "dynamic",
+          "name": "child",
+          "maxcount": 18.75,
+          "controlpointstartindex": true,
+          "probability": 0.375,
+          "angles": "0 0 90",
+          "origin": [
+            4,
+            5,
+            6,
+            7
+          ],
+          "scale": 0.5
+        },
+        {
+          "particle": "",
+          "type": "",
+          "name": "",
+          "angles": false,
+          "origin": [
+            1,
+            2
+          ],
+          "scale": null
+        },
+        {
+          "particle": false,
+          "type": null,
+          "name": 42,
+          "probability": false
+        }
+      ]
+    }
+  },
+  {
+    "name": "all-initializer-defaults",
+    "input": {
+      "initializer": [
+        {
+          "name": "colorrandom"
+        },
+        {
+          "name": "sizerandom"
+        },
+        {
+          "name": "alpharandom"
+        },
+        {
+          "name": "lifetimerandom"
+        },
+        {
+          "name": "velocityrandom"
+        },
+        {
+          "name": "rotationrandom"
+        },
+        {
+          "name": "angularvelocityrandom"
+        },
+        {
+          "name": "turbulentvelocityrandom"
+        },
+        {
+          "name": "mapsequencearoundcontrolpoint"
+        },
+        {},
+        {
+          "name": null
+        },
+        null,
+        {
+          "name": "future",
+          "min": []
+        }
+      ]
+    }
+  },
+  {
+    "name": "authored-initializer-settings",
+    "input": {
+      "initializer": [
+        {
+          "name": "colorrandom",
+          "min": {
+            "value": "#00f",
+            "user": "chosen",
+            "script": "return value",
+            "scriptproperties": {
+              "hex": "#abc"
+            }
+          },
+          "max": "255 128 0"
+        },
+        {
+          "name": "sizerandom",
+          "min": 0.125,
+          "max": 1.5,
+          "exponent": 2
+        },
+        {
+          "name": "alpharandom",
+          "min": false,
+          "max": 0.75
+        },
+        {
+          "name": "lifetimerandom",
+          "min": 2,
+          "max": 3.5
+        },
+        {
+          "name": "velocityrandom",
+          "min": "1 2 3",
+          "max": "4 5 6"
+        },
+        {
+          "name": "rotationrandom",
+          "min": "2 3 4",
+          "max": "5 6 7"
+        },
+        {
+          "name": "angularvelocityrandom",
+          "min": "1 2 3",
+          "max": "7 8 9",
+          "exponent": 4
+        },
+        {
+          "name": "turbulentvelocityrandom",
+          "speedmin": 1,
+          "speedmax": 2,
+          "scale": 3,
+          "offset": 4,
+          "forward": "1 0 0",
+          "timescale": 5,
+          "phasemin": 0.25,
+          "phasemax": 0.75,
+          "right": "0 1 0"
+        },
+        {
+          "name": "mapsequencearoundcontrolpoint",
+          "controlpoint": 4,
+          "count": 7,
+          "speedmin": "1 2 3",
+          "speedmax": "4 5 6"
+        }
+      ]
+    }
+  },
+  {
+    "name": "all-operator-defaults",
+    "input": {
+      "operator": [
+        {
+          "name": "movement"
+        },
+        {
+          "name": "angularmovement"
+        },
+        {
+          "name": "alphafade"
+        },
+        {
+          "name": "sizechange"
+        },
+        {
+          "name": "alphachange"
+        },
+        {
+          "name": "colorchange"
+        },
+        {
+          "name": "turbulence"
+        },
+        {
+          "name": "vortex"
+        },
+        {
+          "name": "vortex_v2"
+        },
+        {
+          "name": "controlpointattract"
+        },
+        {
+          "name": "oscillatealpha"
+        },
+        {
+          "name": "oscillatesize"
+        },
+        {
+          "name": "oscillateposition"
+        },
+        {},
+        {
+          "name": null
+        },
+        0,
+        {
+          "name": "future",
+          "drag": []
+        }
+      ]
+    }
+  },
+  {
+    "name": "authored-operator-settings",
+    "input": {
+      "operator": [
+        {
+          "name": "movement",
+          "drag": {
+            "value": 0.5,
+            "user": {
+              "name": "drag",
+              "condition": "on"
+            }
+          },
+          "gravity": "1 2 3"
+        },
+        {
+          "name": "angularmovement",
+          "drag": 1,
+          "force": "4 5 6"
+        },
+        {
+          "name": "alphafade",
+          "fadeintime": 0.125,
+          "fadeouttime": 0.75
+        },
+        {
+          "name": "sizechange",
+          "starttime": 0.125,
+          "endtime": 0.875,
+          "startvalue": 0.25,
+          "endvalue": 0.625
+        },
+        {
+          "name": "alphachange",
+          "starttime": 0.125,
+          "endtime": 0.875,
+          "startvalue": 0.25,
+          "endvalue": 0.625
+        },
+        {
+          "name": "colorchange",
+          "starttime": 0.125,
+          "endtime": 0.875,
+          "startvalue": "#abc",
+          "endvalue": 0.625
+        },
+        {
+          "name": "turbulence",
+          "scale": 0.25,
+          "speedmin": 1,
+          "speedmax": 2,
+          "timescale": 4,
+          "mask": "1 2 3",
+          "phasemin": 0.125,
+          "phasemax": 0.5,
+          "audioprocessingmode": 5,
+          "audioprocessingbounds": "0.25 0.75",
+          "audioprocessingexponent": 7,
+          "audioprocessingfrequencystart": 9,
+          "audioprocessingfrequencyend": 11
+        },
+        {
+          "name": "vortex_v2",
+          "controlpoint": true,
+          "flags": 6.75,
+          "axis": "1 0 0",
+          "offset": "1 2 3",
+          "distanceinner": 1,
+          "distanceouter": 2,
+          "speedinner": 3,
+          "speedouter": 4,
+          "centerforce": 5,
+          "ringradius": 6,
+          "ringwidth": 7,
+          "ringpulldistance": 8,
+          "ringpullforce": 9,
+          "audioprocessingmode": 10,
+          "audioprocessingbounds": "0.25 0.5"
+        },
+        {
+          "name": "controlpointattract",
+          "controlpoint": -2,
+          "origin": "1 2 3",
+          "scale": 4,
+          "threshold": 6
+        },
+        {
+          "name": "oscillatealpha",
+          "frequencymin": 1,
+          "frequencymax": 2,
+          "scalemin": 0.125,
+          "scalemax": 0.5,
+          "phasemin": 0.25,
+          "phasemax": 0.75
+        },
+        {
+          "name": "oscillatesize",
+          "frequencymin": 1,
+          "frequencymax": 2,
+          "scalemin": 0.125,
+          "scalemax": 0.5,
+          "phasemin": 0.25,
+          "phasemax": 0.75
+        },
+        {
+          "name": "oscillateposition",
+          "frequencymin": 1,
+          "frequencymax": 2,
+          "scalemin": 0.125,
+          "scalemax": 0.5,
+          "phasemin": 0.25,
+          "phasemax": 0.75,
+          "mask": "1 2 3"
+        }
+      ]
+    }
+  },
+  {
+    "name": "known-setting-missing-value",
+    "input": {
+      "operator": [
+        {
+          "name": "movement",
+          "drag": {
+            "script": "x"
+          }
+        }
+      ]
+    },
+    "native_error": "User setting must have a value"
+  },
+  {
+    "name": "emitter-vector-array-component-type-error",
+    "input": {
+      "emitter": [
+        {
+          "origin": [
+            1,
+            "x",
+            3
+          ]
+        }
+      ]
+    },
+    "native_error": "type must be number, but is string"
+  },
+  {
+    "name": "child-vector-array-component-type-error",
+    "input": {
+      "children": [
+        {
+          "origin": [
+            1,
+            "x",
+            3
+          ]
+        }
+      ]
+    },
+    "native_error": "type must be number, but is string"
+  },
+  {
+    "name": "abi-inline-particle",
+    "input": {
+      "maxcount": 4,
+      "material": "materials/particle.json",
+      "emitter": [
+        {
+          "name": "boxrandom",
+          "instantaneous": 1,
+          "rate": 0,
+          "distancemin": "0 0 0",
+          "distancemax": "0 0 0"
+        }
+      ]
+    },
+    "source": [
+      "tests/abi/fixtures/particle/scene.json",
+      0
+    ]
+  }
+]

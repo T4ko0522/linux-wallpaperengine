@@ -1,0 +1,15 @@
+[workspace]
+members = ["crates/protocol", "crates/app", "crates/runtime", "crates/legacy-scene", "crates/platform", "crates/media", "crates/scene", "crates/resources"]
+resolver = "3"
+exclude = ["crates/media/vendor/libmpv2"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+
+[patch.crates-io]
+libmpv2 = { path = "crates/media/vendor/libmpv2" }

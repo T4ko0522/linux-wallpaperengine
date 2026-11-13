@@ -1,0 +1,19 @@
+[
+  ["flag", {"type":"bool","text":"Flag"}, "1"],
+  ["case_sensitive", {"type":"bool","value":true}, "TRUE"],
+  ["level", {"type":"slider","text":"Level","value":0.125,"min":0,"max":12345678.0,"step":0.00000001}, "  -3.5e-1 units"],
+  ["short_exponent", {"type":"slider","value":0}, "2e"],
+  ["hex_slider", {"type":"slider","value":0}, "-0x1.8p+1"],
+  ["small_slider", {"type":"slider","value":0}, "1e-40"],
+  ["color", {"type":"color","value":"#fff"}, "#12ab3480"],
+  ["text", {"type":"text","text":"Caption"}, "{day}, {month} {date}"],
+  ["input", {"type":"textinput","value":"start"}, "1 2 3"],
+  ["shortcut", {"type":"usershortcut","value":"start"}, "{day}, {month} {date}"],
+  ["directory", {"type":"directory","value":"/default"}, "/override"],
+  ["file", {"type":"file","value":"/default"}, "/override"],
+  ["texture", {"type":"scenetexture","value":"original"}, "replacement"],
+  ["combo", {"type":"combo","value":9007199254740993,"options":[{"value":"2","label":"String"},{"value":2,"label":"Number"},{"value":9007199254740993,"label":"Default"},{"value":18446744073709551615,"label":"Largest"},{"value":-9223372036854775808,"label":"Smallest"}]}, "18446744073709551615"],
+  ["first_match", {"type":"combo","value":2,"options":[{"value":"2","label":"String"},{"value":2,"label":"Number"}]}, "2"],
+  ["missing", {"type":"combo","value":2,"options":[{"value":2,"label":"Number"}]}, "3"],
+  ["no_default", {"type":"combo","value":7,"options":[]}, "3"]
+]

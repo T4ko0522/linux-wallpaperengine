@@ -1,0 +1,5 @@
+base 59
+a 61 3 6f6e65
+a 64 3 54574f
+dir/b 59 2 4243
+lookup a 6f6e65

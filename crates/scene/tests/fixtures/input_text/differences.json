@@ -1,0 +1,90 @@
+[
+  {
+    "name": "padding:bad",
+    "input": {
+      "text": "F",
+      "padding": "bad"
+    },
+    "reason": "Rust requires complete finite numeric components",
+    "rust": "rejected"
+  },
+  {
+    "name": "padding:12junk",
+    "input": {
+      "text": "F",
+      "padding": "12junk"
+    },
+    "reason": "Rust requires complete finite numeric components",
+    "rust": "rejected"
+  },
+  {
+    "name": "padding:inf",
+    "input": {
+      "text": "F",
+      "padding": "inf"
+    },
+    "reason": "Rust requires complete finite numeric components",
+    "rust": "rejected"
+  },
+  {
+    "name": "padding:nan",
+    "input": {
+      "text": "F",
+      "padding": "nan"
+    },
+    "reason": "Rust requires complete finite numeric components",
+    "rust": "rejected"
+  },
+  {
+    "name": "padding:1junk 2",
+    "input": {
+      "text": "F",
+      "padding": "1junk 2"
+    },
+    "reason": "Rust requires complete finite numeric components",
+    "rust": "rejected"
+  },
+  {
+    "name": "size:bad 2",
+    "input": {
+      "text": "F",
+      "size": "bad 2"
+    },
+    "reason": "Rust requires complete finite numeric components",
+    "rust": "rejected"
+  },
+  {
+    "name": "text:YYYY MM DD",
+    "input": {
+      "text": "YYYY MM DD"
+    },
+    "reason": "#733 authored date format stays String",
+    "rust": "preserved text"
+  },
+  {
+    "name": "text:inf",
+    "input": {
+      "text": "inf"
+    },
+    "reason": "Rust requires complete finite numeric components",
+    "rust": "rejected"
+  },
+  {
+    "name": "color:255, 128, 0",
+    "input": {
+      "text": "F",
+      "color": "255, 128, 0"
+    },
+    "reason": "Shared property color parser ignores empty separator tokens; C++ counts ASCII spaces",
+    "rust": "normalized separators with alpha 1"
+  },
+  {
+    "name": "color:1.0  0.0 0.0",
+    "input": {
+      "text": "F",
+      "color": "1.0  0.0 0.0"
+    },
+    "reason": "Shared property color parser ignores empty separator tokens; C++ counts ASCII spaces",
+    "rust": "normalized separators with alpha 1"
+  }
+]

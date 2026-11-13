@@ -1,0 +1,109 @@
+{
+  "ignored_scalar": 17,
+  "ignored_type": {"type":123},
+  "ignored_array": [],
+  "ignored_null": null,
+  "text_small": {"type":"textinput","value":1e-7},
+  "text_fixed": {"type":"textinput","value":1e-4},
+  "text_large": {"type":"textinput","value":1e15},
+  "text_nested": {"type":"usershortcut","value":{"items":[1e-7,1e-5,-0.0,1.0,1e15,1e14,{"bool":true,"text":"line\ntext"}]}},
+  "roundtrip": {"type":"combo","value":9007199254740993e-2,"options":[{"value":"90071992547409.94","label":"Correct"},{"value":"90071992547409.92","label":"Rounded"}]},
+  "bool": {
+    "type": "bool"
+  },
+  "directory": {
+    "type": "directory"
+  },
+  "date": {
+    "type": "textinput",
+    "value": "{day}, {month} {date}"
+  },
+  "number": {
+    "type": "combo",
+    "value": 2,
+    "options": [
+      {
+        "value": "2",
+        "label": "String"
+      },
+      {
+        "value": 2,
+        "label": "Number"
+      }
+    ]
+  },
+  "zero": {
+    "type": "combo",
+    "value": -0.0,
+    "options": [
+      {
+        "value": "0",
+        "label": "String"
+      },
+      {
+        "value": 0,
+        "label": "Number"
+      }
+    ]
+  },
+  "large": {
+    "type": "combo",
+    "value": 9007199254740993,
+    "options": [
+      {
+        "value": 9007199254740992.0,
+        "label": "Rounded"
+      },
+      {
+        "value": 9007199254740993,
+        "label": "Exact"
+      }
+    ]
+  },
+  "color": {
+    "type": "color",
+    "value": "#f008"
+  },
+  "rgb": {
+    "type": "color",
+    "value": "255 0 0"
+  },
+  "slider": {
+    "type": "slider",
+    "value": 0.25
+  },
+  "badcolor": {
+    "type": "color",
+    "value": "#01ffzz"
+  },
+  "small": {
+    "type": "combo",
+    "value": 1e-07,
+    "options": [
+      {
+        "value": 1e-07,
+        "label": "small"
+      }
+    ]
+  },
+  "fraction": {
+    "type": "combo",
+    "value": 0.0001234,
+    "options": [
+      {
+        "value": 0.0001234,
+        "label": "fraction"
+      }
+    ]
+  },
+  "tiny": {
+    "type": "combo",
+    "value": 5e-324,
+    "options": [
+      {
+        "value": 5e-324,
+        "label": "tiny"
+      }
+    ]
+  }
+}
