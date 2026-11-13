@@ -1,3 +1,6 @@
+#include "WallpaperEngine/Render/Planning/BloomPlan.h"
+#include "WallpaperEngine/Render/Planning/BorrowedPrograms.h"
+#include "WallpaperEngine/Render/Planning/ScenePlan.h"
 #include "WallpaperEngine/Render/Objects/CImage.h"
 #include "WallpaperEngine/Render/Objects/CParticle.h"
 #include "WallpaperEngine/Render/Objects/CSound.h"
@@ -12,7 +15,10 @@
 #include "WallpaperEngine/Data/Parsers/ObjectParser.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 
+#include <algorithm>
+#include <bit>
 #include <ranges>
+#include <stdexcept>
 #include <utility>
 
 using namespace WallpaperEngine;
@@ -22,10 +28,91 @@ using namespace WallpaperEngine::Data::Parsers;
 using WallpaperEngine::Data::Utils::ScopeGuard;
 using namespace WallpaperEngine::Render::Wallpapers;
 
+namespace {
+Evaluation::ObjectKind evaluationKind (const Object& object) {
+    using Kind = Evaluation::ObjectKind;
+    if (object.is<Image> ()) {
+	return Kind::Image;
+    }
+    if (object.is<Sound> ()) {
+	return Kind::Sound;
+    }
+    if (object.is<Particle> ()) {
+	return Kind::Particle;
+    }
+    if (object.is<Text> ()) {
+	return Kind::Text;
+    }
+    return Kind::Base;
+}
+
+bool matchesKind (Evaluation::ObjectKind authored, Evaluation::ObjectKind native) {
+    using Kind = Evaluation::ObjectKind;
+    // The native parser represents Light and Shape as ordinary group objects.
+    return authored == native || (native == Kind::Base && (authored == Kind::Light || authored == Kind::Shape));
+}
+
+Evaluation::InputObject snapshotObject (const Object& object) {
+    Evaluation::InputObject input {
+	.origin = object.origin->value->getVec3 (),
+	.scale = object.groupScale->value->getVec3 (),
+	.angles = object.groupAngles->value->getVec3 (),
+	.visible = object.groupVisible->value->getBool (),
+	.layers = {},
+    };
+    if (object.is<Image> ()) {
+	const auto* image = object.as<Image> ();
+	input.scale = image->scale->value->getVec3 ();
+	input.angles = image->angles->value->getVec3 ();
+	input.visible = image->visible->value->getBool ();
+	input.layers.reserve (image->animationLayers.size ());
+	for (const auto& layer : image->animationLayers) {
+	    input.layers.push_back (
+		{
+		    .animationId = static_cast<uint32_t> (layer->animation->value->getInt ()),
+		    .rate = layer->rate->value->getFloat (),
+		    .blend = layer->blend->value->getFloat (),
+		    .visible = layer->visible->value->getBool (),
+		}
+	    );
+	}
+    } else if (object.is<Text> ()) {
+	const auto* text = object.as<Text> ();
+	input.scale = text->scale->value->getVec3 ();
+	input.angles = glm::vec3 (0.0f);
+	input.visible = text->visible->value->getBool ();
+    }
+    return input;
+}
+
+bool sameInput (std::span<const Evaluation::InputObject> previous, std::span<const Evaluation::InputObject> next) {
+    const auto sameFloat = [] (float a, float b) { return std::bit_cast<uint32_t> (a) == std::bit_cast<uint32_t> (b); };
+    const auto sameVec = [&] (const glm::vec3& a, const glm::vec3& b) {
+	return sameFloat (a.x, b.x) && sameFloat (a.y, b.y) && sameFloat (a.z, b.z);
+    };
+    return std::ranges::equal (previous, next, [&] (const auto& a, const auto& b) {
+	return a.visible == b.visible && sameVec (a.origin, b.origin) && sameVec (a.scale, b.scale)
+	    && sameVec (a.angles, b.angles)
+	    && std::ranges::equal (a.layers, b.layers, [&] (const auto& a, const auto& b) {
+		   return a.animationId == b.animationId && a.visible == b.visible && sameFloat (a.rate, b.rate)
+		       && sameFloat (a.blend, b.blend);
+	       });
+    });
+}
+} // namespace
+
 CScene::CScene (
     const Wallpaper& wallpaper, RenderContext& context, AudioContext& audioContext,
-    const WallpaperState::TextureUVsScaling& scalingMode, const uint32_t& clampMode
-) : CWallpaper (wallpaper, context, audioContext, scalingMode, clampMode) {
+    const WallpaperState::TextureUVsScaling& scalingMode, const uint32_t& clampMode,
+    Planning::BorrowedPrograms* programs
+) :
+    CWallpaper (
+	wallpaper, context, audioContext, scalingMode, clampMode, programs ? programs->take ("wallpaper/blit") : GL_NONE
+    ),
+    m_programs (programs) {
+    if (m_programs) {
+	m_programs->plan ().checkScriptCompatibility ();
+    }
     // caller should check this, if not a std::bad_cast is good to throw
     auto scene = wallpaper.as<Scene> ();
 
@@ -117,50 +204,22 @@ CScene::CScene (
     // (it renders directly to the screen, whereas here we never do that from a scene)
     //
 
-    const auto bloomOrigin = glm::vec3 { sceneWidth / 2, sceneHeight / 2, 0.0f };
-    const auto bloomSize = glm::vec2 { sceneWidth, sceneHeight };
-
-    const JSON bloom
-	= { { "image", "models/wpenginelinux.json" },
-	    { "name", "bloomimagewpenginelinux" },
-	    { "visible", true },
-	    { "scale", "1.0 1.0 1.0" },
-	    { "angles", "0.0 0.0 0.0" },
-	    { "origin",
-	      std::to_string (bloomOrigin.x) + " " + std::to_string (bloomOrigin.y) + " "
-		  + std::to_string (bloomOrigin.z) },
-	    { "size", std::to_string (bloomSize.x) + " " + std::to_string (bloomSize.y) },
-	    { "id", -1 },
-	    { "effects",
-	      JSON::array (
-		  { { { "file", "effects/wpenginelinux/bloomeffect.json" },
-		      { "id", 15242000 },
-		      { "name", "" },
-		      { "passes",
-			JSON::array (
-			    { { { "constantshadervalues",
-				  { { "bloomstrength", this->getScene ().camera.bloom.strength->value->getFloat () },
-				    { "bloomthreshold",
-				      this->getScene ().camera.bloom.threshold->value->getFloat () } } } },
-			      { { "constantshadervalues",
-				  { { "bloomstrength", this->getScene ().camera.bloom.strength->value->getFloat () },
-				    { "bloomthreshold",
-				      this->getScene ().camera.bloom.threshold->value->getFloat () } } } },
-			      { { "constantshadervalues",
-				  { { "bloomstrength", this->getScene ().camera.bloom.strength->value->getFloat () },
-				    { "bloomthreshold",
-				      this->getScene ().camera.bloom.threshold->value->getFloat () } } } } }
-			) } } }
-	      ) } };
-
     // create image for bloom passes
-    if (scene->camera.bloom.enabled->value->getBool ()) {
-	this->m_bloomObjectData = ObjectParser::parse (bloom, scene->project);
-	this->m_bloomObject = this->createObject (*this->m_bloomObjectData);
-
+    const Object* bloom = nullptr;
+    if (m_programs) {
+	bloom = m_programs->plan ().bloomForSize (sceneWidth, sceneHeight);
+    } else if (scene->camera.bloom.enabled->value->getBool ()) {
+	this->m_bloomObjectData = Planning::bloomObject (*scene, sceneWidth, sceneHeight);
+	bloom = this->m_bloomObjectData.get ();
+    }
+    if (bloom) {
+	this->m_bloomObject = this->createObject (*bloom);
 	if (this->m_bloomObject) {
 	    this->m_objectsByRenderOrder.push_back (this->m_bloomObject);
 	}
+    }
+    if (m_programs) {
+	m_programs->validateConsumed ();
     }
     rollback.cancel ();
 }
@@ -225,7 +284,8 @@ std::unique_ptr<Render::CObject> CScene::dispatchObjectType (const Object& objec
     std::unique_ptr<Render::CObject> renderObject;
 
     if (object.is<Image> ()) {
-	renderObject = std::make_unique<Objects::CImage> (*this, *object.as<Image> ());
+	auto plan = m_programs ? std::make_optional (m_programs->plan ().takeImage (object.id)) : std::nullopt;
+	renderObject = std::make_unique<Objects::CImage> (*this, *object.as<Image> (), std::move (plan));
     } else if (object.is<Sound> ()) {
 	renderObject = std::make_unique<Objects::CSound> (*this, *object.as<Sound> ());
     } else if (object.is<Text> ()) {
@@ -252,7 +312,7 @@ std::unique_ptr<Render::CObject> CScene::dispatchObjectType (const Object& objec
     try {
 	renderObject->setup ();
     } catch (const std::exception& e) {
-	if (this->getContext ().getSettings ().failOnObjectSetupError) {
+	if (m_programs || this->getContext ().getSettings ().failOnObjectSetupError) {
 	    throw;
 	}
 	sLog.error ("Failed to setup object ", object.id, ": ", e.what ());
@@ -300,7 +360,140 @@ void CScene::addObjectToRenderOrder (const Object& object) {
 ScriptEngine& CScene::getScriptEngine () const { return *this->m_scriptEngine; }
 Camera& CScene::getCamera () const { return *this->m_camera; }
 
+void CScene::setEvaluator (Evaluation::AssetLayout layout, EvaluateFrame evaluate) {
+    if (m_renderAttempted || m_evaluator || !evaluate) {
+	throw std::runtime_error ("external evaluator must be installed once before rendering");
+    }
+    const auto& objects = this->getScene ().objects;
+    if (layout.objects ().size () != objects.size ()) {
+	throw std::runtime_error ("external evaluator object count mismatch");
+    }
+    const auto outputBytes = Evaluation::frameEncodedSize (layout);
+    std::map<const Object*, size_t> slots;
+    std::set<int> ids;
+    for (size_t slot = 0; slot < objects.size (); ++slot) {
+	const auto& object = *objects[slot];
+	const auto& descriptor = layout.objects ()[slot];
+	if (!ids.insert (object.id).second) {
+	    throw std::runtime_error ("external evaluator requires unique native object IDs");
+	}
+	if (object.id != descriptor.id || object.parent != descriptor.parent
+	    || !matchesKind (descriptor.kind, evaluationKind (object))) {
+	    throw std::runtime_error ("external evaluator object roster mismatch at slot " + std::to_string (slot));
+	}
+	const auto* consumer = this->getObject (object.id);
+	if (object.is<Image> ()) {
+	    if (!consumer || &consumer->getObject () != &object || !consumer->is<Objects::CImage> ()
+		|| !consumer->as<Objects::CImage> ()->isInitialized ()) {
+		throw std::runtime_error ("external evaluator requires an initialized Image consumer");
+	    }
+	    const auto* image = object.as<Image> ();
+	    if (!std::ranges::equal (
+		    descriptor.layerAdditive, image->animationLayers, {}, std::identity {},
+		    [] (const auto& layer) { return layer->additive; }
+		)) {
+		throw std::runtime_error ("external evaluator animation layer layout mismatch");
+	    }
+	    const auto& puppet = consumer->as<Objects::CImage> ()->getPuppet ();
+	    const auto& filename = image->model->puppet;
+	    const bool expectsPuppet = descriptor.puppet.has_value ();
+	    const bool hasMesh = !puppet.mesh.vertices.empty ();
+	    if (filename.has_value () != expectsPuppet || hasMesh != expectsPuppet) {
+		throw std::runtime_error ("external evaluator puppet presence mismatch");
+	    }
+	    if (descriptor.puppet) {
+		if (puppet.mesh.vertices.size () != descriptor.puppet->vertexCount) {
+		    throw std::runtime_error ("external evaluator puppet vertex count mismatch");
+		}
+		if (puppet.sourceDigest != descriptor.puppet->mdlSha256) {
+		    throw std::runtime_error ("external evaluator puppet hash mismatch");
+		}
+	    }
+	} else if (object.is<Text> ()) {
+	    if (!consumer || &consumer->getObject () != &object || !consumer->is<Objects::CText> ()
+		|| !consumer->as<Objects::CText> ()->isValid ()) {
+		throw std::runtime_error ("external evaluator requires an initialized Text consumer");
+	    }
+	}
+	slots.emplace (&object, slot);
+    }
+    m_evaluator.emplace (
+	Evaluator { std::move (layout), std::move (evaluate), std::move (slots), outputBytes, {}, 0, {}, {} }
+    );
+}
+
+const Evaluation::FrameObject* CScene::evaluatedObject (const Object& object) const {
+    if (!m_evaluator) {
+	return nullptr;
+    }
+    const auto& evaluator = *m_evaluator;
+    const auto found = evaluator.slots.find (&object);
+    if (found == evaluator.slots.end ()) {
+	return nullptr;
+    }
+    const auto frame = this->getContext ().getFrame ().number;
+    const Evaluation::FrameKey key { evaluator.layout.identity (), frame, evaluator.revision };
+    if (!evaluator.frame || evaluator.frame->key != key) {
+	throw std::runtime_error ("external evaluator frame unavailable for authored object");
+    }
+    return &evaluator.frame->objects[found->second];
+}
+
+void CScene::refreshEvaluation () {
+    if (m_evaluator) {
+	this->evaluateFrame (this->getContext ().getFrame ().number, true);
+    }
+}
+
+void CScene::evaluateFrame (uint64_t frame, bool refresh) {
+    auto& evaluator = *m_evaluator;
+    std::vector<Evaluation::InputObject> objects;
+    objects.reserve (evaluator.layout.objects ().size ());
+    for (const auto& object : this->getScene ().objects) {
+	objects.push_back (snapshotObject (*object));
+    }
+    if (refresh) {
+	const Evaluation::FrameKey current { evaluator.layout.identity (), frame, evaluator.revision };
+	if (!evaluator.frame || evaluator.frame->key != current) {
+	    throw std::runtime_error ("external evaluator cannot refresh an unavailable frame");
+	}
+	if (sameInput (evaluator.input, objects)) {
+	    return;
+	}
+	// Each rendered Text can cause one refresh. The initial snapshot is
+	// revision zero, so the object count also bounds total revisions.
+	if (evaluator.revision >= evaluator.layout.objects ().size ()) {
+	    throw std::runtime_error ("external evaluator frame revision limit exceeded");
+	}
+	++evaluator.revision;
+	evaluator.frame.reset ();
+    }
+    const Evaluation::FrameKey key { evaluator.layout.identity (), frame, evaluator.revision };
+    const auto input = Evaluation::encodeInputSnapshot (evaluator.layout, key, this->getTime (), objects);
+    const auto output = evaluator.evaluate (input, evaluator.outputBytes);
+    auto result = Evaluation::decodeFrame (output, evaluator.layout, key);
+    evaluator.input = std::move (objects);
+    evaluator.frame = std::move (result);
+}
+
 void CScene::renderFrame (const glm::ivec4& viewport) {
+    m_renderAttempted = true;
+    const auto frame = this->getContext ().getFrame ().number;
+    if (m_evaluator) {
+	if (m_evaluator->attempted == frame) {
+	    throw std::runtime_error ("external evaluator frame already attempted");
+	}
+	m_evaluator->attempted = frame;
+	m_evaluator->revision = 0;
+	m_evaluator->input.clear ();
+	m_evaluator->frame.reset ();
+    }
+    ScopeGuard discardFailedEvaluation ([this] {
+	if (m_evaluator) {
+	    m_evaluator->input.clear ();
+	    m_evaluator->frame.reset ();
+	}
+    });
     // ensure the virtual mouse position is up to date
     this->updateMouse (viewport);
 
@@ -320,6 +513,9 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
 
     // run a tick in the javascript logic
     this->getScriptEngine ().tick ();
+    if (m_evaluator) {
+	this->evaluateFrame (frame, false);
+    }
 
     // update main textures for images
     for (const auto& cur : this->m_objectsByRenderOrder) {
@@ -364,6 +560,7 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
 
 	cur->render ();
     }
+    discardFailedEvaluation.cancel ();
 }
 
 void CScene::updateMouse (const glm::ivec4& viewport) {

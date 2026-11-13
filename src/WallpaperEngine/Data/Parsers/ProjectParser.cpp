@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <atomic>
+#include <cstdint>
 
 #include "ProjectParser.h"
 #include "WallpaperEngine/Logging/Log.h"
@@ -11,12 +13,12 @@
 
 using namespace WallpaperEngine::Data::Parsers;
 
-static int backgroundId = 0;
+static std::atomic<std::uint64_t> nextBackgroundId { 1 };
 
 ProjectUniquePtr ProjectParser::parse (const JSON& data, AssetLocatorUniquePtr container) {
     const auto general = data.optional ("general");
     const auto workshopId = data.optional ("workshopid");
-    auto actualWorkshopId = std::to_string (--backgroundId);
+    auto actualWorkshopId = "-" + std::to_string (nextBackgroundId.fetch_add (1, std::memory_order_relaxed));
     auto type = data.require<std::string> ("type", "Project type missing");
 
     if (workshopId.has_value ()) {

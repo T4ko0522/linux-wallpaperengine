@@ -1,10 +1,16 @@
 #include "ShaderUnit.h"
 
 #include "WallpaperEngine/Logging/Log.h"
+#include <algorithm>
+#include <cctype>
+#include <cstring>
 #include <exception>
+#include <iterator>
 #include <regex>
+#include <set>
 #include <stack>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "GLSLContext.h"
@@ -17,6 +23,7 @@
 #include "WallpaperEngine/Render/Shaders/Variables/ShaderVariableVector4.h"
 
 #include "WallpaperEngine/Data/Builders/VectorBuilder.h"
+#include "WallpaperEngine/Data/Model/UserSetting.h"
 #include "WallpaperEngine/FileSystem/Container.h"
 
 #define SHADER_HEADER(filename)                                                                                        \
@@ -62,25 +69,121 @@ using namespace WallpaperEngine::Render;
 using namespace WallpaperEngine::Data::Builders;
 using namespace WallpaperEngine::Render::Shaders;
 
+namespace {
+constexpr size_t MaxShaderSourceBytes = 4 * 1024 * 1024;
+constexpr size_t MaxIncludeExpansions = 1024;
+constexpr size_t MaxShaderLineBytes = 4096;
+constexpr size_t MaxShaderWhitespaceBytes = 1024;
+constexpr size_t MaxShaderIdentifierBytes = 1024;
+
+void checkShaderSourceSize (size_t size, const std::string& file) {
+    if (size > MaxShaderSourceBytes) {
+	sLog.exception ("Exceeded 4 MiB shader source limit: ", file);
+    }
+}
+
+bool shaderWordCharacter (unsigned char ch) { return std::isalnum (ch) || ch == '_'; }
+
+// Bound the repeated matches in the compatibility regexes and the literal
+// identifier inserted into the vertex assignment pattern.
+void checkShaderSourceShape (std::string_view source, const std::string& file) {
+    size_t line = 0;
+    size_t whitespace = 0;
+    size_t identifier = 0;
+    for (const unsigned char ch : source) {
+	line = ch == '\n' ? 0 : line + 1;
+	whitespace = std::isspace (ch) ? whitespace + 1 : 0;
+	identifier = shaderWordCharacter (ch) ? identifier + 1 : 0;
+	if (line > MaxShaderLineBytes) {
+	    sLog.exception ("Exceeded shader line length limit (", MaxShaderLineBytes, " bytes): ", file);
+	}
+	if (whitespace > MaxShaderWhitespaceBytes) {
+	    sLog.exception (
+		"Exceeded shader consecutive whitespace limit (", MaxShaderWhitespaceBytes, " bytes): ", file
+	    );
+	}
+	if (identifier > MaxShaderIdentifierBytes) {
+	    sLog.exception ("Exceeded shader identifier length limit (", MaxShaderIdentifierBytes, " bytes): ", file);
+	}
+    }
+}
+
+// The CAST2 operand can span multiple lines. Find its closing parenthesis
+// directly so the matcher does not recurse over the operand.
+std::string fixCast2BeforeTexCoord (std::string_view source, const std::string& file) {
+    constexpr std::string_view Cast = "CAST2";
+    constexpr std::string_view TexCoord = "v_TexCoord";
+    constexpr std::string_view Whitespace = " \t\n\r\f\v";
+    std::string corrected;
+    size_t close = 0;
+    size_t copied = 0;
+    size_t search = 0;
+    while (true) {
+	const auto cast = source.find (Cast, search);
+	if (cast == std::string_view::npos) {
+	    break;
+	}
+	search = cast + Cast.size ();
+	const auto open = source.find_first_not_of (Whitespace, search);
+	if (open == std::string_view::npos || source[open] != '(') {
+	    continue;
+	}
+	if (close <= open) {
+	    close = source.find (')', open + 1);
+	    if (close == std::string_view::npos) {
+		break;
+	    }
+	}
+	if (close == open + 1) {
+	    continue;
+	}
+	const auto op = source.find_first_not_of (Whitespace, close + 1);
+	if (op == std::string_view::npos || std::string_view ("-+*/").find (source[op]) == std::string_view::npos) {
+	    continue;
+	}
+	const auto coord = source.find_first_not_of (Whitespace, op + 1);
+	if (coord == std::string_view::npos || !source.substr (coord).starts_with (TexCoord)) {
+	    continue;
+	}
+	const auto end = coord + TexCoord.size ();
+	if (end < source.size () && shaderWordCharacter (source[end])) {
+	    continue;
+	}
+	checkShaderSourceSize (source.size () + corrected.size () - copied + 3, file);
+	corrected.append (source.substr (copied, end - copied));
+	corrected += ".xy";
+	copied = end;
+	search = end;
+    }
+    if (copied != 0) {
+	corrected.append (source.substr (copied));
+    }
+    return corrected;
+}
+}
+
+struct ShaderUnit::PreprocessInputs {
+    const AssetLocator& assetLocator;
+    const ShaderConstantMap& constants;
+    const TextureMap& passTextures;
+    const TextureMap& overrideTextures;
+    const ComboMap& combos;
+    const ComboMap& overrideCombos;
+};
+
 ShaderUnit::ShaderUnit (
     const GLSLContext::UnitType type, std::string file, std::string content, const AssetLocator& assetLocator,
     const ShaderConstantMap& constants, const TextureMap& passTextures, const TextureMap& overrideTextures,
     const ComboMap& combos, const ComboMap& overrideCombos
-) :
-    m_type (type), m_file (std::move (file)), m_content (std::move (content)), m_combos (combos),
-    m_overrideCombos (overrideCombos), m_constants (constants), m_passTextures (passTextures),
-    m_overrideTextures (overrideTextures), m_link (nullptr), m_assetLocator (assetLocator) {
-    // pre-process the shader so the units are clear
-    this->preprocess ();
+) : m_type (type), m_file (std::move (file)), m_preprocessed (std::move (content)) {
+    this->preprocess ({ assetLocator, constants, passTextures, overrideTextures, combos, overrideCombos });
 }
 
-void ShaderUnit::preprocess () {
-    this->m_preprocessed = this->m_content;
-    this->m_includes = "";
-
-    this->preprocessIncludes ();
+void ShaderUnit::preprocess (const PreprocessInputs& inputs) {
+    checkShaderSourceSize (this->m_preprocessed.size (), this->m_file);
+    this->preprocessIncludes (inputs.assetLocator);
     this->preprocessRequires ();
-    this->preprocessVariables ();
+    this->preprocessVariables (inputs);
 
     // replace gl_FragColor with the equivalent
     const std::string from = "gl_FragColor";
@@ -91,9 +194,11 @@ void ShaderUnit::preprocess () {
 	this->m_preprocessed.replace (start_pos, from.length (), to);
 	start_pos += to.length (); // Handles case where 'to' is a substring of 'from'
     }
+    checkShaderSourceSize (this->m_preprocessed.size (), this->m_file);
+    checkShaderSourceShape (this->m_preprocessed, this->m_file);
 }
 
-void ShaderUnit::preprocessVariables () {
+void ShaderUnit::preprocessVariables (const PreprocessInputs& inputs) {
     size_t start = 0, end = 0;
     while ((end = this->m_preprocessed.find ('\n', start)) != std::string::npos) {
 	// Extract a line from the string
@@ -104,7 +209,7 @@ void ShaderUnit::preprocessVariables () {
 	const size_t semicolon = line.find (';');
 
 	if (combo != std::string::npos) {
-	    this->parseComboConfiguration (line.substr (combo + strlen ("// [COMBO] ")), 0);
+	    this->parseComboConfiguration (line.substr (combo + strlen ("// [COMBO] ")), inputs);
 	} else if (uniform != std::string::npos && comment != std::string::npos && semicolon != std::string::npos &&
 		   // this check ensures that the comment is after the semicolon (so it's not a commented-out line)
 		   // this needs further refining as it's not taking into account block comments
@@ -121,7 +226,7 @@ void ShaderUnit::preprocessVariables () {
 		    std::string name = line.substr (last_space + 1, semicolon - last_space - 1);
 		    std::string json = line.substr (comment + 2);
 
-		    this->parseParameterConfiguration (type, name, json);
+		    this->parseParameterConfiguration (type, name, json, inputs);
 		}
 	    }
 	}
@@ -131,10 +236,19 @@ void ShaderUnit::preprocessVariables () {
     }
 }
 
-void ShaderUnit::preprocessIncludes () {
+void ShaderUnit::preprocessIncludes (const AssetLocator& assetLocator) {
+    std::string includes;
+    size_t expansions = 0;
+    const auto countExpansion = [&] {
+	if (++expansions > MaxIncludeExpansions) {
+	    sLog.exception ("Exceeded shader include expansion limit (", MaxIncludeExpansions, "): ", this->m_file);
+	}
+    };
+
     size_t start = 0, end = 0;
     // prepare the include content
     while ((start = this->m_preprocessed.find ("#include", end)) != std::string::npos) {
+	countExpansion ();
 	// TODO: CHECK FOR ERRORS HERE, MALFORMED INCLUDES WILL NOT BE PROPERLY HANDLED
 	const size_t quoteStart = this->m_preprocessed.find_first_of ('"', start) + 1;
 	const size_t quoteEnd = this->m_preprocessed.find_first_of ('"', quoteStart);
@@ -149,7 +263,7 @@ void ShaderUnit::preprocessIncludes () {
 	    content += "// begin of include from file ";
 	    content += filename;
 	    content += "\n";
-	    content += this->m_assetLocator.includeShader (filename);
+	    content += assetLocator.includeShader (filename);
 	    content += "\n// end of included from file ";
 	    content += filename;
 	    content += "\n";
@@ -162,22 +276,22 @@ void ShaderUnit::preprocessIncludes () {
 	// replace the first two letters with a comment so the filelength doesn't change
 	this->m_preprocessed = this->m_preprocessed.replace (start, 2, "//");
 
-	this->m_includes += content;
+	checkShaderSourceSize (this->m_preprocessed.size () + includes.size () + content.size () + 1, this->m_file);
+	includes += content;
 
 	// go to the end of the line
 	end = start;
     }
 
-    // ensure the included files do not include other files
+    // Expand nested includes in place using the same budget as the top-level includes.
     end = 0;
-
-    // then apply includes in-place
-    while ((start = this->m_includes.find ("#include", end)) != std::string::npos) {
-	const size_t lineEnd = this->m_includes.find_first_of ('\n', start);
+    while ((start = includes.find ("#include", end)) != std::string::npos) {
+	countExpansion ();
+	const size_t lineEnd = std::min (includes.find_first_of ('\n', start), includes.size ());
 	// TODO: CHECK FOR ERRORS HERE, MALFORMED INCLUDES WILL NOT BE PROPERLY HANDLED
-	const size_t quoteStart = this->m_includes.find_first_of ('"', start) + 1;
-	const size_t quoteEnd = this->m_includes.find_first_of ('"', quoteStart);
-	const std::string filename = this->m_includes.substr (quoteStart, quoteEnd - quoteStart);
+	const size_t quoteStart = includes.find_first_of ('"', start) + 1;
+	const size_t quoteEnd = includes.find_first_of ('"', quoteStart);
+	const std::string filename = includes.substr (quoteStart, quoteEnd - quoteStart);
 
 	// some includes might not be present
 	// and that should not be treated as an error mainly because these could come from
@@ -188,7 +302,7 @@ void ShaderUnit::preprocessIncludes () {
 	    content = "// begin of include from file ";
 	    content += filename;
 	    content += "\n";
-	    content += this->m_assetLocator.includeShader (filename);
+	    content += assetLocator.includeShader (filename);
 	    content += "\n// end of included from file ";
 	    content += filename;
 	    content += "\n";
@@ -199,7 +313,11 @@ void ShaderUnit::preprocessIncludes () {
 	}
 
 	// file contents ready, replace things
-	this->m_includes = this->m_includes.replace (start, lineEnd - start, content);
+	const size_t replaced = lineEnd - start;
+	checkShaderSourceSize (
+	    this->m_preprocessed.size () + includes.size () - replaced + content.size () + 1, this->m_file
+	);
+	includes.replace (start, replaced, content);
 
 	// go back to the beginning of the line to properly continue detecting things
 	end = start;
@@ -299,7 +417,8 @@ void ShaderUnit::preprocessIncludes () {
 	latest = std::min (latest, start);
 
 	// finally insert it there
-	this->m_preprocessed.insert (latest + 1, this->m_includes + '\n');
+	checkShaderSourceSize (this->m_preprocessed.size () + includes.size () + 1, this->m_file);
+	this->m_preprocessed.insert (latest + 1, includes + '\n');
 	includesAdded = true;
 	break;
     }
@@ -343,8 +462,7 @@ void ShaderUnit::preprocessRequires () {
 	this->m_preprocessed = this->m_preprocessed.replace (start, 2, "//");
 
 	if (!moduleCode.empty ()) {
-	    // insert the generated code directly into m_preprocessed at the #require location
-	    // (m_includes was already consumed by preprocessIncludes, so appending there would be lost)
+	    checkShaderSourceSize (this->m_preprocessed.size () + moduleCode.size (), this->m_file);
 	    this->m_preprocessed.insert (start, moduleCode);
 	    end = start + moduleCode.length ();
 	} else {
@@ -375,17 +493,17 @@ std::string ShaderUnit::generateLightingV1 () const {
 	   "// end of generated module LightingV1\n";
 }
 
-std::string ShaderUnit::applyLinkedVaryingCompatibility (std::string source) const {
-    if (this->m_type != GLSLContext::UnitType_Vertex || this->m_link == nullptr) {
+std::string ShaderUnit::applyLinkedVaryingCompatibility (std::string source, const ShaderUnit& linked) const {
+    if (this->m_type != GLSLContext::UnitType_Vertex) {
 	return source;
     }
 
     std::regex fragmentVec4Varying (R"(\bvarying\s+vec4\s+([A-Za-z_][A-Za-z0-9_]*)\s*;)");
     std::smatch varyingMatch;
-    std::string linked = this->m_link->m_preprocessed;
+    const auto& fragment = linked.m_preprocessed;
     size_t linkedOffset = 0;
 
-    while (std::regex_search (linked.cbegin () + linkedOffset, linked.cend (), varyingMatch, fragmentVec4Varying)) {
+    while (std::regex_search (fragment.cbegin () + linkedOffset, fragment.cend (), varyingMatch, fragmentVec4Varying)) {
 	const std::string name = varyingMatch[1].str ();
 	linkedOffset += varyingMatch.position () + varyingMatch.length ();
 
@@ -405,6 +523,7 @@ std::string ShaderUnit::applyLinkedVaryingCompatibility (std::string source) con
 	    const std::string expression = assignmentMatch[3].str ();
 	    const std::string replacement = prefix + indent + name + " = vec4(" + expression + ", 0.0, 1.0);";
 	    const size_t position = offset + assignmentMatch.position ();
+	    checkShaderSourceSize (source.size () - assignmentMatch.length () + replacement.size (), this->m_file);
 	    source.replace (position, assignmentMatch.length (), replacement);
 	    offset = position + replacement.length ();
 	}
@@ -419,26 +538,29 @@ std::string ShaderUnit::applyFragmentTexCoordCompatibility (std::string source) 
     }
 
     const std::regex texCoordBeforeCast2 (R"(\bv_TexCoord\b(\s*[-+*/]\s*CAST2\s*\())");
-    const std::regex cast2BeforeTexCoord (R"((CAST2\s*\([^)]+\)\s*[-+*/]\s*)\bv_TexCoord\b)");
-
     const std::regex wideTexCoordDecl (R"(\bvarying\s+vec[34]\s+v_TexCoord\s*;)");
-    if (!std::regex_search (source, wideTexCoordDecl)
-	|| (!std::regex_search (source, texCoordBeforeCast2) && !std::regex_search (source, cast2BeforeTexCoord))) {
+
+    if (!std::regex_search (source, wideTexCoordDecl)) {
 	return source;
     }
 
-    const std::string original = source;
-    source = std::regex_replace (source, texCoordBeforeCast2, "v_TexCoord.xy$1");
-    source = std::regex_replace (source, cast2BeforeTexCoord, "$1v_TexCoord.xy");
-
-    if (source != original) {
+    const bool texCoordFirst = std::regex_search (source, texCoordBeforeCast2);
+    if (texCoordFirst) {
+	source = std::regex_replace (source, texCoordBeforeCast2, "v_TexCoord.xy$1");
+	checkShaderSourceSize (source.size (), this->m_file);
+    }
+    auto corrected = fixCast2BeforeTexCoord (source, this->m_file);
+    if (texCoordFirst || !corrected.empty ()) {
 	sLog.out ("Applied fragment TexCoord vec2 compatibility in ", this->m_file);
+    }
+    if (!corrected.empty ()) {
+	return corrected;
     }
 
     return source;
 }
 
-void ShaderUnit::parseComboConfiguration (const std::string& content, const int defaultValue) {
+void ShaderUnit::parseComboConfiguration (const std::string& content, const PreprocessInputs& inputs) {
     // TODO: SUPPORT REQUIRES SO WE PROPERLY FOLLOW THE REQUIRED CHAIN
     JSON data;
     try {
@@ -453,19 +575,16 @@ void ShaderUnit::parseComboConfiguration (const std::string& content, const int 
     const auto defvalue = data.find ("default");
 
     // check the combos
-    const auto entry = this->m_combos.find (combo);
-    const auto entryOverride = this->m_overrideCombos.find (combo);
-
-    // add the combo to the found list
-    this->m_usedCombos.emplace (combo, true);
+    const auto entry = inputs.combos.find (combo);
+    const auto entryOverride = inputs.overrideCombos.find (combo);
 
     // if the combo was not found in the predefined values this means that the default value in the JSON data can be
     // used so only define the ones that are not already defined
-    if (entry == this->m_combos.end () && entryOverride == this->m_overrideCombos.end ()) {
+    if (entry == inputs.combos.end () && entryOverride == inputs.overrideCombos.end ()) {
 	// if no combo is defined just load the default settings
 	if (defvalue == data.end ()) {
 	    // TODO: PROPERLY SUPPORT EMPTY COMBOS
-	    this->m_discoveredCombos.emplace (combo, defaultValue);
+	    this->m_discoveredCombos.emplace (combo, 0);
 	} else if (defvalue->is_number_float ()) {
 	    sLog.exception ("float combos are not supported in shader ", this->m_file, ". ", combo);
 	} else if (defvalue->is_number_integer ()) {
@@ -479,7 +598,7 @@ void ShaderUnit::parseComboConfiguration (const std::string& content, const int 
 }
 
 void ShaderUnit::parseParameterConfiguration (
-    const std::string& type, const std::string& name, const std::string& content
+    const std::string& type, const std::string& name, const std::string& content, const PreprocessInputs& inputs
 ) {
     JSON data;
     try {
@@ -493,37 +612,39 @@ void ShaderUnit::parseParameterConfiguration (
     // auto range = data.find ("range");
     const auto combo = data.find ("combo");
 
-    // this is not a real parameter
-    auto constant = this->m_constants.end ();
-
-    if (material.has_value ()) {
-	constant = this->m_constants.find (*material);
-    }
-
-    if (constant == this->m_constants.end () && !defvalue.has_value ()) {
-	if (type != "sampler2D") {
-	    sLog.exception ("Cannot parse parameter data for ", name, " in shader ", this->m_file);
-	}
+    const auto constant = material ? inputs.constants.find (*material) : inputs.constants.end ();
+    const auto* materialValue
+	= constant != inputs.constants.end () && constant->second ? constant->second->value.get () : nullptr;
+    if (!defvalue && materialValue == nullptr && type != "sampler2D") {
+	sLog.exception ("Cannot parse parameter data for ", name, " in shader ", this->m_file);
     }
 
     std::unique_ptr<Variables::ShaderVariable> parameter;
 
     if (type == "vec4") {
 	parameter = std::make_unique<Variables::ShaderVariableVector4> (
-	    VectorBuilder::parse<glm::vec4> (defvalue->get<std::string> ())
+	    defvalue ? VectorBuilder::parse<glm::vec4> (defvalue->get<std::string> ()) : materialValue->getVec4 ()
 	);
     } else if (type == "vec3") {
-	parameter = std::make_unique<Variables::ShaderVariableVector3> (VectorBuilder::parse<glm::vec3> (*defvalue));
+	parameter = std::make_unique<Variables::ShaderVariableVector3> (
+	    defvalue ? VectorBuilder::parse<glm::vec3> (*defvalue) : materialValue->getVec3 ()
+	);
     } else if (type == "vec2") {
-	parameter = std::make_unique<Variables::ShaderVariableVector2> (VectorBuilder::parse<glm::vec2> (*defvalue));
+	parameter = std::make_unique<Variables::ShaderVariableVector2> (
+	    defvalue ? VectorBuilder::parse<glm::vec2> (*defvalue) : materialValue->getVec2 ()
+	);
     } else if (type == "float") {
-	if (defvalue->is_string ()) {
+	if (!defvalue) {
+	    parameter = std::make_unique<Variables::ShaderVariableFloat> (materialValue->getFloat ());
+	} else if (defvalue->is_string ()) {
 	    parameter = std::make_unique<Variables::ShaderVariableFloat> (std::stoi (defvalue->get<std::string> ()));
 	} else {
 	    parameter = std::make_unique<Variables::ShaderVariableFloat> (defvalue->get<float> ());
 	}
     } else if (type == "int") {
-	if (defvalue->is_string ()) {
+	if (!defvalue) {
+	    parameter = std::make_unique<Variables::ShaderVariableInteger> (materialValue->getInt ());
+	} else if (defvalue->is_string ()) {
 	    parameter = std::make_unique<Variables::ShaderVariableInteger> (std::stoi (defvalue->get<std::string> ()));
 	} else {
 	    parameter = std::make_unique<Variables::ShaderVariableInteger> (defvalue->get<int> ());
@@ -546,7 +667,7 @@ void ShaderUnit::parseParameterConfiguration (
 	    // TODO: CLEANUP HOW THIS IS DETERMINED FIRST
 	    // if the texture exists (and is not null), add to the combo
 	    const auto textureSlotUsed
-		= this->m_passTextures.contains (index) || this->m_overrideTextures.contains (index);
+		= inputs.passTextures.contains (index) || inputs.overrideTextures.contains (index);
 	    bool isRequired = false;
 	    int comboValue = 1;
 
@@ -560,10 +681,10 @@ void ShaderUnit::parseParameterConfiguration (
 		    // any of the values set are valid, check for them
 		    for (const auto& item : require->items ()) {
 			const std::string& macro = item.key ();
-			const auto it = this->m_combos.find (macro);
+			const auto it = inputs.combos.find (macro);
 
 			// if any of the values matched, this option is required
-			if (it == this->m_combos.end () || this->m_overrideCombos.contains (macro)
+			if (it == inputs.combos.end () || inputs.overrideCombos.contains (macro)
 			    || it->second != item.value ()) {
 			    isRequired = true;
 			    break;
@@ -575,11 +696,8 @@ void ShaderUnit::parseParameterConfiguration (
 		    // all values must match for it to be required
 		    for (const auto& item : require->items ()) {
 			const std::string& macro = item.key ();
-			const auto it = this->m_combos.find (macro);
-
-			// these can not exist and that'd be fine, we just care about the values
-			if ((it != this->m_combos.end () || this->m_overrideCombos.contains (macro))
-			    && it->second == item.value ()) {
+			const auto& source = inputs.combos.contains (macro) ? inputs.combos : inputs.overrideCombos;
+			if (const auto it = source.find (macro); it != source.end () && it->second == item.value ()) {
 			    isRequired = false;
 			    break;
 			}
@@ -594,7 +712,7 @@ void ShaderUnit::parseParameterConfiguration (
 		    // is the combo registered already?
 		    // if not, add it with the default value
 		    // there's already a combo providing this value, so it doesn't need to be added
-		    if (this->m_combos.contains (*combo) || this->m_overrideCombos.contains (*combo)) {
+		    if (inputs.combos.contains (*combo) || inputs.overrideCombos.contains (*combo)) {
 			isRequired = false;
 			// otherwise a default value must be used
 		    } else if (defvalue->is_string ()) {
@@ -613,8 +731,6 @@ void ShaderUnit::parseParameterConfiguration (
 	    if (isRequired) {
 		// add the new combo to the list
 		this->m_discoveredCombos.emplace (*combo, comboValue);
-		// textures linked to combos need to be tracked too
-		this->m_usedCombos.emplace (*combo, true);
 	    }
 	}
 
@@ -637,88 +753,39 @@ void ShaderUnit::parseParameterConfiguration (
     }
 }
 
-const ComboMap& ShaderUnit::getCombos () const { return this->m_combos; }
-
-const ComboMap& ShaderUnit::getDiscoveredCombos () const { return this->m_discoveredCombos; }
-
-void ShaderUnit::linkToUnit (const ShaderUnit* unit) { this->m_link = unit; }
-
-const ShaderUnit* ShaderUnit::getLinkedUnit () const { return this->m_link; }
-
-const std::string& ShaderUnit::compile () {
-    if (!this->m_final.empty ()) {
-	return this->m_final;
-    }
-
-    this->m_final = SHADER_HEADER (this->m_file);
-
+std::string
+ShaderUnit::prepareSource (const ShaderUnit& linked, const ComboMap& combos, const ComboMap& overrideCombos) const {
+    std::string source = SHADER_HEADER (this->m_file);
     if (this->m_type == GLSLContext::UnitType_Fragment) {
-	this->m_final += FRAGMENT_SHADER_DEFINES;
+	source += FRAGMENT_SHADER_DEFINES;
     } else {
-	this->m_final += VERTEX_SHADER_DEFINES;
+	source += VERTEX_SHADER_DEFINES;
     }
 
-    std::map<std::string, bool> addedCombos;
-
-    for (const auto& [name, value] : this->m_overrideCombos) {
-	std::string uppercase;
-	std::ranges::transform (name, std::back_inserter (uppercase), ::toupper);
-
-	if (!addedCombos.contains (uppercase)) {
-	    this->m_final += DEFINE_COMBO (uppercase, value);
-	    addedCombos.emplace (uppercase, true);
-	}
-    }
-
-    // now add all the combos to the source
-    for (const auto& [name, value] : this->m_combos) {
-	std::string uppercase;
-	std::ranges::transform (name, std::back_inserter (uppercase), ::toupper);
-
-	if (!addedCombos.contains (uppercase)) {
-	    this->m_final += DEFINE_COMBO (uppercase, value);
-	    addedCombos.emplace (uppercase, true);
-	}
-    }
-
-    for (const auto& [name, value] : this->m_discoveredCombos) {
-	std::string uppercase;
-	std::ranges::transform (name, std::back_inserter (uppercase), ::toupper);
-
-	if (!addedCombos.contains (uppercase)) {
-	    this->m_final += DEFINE_COMBO (uppercase, value);
-	    addedCombos.emplace (uppercase, true);
-	}
-    }
-
-    if (this->m_link != nullptr) {
-	for (const auto& [name, value] : this->m_link->getCombos ()) {
+    std::set<std::string> addedCombos;
+    const auto appendCombos = [&] (const ComboMap& entries) {
+	for (const auto& [name, value] : entries) {
 	    std::string uppercase;
-	    std::ranges::transform (name, std::back_inserter (uppercase), ::toupper);
-
-	    if (!addedCombos.contains (uppercase)) {
-		this->m_final += DEFINE_COMBO (uppercase, value);
-		addedCombos.emplace (uppercase, true);
+	    std::ranges::transform (name, std::back_inserter (uppercase), [] (unsigned char ch) {
+		return static_cast<char> (std::toupper (ch));
+	    });
+	    if (addedCombos.insert (uppercase).second) {
+		source += DEFINE_COMBO (uppercase, value);
+		checkShaderSourceSize (source.size (), this->m_file);
 	    }
 	}
+    };
+    appendCombos (overrideCombos);
+    appendCombos (combos);
+    appendCombos (this->m_discoveredCombos);
+    appendCombos (linked.m_discoveredCombos);
 
-	for (const auto& [name, value] : this->m_link->getDiscoveredCombos ()) {
-	    std::string uppercase;
-	    std::ranges::transform (name, std::back_inserter (uppercase), ::toupper);
-
-	    if (!addedCombos.contains (uppercase)) {
-		this->m_final += DEFINE_COMBO (uppercase, value);
-		addedCombos.emplace (uppercase, true);
-	    }
-	}
-    }
-
-    // this should be the rest of the shader
-    this->m_final
-	+= this->applyFragmentTexCoordCompatibility (this->applyLinkedVaryingCompatibility (this->m_preprocessed));
-
-    // the pass itself handles shader compilation, the unit doesn't have enough information for this step
-    return this->m_final;
+    const auto body = this->applyFragmentTexCoordCompatibility (
+	this->applyLinkedVaryingCompatibility (this->m_preprocessed, linked)
+    );
+    checkShaderSourceSize (source.size () + body.size (), this->m_file);
+    source += body;
+    return source;
 }
 
 const std::vector<std::unique_ptr<Variables::ShaderVariable>>& ShaderUnit::getParameters () const {

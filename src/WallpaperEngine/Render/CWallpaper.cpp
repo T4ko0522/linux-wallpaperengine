@@ -1,8 +1,6 @@
+#include "Planning/FixedShaders.h"
 #include "CWallpaper.h"
 #include "WallpaperEngine/Logging/Log.h"
-#include "WallpaperEngine/Render/Wallpapers/CScene.h"
-#include "WallpaperEngine/Render/Wallpapers/CVideo.h"
-#include "WallpaperEngine/Render/Wallpapers/CWeb.h"
 
 #include "WallpaperEngine/Data/Model/Project.h"
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
@@ -13,16 +11,27 @@ using WallpaperEngine::Data::Utils::ScopeGuard;
 
 CWallpaper::CWallpaper (
     const Wallpaper& wallpaperData, RenderContext& context, AudioContext& audioContext,
-    const WallpaperState::TextureUVsScaling& scalingMode, const uint32_t& clampMode
+    const WallpaperState::TextureUVsScaling& scalingMode, const uint32_t& clampMode, GLuint borrowedBlit
 ) :
-    ContextAware (context), FBOProvider (nullptr), m_wallpaperData (wallpaperData), m_audioContext (audioContext),
-    m_state (scalingMode, clampMode) {
+    ContextAware (context), FBOProvider (nullptr), m_wallpaperData (wallpaperData), m_shader (borrowedBlit),
+    m_borrowedBlit (borrowedBlit != GL_NONE), m_audioContext (audioContext), m_state (scalingMode, clampMode) {
     ScopeGuard rollback ([this] { this->releaseGL (); });
     // generate the VAO to stop opengl from complaining
     glGenVertexArrays (1, &this->m_vaoBuffer);
     glBindVertexArray (this->m_vaoBuffer);
 
-    this->setupShaders ();
+    if (!this->m_borrowedBlit) {
+	this->setupShaders ();
+    }
+    this->g_Texture0 = glGetUniformLocation (this->m_shader, "g_Texture0");
+    this->a_Position = glGetAttribLocation (this->m_shader, "a_Position");
+    this->a_TexCoord = glGetAttribLocation (this->m_shader, "a_TexCoord");
+    if (this->m_borrowedBlit) {
+	if (this->g_Texture0 < 0 || this->a_Position < 0 || this->a_TexCoord < 0) {
+	    throw std::runtime_error ("prepared blit program is missing required bindings");
+	}
+	glGetUniformiv (this->m_shader, this->g_Texture0, &this->m_blitSamplerDefault);
+    }
 
     constexpr GLfloat texCoords[] = { 0.0f, 0.0f, 1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 1.0f };
 
@@ -49,7 +58,9 @@ void CWallpaper::releaseGL () {
 	if (static_cast<GLuint> (currentProgram) == this->m_shader) {
 	    glUseProgram (GL_NONE);
 	}
-	glDeleteProgram (this->m_shader);
+	if (!this->m_borrowedBlit) {
+	    glDeleteProgram (this->m_shader);
+	}
     }
 
     // destroy used buffers
@@ -72,15 +83,7 @@ void CWallpaper::setupShaders () {
     ScopeGuard releaseVertex ([vertexShaderID] { glDeleteShader (vertexShaderID); });
 
     // give shader's source code to OpenGL to be compiled
-    const char* sourcePointer = "#version 330\n"
-				"precision highp float;\n"
-				"in vec3 a_Position;\n"
-				"in vec2 a_TexCoord;\n"
-				"out vec2 v_TexCoord;\n"
-				"void main () {\n"
-				"gl_Position = vec4 (a_Position, 1.0);\n"
-				"v_TexCoord = a_TexCoord;\n"
-				"}";
+    const char* sourcePointer = Planning::blitVertex;
 
     glShaderSource (vertexShaderID, 1, &sourcePointer, nullptr);
     glCompileShader (vertexShaderID);
@@ -104,14 +107,7 @@ void CWallpaper::setupShaders () {
     ScopeGuard releaseFragment ([fragmentShaderID] { glDeleteShader (fragmentShaderID); });
 
     // give shader's source code to OpenGL to be compiled
-    sourcePointer = "#version 330\n"
-		    "precision highp float;\n"
-		    "uniform sampler2D g_Texture0;\n"
-		    "in vec2 v_TexCoord;\n"
-		    "out vec4 out_FragColor;\n"
-		    "void main () {\n"
-		    "out_FragColor = texture (g_Texture0, v_TexCoord);\n"
-		    "}";
+    sourcePointer = Planning::blitFragment;
 
     glShaderSource (fragmentShaderID, 1, &sourcePointer, nullptr);
     glCompileShader (fragmentShaderID);
@@ -153,11 +149,6 @@ void CWallpaper::setupShaders () {
     // after being liked shaders can be dettached and deleted
     glDetachShader (this->m_shader, vertexShaderID);
     glDetachShader (this->m_shader, fragmentShaderID);
-
-    // get textures
-    this->g_Texture0 = glGetUniformLocation (this->m_shader, "g_Texture0");
-    this->a_Position = glGetAttribLocation (this->m_shader, "a_Position");
-    this->a_TexCoord = glGetAttribLocation (this->m_shader, "a_TexCoord");
 }
 
 void CWallpaper::setDestinationFramebuffer (GLuint framebuffer) { this->m_destFramebuffer = framebuffer; }
@@ -283,6 +274,9 @@ void CWallpaper::render (
     // write the framebuffer as is to the screen
     glBindBuffer (GL_ARRAY_BUFFER, this->m_texCoordBuffer);
     glDrawArrays (GL_TRIANGLES, 0, 6);
+    if (this->m_borrowedBlit) {
+	glUniform1i (this->g_Texture0, this->m_blitSamplerDefault);
+    }
 
 #if !NDEBUG
     glPopDebugGroup ();
@@ -319,29 +313,3 @@ std::shared_ptr<const CFBO> CWallpaper::findFBO (const std::string& name) const 
 }
 
 std::shared_ptr<const CFBO> CWallpaper::getFBO () const { return this->m_sceneFBO; }
-
-std::unique_ptr<CWallpaper> CWallpaper::fromWallpaper (
-    const Wallpaper& wallpaper, RenderContext& context, AudioContext& audioContext,
-    WebBrowser::WebBrowserContext* browserContext, const WallpaperState::TextureUVsScaling& scalingMode,
-    const uint32_t& clampMode
-) {
-    if (wallpaper.is<Scene> ()) {
-	return std::make_unique<WallpaperEngine::Render::Wallpapers::CScene> (
-	    wallpaper, context, audioContext, scalingMode, clampMode
-	);
-    }
-
-    if (wallpaper.is<Video> ()) {
-	return std::make_unique<WallpaperEngine::Render::Wallpapers::CVideo> (
-	    wallpaper, context, audioContext, scalingMode, clampMode
-	);
-    }
-
-    if (wallpaper.is<Web> ()) {
-	return std::make_unique<WallpaperEngine::Render::Wallpapers::CWeb> (
-	    wallpaper, context, audioContext, *browserContext, scalingMode, clampMode
-	);
-    }
-
-    sLog.exception ("Unsupported wallpaper type");
-}

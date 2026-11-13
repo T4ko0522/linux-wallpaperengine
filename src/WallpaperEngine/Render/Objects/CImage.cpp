@@ -4,10 +4,11 @@
 #include "ImageGeometry.h"
 #include "PuppetAnimation.h"
 
-#include <algorithm>
+#include <functional>
 #include <iterator>
 #include <optional>
 #include <sstream>
+#include <utility>
 
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
@@ -20,55 +21,14 @@
 #include "WallpaperEngine/Data/Model/Object.h"
 #include "WallpaperEngine/Data/Model/Project.h"
 #include "WallpaperEngine/Data/Model/UserSetting.h"
-#include "WallpaperEngine/Data/Parsers/MaterialParser.h"
-#include "WallpaperEngine/Data/Parsers/PuppetParser.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Logging/Log.h"
 
 using namespace WallpaperEngine;
 using namespace WallpaperEngine::Render::Objects;
 using namespace WallpaperEngine::Render::Objects::Effects;
-using namespace WallpaperEngine::Data::Parsers;
-using namespace WallpaperEngine::Data::Builders;
 
-namespace {
-bool isMagentaNeonTint (const glm::vec3& color) { return color.r > 0.55f && color.g < 0.25f && color.b > 0.45f; }
-
-std::optional<glm::vec3> findMagentaCompositeTint (const Image& image, const std::vector<int>& skippedEffectIds) {
-    for (const auto& effect : image.effects) {
-	if (std::find (skippedEffectIds.begin (), skippedEffectIds.end (), static_cast<int> (effect->id))
-	    != skippedEffectIds.end ()) {
-	    continue;
-	}
-	if (!effect->visible->value->getBool ()) {
-	    continue;
-	}
-
-	for (const auto& passOverride : effect->passOverrides) {
-	    const auto compositeCombo = passOverride->combos.find ("COMPOSITE");
-	    if (compositeCombo == passOverride->combos.end () || compositeCombo->second != 2) {
-		continue;
-	    }
-
-	    const auto compositeColor = passOverride->constants.find ("compositecolor");
-	    if (compositeColor == passOverride->constants.end () || compositeColor->second == nullptr
-		|| compositeColor->second->value == nullptr) {
-		continue;
-	    }
-
-	    const auto tint = compositeColor->second->value->getVec3 ();
-	    if (isMagentaNeonTint (tint)) {
-		return tint;
-	    }
-	}
-    }
-
-    return std::nullopt;
-}
-
-}
-
-CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
+CImage::CImage (Wallpapers::CScene& scene, const Image& image, std::optional<Planning::ImagePlan> plan) :
     CObject (scene, image), CRenderable (scene, image, *image.model->material), ScriptableObject (scene, image),
     m_sceneSpacePosition (GL_NONE), m_copySpacePosition (GL_NONE), m_passSpacePosition (GL_NONE),
     m_texcoordCopy (GL_NONE), m_texcoordPass (GL_NONE), m_modelViewProjectionScreen (),
@@ -253,7 +213,15 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image) :
     glBindBuffer (GL_ARRAY_BUFFER, this->m_texcoordPass);
     glBufferData (GL_ARRAY_BUFFER, sizeof (texcoordPass), texcoordPass, GL_STATIC_DRAW);
 
-    this->loadPuppetMesh ();
+    if (plan) {
+	this->m_puppet = std::move (plan->puppet);
+	this->m_passPlan.emplace (std::move (plan->passPlan));
+    } else {
+	this->m_puppet = Planning::loadImagePuppet (image, scene.getScene ().project);
+    }
+    if (!this->m_puppet.mesh.vertices.empty ()) {
+	this->uploadPuppetMesh ();
+    }
 
     // compute the center of the image in scene space for rotation
     this->m_sceneCenter
@@ -301,24 +269,10 @@ void CImage::releaseBuffers () {
     }
 }
 
-void CImage::loadPuppetMesh () {
-    const auto& filename = this->getImage ().model->puppet;
-    if (!filename) {
-	return;
-    }
-
-    try {
-	const auto stream = this->getScene ().getScene ().project.assetLocator->read (*filename);
-	const std::string bytes { std::istreambuf_iterator<char> (*stream), std::istreambuf_iterator<char> () };
-	this->m_puppet = parsePuppet (bytes);
-    } catch (const std::exception& error) {
-	sLog.error ("Could not load puppet mesh ", *filename, ": ", error.what ());
-	return;
-    }
-
+void CImage::uploadPuppetMesh () {
     std::vector<glm::vec2> texcoords;
-    texcoords.reserve (this->m_puppet.vertices.size ());
-    for (const auto& vertex : this->m_puppet.vertices) {
+    texcoords.reserve (this->m_puppet.mesh.vertices.size ());
+    for (const auto& vertex : this->m_puppet.mesh.vertices) {
 	texcoords.push_back (vertex.uv);
     }
     glGenBuffers (1, &this->m_puppetSpacePosition);
@@ -329,11 +283,10 @@ void CImage::loadPuppetMesh () {
     // Upload without a VAO. The final pass binds the index buffer to its own VAO.
     glBindBuffer (GL_COPY_WRITE_BUFFER, this->m_puppetIndices);
     glBufferData (
-	GL_COPY_WRITE_BUFFER, this->m_puppet.indices.size () * sizeof (uint16_t), this->m_puppet.indices.data (),
+	GL_COPY_WRITE_BUFFER, this->m_puppet.mesh.indices.size () * sizeof (uint16_t), this->m_puppet.mesh.indices.data (),
 	GL_STATIC_DRAW
     );
     glBindBuffer (GL_COPY_WRITE_BUFFER, 0);
-    this->updatePuppetPositions ();
 }
 
 void CImage::updatePuppetPositions () {
@@ -350,13 +303,14 @@ void CImage::updatePuppetPositions () {
 	);
     }
 
-    skinPuppet (this->m_puppet, this->m_puppetLayers, this->getScene ().getTime (), this->m_puppetPositions);
+    skinPuppet (this->m_puppet.mesh, this->m_puppetLayers, this->getScene ().getTime (), this->m_puppetPositions);
+    this->uploadPuppetPositions (this->m_puppetPositions, this->m_puppet.mesh.clips.empty () ? GL_STATIC_DRAW : GL_DYNAMIC_DRAW);
+}
+
+void CImage::uploadPuppetPositions (std::span<const glm::vec3> positions, GLenum usage) {
     static_assert (sizeof (glm::vec3) == 3 * sizeof (GLfloat));
     glBindBuffer (GL_ARRAY_BUFFER, this->m_puppetSpacePosition);
-    glBufferData (
-	GL_ARRAY_BUFFER, this->m_puppetPositions.size () * sizeof (glm::vec3), this->m_puppetPositions.data (),
-	this->m_puppet.clips.empty () ? GL_STATIC_DRAW : GL_DYNAMIC_DRAW
-    );
+    glBufferData (GL_ARRAY_BUFFER, positions.size_bytes (), positions.data (), usage);
 }
 
 void CImage::setup () {
@@ -365,202 +319,32 @@ void CImage::setup () {
 	return;
     }
 
-    // TODO: CHECK ORDER OF THINGS, 2419444134'S ID 27 DEPENDS ON 104'S COMPOSITE_A WHEN OUR LAST RENDER IS ON
-    // COMPOSITE_B
-    // TODO: SUPPORT PASSTHROUGH (IT'S A SHADER)
-    if (this->m_image.model->passthrough) {
-	// passthrough images without effects are bad, do not draw them
-	if (this->m_image.effects.empty ()) {
-	    return;
-	}
-
-	// Some have attempted to declare effects with visible set to false.
-	bool allEffectsInvisible = true;
-	for (const auto& cur : this->m_image.effects) {
-	    if (cur->visible->value->getBool ()) {
-		allEffectsInvisible = false;
-		break;
-	    }
-	}
-
-	if (allEffectsInvisible) {
-	    return;
-	}
+    if (!this->m_passPlan) {
+	const auto& scene = this->getScene ();
+	this->m_passPlan.emplace (Planning::planImagePasses (
+	    this->m_image, scene.getScene ().project, scene.getContext ().getSettings (),
+	    !this->m_puppet.mesh.vertices.empty ()
+	));
+    }
+    if (!this->m_passPlan->renderable) {
+	return;
     }
 
-    const auto& debug = this->getScene ().getContext ().getSettings ().debug;
-
-    // copy pass to the composite layer
-    for (const auto& cur : this->getImage ().model->material->passes) {
-	this->m_passes.push_back (
-	    std::make_unique<CPass> (
-		*this, std::make_shared<FBOProvider> (this), *cur, std::nullopt, std::nullopt, std::nullopt
-	    )
-	);
-    }
-
-    // prepare the passes list
-    if (!debug.baseOnly && !this->getImage ().effects.empty ()) {
-	// generate the effects used by this material
-	for (const auto& cur : this->m_image.effects) {
-	    if (std::find (debug.skipEffects.begin (), debug.skipEffects.end (), static_cast<int> (cur->id))
-		!= debug.skipEffects.end ()) {
-		continue;
-	    }
-
-	    // do not add non-visible effects, this might need some adjustements tho as some effects might not be
-	    // visible but affect the output of the image...
-	    if (!cur->visible->value->getBool ()) {
-		continue;
-	    }
-
-	    const auto fboProvider = std::make_shared<FBOProvider> (this);
-
-	    // create all the fbos for this effect
-	    for (const auto& fbo : cur->effect->fbos) {
+    for (auto& group : this->m_passPlan->groups) {
+	const auto fboProvider = std::make_shared<FBOProvider> (this);
+	if (group.effect != nullptr) {
+	    for (const auto& fbo : group.effect->fbos) {
 		fboProvider->create (*fbo, this->m_texture->getFlags (), this->getSize ());
 	    }
-
-	    // TODO: MAKE USE OF ZIP OPERATOR IN BOOST? WAY OVERKILL JUST FOR THIS...
-
-	    auto curEffect = cur->effect->passes.begin ();
-	    auto endEffect = cur->effect->passes.end ();
-	    auto curOverride = cur->passOverrides.begin ();
-	    auto endOverride = cur->passOverrides.end ();
-
-	    for (; curEffect != endEffect; ++curEffect) {
-		if (!(*curEffect)->material.has_value ()) {
-		    if (!(*curEffect)->command.has_value ()) {
-			sLog.error ("Pass without material and command not supported");
-			continue;
-		    }
-
-		    if (!(*curEffect)->source.has_value ()) {
-			sLog.error ("Pass without material and source not supported");
-			continue;
-		    }
-
-		    if (!(*curEffect)->target.has_value ()) {
-			sLog.error ("Pass without material and target not supported");
-			continue;
-		    }
-
-		    if ((*curEffect)->command != Command_Copy) {
-			sLog.error ("Only copy command is supported for pass without material");
-			continue;
-		    }
-
-		    auto virtualPass
-			= std::make_unique<MaterialPass> (MaterialPass { .blending = BlendingMode_Normal,
-									 .cullmode = CullingMode_Disable,
-									 .depthtest = DepthtestMode_Disabled,
-									 .depthwrite = DepthwriteMode_Disabled,
-									 .shader = "commands/copy",
-									 .textures = { { 0, *(*curEffect)->source } },
-									 .combos = {},
-									 .constants = {} });
-
-		    const auto& config = *this->m_virtualPassess.emplace_back (std::move (virtualPass));
-
-		    // build a pass for a copy shader
-		    this->m_passes.push_back (
-			std::make_unique<CPass> (
-			    *this, fboProvider, config, std::nullopt, std::nullopt, (*curEffect)->target.value ()
-			)
-		    );
-		} else {
-		    for (auto& pass : (*curEffect)->material.value ()->passes) {
-			const auto override = curOverride != endOverride
-			    ? **curOverride
-			    : std::optional<std::reference_wrapper<const ImageEffectPassOverride>> (std::nullopt);
-			const auto target = (*curEffect)->target.has_value ()
-			    ? *(*curEffect)->target
-			    : std::optional<std::reference_wrapper<std::string>> (std::nullopt);
-
-			this->m_passes.push_back (
-			    std::make_unique<CPass> (*this, fboProvider, *pass, override, (*curEffect)->binds, target)
-			);
-		    }
-
-		    if (curOverride != endOverride) {
-			++curOverride;
-		    }
-		}
-	    }
 	}
-    }
-
-    if (!debug.baseOnly) {
-	const auto magentaCompositeTint = findMagentaCompositeTint (this->m_image, debug.skipEffects);
-	if (magentaCompositeTint.has_value ()) {
-	    auto tintOverride = std::make_unique<ImageEffectPassOverride> (ImageEffectPassOverride {
-		.id = -1,
-		.combos = {
-		    { "BLENDMODE", 30 },
-		},
-		.constants = {},
-		.textures = {},
-	    });
-	    tintOverride->constants.emplace ("color", UserSettingBuilder::fromValue (magentaCompositeTint.value ()));
-	    tintOverride->constants.emplace ("alpha", UserSettingBuilder::fromValue (1.0f));
-
-	    this->m_materials.compatibilityMaterials.emplace_back (
-		MaterialParser::load (this->getScene ().getScene ().project, "materials/effects/tint.json")
-	    );
-	    this->m_materials.compatibilityOverrides.emplace_back (std::move (tintOverride));
-
-	    this->m_passes.push_back (
-		std::make_unique<CPass> (
-		    *this, std::make_shared<FBOProvider> (this),
-		    **this->m_materials.compatibilityMaterials.back ()->passes.begin (),
-		    *this->m_materials.compatibilityOverrides.back (), std::nullopt, std::nullopt
-		)
-	    );
+	for (auto& pass : group.passes) {
+	    const auto override = pass.override ? std::make_optional (std::cref (*pass.override)) : std::nullopt;
+	    const auto binds = pass.binds ? std::make_optional (std::cref (*pass.binds)) : std::nullopt;
+	    const auto target = pass.target ? std::make_optional (std::ref (*pass.target)) : std::nullopt;
+	    auto renderPass = std::make_unique<CPass> (*this, fboProvider, *pass.material, override, binds, target, pass.id);
+	    renderPass->finishSetup ();
+	    this->m_passes.push_back (std::move (renderPass));
 	}
-    }
-
-    // extra render pass if there's any blending to be done
-    if (!debug.baseOnly && this->m_image.colorBlendMode->value->getInt () > 0) {
-	this->m_materials.colorBlending.material
-	    = MaterialParser::load (this->getScene ().getScene ().project, "materials/util/effectpassthrough.json");
-	this->m_materials.colorBlending.override = std::make_unique<ImageEffectPassOverride> (ImageEffectPassOverride {
-            .id = -1,
-            .combos = {
-                {"BLENDMODE", this->m_image.colorBlendMode->value->getInt()},
-            },
-            .constants = {},
-            .textures = {},
-        });
-
-	this->m_passes.push_back (
-	    std::make_unique<CPass> (
-		*this, std::make_shared<FBOProvider> (this),
-		**this->m_materials.colorBlending.material->passes.begin (), *this->m_materials.colorBlending.override,
-		std::nullopt, std::nullopt
-	    )
-	);
-    }
-
-    if (!this->m_puppet.vertices.empty ()) {
-	// The input already contains the material color and completed effects.
-	const auto& pass = *this->m_virtualPassess.emplace_back (
-	    std::make_unique<MaterialPass> (MaterialPass {
-		.blending = BlendingMode_Normal,
-		.cullmode = CullingMode_Disable,
-		.depthtest = DepthtestMode_Disabled,
-		.depthwrite = DepthwriteMode_Disabled,
-		.shader = "passthrough",
-		.textures = {},
-		.usertextures = {},
-		.combos = { { "TRANSFORM", 1 } },
-		.constants = {},
-	    })
-	);
-	this->m_passes.push_back (
-	    std::make_unique<CPass> (
-		*this, std::make_shared<FBOProvider> (this), pass, std::nullopt, std::nullopt, std::nullopt
-	    )
-	);
     }
 
     // if there's more than one pass the blendmode has to be moved from the beginning to the end
@@ -618,7 +402,7 @@ void CImage::setupPasses () {
 	    projection = &this->m_modelViewProjectionScreen;
 	    inverseProjection = &this->m_modelViewProjectionScreenInverse;
 
-	    if (!this->m_puppet.vertices.empty ()) {
+	    if (!this->m_puppet.mesh.vertices.empty ()) {
 		spacePosition = this->m_puppetSpacePosition;
 		texcoord = this->m_puppetTexCoord;
 		projection = &this->m_modelViewProjectionPuppet;
@@ -628,7 +412,7 @@ void CImage::setupPasses () {
 		    [this] () {
 			glBindBuffer (GL_ELEMENT_ARRAY_BUFFER, this->m_puppetIndices);
 			glDrawElements (
-			    GL_TRIANGLES, static_cast<GLsizei> (this->m_puppet.indices.size ()), GL_UNSIGNED_SHORT,
+			    GL_TRIANGLES, static_cast<GLsizei> (this->m_puppet.mesh.indices.size ()), GL_UNSIGNED_SHORT,
 			    nullptr
 			);
 		    },
@@ -658,7 +442,8 @@ void CImage::setupPasses () {
 }
 
 bool CImage::shouldRenderFinalPass (bool isLastPass) const {
-    if (!isLastPass || !this->getImage ().visible->value->getBool ()) {
+    const auto* evaluated = this->getScene ().evaluatedObject (this->getImage ());
+    if (!isLastPass || !(evaluated ? evaluated->visible : this->getImage ().visible->value->getBool ())) {
 	return false;
     }
 
@@ -718,7 +503,11 @@ void CImage::render () {
 	return;
     }
 
-    if (!this->getImage ().visible->value->getBool ()) {
+    const auto* evaluated = this->getScene ().evaluatedObject (this->getImage ());
+    if (this->m_puppet.imported && (!evaluated || evaluated->positions.size () != this->m_puppet.mesh.vertices.size ())) {
+	throw std::runtime_error ("imported puppet mesh requires a matching evaluated pose");
+    }
+    if (!(evaluated ? evaluated->visible : this->getImage ().visible->value->getBool ())) {
 	return;
     }
 
@@ -726,7 +515,12 @@ void CImage::render () {
 
     // Always update screen transform (handles rotation + parallax dynamically)
     this->updateScreenSpacePosition ();
-    if (!this->m_puppet.clips.empty ()) {
+    if (evaluated) {
+        if (!evaluated->positions.empty ()) {
+            this->uploadPuppetPositions (evaluated->positions, GL_DYNAMIC_DRAW);
+        }
+    } else if (!this->m_puppet.mesh.vertices.empty ()
+	       && (this->m_puppetPositions.empty () || !this->m_puppet.mesh.clips.empty ())) {
 	this->updatePuppetPositions ();
     }
 
@@ -919,7 +713,7 @@ void CImage::updateScreenSpacePosition () {
 
     this->m_modelViewProjectionScreen = mvp;
     this->m_modelViewProjectionScreenInverse = glm::inverse (mvp);
-    if (!this->m_puppet.vertices.empty ()) {
+    if (!this->m_puppet.mesh.vertices.empty ()) {
 	// The final pass maps centered mesh coordinates straight to the scene.
 	// Animated vertices may extend beyond the authored effect card.
 	const auto localToScene = glm::scale (glm::translate (glm::mat4 (1.0f), this->m_sceneCenter), transform.scale);

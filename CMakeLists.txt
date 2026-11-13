@@ -24,6 +24,40 @@ endif()
 
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -Wno-narrowing")
 
+function(lwe_add_evaluation_targets)
+    target_sources(legacy-scene PRIVATE
+        ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Render/Evaluation/FrameExchange.cpp)
+    if(BUILD_TESTING)
+        add_executable(scene-evaluation-contract ${PROJECT_SOURCE_DIR}/tests/abi/scene_evaluation_contract.cpp)
+        target_link_libraries(scene-evaluation-contract PRIVATE legacy-scene)
+        target_compile_options(scene-evaluation-contract PRIVATE -UNDEBUG)
+        add_test(NAME scene-evaluation-contract COMMAND scene-evaluation-contract)
+        add_executable(scene-evaluation-abi-contract ${PROJECT_SOURCE_DIR}/tests/abi/scene_evaluation_abi_contract.c)
+        target_link_libraries(scene-evaluation-abi-contract PRIVATE legacy-scene)
+        target_compile_options(scene-evaluation-abi-contract PRIVATE -UNDEBUG)
+        add_test(NAME scene-evaluation-abi-contract COMMAND scene-evaluation-abi-contract)
+        find_package(glfw3 REQUIRED)
+        add_executable(scene-evaluation-live ${PROJECT_SOURCE_DIR}/tests/abi/scene_evaluation.cpp)
+        target_link_libraries(scene-evaluation-live PRIVATE legacy-scene glfw ${CMAKE_DL_LIBS})
+        target_compile_options(scene-evaluation-live PRIVATE -UNDEBUG)
+        add_test(NAME scene-evaluation-live COMMAND scene-evaluation-live ${PROJECT_SOURCE_DIR})
+        set_tests_properties(scene-evaluation-live PROPERTIES TIMEOUT 45)
+    endif()
+endfunction()
+
+option(WALLPAPER_SCENE_ONLY "Configure only the native Scene library and its ABI tests" OFF)
+if(WALLPAPER_SCENE_ONLY)
+    if(BUILD_TESTING)
+        enable_testing()
+    endif()
+    add_subdirectory(native/legacy-scene)
+    lwe_add_evaluation_targets()
+    if(BUILD_TESTING)
+        include(native/legacy-scene/tests.cmake)
+    endif()
+    return()
+endif()
+
 find_package(X11)
 find_package(OpenGL REQUIRED)
 find_package(GLEW REQUIRED)
@@ -307,17 +341,14 @@ include_directories(
     ${DBUS_INCLUDE_DIRS})
 
 set(COMMON_SOURCES
-    src/WallpaperEngine/Assets/SceneAssets.cpp
-    src/External/MimeTypes/MimeTypes.cpp
+    src/WallpaperEngine/Render/WallpaperFactory.cpp
     src/External/MimeTypes/MimeTypes.h
 
     src/Steam/FileSystem/FileSystem.cpp
     src/Steam/FileSystem/FileSystem.h
 
-    src/WallpaperEngine/Logging/Log.cpp
     src/WallpaperEngine/Logging/Log.h
 
-    src/WallpaperEngine/Debugging/CallStack.cpp
     src/WallpaperEngine/Debugging/CallStack.h
 
     src/WallpaperEngine/Application/ApplicationContext.cpp
@@ -325,40 +356,27 @@ set(COMMON_SOURCES
     src/WallpaperEngine/Application/WallpaperApplication.cpp
     src/WallpaperEngine/Application/WallpaperApplication.h
 
-    src/WallpaperEngine/Assets/AssetLoadException.cpp
     src/WallpaperEngine/Assets/AssetLoadException.h
-    src/WallpaperEngine/Assets/AssetLocator.cpp
     src/WallpaperEngine/Assets/AssetLocator.h
 
     src/WallpaperEngine/FileSystem/Container.h
-    src/WallpaperEngine/FileSystem/Container.cpp
     src/WallpaperEngine/FileSystem/Adapters/Types.h
-    src/WallpaperEngine/FileSystem/Adapters/Directory.cpp
     src/WallpaperEngine/FileSystem/Adapters/Directory.h
-    src/WallpaperEngine/FileSystem/Adapters/Package.cpp
     src/WallpaperEngine/FileSystem/Adapters/Package.h
-    src/WallpaperEngine/FileSystem/Adapters/Virtual.cpp
     src/WallpaperEngine/FileSystem/Adapters/Virtual.h
     src/WallpaperEngine/FileSystem/Adapters/MediaCover.h
-    src/WallpaperEngine/FileSystem/Adapters/MediaCover.cpp
 
     src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp
     src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.h
-    src/WallpaperEngine/Audio/Drivers/Recorders/PlaybackRecorder.cpp
     src/WallpaperEngine/Audio/Drivers/Recorders/PlaybackRecorder.h
 
     src/WallpaperEngine/Audio/Drivers/Detectors/PulseAudioPlayingDetector.cpp
     src/WallpaperEngine/Audio/Drivers/Detectors/PulseAudioPlayingDetector.h
-    src/WallpaperEngine/Audio/Drivers/Detectors/AudioPlayingDetector.cpp
     src/WallpaperEngine/Audio/Drivers/Detectors/AudioPlayingDetector.h
 
-    src/WallpaperEngine/Audio/Drivers/AudioDriver.cpp
     src/WallpaperEngine/Audio/Drivers/AudioDriver.h
-    src/WallpaperEngine/Audio/Drivers/SDLAudioDriver.cpp
     src/WallpaperEngine/Audio/Drivers/SDLAudioDriver.h
-    src/WallpaperEngine/Audio/AudioContext.cpp
     src/WallpaperEngine/Audio/AudioContext.h
-    src/WallpaperEngine/Audio/AudioStream.cpp
     src/WallpaperEngine/Audio/AudioStream.h
 
     src/WallpaperEngine/Input/InputContext.cpp
@@ -368,31 +386,20 @@ set(COMMON_SOURCES
     src/WallpaperEngine/Input/Drivers/GLFWMouseInput.h
 
     src/WallpaperEngine/Media/MediaSource.h
-    src/WallpaperEngine/Media/MediaSource.cpp
     src/WallpaperEngine/Media/DBusMediaSource.h
     src/WallpaperEngine/Media/DBusMediaSource.cpp
 
     src/WallpaperEngine/Render/Shaders/Variables/ShaderVariable.h
-    src/WallpaperEngine/Render/Shaders/Variables/ShaderVariable.cpp
     src/WallpaperEngine/Render/Shaders/Variables/ShaderVariableFloat.h
-    src/WallpaperEngine/Render/Shaders/Variables/ShaderVariableFloat.cpp
     src/WallpaperEngine/Render/Shaders/Variables/ShaderVariableInteger.h
-    src/WallpaperEngine/Render/Shaders/Variables/ShaderVariableInteger.cpp
     src/WallpaperEngine/Render/Shaders/Variables/ShaderVariableVector2.h
-    src/WallpaperEngine/Render/Shaders/Variables/ShaderVariableVector2.cpp
     src/WallpaperEngine/Render/Shaders/Variables/ShaderVariableVector3.h
-    src/WallpaperEngine/Render/Shaders/Variables/ShaderVariableVector3.cpp
     src/WallpaperEngine/Render/Shaders/Variables/ShaderVariableVector4.h
-    src/WallpaperEngine/Render/Shaders/Variables/ShaderVariableVector4.cpp
 
     src/WallpaperEngine/Render/Shaders/Shader.h
-    src/WallpaperEngine/Render/Shaders/Shader.cpp
-    src/WallpaperEngine/Render/Shaders/ShaderUnit.cpp
     src/WallpaperEngine/Render/Shaders/ShaderUnit.h
-    src/WallpaperEngine/Render/Shaders/GLSLContext.cpp
     src/WallpaperEngine/Render/Shaders/GLSLContext.h
 
-    src/WallpaperEngine/Render/Helpers/ContextAware.cpp
     src/WallpaperEngine/Render/Helpers/ContextAware.h
 
     src/WallpaperEngine/Render/Drivers/VideoFactories.cpp
@@ -414,51 +421,32 @@ set(COMMON_SOURCES
     src/WallpaperEngine/Render/Drivers/VideoDriver.h
     src/WallpaperEngine/Render/Drivers/VideoDriver.cpp
     src/WallpaperEngine/Render/RenderContext.h
-    src/WallpaperEngine/Render/RenderContext.cpp
     src/WallpaperEngine/Render/TextureCache.h
-    src/WallpaperEngine/Render/TextureCache.cpp
-    src/WallpaperEngine/Render/FBOProvider.cpp
     src/WallpaperEngine/Render/FBOProvider.h
 
-    src/WallpaperEngine/Render/Helpers/ContextAware.cpp
     src/WallpaperEngine/Render/Helpers/ContextAware.h
 
     src/WallpaperEngine/Render/CWallpaper.h
-    src/WallpaperEngine/Render/CWallpaper.cpp
     src/WallpaperEngine/Render/WallpaperState.h
-    src/WallpaperEngine/Render/WallpaperState.cpp
     src/WallpaperEngine/Render/Wallpapers/CScene.h
-    src/WallpaperEngine/Render/Wallpapers/CScene.cpp
     src/WallpaperEngine/Render/Wallpapers/CVideo.h
     src/WallpaperEngine/Render/Wallpapers/CVideo.cpp
     src/WallpaperEngine/Render/Wallpapers/CWeb.h
     src/WallpaperEngine/Render/Wallpapers/CWeb.cpp
     src/WallpaperEngine/Render/Camera.h
-    src/WallpaperEngine/Render/Camera.cpp
     src/WallpaperEngine/Render/CObject.h
-    src/WallpaperEngine/Render/CObject.cpp
-    src/WallpaperEngine/Render/CTexture.cpp
     src/WallpaperEngine/Render/CTexture.h
     src/WallpaperEngine/Render/AlbumTexture.h
-    src/WallpaperEngine/Render/AlbumTexture.cpp
     src/WallpaperEngine/Render/TextureProvider.h
 
-    src/WallpaperEngine/Render/Objects/CRenderable.cpp
     src/WallpaperEngine/Render/Objects/CRenderable.h
     src/WallpaperEngine/Render/Objects/CImage.h
-    src/WallpaperEngine/Render/Objects/CImage.cpp
-    src/WallpaperEngine/Render/Objects/PuppetAnimation.cpp
     src/WallpaperEngine/Render/Objects/CSound.h
-    src/WallpaperEngine/Render/Objects/CSound.cpp
     src/WallpaperEngine/Render/Objects/CParticle.h
-    src/WallpaperEngine/Render/Objects/CParticle.cpp
     src/WallpaperEngine/Render/Objects/CText.h
-    src/WallpaperEngine/Render/Objects/CText.cpp
 
     src/WallpaperEngine/Render/CFBO.h
-    src/WallpaperEngine/Render/CFBO.cpp
     src/WallpaperEngine/Render/Objects/Effects/CPass.h
-    src/WallpaperEngine/Render/Objects/Effects/CPass.cpp
 
     src/WallpaperEngine/WebBrowser/CEF/RenderHandler.cpp
     src/WallpaperEngine/WebBrowser/CEF/RenderHandler.h
@@ -487,83 +475,52 @@ set(COMMON_SOURCES
     src/WallpaperEngine/Data/Model/Model.h
     src/WallpaperEngine/Data/Model/UserSetting.h
     src/WallpaperEngine/Data/Model/DynamicValue.h
-    src/WallpaperEngine/Data/Model/DynamicValue.cpp
     src/WallpaperEngine/Data/Model/Property.h
     src/WallpaperEngine/Data/Utils/TypeCaster.h
-    src/WallpaperEngine/Data/Utils/BinaryReader.cpp
     src/WallpaperEngine/Data/Utils/BinaryReader.h
     src/WallpaperEngine/Data/Utils/MemoryStream.h
     src/WallpaperEngine/Data/Utils/SFINAE.h
     src/WallpaperEngine/Data/Parsers/DynamicValueParser.h
-    src/WallpaperEngine/Data/Parsers/DynamicValueParser.cpp
-    src/WallpaperEngine/Data/Parsers/EffectParser.cpp
     src/WallpaperEngine/Data/Parsers/EffectParser.h
-    src/WallpaperEngine/Data/Parsers/ProjectParser.cpp
     src/WallpaperEngine/Data/Parsers/ProjectParser.h
-    src/WallpaperEngine/Data/Parsers/WallpaperParser.cpp
     src/WallpaperEngine/Data/Parsers/WallpaperParser.h
-    src/WallpaperEngine/Data/Parsers/UserSettingParser.cpp
     src/WallpaperEngine/Data/Parsers/UserSettingParser.h
-    src/WallpaperEngine/Data/Parsers/ObjectParser.cpp
     src/WallpaperEngine/Data/Parsers/ObjectParser.h
-    src/WallpaperEngine/Data/Parsers/MaterialParser.cpp
     src/WallpaperEngine/Data/Parsers/MaterialParser.h
-    src/WallpaperEngine/Data/Parsers/ModelParser.cpp
-    src/WallpaperEngine/Data/Parsers/PuppetParser.cpp
     src/WallpaperEngine/Data/Parsers/ModelParser.h
-    src/WallpaperEngine/Data/Parsers/ShaderConstantParser.cpp
     src/WallpaperEngine/Data/Parsers/ShaderConstantParser.h
-    src/WallpaperEngine/Data/Parsers/PackageParser.cpp
     src/WallpaperEngine/Data/Parsers/PackageParser.h
-    src/WallpaperEngine/Data/Parsers/PropertyParser.cpp
     src/WallpaperEngine/Data/Parsers/PropertyParser.h
-    src/WallpaperEngine/Data/Parsers/TextureParser.cpp
     src/WallpaperEngine/Data/Parsers/TextureParser.h
     src/WallpaperEngine/Data/Builders/ColorBuilder.h
-    src/WallpaperEngine/Data/Builders/ColorBuilder.cpp
     src/WallpaperEngine/Data/Builders/UserSettingBuilder.h
-    src/WallpaperEngine/Data/Builders/VectorBuilder.cpp
     src/WallpaperEngine/Data/Builders/VectorBuilder.h
-    src/WallpaperEngine/Data/Dumpers/StringPrinter.cpp
     src/WallpaperEngine/Data/Dumpers/StringPrinter.h
-    src/WallpaperEngine/Data/JSON.cpp
 
-    src/WallpaperEngine/VideoPlayback/MPV/GLPlayer.cpp
     src/WallpaperEngine/VideoPlayback/MPV/GLPlayer.h
-    src/WallpaperEngine/VideoPlayback/MPV/MemoryStreamProtocol.cpp
     src/WallpaperEngine/VideoPlayback/MPV/MemoryStreamProtocol.h
 
     src/WallpaperEngine/Scripting/Adapters/ObjectAdapter.h
-    src/WallpaperEngine/Scripting/Adapters/ObjectAdapter.cpp
     src/WallpaperEngine/Scripting/Adapters/VectorAdapter.h
-    src/WallpaperEngine/Scripting/Adapters/VectorAdapter.cpp
     src/WallpaperEngine/Scripting/Adapters/ScriptableObjectAdapter.h
-    src/WallpaperEngine/Scripting/Adapters/ScriptableObjectAdapter.cpp
 
     src/WallpaperEngine/Scripting/Modules/ColorModule.h
-    src/WallpaperEngine/Scripting/Modules/ColorModule.cpp
     src/WallpaperEngine/Scripting/Modules/MathModule.h
-    src/WallpaperEngine/Scripting/Modules/MathModule.cpp
     src/WallpaperEngine/Scripting/Modules/ScriptModule.h
-    src/WallpaperEngine/Scripting/Modules/ScriptModule.cpp
 
     src/WallpaperEngine/Scripting/ConsoleObject.h
-    src/WallpaperEngine/Scripting/ConsoleObject.cpp
     src/WallpaperEngine/Scripting/EngineObject.h
-    src/WallpaperEngine/Scripting/EngineObject.cpp
     src/WallpaperEngine/Scripting/InputObject.h
-    src/WallpaperEngine/Scripting/InputObject.cpp
     src/WallpaperEngine/Scripting/SceneObject.h
-    src/WallpaperEngine/Scripting/SceneObject.cpp
     src/WallpaperEngine/Scripting/ScriptEngine.h
     src/WallpaperEngine/Scripting/ScriptPropertiesObject.h
-    src/WallpaperEngine/Scripting/ScriptPropertiesObject.cpp
-    src/WallpaperEngine/Scripting/ScriptEngine.cpp
     src/WallpaperEngine/Scripting/ScriptableObject.h
-    src/WallpaperEngine/Scripting/ScriptableObject.cpp
 
     src/WallpaperEngine/Maths.h
-    src/WallpaperEngine/Maths.cpp)
+)
+
+add_subdirectory(native/legacy-scene)
+lwe_add_evaluation_targets()
 
 if(BUILD_TESTING)
     enable_testing()
@@ -611,6 +568,7 @@ add_library(
     ${DEMOMODE_SOURCES})
 
 target_link_libraries (linux-wallpaperengine-lib PUBLIC
+    legacy-scene
     Threads::Threads
     ${OPENGL_LIBRARIES}
     ${WALLPAPER_GLEW_TARGET}
@@ -637,6 +595,7 @@ target_link_libraries (linux-wallpaperengine-lib PUBLIC
 
 if (BUILD_TESTING)
     target_link_libraries (tests PRIVATE
+        legacy-scene
         Threads::Threads
         Catch2::Catch2WithMain
         ${OPENGL_LIBRARIES}
@@ -741,16 +700,13 @@ install(DIRECTORY ${TARGET_OUTPUT_DIRECTORY}/ DESTINATION .
     PATTERN "liblinux-wallpaperengine-lib.so" EXCLUDE
 )
 
-# C-facing scene entry points share the renderer used by the CLI.
-target_sources(linux-wallpaperengine-lib PRIVATE src/WallpaperEngine/ABI/Scene.cpp)
+# C-facing scene entry points are provided by legacy-scene.
+if(BUILD_TESTING)
+    include(native/legacy-scene/tests.cmake)
+endif()
 target_include_directories(linux-wallpaperengine-lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 install(FILES include/wallpaperengine/scene.h DESTINATION include/wallpaperengine)
 if(BUILD_TESTING)
-    add_executable(scene-abi-contract tests/abi/scene_contract.c)
-    set_target_properties(scene-abi-contract PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
-    target_link_libraries(scene-abi-contract PRIVATE linux-wallpaperengine-lib)
-    target_compile_options(scene-abi-contract PRIVATE -UNDEBUG)
-    add_test(NAME scene-abi-contract COMMAND scene-abi-contract)
     add_executable(audio-playback-test
         src/WallpaperEngine/Audio/Testing/PlaybackLifecycle.cpp
         src/WallpaperEngine/Audio/AudioContext.cpp
@@ -764,28 +720,6 @@ if(BUILD_TESTING)
     target_compile_options(audio-playback-test PRIVATE -UNDEBUG)
     add_test(NAME audio-playback-lifecycle COMMAND audio-playback-test)
     set_tests_properties(audio-playback-lifecycle PROPERTIES TIMEOUT 30)
-
-    add_executable(scene-abi-render tests/abi/scene_render.c)
-    set_target_properties(scene-abi-render PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
-    target_link_libraries(scene-abi-render PRIVATE linux-wallpaperengine-lib)
-    target_compile_options(scene-abi-render PRIVATE -UNDEBUG)
-    add_test(NAME scene-abi-render COMMAND scene-abi-render
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/scene
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/scene
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/broken-shader
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/authored-size
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/clock
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/parented-text)
-    set_tests_properties(scene-abi-render PROPERTIES TIMEOUT 60)
-
-    add_executable(scene-abi-media tests/abi/scene_media.c)
-    set_target_properties(scene-abi-media PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
-    target_link_libraries(scene-abi-media PRIVATE linux-wallpaperengine-lib)
-    target_compile_options(scene-abi-media PRIVATE -UNDEBUG)
-    add_test(NAME scene-abi-media COMMAND scene-abi-media
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/media
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/authored-size)
-    set_tests_properties(scene-abi-media PROPERTIES TIMEOUT 30)
 
     add_executable(audio-capture-test
         src/WallpaperEngine/Audio/Testing/CaptureReconnect.cpp
@@ -806,18 +740,6 @@ if(BUILD_TESTING)
     target_link_libraries(scene-script-clock-test PRIVATE qjs)
     add_test(NAME scene-script-clock COMMAND scene-script-clock-test)
     set_tests_properties(scene-script-clock PROPERTIES TIMEOUT 15)
-
-    add_executable(scene-abi-lifecycle tests/abi/scene_lifecycle.cpp)
-    target_link_libraries(scene-abi-lifecycle PRIVATE linux-wallpaperengine-lib ${CMAKE_DL_LIBS})
-    target_compile_options(scene-abi-lifecycle PRIVATE -UNDEBUG)
-    set_target_properties(scene-abi-lifecycle PROPERTIES ENABLE_EXPORTS ON)
-    add_test(NAME scene-abi-lifecycle COMMAND scene-abi-lifecycle
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/authored-size
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/parented-text
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/puppet-effects
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/clock
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/broken-shader)
-    set_tests_properties(scene-abi-lifecycle PROPERTIES TIMEOUT 120)
 endif()
 
 option(WALLPAPER_SANITIZE_LIFECYCLE "Build the focused scene lifecycle sanitizer test" OFF)
@@ -830,7 +752,13 @@ if(BUILD_TESTING AND WALLPAPER_SANITIZE_LIFECYCLE)
         src/WallpaperEngine/Scripting/InputObject.cpp
         src/WallpaperEngine/Scripting/SceneObject.cpp
         src/WallpaperEngine/Scripting/ScriptPropertiesObject.cpp
-        src/WallpaperEngine/Render/TextureCache.cpp)
+        src/WallpaperEngine/Render/TextureCache.cpp
+        src/WallpaperEngine/Render/Objects/CParticle.cpp
+        src/WallpaperEngine/Render/Objects/CSound.cpp
+        src/WallpaperEngine/Audio/AudioContext.cpp
+        src/WallpaperEngine/Audio/AudioStream.cpp
+        src/WallpaperEngine/Audio/Drivers/AudioDriver.cpp
+        src/WallpaperEngine/Audio/Drivers/SDLAudioDriver.cpp)
     target_link_libraries(scene-abi-lifecycle-sanitized PRIVATE linux-wallpaperengine-lib ${CMAKE_DL_LIBS})
     target_compile_options(scene-abi-lifecycle-sanitized PRIVATE
         -UNDEBUG -fsanitize=address,undefined -fno-omit-frame-pointer -O1 -g)
@@ -842,7 +770,27 @@ if(BUILD_TESTING AND WALLPAPER_SANITIZE_LIFECYCLE)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/parented-text
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/puppet-effects
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/clock
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/broken-shader)
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/broken-shader
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/particle
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/sound
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/broken-sound)
     set_tests_properties(scene-abi-lifecycle-sanitized PROPERTIES TIMEOUT 120
         ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1;UBSAN_OPTIONS=halt_on_error=1")
+endif()
+
+# Manual real-monitor ABI lifetime probe; never register the observer with CTest.
+if(BUILD_TESTING AND WAYLAND_SUPPORT_FOUND)
+    add_executable(scene-abi-hotplug tests/abi/scene_hotplug.cpp)
+    target_link_libraries(scene-abi-hotplug PRIVATE legacy-scene ${WAYLAND_LIBRARIES} ${CMAKE_DL_LIBS})
+    target_include_directories(scene-abi-hotplug PRIVATE ${WAYLAND_SUPPORT_INCLUDE_DIRS})
+    target_compile_options(scene-abi-hotplug PRIVATE -UNDEBUG)
+    set_target_properties(scene-abi-hotplug PROPERTIES ENABLE_EXPORTS ON)
+
+    add_executable(scene-hotplug-state-test tests/abi/hotplug_state_test.cpp)
+    target_compile_options(scene-hotplug-state-test PRIVATE -UNDEBUG)
+    add_test(NAME scene-hotplug-state COMMAND scene-hotplug-state-test)
+    find_program(HOTPLUG_TEST_BASH bash REQUIRED)
+    add_test(NAME scene-hotplug-log-write COMMAND ${HOTPLUG_TEST_BASH}
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/hotplug_log_test.sh)
+    set_tests_properties(scene-hotplug-state scene-hotplug-log-write PROPERTIES TIMEOUT 30)
 endif()

@@ -1,0 +1,30 @@
+{
+  "camera": {
+    "center": "0 0 0",
+    "eye": "0 0 1",
+    "up": "0 1 0"
+  },
+  "general": {
+    "orthogonalprojection": {
+      "width": 160,
+      "height": 96
+    },
+    "clearcolor": "0 0.4 0.8"
+  },
+  "objects": [
+    {
+      "id": 1,
+      "name": "Property-controlled rectangle",
+      "image": "models/rectangle.json",
+      "origin": {
+        "value": "80 48 0",
+        "script": "function advance(value) { if (engine.runtime === 0) return value; return {x: value.x + 1, y: value.y, z: value.z}; } Promise.prototype.update = advance; engine.setInterval(() => { thisScene.clearcolor.x += 1 / 16; }, 0);"
+      },
+      "visible": {
+        "value": true,
+        "user": "show"
+      },
+      "size": "64 36"
+    }
+  ]
+}

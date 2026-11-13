@@ -9,6 +9,14 @@
 #include <GL/glew.h>
 #include <GLFW/glfw3.h>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <unistd.h>
+extern "C" {
+#include <libavformat/avformat.h>
+}
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
@@ -31,6 +39,49 @@ template <typename T> T resolveNext (const char* name) {
     assert (function);
     return function;
 }
+
+// Observe the real SDL boundary: a successful scene must actually mix PCM, and
+// stop must close the device and join its callback before returning.
+struct AudioObservation {
+    SDL_AudioCallback callback = nullptr;
+    void* userdata = nullptr;
+    std::atomic<unsigned> callbacks { 0 };
+    std::atomic<unsigned> audible { 0 };
+    unsigned opened = 0;
+    unsigned closed = 0;
+    SDL_AudioDeviceID device = 0;
+} audioObservation;
+std::unordered_set<AVFormatContext*> audioInputs;
+unsigned openedAudioInputs = 0;
+unsigned failedAudioInputs = 0;
+
+void observeAudio (void*, Uint8* destination, int length) {
+    audioObservation.callback (audioObservation.userdata, destination, length);
+    ++audioObservation.callbacks;
+    for (int i = 0; i + sizeof (float) <= static_cast<size_t> (length); i += sizeof (float)) {
+	float sample;
+	std::memcpy (&sample, destination + i, sizeof (sample));
+	if (sample > 0.1f && sample < 1.0f) {
+	    ++audioObservation.audible;
+	    break;
+	}
+    }
+}
+
+struct SubscriptionObservation {
+    unsigned live = 0;
+    unsigned added = 0;
+    unsigned callbacks = 0;
+};
+std::array<SubscriptionObservation, 2> subscriptions;
+struct ListenerLifetime {
+    SubscriptionObservation& observation;
+    explicit ListenerLifetime (SubscriptionObservation& value) : observation (value) {
+	++observation.live;
+	++observation.added;
+    }
+    ~ListenerLifetime () { --observation.live; }
+};
 
 void created (GLObject object, GLuint name) {
     if (tracking && name) {
@@ -99,6 +150,80 @@ void GLAPIENTRY trackDeleteProgram (GLuint id) {
 }
 }
 
+extern "C" SDL_AudioDeviceID SDL_OpenAudioDevice (
+    const char* device, int capture, const SDL_AudioSpec* desired, SDL_AudioSpec* obtained, int changes
+) {
+    static const auto open = resolveNext<decltype (&SDL_OpenAudioDevice)> ("SDL_OpenAudioDevice");
+    assert (!capture && desired->callback && desired->format == AUDIO_F32SYS);
+    assert (!audioObservation.device);
+    auto observed = *desired;
+    audioObservation.callback = desired->callback;
+    audioObservation.userdata = desired->userdata;
+    observed.callback = observeAudio;
+    observed.userdata = nullptr;
+    const auto result = open (device, capture, &observed, obtained, changes);
+    assert (result); // The production ABI permits silent audio fallback; this test does not.
+    audioObservation.device = result;
+    ++audioObservation.opened;
+    return result;
+}
+
+extern "C" void SDL_CloseAudioDevice (SDL_AudioDeviceID device) {
+    static const auto close = resolveNext<decltype (&SDL_CloseAudioDevice)> ("SDL_CloseAudioDevice");
+    assert (device && device == audioObservation.device);
+    close (device);
+    audioObservation.device = 0;
+    ++audioObservation.closed;
+}
+
+extern "C" int
+avformat_open_input (AVFormatContext** context, const char* url, const AVInputFormat* format, AVDictionary** options) {
+    static const auto open = resolveNext<decltype (&avformat_open_input)> ("avformat_open_input");
+    const int result = open (context, url, format, options);
+    if (result == 0) {
+	assert (audioInputs.insert (*context).second);
+	++openedAudioInputs;
+    } else {
+	// Observe acquisition at the failure boundary, before create can unwind
+	// either the preceding valid input or the output device.
+	const auto deviceAtFailure = audioObservation.device;
+	const auto liveInputsAtFailure = audioInputs.size ();
+	std::printf ("failed audio open: device=%u live_inputs=%zu\n", deviceAtFailure, liveInputsAtFailure);
+	assert (deviceAtFailure != 0);
+	assert (liveInputsAtFailure == 1);
+	++failedAudioInputs;
+    }
+    return result;
+}
+
+extern "C" void avformat_close_input (AVFormatContext** context) {
+    static const auto close = resolveNext<decltype (&avformat_close_input)> ("avformat_close_input");
+    if (context && *context) {
+	assert (audioInputs.erase (*context) == 1);
+    }
+    close (context);
+}
+
+// Linux/Itanium C++ ABI interposition, as with the GL/SDL boundary above. Forward
+// registration unchanged, adding a capture whose lifetime observes actual removal
+// from MediaSource, not merely an unsubscribe request by the owner.
+#define OBSERVE_LISTENERS(method, slot)                                                                                \
+    std::function<void ()> WallpaperEngine::Media::MediaSource::method (                                               \
+	std::function<void (const MediaInfo&)> listener                                                                \
+    ) {                                                                                                                \
+	using Register = std::function<void ()> (*) (MediaSource*, std::function<void (const MediaInfo&)>);            \
+	static const auto original = resolveNext<Register> ("_ZN15WallpaperEngine5Media11MediaSource19" #method        \
+							    "ESt8functionIFvRKNS1_9MediaInfoEEE");                     \
+	auto lifetime = std::make_shared<ListenerLifetime> (subscriptions[slot]);                                      \
+	return original (this, [listener = std::move (listener), lifetime] (const MediaInfo& info) {                   \
+	    ++lifetime->observation.callbacks;                                                                         \
+	    listener (info);                                                                                           \
+	});                                                                                                            \
+    }
+OBSERVE_LISTENERS (addMetadataListener, 0)
+OBSERVE_LISTENERS (addAlbumArtListener, 1)
+#undef OBSERVE_LISTENERS
+
 // The renderer initializes GLEW on every create. Reinstall the observers after each initialization.
 extern "C" GLenum GLEWAPIENTRY glewInit () {
     const auto realInit = resolveNext<decltype (&glewInit)> ("glewInit");
@@ -146,13 +271,18 @@ void check (lwe_status actual, lwe_status expected = LWE_OK) {
 
 void* resolveGL (void*, const char* name) { return reinterpret_cast<void*> (glfwGetProcAddress (name)); }
 
-void assertReleased (const char* project, int iteration, bool rendered) {
+using ExpectedGL = std::array<bool, names.size ()>;
+constexpr ExpectedGL allGL { true, true, true, true, true, true };
+constexpr ExpectedGL sceneGL { false, false, true, true, false, false };
+constexpr ExpectedGL failedShaderGL { false, false, true, true, true, false };
+
+void assertReleased (const char* project, int iteration, ExpectedGL expected) {
     // glIs* also catches deferred program/shader deletion while still referenced by the context.
     const std::array<GLboolean (GLAPIENTRY*) (GLuint), names.size ()> exists { glIsBuffer,  glIsVertexArray,
 									       glIsTexture, glIsFramebuffer,
 									       glIsShader,  glIsProgram };
     for (size_t kind = 0; kind < names.size (); ++kind) {
-	if (rendered) {
+	if (expected[kind]) {
 	    assert (!used[kind].empty ());
 	}
 	for (const auto id : used[kind]) {
@@ -163,6 +293,29 @@ void assertReleased (const char* project, int iteration, bool rendered) {
 	}
 	used[kind].clear ();
     }
+}
+
+void assertAudioStopped (bool enabled) {
+    assert (audioObservation.device == 0);
+    assert (audioObservation.opened == audioObservation.closed);
+    assert (audioInputs.empty ());
+    assert (SDL_WasInit (SDL_INIT_AUDIO) == 0);
+    const auto callbacks = audioObservation.callbacks.load ();
+    if (enabled) {
+	SDL_Delay (100); // Longer than one requested 4096/48000 buffer.
+    }
+    assert (audioObservation.callbacks == callbacks);
+}
+
+long pssKiB () {
+    std::ifstream rollup ("/proc/self/smaps_rollup");
+    std::string line;
+    while (std::getline (rollup, line)) {
+	if (line.starts_with ("Pss:")) {
+	    return std::stol (line.substr (4));
+	}
+    }
+    return -1; // Observation only; driver/internal memory is not an acceptance claim.
 }
 
 class PersistentMediaSource final : public WallpaperEngine::Media::MediaSource {
@@ -219,12 +372,27 @@ void checkSubscriptionLifetime (const char* projectDirectory, const char* assets
     }
     assert (failed == broken);
     // The CLI shares a media source across scenes. A late publication must not access the old scene or cache.
+    for (const auto& observation : subscriptions) {
+	assert (observation.live == 0);
+    }
+    const auto before = subscriptions;
     media.emit ("After the scene is gone");
+    for (size_t i = 0; i < subscriptions.size (); ++i) {
+	assert (subscriptions[i].callbacks == before[i].callbacks);
+    }
 }
 }
 
 int main (int argc, char** argv) {
-    assert (argc == 6);
+    assert (argc == 9);
+    // Unique sink, no connection to the user's audio server.
+    char audioPath[] = "/tmp/lwe-scene-lifecycle.XXXXXX";
+    const int output = mkstemp (audioPath);
+    assert (output >= 0);
+    close (output);
+    SDL_setenv ("SDL_AUDIODRIVER", "disk", 1);
+    SDL_setenv ("SDL_DISKAUDIOFILE", audioPath, 1);
+    std::setvbuf (stdout, nullptr, _IOLBF, 0);
     const char* platform = std::getenv ("LWE_TEST_GL_PLATFORM");
 #if GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 4)
     if (platform) {
@@ -276,25 +444,45 @@ int main (int argc, char** argv) {
 	const char* project;
 	const char* assets;
 	bool broken;
+	bool audio = false;
+	bool particle = false;
+	ExpectedGL expected = allGL;
     };
     const Fixture fixtures[] = { { argv[1], argv[1], false },
 				 { argv[2], argv[2], false },
 				 { argv[3], argv[3], false },
 				 { argv[4], argv[2], false }, // Scripted text uses the shared test font.
-				 { argv[5], argv[1], true } };
-    for (const auto& fixture : fixtures) {
-	const bool broken = fixture.broken;
-	options.project_directory = string (fixture.project);
-	options.assets_directory = string (fixture.assets);
-	for (int iteration = 0; iteration < 16; ++iteration) {
+				 { argv[5], argv[1], true, false, false, failedShaderGL },
+				 { argv[6], argv[1], false, false, true },
+				 { argv[8], argv[7], true, true, false, sceneGL },
+				 { argv[7], argv[7], false, true, false, sceneGL } };
+    const auto processCounts = [] {
+	const auto count = [] (const char* path) {
+	    return std::distance (std::filesystem::directory_iterator (path), std::filesystem::directory_iterator ());
+	};
+	return std::array { count ("/proc/self/fd"), count ("/proc/self/task") };
+    };
+    // One complete warmup cycle, then the existing 16 repetitions. Each failed
+    // audio create is immediately followed by a successful audio regeneration.
+    for (int iteration = -1; iteration < 16; ++iteration) {
+	for (const auto& fixture : fixtures) {
+	    const bool broken = fixture.broken;
+	    options.audio_enabled = fixture.audio;
+	    options.volume = 128;
+	    options.project_directory = string (fixture.project);
+	    options.assets_directory = string (fixture.assets);
 	    options.generation++;
+	    const auto opened = audioObservation.opened;
+	    const auto audible = audioObservation.audible.load ();
+	    const auto inputsOpened = openedAudioInputs;
+	    const auto inputsFailed = failedAudioInputs;
+	    const auto previousSubscriptions = subscriptions;
 	    tracking = true;
 	    lwe_scene* scene = nullptr;
 	    check (lwe_scene_create (&options, &scene), broken ? LWE_FAILED : LWE_OK);
 	    if (broken) {
 		assert (!scene);
 		assert (!used[index (GLObject::Framebuffer)].empty ());
-		assert (!used[index (GLObject::Shader)].empty ());
 	    } else {
 		lwe_scene_update update {};
 		update.struct_size = sizeof (update);
@@ -304,30 +492,80 @@ int main (int argc, char** argv) {
 		update.playback_state = 1;
 		update.title = string ("Lifecycle fixture");
 		update.album = string ("Test album");
-		for (int frame = 0; frame < 2; ++frame) {
+		for (int frame = 0; frame < 3; ++frame) {
 		    update.time += update.delta_time;
 		    update.position = frame;
 		    check (lwe_scene_update_frame (scene, &update));
 		    check (lwe_scene_render (scene, &target));
 		}
+		for (size_t i = 0; i < subscriptions.size (); ++i) {
+		    assert (subscriptions[i].callbacks > previousSubscriptions[i].callbacks);
+		}
+		if (fixture.particle) {
+		    std::array<unsigned char, 4> pixel {};
+		    glBindFramebuffer (GL_FRAMEBUFFER, hostFramebuffer);
+		    glReadPixels (80, 48, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel.data ());
+		    assert ((pixel == std::array<unsigned char, 4> { 255, 255, 255, 255 }));
+		}
+		if (fixture.audio) {
+		    const auto deadline = std::chrono::steady_clock::now () + std::chrono::seconds (2);
+		    while (audioObservation.audible == audible && std::chrono::steady_clock::now () < deadline) {
+			SDL_Delay (5);
+		    }
+		    assert (audioObservation.audible > audible);
+		}
 		if (iteration % 2 == 0) {
 		    check (lwe_scene_stop (scene));
-		    assertReleased (fixture.project, iteration, true);
+		    assertReleased (fixture.project, iteration, fixture.expected);
+		    assertAudioStopped (fixture.audio);
+		    for (const auto& observation : subscriptions) {
+			assert (observation.live == 0);
+		    }
+		    const auto stoppedSubscriptions = subscriptions;
 		    check (lwe_scene_update_frame (scene, &update), LWE_STOPPED);
+		    check (lwe_scene_render (scene, &target), LWE_STOPPED);
+		    check (lwe_scene_set_property (scene, string ("unused"), string ("value")), LWE_STOPPED);
+		    for (size_t i = 0; i < subscriptions.size (); ++i) {
+			assert (subscriptions[i].callbacks == stoppedSubscriptions[i].callbacks);
+		    }
+		    check (lwe_scene_stop (scene));
 		}
 		check (lwe_scene_destroy (&scene));
 		assert (!scene);
 	    }
-	    assertReleased (fixture.project, iteration, !broken && iteration % 2 != 0);
+	    assertReleased (
+		fixture.project, iteration, !broken && iteration % 2 == 0 ? ExpectedGL {} : fixture.expected
+	    );
+	    assert (audioObservation.opened == opened + fixture.audio);
+	    assertAudioStopped (fixture.audio);
+	    assert (openedAudioInputs == inputsOpened + fixture.audio);
+	    assert (failedAudioInputs == inputsFailed + (fixture.audio && broken));
+	    for (size_t i = 0; i < subscriptions.size (); ++i) {
+		assert (subscriptions[i].added > previousSubscriptions[i].added);
+		assert (subscriptions[i].live == 0);
+	    }
+	    const auto callbacks = audioObservation.callbacks.load ();
+	    // Whole-process FD/thread/PSS values include driver/library caches and
+	    // asynchronous workers. Record them; only owned resources have zero-live
+	    // assertions above. This does not certify driver-internal reclamation.
+	    const auto counts = processCounts ();
+	    std::printf (
+		"lifecycle %s iteration=%d fd=%ld threads=%ld audio_open=%u audio_close=%u callbacks=%u audible=%u "
+		"subscriptions=%u/%u audio_inputs=%zu gl_live=0 pss_kib=%ld\n",
+		fixture.project, iteration, counts[0], counts[1], audioObservation.opened, audioObservation.closed,
+		callbacks, audioObservation.audible.load (), subscriptions[0].live, subscriptions[1].live,
+		audioInputs.size (), pssKiB ()
+	    );
 	    tracking = false;
 	    assert (glIsFramebuffer (hostFramebuffer) && glIsTexture (hostTexture));
 	}
     }
     checkSubscriptionLifetime (argv[1], argv[1], false);
-    checkSubscriptionLifetime (argv[argc - 1], argv[1], true);
+    checkSubscriptionLifetime (argv[5], argv[1], true);
 
     glDeleteFramebuffers (1, &hostFramebuffer);
     glDeleteTextures (1, &hostTexture);
     glfwDestroyWindow (window);
     glfwTerminate ();
+    unlink (audioPath);
 }

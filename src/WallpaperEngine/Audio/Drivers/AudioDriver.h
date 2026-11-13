@@ -17,6 +17,7 @@ namespace Drivers {
 	virtual ~AudioDriver () = default;
 
 	virtual void update ();
+	virtual void setSessionGain (float gain, bool muted) = 0;
 
 	[[nodiscard]] virtual bool isPlaybackAvailable () const = 0;
 	[[nodiscard]] virtual AVSampleFormat getFormat () const = 0;

@@ -1,3 +1,6 @@
+#include "WallpaperEngine/Render/Planning/PassInputs.h"
+#include "WallpaperEngine/Render/Planning/BorrowedPrograms.h"
+#include "WallpaperEngine/Render/Planning/ScenePlan.h"
 #include "CPass.h"
 #include <sstream>
 #include <utility>
@@ -11,6 +14,7 @@
 
 #include "WallpaperEngine/Render/CFBO.h"
 #include "WallpaperEngine/Render/Objects/CImage.h"
+#include "WallpaperEngine/Render/Wallpapers/CScene.h"
 
 #include "WallpaperEngine/Render/Shaders/Variables/ShaderVariable.h"
 #include "WallpaperEngine/Render/Shaders/Variables/ShaderVariableFloat.h"
@@ -46,13 +50,13 @@ CPass::CPass (
     CRenderable& renderable, std::shared_ptr<const FBOProvider> fboProvider, const MaterialPass& pass,
     std::optional<std::reference_wrapper<const ImageEffectPassOverride>> override,
     std::optional<std::reference_wrapper<const TextureMap>> binds,
-    std::optional<std::reference_wrapper<std::string>> target
+    std::optional<std::reference_wrapper<std::string>> target, std::string_view plannedPass
 ) :
     Helpers::ContextAware (renderable), m_renderable (renderable), m_fboProvider (std::move (fboProvider)),
     m_pass (pass), m_binds (binds.has_value () ? binds.value ().get () : DEFAULT_BINDS),
     m_override (override.has_value () ? override.value ().get () : DEFAULT_OVERRIDE), m_target (target),
     m_blendingmode (pass.blending), m_vao (GL_NONE) {
-    this->setupShaders ();
+    this->setupProgram (plannedPass);
     glGenVertexArrays (1, &m_vao);
 }
 
@@ -63,7 +67,9 @@ CPass::~CPass () {
     if (static_cast<GLuint> (currentProgram) == this->m_programID) {
 	glUseProgram (GL_NONE);
     }
-    glDeleteProgram (this->m_programID);
+    if (this->m_ownedShader) {
+	glDeleteProgram (this->m_programID);
+    }
 }
 
 std::shared_ptr<const TextureProvider> CPass::resolveTexture (
@@ -303,77 +309,182 @@ void CPass::bindTextureOverrides (uint32_t currentTexture, std::shared_ptr<const
     }
 }
 
+const void* CPass::uniformAddress (UniformType type, const void* value) {
+    switch (type) {
+	case Vector2:
+	    return glm::value_ptr (*static_cast<const glm::vec2*> (value));
+	case Vector3:
+	    return glm::value_ptr (*static_cast<const glm::vec3*> (value));
+	case Vector4:
+	    return glm::value_ptr (*static_cast<const glm::vec4*> (value));
+	case Matrix3:
+	    return glm::value_ptr (*static_cast<const glm::mat3*> (value));
+	case Matrix4:
+	    return glm::value_ptr (*static_cast<const glm::mat4*> (value));
+	default:
+	    return value;
+    }
+}
+
+void CPass::uploadUniform (GLint id, UniformType type, GLsizei count, const void* values) {
+    switch (type) {
+	case Double:
+	    glUniform1dv (id, count, static_cast<const double*> (values));
+	    break;
+	case Float:
+	    glUniform1fv (id, count, static_cast<const float*> (values));
+	    break;
+	case Integer:
+	    glUniform1iv (id, count, static_cast<const int*> (values));
+	    break;
+	case Vector4:
+	    glUniform4fv (id, count, static_cast<const float*> (values));
+	    break;
+	case Vector3:
+	    glUniform3fv (id, count, static_cast<const float*> (values));
+	    break;
+	case Vector2:
+	    glUniform2fv (id, count, static_cast<const float*> (values));
+	    break;
+	case Matrix4:
+	    glUniformMatrix4fv (id, count, GL_FALSE, static_cast<const float*> (values));
+	    break;
+	case Matrix3:
+	    glUniformMatrix3fv (id, count, GL_FALSE, static_cast<const float*> (values));
+	    break;
+    }
+}
+
 void CPass::setupRenderReferenceUniforms () {
-    // add reference uniforms
     for (const auto& value : this->m_referenceUniforms | std::views::values) {
-	switch (value->type) {
-	    case Double:
-		glUniform1d (value->id, *static_cast<const double*> (*value->value));
-		break;
-	    case Float:
-		glUniform1f (value->id, *static_cast<const float*> (*value->value));
-		break;
-	    case Integer:
-		glUniform1i (value->id, *static_cast<const int*> (*value->value));
-		break;
-	    case Vector4:
-		glUniform4fv (value->id, 1, glm::value_ptr (*static_cast<const glm::vec4*> (*value->value)));
-		break;
-	    case Vector3:
-		glUniform3fv (value->id, 1, glm::value_ptr (*static_cast<const glm::vec3*> (*value->value)));
-		break;
-	    case Vector2:
-		glUniform2fv (value->id, 1, glm::value_ptr (*static_cast<const glm::vec2*> (*value->value)));
-		break;
-	    case Matrix4:
-		glUniformMatrix4fv (
-		    value->id, 1, GL_FALSE, glm::value_ptr (*static_cast<const glm::mat4*> (*value->value))
-		);
-		break;
-	    case Matrix3:
-		glUniformMatrix3fv (
-		    value->id, 1, GL_FALSE, glm::value_ptr (*static_cast<const glm::mat3*> (*value->value))
-		);
-		break;
-	}
+	uploadUniform (value->id, value->type, 1, uniformAddress (value->type, *value->value));
     }
 }
 
 void CPass::setupRenderUniforms () {
-    // add uniforms
     for (const auto& value : this->m_uniforms | std::views::values) {
-	switch (value->type) {
-	    case Double:
-		glUniform1dv (value->id, value->count, static_cast<const double*> (value->value));
+	uploadUniform (value->id, value->type, value->count, uniformAddress (value->type, value->value));
+    }
+}
+
+void CPass::restoreUniformDefaults () const {
+    for (const auto& uniform : m_uniformDefaults) {
+	std::visit (
+	    [&uniform] (const auto& values) {
+		uploadUniform (uniform.id, uniform.type, uniform.count, values.data ());
+	    },
+	    uniform.values
+	);
+    }
+}
+
+void CPass::finishSetup () {
+    if (m_ownedShader) {
+	return;
+    }
+
+    // One prepared program can serve passes with different uniform bindings.
+    // Preserve its linked defaults for uniforms and array elements a pass does
+    // not write. Every draw restores exactly the elements it changed, so even
+    // a later attach observes the original values.
+    const auto capture = [this] (const std::string& name, GLint id, UniformType type, GLsizei count) -> GLsizei {
+	if (id < 0) {
+	    return 0;
+	}
+	const char* uniformName = name.c_str ();
+	GLuint index = GL_INVALID_INDEX;
+	glGetUniformIndices (m_programID, 1, &uniformName, &index);
+	if (index == GL_INVALID_INDEX) {
+	    throw std::runtime_error ("prepared program has no uniform reflection for " + name);
+	}
+
+	GLint actualType = 0;
+	GLint activeCount = 0;
+	glGetActiveUniformsiv (m_programID, 1, &index, GL_UNIFORM_TYPE, &actualType);
+	glGetActiveUniformsiv (m_programID, 1, &index, GL_UNIFORM_SIZE, &activeCount);
+	GLenum expectedType = GL_NONE;
+	size_t components = 1;
+	switch (type) {
+	    case Integer:
+		expectedType = GL_INT;
 		break;
 	    case Float:
-		glUniform1fv (value->id, value->count, static_cast<const float*> (value->value));
+		expectedType = GL_FLOAT;
 		break;
-	    case Integer:
-		glUniform1iv (value->id, value->count, static_cast<const int*> (value->value));
-		break;
-	    // TODO: THESE MIGHT NEED SPECIAL TREATMENT? IDK ONLY SUPPORT 1 FOR NOW
-	    case Vector4:
-		glUniform4fv (value->id, 1, glm::value_ptr (*static_cast<const glm::vec4*> (value->value)));
-		break;
-	    case Vector3:
-		glUniform3fv (value->id, 1, glm::value_ptr (*static_cast<const glm::vec3*> (value->value)));
+	    case Double:
+		expectedType = GL_DOUBLE;
 		break;
 	    case Vector2:
-		glUniform2fv (value->id, 1, glm::value_ptr (*static_cast<const glm::vec2*> (value->value)));
+		expectedType = GL_FLOAT_VEC2;
+		components = 2;
 		break;
-	    case Matrix4:
-		glUniformMatrix4fv (
-		    value->id, 1, GL_FALSE, glm::value_ptr (*static_cast<const glm::mat4*> (value->value))
-		);
+	    case Vector3:
+		expectedType = GL_FLOAT_VEC3;
+		components = 3;
+		break;
+	    case Vector4:
+		expectedType = GL_FLOAT_VEC4;
+		components = 4;
 		break;
 	    case Matrix3:
-		glUniformMatrix3fv (
-		    value->id, 1, GL_FALSE, glm::value_ptr (*static_cast<const glm::mat3*> (value->value))
-		);
+		expectedType = GL_FLOAT_MAT3;
+		components = 9;
+		break;
+	    case Matrix4:
+		expectedType = GL_FLOAT_MAT4;
+		components = 16;
 		break;
 	}
+	const bool integerBinding = type == Integer
+	    && (actualType == GL_BOOL || actualType == GL_SAMPLER_2D || actualType == GL_SAMPLER_2D_SHADOW
+		|| actualType == GL_INT_SAMPLER_2D || actualType == GL_UNSIGNED_INT_SAMPLER_2D);
+	if ((!integerBinding && static_cast<GLenum> (actualType) != expectedType) || activeCount < 1) {
+	    throw std::runtime_error ("prepared program uniform is incompatible with renderer binding: " + name);
+	}
+	const bool isArray = glGetUniformLocation (m_programID, (name + "[0]").c_str ()) == id;
+	if (!isArray && count != 1) {
+	    throw std::runtime_error ("prepared program uniform must be an array: " + name);
+	}
+	// The driver may optimize away a tail of an otherwise correctly sized array.
+	count = std::min (count, activeCount);
+	UniformDefault uniform { id, type, count, {} };
+	if (type == Integer) {
+	    uniform.values = std::vector<GLint> (count);
+	} else if (type == Double) {
+	    if (!glGetUniformdv || !glUniform1dv) {
+		throw std::runtime_error ("prepared program requires double uniform support: " + name);
+	    }
+	    uniform.values = std::vector<GLdouble> (count);
+	} else {
+	    uniform.values = std::vector<GLfloat> (components * count);
+	}
+	for (GLsizei i = 0; i < count; ++i) {
+	    const GLint location
+		= i == 0 ? id : glGetUniformLocation (m_programID, (name + "[" + std::to_string (i) + "]").c_str ());
+	    if (location < 0) {
+		throw std::runtime_error ("prepared program uniform array has a missing location: " + name);
+	    }
+	    if (type == Integer) {
+		glGetUniformiv (m_programID, location, std::get<std::vector<GLint>> (uniform.values).data () + i);
+	    } else if (type == Double) {
+		glGetUniformdv (m_programID, location, std::get<std::vector<GLdouble>> (uniform.values).data () + i);
+	    } else {
+		glGetUniformfv (
+		    m_programID, location, std::get<std::vector<GLfloat>> (uniform.values).data () + components * i
+		);
+	    }
+	}
+	m_uniformDefaults.push_back (std::move (uniform));
+	return count;
+    };
+    for (const auto& value : m_uniforms | std::views::values) {
+	value->count = capture (value->name, value->id, value->type, value->count);
     }
+    for (const auto& value : m_referenceUniforms | std::views::values) {
+	capture (value->name, value->id, value->type, 1);
+    }
+    capture ("g_Texture0Rotation", g_Texture0Rotation, Vector4, 1);
+    capture ("g_Texture0Translation", g_Texture0Translation, Vector2, 1);
 }
 
 void CPass::setupRenderAttributes () const {
@@ -477,6 +588,7 @@ void CPass::render () {
     }
 
     this->setupRenderFramebuffer ();
+    ScopeGuard restoreUniforms ([this] { this->restoreUniformDefaults (); });
     this->setupRenderTexture ();
     this->setupRenderUniforms ();
     this->setupRenderReferenceUniforms ();
@@ -521,7 +633,7 @@ const MaterialPass& CPass::getPass () const { return this->m_pass; }
 
 std::optional<std::reference_wrapper<std::string>> CPass::getTarget () const { return this->m_target; }
 
-Render::Shaders::Shader* CPass::getShader () const { return this->m_shader.get (); }
+Render::Shaders::Shader* CPass::getShader () const { return this->m_shader; }
 
 GLuint CPass::getProgramID () const { return this->m_programID; }
 
@@ -572,39 +684,45 @@ GLuint CPass::compileShader (const char* shader, GLuint type) {
     return shaderID;
 }
 
-void CPass::setupShaders () {
+void CPass::setupProgram (std::string_view plannedPass) {
     // ensure the constants are defined
     const auto texture0 = this->m_renderable.getTexture ();
 
-    // copy the combos from the pass
-    this->m_combos.insert (this->m_pass.combos.begin (), this->m_pass.combos.end ());
+    const auto combos = Planning::passCombos (this->m_pass, texture0 ? texture0->getFormat () : TextureFormat_UNKNOWN);
 
-    // TODO: THE VALUES ARE THE SAME AS THE ENUMERATION, SO MAYBE IT HAS TO BE SPECIFIED FOR THE TEXTURE 0 OF ALL
-    // ELEMENTS?
-    if (texture0 != nullptr) {
-	if (texture0->getFormat () == TextureFormat_RG88) {
-	    this->m_combos.insert_or_assign ("TEX0FORMAT", 8);
-	} else if (texture0->getFormat () == TextureFormat_R8) {
-	    this->m_combos.insert_or_assign ("TEX0FORMAT", 9);
+    if (auto* programs = this->m_renderable.getScene ().getBorrowedPrograms ()) {
+	const std::string passId
+	    = "object/" + std::to_string (this->m_renderable.getId ()) + "/" + std::string (plannedPass);
+	this->m_shader = &programs->plan ().shader (passId);
+	if (this->m_shader->getCombos () != combos) {
+	    throw std::runtime_error ("texture shader inputs changed after planning for " + passId);
 	}
+	this->m_programID = programs->take (passId);
+    } else {
+	const std::string& shaderName = this->m_override.shaderOverride.value_or (this->m_pass.shader);
+	this->m_ownedShader = std::make_unique<Render::Shaders::Shader> (
+	    this->m_renderable.getAssetLocator (), shaderName, combos, this->m_override.combos,
+	    Planning::passTextures (this->m_pass), Planning::overrideTextures (this->m_override),
+	    this->m_override.constants
+	);
+	this->m_shader = this->m_ownedShader.get ();
+	this->compileProgram (shaderName);
     }
 
-    // TODO: REVIEW THE SHADER TEXTURES HERE, THE ONES PASSED ON TO THE SHADER SHOULD NOT BE IN THE LIST
-    // TODO: USED TO BUILD THE TEXTURES LATER
-    // use the combos copied from the pass so it includes the texture format
-    const std::string& shaderName
-	= this->m_override.shaderOverride.has_value () ? this->m_override.shaderOverride.value () : this->m_pass.shader;
+    ScopeGuard rollback ([this] {
+	if (this->m_ownedShader) {
+	    glDeleteProgram (this->m_programID);
+	}
+    });
+    this->setupShaderVariables ();
+    this->setupUniforms ();
+    this->setupAttributes ();
+    this->g_Texture0Rotation = glGetUniformLocation (this->m_programID, "g_Texture0Rotation");
+    this->g_Texture0Translation = glGetUniformLocation (this->m_programID, "g_Texture0Translation");
+    rollback.cancel ();
+}
 
-    TextureMap passTextures = this->m_pass.textures;
-    for (const auto& [index, texture] : this->m_pass.usertextures) {
-	passTextures.insert_or_assign (index, texture);
-    }
-
-    this->m_shader = std::make_unique<Render::Shaders::Shader> (
-	this->m_renderable.getAssetLocator (), shaderName, this->m_combos, this->m_override.combos, passTextures,
-	this->m_override.textures, this->m_override.constants
-    );
-
+void CPass::compileProgram (const std::string& shaderName) {
     const auto [vertex, fragment]
 	= Shaders::GLSLContext::get ().toGlsl (this->m_shader->vertex (), this->m_shader->fragment ());
 
@@ -654,16 +772,6 @@ void CPass::setupShaders () {
     glDetachShader (this->m_programID, vertexShaderID);
     glDetachShader (this->m_programID, fragmentShaderID);
 
-    // first setup the default values, these will be overwritten by future values
-    this->setupShaderVariables ();
-    // setup uniforms
-    this->setupUniforms ();
-    // setup attributes too
-    this->setupAttributes ();
-    // get information from the program, like uniforms, etc
-    // support three textures for now
-    this->g_Texture0Rotation = glGetUniformLocation (this->m_programID, "g_Texture0Rotation");
-    this->g_Texture0Translation = glGetUniformLocation (this->m_programID, "g_Texture0Translation");
     releaseProgram.cancel ();
 }
 
@@ -832,16 +940,15 @@ void CPass::setupUniforms () {
     const auto& recorder = this->m_renderable.getScene ().getAudioContext ().getRecorder ();
 
     // lighting variables
-    this->addUniform ("g_LightAmbientColor", sceneData.colors.ambient->value->getVec3 ());
-    this->addUniform ("g_LightSkylightColor", sceneData.colors.skylight->value->getVec3 ());
-    // register variables like brightness and alpha with some default value
-    this->addUniform ("g_Brightness", renderable.getBrightness ());
-    this->addUniform ("g_UserAlpha", renderable.getUserAlpha ());
-    this->addUniform ("g_Alpha", renderable.getAlpha ());
-    this->addUniform ("g_Color", renderable.getColor ());
-    this->addUniform ("g_Color4", renderable.getColor4 ());
+    this->addUniform ("g_LightAmbientColor", &sceneData.colors.ambient->value->getVec3 ());
+    this->addUniform ("g_LightSkylightColor", &sceneData.colors.skylight->value->getVec3 ());
+    this->addUniform ("g_Brightness", &renderable.getBrightness ());
+    this->addUniform ("g_UserAlpha", &renderable.getUserAlpha ());
+    this->addUniform ("g_Alpha", &renderable.getAlpha ());
+    this->addUniform ("g_Color", &renderable.getColor ());
+    this->addUniform ("g_Color4", &renderable.getColor4 ());
     if (!this->m_uniforms.contains ("g_CompositeColor")) {
-	this->addUniform ("g_CompositeColor", renderable.getCompositeColor ());
+	this->addUniform ("g_CompositeColor", &renderable.getCompositeColor ());
     }
     // add some external variables
     this->addUniform ("g_Time", &this->getContext ().getFrame ().time);
@@ -869,13 +976,43 @@ void CPass::setupUniforms () {
 }
 
 void CPass::addAttribute (const std::string& name, GLint type, GLint elements, const GLuint* value) {
-    const GLint id = glGetAttribLocation (this->m_programID, name.c_str ());
+    const GLint id = floatAttributeLocation (name.c_str ());
 
     if (id == -1) {
 	return;
     }
 
     this->m_attribs.push_back (std::make_unique<AttribEntry> (id, name, type, elements, value));
+}
+
+GLint CPass::floatAttributeLocation (const char* name) const {
+    const GLint location = glGetAttribLocation (m_programID, name);
+    if (m_ownedShader || location < 0) {
+	return location;
+    }
+
+    GLint count = 0;
+    GLint maxLength = 0;
+    glGetProgramiv (m_programID, GL_ACTIVE_ATTRIBUTES, &count);
+    glGetProgramiv (m_programID, GL_ACTIVE_ATTRIBUTE_MAX_LENGTH, &maxLength);
+    std::vector<char> activeName (std::max (1, maxLength));
+    for (GLint i = 0; i < count; ++i) {
+	GLint size = 0;
+	GLenum type = GL_NONE;
+	glGetActiveAttrib (m_programID, i, activeName.size (), nullptr, &size, &type, activeName.data ());
+	if (glGetAttribLocation (m_programID, activeName.data ()) != location) {
+	    continue;
+	}
+	const bool floatType
+	    = type == GL_FLOAT || type == GL_FLOAT_VEC2 || type == GL_FLOAT_VEC3 || type == GL_FLOAT_VEC4;
+	if (floatType && size == 1 && !std::string_view (activeName.data ()).ends_with ("[0]")) {
+	    return location;
+	}
+	break;
+    }
+    throw std::runtime_error (
+	std::string ("prepared program attribute is incompatible with renderer binding: ") + name
+    );
 }
 
 template <typename T> void CPass::addUniform (const std::string& name, UniformType type, T value) {

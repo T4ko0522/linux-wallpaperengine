@@ -1,8 +1,8 @@
 #pragma once
 
-#include <map>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "GLSLContext.h"
 #include "WallpaperEngine/Assets/AssetLocator.h"
@@ -27,23 +27,8 @@ public:
 	const ShaderConstantMap& constants, const TextureMap& passTextures, const TextureMap& overrideTextures,
 	const ComboMap& combos, const ComboMap& overrideCombos
     );
-    ~ShaderUnit () = default;
-
-    /**
-     * Links this shader unit with another unit so they're treated as one
-     *
-     * @param unit
-     */
-    void linkToUnit (const ShaderUnit* unit);
-    /**
-     * @return The shader unit linked to this unit (if any)
-     */
-    [[nodiscard]] const ShaderUnit* getLinkedUnit () const;
-
-    /**
-     * @return The unit's source code already compiled and ready to be used by OpenGL
-     */
-    [[nodiscard]] const std::string& compile ();
+    [[nodiscard]] std::string
+    prepareSource (const ShaderUnit& linked, const ComboMap& combos, const ComboMap& overrideCombos) const;
 
     /**
      * @return The parameters the shader unit has as input
@@ -53,32 +38,18 @@ public:
      * @return The textures this shader unit requires
      */
     [[nodiscard]] const TextureMap& getTextures () const;
-    /**
-     * @return The combos set for this shader unit by the configuration
-     */
-    [[nodiscard]] const ComboMap& getCombos () const;
-    /**
-     * @return Other combos detected by this shader unit during the preprocess
-     */
-    [[nodiscard]] const ComboMap& getDiscoveredCombos () const;
-
-protected:
-    /**
-     * Extracts any and all possible shader combo configurations
-     * available in this shader unit, prepares includes
-     * and lays the ground for the actual code to be ready
-     */
-    void preprocess ();
 
 private:
+    struct PreprocessInputs;
+    void preprocess (const PreprocessInputs& inputs);
     /**
      * Parses the input shader looking for possible combo values that are required for it to properly work
      */
-    void preprocessVariables ();
+    void preprocessVariables (const PreprocessInputs& inputs);
     /**
      * Parses the input shader looking for include directives to extract the full list of included files
      */
-    void preprocessIncludes ();
+    void preprocessIncludes (const AssetLocator& assetLocator);
     /**
      * Parses the input shader looking for require directives and resolves them into generated code
      */
@@ -99,7 +70,7 @@ private:
     /**
      * Adjusts vertex varyings when a workshop shader declares a narrower vertex type than its fragment peer.
      */
-    [[nodiscard]] std::string applyLinkedVaryingCompatibility (std::string source) const;
+    [[nodiscard]] std::string applyLinkedVaryingCompatibility (std::string source, const ShaderUnit& linked) const;
     /**
      * Adjusts fragment shaders that use wide texture coordinates as vec2 values in Wallpaper Engine effects.
      */
@@ -109,9 +80,8 @@ private:
      * Parses a COMBO value to add the proper define to the code
      *
      * @param content The parameter configuration
-     * @param defaultValue
      */
-    void parseComboConfiguration (const std::string& content, int defaultValue = 0);
+    void parseComboConfiguration (const std::string& content, const PreprocessInputs& inputs);
     /**
      * Parses a parameter extra metadata created by wallpaper engine
      *
@@ -119,9 +89,11 @@ private:
      * @param name The name of the variable in the shader (for actual variable declaration)
      * @param content The parameter configuration
      */
-    void parseParameterConfiguration (const std::string& type, const std::string& name, const std::string& content);
+    void parseParameterConfiguration (
+	const std::string& type, const std::string& name, const std::string& content, const PreprocessInputs& inputs
+    );
     /**
-     * The type of shder unit we have
+     * The shader stage
      */
     GLSLContext::UnitType m_type;
     /**
@@ -129,58 +101,18 @@ private:
      */
     std::string m_file;
     /**
-     * Shader's original contents
-     */
-    std::string m_content;
-    /**
-     * Includes content to be added on compilation
-     */
-    std::string m_includes;
-    /**
      * Shader's content after the preprocessing step
      */
     std::string m_preprocessed;
-    /**
-     * Shader's code after the compilation of glslang and spirv
-     */
-    std::string m_final;
     /**
      * The parameters the shader needs
      */
     std::vector<std::unique_ptr<Variables::ShaderVariable>> m_parameters = {};
     /**
-     * Pre-defined values for the combos
-     */
-    const ComboMap& m_combos;
-    /**
-     * Pre-defined overriden values for the combos
-     */
-    const ComboMap& m_overrideCombos;
-    /**
      * The combos discovered in the pre-processing step that were not in the combos list
      */
     ComboMap m_discoveredCombos = {};
-    /**
-     * The combos used by this unit that should be added
-     */
-    std::map<std::string, bool> m_usedCombos = {};
-    /**
-     * The constants defined for this unit
-     */
-    const ShaderConstantMap& m_constants;
-    /** The textures that are already applied to this shader */
-    const TextureMap& m_passTextures;
-    /** The textures that are being overridden */
-    const TextureMap& m_overrideTextures;
     /** The default textures to use when a texture is not applied in a given slot */
     TextureMap m_defaultTextures = {};
-    /**
-     * The shader unit this unit is linked to
-     */
-    const ShaderUnit* m_link;
-    /**
-     * The container to source files from
-     */
-    const AssetLocator& m_assetLocator;
 };
 }

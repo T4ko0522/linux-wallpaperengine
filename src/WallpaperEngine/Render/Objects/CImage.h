@@ -4,6 +4,7 @@
 #include "PuppetAnimation.h"
 #include "WallpaperEngine/Render/CObject.h"
 #include "WallpaperEngine/Render/Objects/Effects/CPass.h"
+#include "WallpaperEngine/Render/Planning/ImagePlan.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
 
 #include "WallpaperEngine/Render/Shaders/Shader.h"
@@ -12,6 +13,7 @@
 #include "WallpaperEngine/Scripting/ScriptableObject.h"
 
 #include <glm/vec3.hpp>
+#include <span>
 #include <vector>
 
 using namespace WallpaperEngine;
@@ -25,13 +27,18 @@ class CPass;
 namespace WallpaperEngine::Render::Objects {
 class CImage final : public CRenderable, public ScriptableObject {
 public:
-    CImage (Wallpapers::CScene& scene, const Image& image);
+    CImage (
+	Wallpapers::CScene& scene, const Image& image,
+	std::optional<Planning::ImagePlan> plan = std::nullopt
+    );
     ~CImage () override;
 
     void setup () override;
     void render () override;
 
     [[nodiscard]] const Image& getImage () const;
+    [[nodiscard]] bool isInitialized () const { return m_initialized; }
+    [[nodiscard]] const Planning::LoadedImagePuppet& getPuppet () const { return m_puppet; }
     [[nodiscard]] glm::vec2 getSize () const;
 
     [[nodiscard]] GLuint getSceneSpacePosition () const;
@@ -61,9 +68,10 @@ protected:
     void updateScreenSpacePosition ();
 
 private:
-    void loadPuppetMesh ();
+    void uploadPuppetMesh ();
     void releaseBuffers ();
     void updatePuppetPositions ();
+    void uploadPuppetPositions (std::span<const glm::vec3> positions, GLenum usage);
     ResolvedTransform updateGeometryBuffers ();
     [[nodiscard]] glm::vec2 resolveGeometrySize (float sceneWidth, float sceneHeight, glm::vec3& origin) const;
     void updateScenePosition (
@@ -85,7 +93,7 @@ private:
     GLuint m_puppetSpacePosition = GL_NONE;
     GLuint m_puppetTexCoord = GL_NONE;
     GLuint m_puppetIndices = GL_NONE;
-    Data::Model::PuppetModel m_puppet;
+    Planning::LoadedImagePuppet m_puppet;
     std::vector<PuppetLayer> m_puppetLayers;
     std::vector<glm::vec3> m_puppetPositions;
 
@@ -108,22 +116,13 @@ private:
 
     const Image& m_image;
 
+    std::optional<Planning::ImagePassPlan> m_passPlan;
     std::vector<std::unique_ptr<Effects::CPass>> m_passes;
-    std::vector<MaterialPassUniquePtr> m_virtualPassess = {};
 
     glm::vec4 m_pos = {};
     glm::vec3 m_sceneCenter = {};
     glm::vec2 m_size = {};
 
     bool m_initialized = false;
-
-    struct {
-	struct {
-	    MaterialUniquePtr material;
-	    ImageEffectPassOverrideUniquePtr override;
-	} colorBlending;
-	std::vector<MaterialUniquePtr> compatibilityMaterials = {};
-	std::vector<ImageEffectPassOverrideUniquePtr> compatibilityOverrides = {};
-    } m_materials;
 };
 } // namespace WallpaperEngine::Render::Objects

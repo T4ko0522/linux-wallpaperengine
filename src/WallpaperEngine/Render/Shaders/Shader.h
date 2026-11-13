@@ -1,21 +1,17 @@
 #pragma once
 
-#include <iostream>
-#include <map>
-#include <vector>
+#include <string>
 
-#include "../TextureProvider.h"
-#include "WallpaperEngine/Render/Shaders/Variables/ShaderVariable.h"
-
-#include "GLSLContext.h"
 #include "ShaderUnit.h"
 
-#include "WallpaperEngine/Data/Model/Types.h"
-
 namespace WallpaperEngine::Render::Shaders {
-using json = nlohmann::json;
-using namespace WallpaperEngine::Render;
-using namespace WallpaperEngine::Data::Model;
+
+// Owned source pair after includes, COMBOs and compatibility corrections.
+// GLSL syntax and linkage are validated by the subsequent glslang conversion.
+struct PreparedShaderSources {
+    std::string vertex;
+    std::string fragment;
+};
 
 /**
  * A basic shader loader that adds basic function definitions to every loaded shader
@@ -27,9 +23,7 @@ public:
 	Variables::ShaderVariable* fragment;
     };
     /**
-     * Compiler constructor, loads the given shader file and prepares
-     * the pre-processing and compilation of the shader, adding
-     * required definitions if needed
+     * Loads and preprocesses the shader pair with the pass configuration.
      *
      * @param assetLocator The asset locator where to ask for assets for
      * @param filename The file to load
@@ -43,14 +37,10 @@ public:
 	const AssetLocator& assetLocator, std::string filename, const ComboMap& combos, const ComboMap& overrideCombos,
 	const TextureMap& textures, const TextureMap& overrideTextures, const ShaderConstantMap& constants
     );
-    /**
-     * @return The vertex's shader coude for OpenGL to use
-     */
-    const std::string& vertex ();
-    /**
-     * @return The fragment's shader code for OpenGL to use
-     */
-    const std::string& fragment ();
+    [[nodiscard]] PreparedShaderSources prepareSources () const;
+    [[nodiscard]] PreparedShaderSources takeSources ();
+    [[nodiscard]] const std::string& vertex () const;
+    [[nodiscard]] const std::string& fragment () const;
     /**
      * @return The vertex shader unit
      */
@@ -60,7 +50,7 @@ public:
      */
     [[nodiscard]] const ShaderUnit& getFragment () const;
     /**
-     * @return The list of combos available for this shader after compilation
+     * @return The base COMBOs supplied by the pass
      */
     [[nodiscard]] const std::map<std::string, int>& getCombos () const;
     /**
@@ -80,21 +70,7 @@ private:
      * The fragment shader unit used in this shader
      */
     ShaderUnit m_fragment;
-    /**
-     * The shader file this instance is loading
-     */
-    std::string m_file;
-    /**
-     * The parameters the shader needs
-     */
-    std::vector<Variables::ShaderVariable*> m_parameters = {};
-    /**
-     * The combos the shader should be generated with
-     */
-    const ComboMap& m_combos;
-    /**
-     * The list of textures the pass knows about
-     */
-    const TextureMap m_passTextures;
+    ComboMap m_combos;
+    PreparedShaderSources m_sources;
 };
 } // namespace WallpaperEngine::Render::Shaders

@@ -1,0 +1,26 @@
+execute_process(COMMAND "${READELF}" -d "${LIBRARY}"
+    RESULT_VARIABLE status OUTPUT_VARIABLE dynamic ERROR_VARIABLE error)
+if(NOT status EQUAL 0)
+    message(FATAL_ERROR "readelf failed: ${error}")
+endif()
+if(dynamic MATCHES "NEEDED[^\n]*(libcef|libglfw|libglut)")
+    message(FATAL_ERROR "Scene links a browser or output library: ${dynamic}")
+endif()
+execute_process(COMMAND "${NM}" -D -C "${LIBRARY}"
+    RESULT_VARIABLE status OUTPUT_VARIABLE symbols ERROR_VARIABLE error)
+if(NOT status EQUAL 0)
+    message(FATAL_ERROR "nm failed: ${error}")
+endif()
+if(symbols MATCHES "WallpaperEngine::(Application::|WebBrowser::|Render::Drivers::)|CWallpaper::fromWallpaper|cef_[a-z]|glfw[A-Z]")
+    message(FATAL_ERROR "Scene contains legacy application/output/browser symbols")
+endif()
+foreach(entry create update_frame render resize set_property stop destroy error)
+    if(NOT symbols MATCHES " T lwe_scene_${entry}(\n|$)")
+        message(FATAL_ERROR "Missing public C ABI entry: lwe_scene_${entry}")
+    endif()
+endforeach()
+
+# MPV is an explicit interim dependency for Scene video TEX playback.
+if(NOT dynamic MATCHES "NEEDED[^\n]*libmpv")
+    message(FATAL_ERROR "Expected the documented interim Scene video-texture dependency on libmpv")
+endif()

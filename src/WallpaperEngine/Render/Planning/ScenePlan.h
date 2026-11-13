@@ -1,0 +1,54 @@
+#pragma once
+#include "ImagePlan.h"
+#include "TextPlan.h"
+#include "WallpaperEngine/Data/Assets/Texture.h"
+#include "WallpaperEngine/Data/Model/Project.h"
+#include "WallpaperEngine/Data/Model/Wallpaper.h"
+#include "WallpaperEngine/Render/Shaders/Shader.h"
+#include <set>
+
+namespace WallpaperEngine::Render::Planning {
+struct PlannedVariant {
+    std::string passId;
+    std::string name;
+    std::string vertex;
+    std::string fragment;
+    bool roundtrip = true;
+};
+class ScenePlan {
+public:
+    // When supplied, the batch must cover every authored puppet in scene order.
+    // Index storage is consumed by the plan.
+    explicit ScenePlan (const Data::Model::Scene& scene, Evaluation::ImportedPuppetMeshes* importedMeshes = nullptr);
+    std::vector<PlannedVariant> variants;
+
+    // Attach consumes the movable per-scene resources. Shader metadata and
+    // generated particle/bloom data must outlive the renderer that uses them.
+    ImagePlan takeImage (int id);
+    std::unique_ptr<TextFont> takeTextFont (int id);
+    [[nodiscard]] Shaders::Shader& shader (const std::string& passId) const;
+    [[nodiscard]] const Data::Model::ImageEffectPassOverride& particleOverride (int id) const;
+    [[nodiscard]] Data::Model::Object* bloomForSize (uint32_t width, uint32_t height) const;
+    [[nodiscard]] bool requiresReprepare (const Data::Model::Property& property) const;
+    void checkScriptCompatibility () const;
+
+private:
+    void
+    addObject (const Data::Model::Object& object, const Data::Model::Project& project, LoadedImagePuppet puppet = {});
+    void addPass (
+	const std::string& id, const Data::Model::MaterialPass& pass,
+	const Data::Model::ImageEffectPassOverride* override, Data::Assets::TextureFormat format,
+	const Assets::AssetLocator& locator
+    );
+    void append (PlannedVariant variant);
+    void trackSelector (const Data::Model::UserSetting& setting);
+    std::map<int, ImagePlan> images;
+    std::map<int, std::unique_ptr<TextFont>> fonts;
+    std::map<std::string, std::unique_ptr<Shaders::Shader>> shaders;
+    std::map<int, Data::Model::ImageEffectPassOverride> particleOverrides;
+    std::set<const Data::Model::Property*> reprepareProperties;
+    Data::Model::ObjectUniquePtr bloom;
+    size_t sourceBytes = 0;
+    bool scriptedSelector = false;
+};
+}

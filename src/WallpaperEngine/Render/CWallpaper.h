@@ -1,7 +1,6 @@
 #pragma once
 
 #include <GL/glew.h>
-#include <GLFW/glfw3.h>
 #include <optional>
 
 #include "WallpaperEngine/Assets/AssetLocator.h"
@@ -151,7 +150,7 @@ public:
 protected:
     CWallpaper (
 	const Wallpaper& wallpaperData, RenderContext& context, AudioContext& audioContext,
-	const WallpaperState::TextureUVsScaling& scalingMode, const uint32_t& clampMode
+	const WallpaperState::TextureUVsScaling& scalingMode, const uint32_t& clampMode, GLuint borrowedBlit = GL_NONE
     );
 
     /**
@@ -178,8 +177,10 @@ private:
     GLuint m_texCoordBuffer = GL_NONE;
     GLuint m_positionBuffer = GL_NONE;
     GLuint m_shader = GL_NONE;
+    bool m_borrowedBlit = false;
     // shader variables
     GLint g_Texture0 = GL_NONE;
+    GLint m_blitSamplerDefault = 0;
     GLint a_Position = GL_NONE;
     GLint a_TexCoord = GL_NONE;
     /** The framebuffer to draw the background to */

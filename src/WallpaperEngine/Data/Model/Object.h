@@ -586,9 +586,8 @@ public:
 };
 
 /**
- * Text object data. Phase 1 of text support covers only static text;
- * dynamic (script-driven) text captures the script source for a future
- * pass but renders whatever initial value the scene provides.
+ * Text object data. Static content and script-driven text use the same
+ * setting; CText refreshes glyphs when its evaluated value changes.
  */
 struct TextData {
     /** Initial text content to render (for scripted text, this is the `value` placeholder) */

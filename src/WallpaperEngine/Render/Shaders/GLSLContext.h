@@ -1,10 +1,8 @@
 #pragma once
 
-#include <memory>
-#include <ostream>
-#include <sstream>
+#include <nlohmann/json_fwd.hpp>
 #include <string>
-#include <vector>
+#include <utility>
 
 namespace WallpaperEngine::Render::Shaders {
 class GLSLContext {
@@ -14,14 +12,16 @@ public:
      */
     enum UnitType { UnitType_Vertex = 0, UnitType_Fragment = 1 };
 
-    GLSLContext ();
-    ~GLSLContext ();
+    GLSLContext (const GLSLContext&) = delete;
+    GLSLContext& operator= (const GLSLContext&) = delete;
 
     [[nodiscard]] std::pair<std::string, std::string> toGlsl (const std::string& vertex, const std::string& fragment);
+    [[nodiscard]] nlohmann::json reflectGlsl (const std::string& vertex, const std::string& fragment);
 
     [[nodiscard]] static GLSLContext& get ();
 
 private:
-    static std::unique_ptr<GLSLContext> sInstance;
+    GLSLContext ();
+    ~GLSLContext ();
 };
 } // namespace WallpaperEngine::Render::Shaders

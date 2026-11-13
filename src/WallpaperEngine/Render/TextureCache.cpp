@@ -1,3 +1,4 @@
+#include "Planning/TextureAsset.h"
 #include "TextureCache.h"
 
 #include "AlbumTexture.h"
@@ -66,17 +67,7 @@ std::shared_ptr<const TextureProvider> TextureCache::resolve (const std::string&
     // search for the texture in all the different containers just in case
     for (const auto* locator : this->getContext ().getAssetLocators ()) {
 	try {
-	    const auto contents = locator->texture (filename);
-	    auto stream = BinaryReader (contents);
-
-	    // Create metadata loader lambda that captures the assetLocator
-	    // so we need to construct the full path here
-	    auto metadataLoader = [locator] (const std::string& metaFilename) -> std::string {
-		std::filesystem::path fullPath = std::filesystem::path ("materials") / metaFilename;
-		return locator->readString (fullPath);
-	    };
-
-	    auto parsedTexture = TextureParser::parse (stream, filename, metadataLoader);
+	    auto parsedTexture = Planning::loadTextureAsset (*locator, filename);
 	    auto texture = std::make_shared<CTexture> (this->getContext (), std::move (parsedTexture));
 
 #if !NDEBUG

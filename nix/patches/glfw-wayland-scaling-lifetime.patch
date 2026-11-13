@@ -1,0 +1,24 @@
+From 42dc1ffaee922629cf503dac5888b95a2f7532ce Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Camilla=20L=C3=B6wy?= <elmindreda@elmindreda.org>
+Date: Fri, 8 Mar 2024 15:22:36 +0100
+Subject: [PATCH] Wayland: Fix leak of surface scaling objects
+
+Backport source changes only; upstream README context is for post-3.4.
+
+diff --git a/src/wl_window.c b/src/wl_window.c
+index 218b4efd02..9a411155f4 100644
+--- a/src/wl_window.c
++++ b/src/wl_window.c
+@@ -2183,6 +2183,12 @@ void _glfwDestroyWindowWayland(_GLFWwindow* window)
+     if (window == _glfw.wl.keyboardFocus)
+         _glfw.wl.keyboardFocus = NULL;
+ 
++    if (window->wl.fractionalScale)
++        wp_fractional_scale_v1_destroy(window->wl.fractionalScale);
++
++    if (window->wl.scalingViewport)
++        wp_viewport_destroy(window->wl.scalingViewport);
++
+     if (window->wl.activationToken)
+         xdg_activation_token_v1_destroy(window->wl.activationToken);
+ 

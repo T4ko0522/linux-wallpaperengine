@@ -43,6 +43,9 @@ CObject::ResolvedTransform CObject::localTransform (const Object& object) {
 }
 
 CObject::ResolvedTransform CObject::resolveTransform (const Object& object) const {
+    if (const auto* state = this->getScene ().evaluatedObject (object)) {
+        return { state->origin, state->scale, state->angle };
+    }
     constexpr int kMaxParentDepth = 32;
 
     // Walk up the parent chain leaf-first, bounded by kMaxParentDepth to guard

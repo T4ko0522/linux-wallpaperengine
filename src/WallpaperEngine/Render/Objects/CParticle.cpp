@@ -1,3 +1,6 @@
+#include "WallpaperEngine/Render/Planning/PassInputs.h"
+#include "WallpaperEngine/Render/Planning/BorrowedPrograms.h"
+#include "WallpaperEngine/Render/Planning/ScenePlan.h"
 #include "CParticle.h"
 
 #include "WallpaperEngine/Data/Model/Property.h"
@@ -1644,17 +1647,16 @@ void CParticle::setupPass () {
 
     const auto& firstPass = **m_particle.material->material->passes.begin ();
 
-    // Build override with particle-specific combos
-    m_passOverride = std::make_unique<ImageEffectPassOverride> ();
-    m_passOverride->combos["THICKFORMAT"] = 1;
-    if (m_useRopeRenderer) {
-	m_passOverride->shaderOverride = "genericropeparticle";
+    auto* programs = getScene ().getBorrowedPrograms ();
+    auto currentOverride = Planning::particleOverride (m_particle, m_spritesheetFrames > 0);
+    if (!programs) {
+	m_passOverride = std::make_unique<ImageEffectPassOverride> (std::move (currentOverride));
     }
-    if (m_spritesheetFrames > 0) {
-	m_passOverride->combos["SPRITESHEET"] = 1;
-    }
-    if (m_useTrailRenderer) {
-	m_passOverride->combos["TRAILRENDERER"] = 1;
+    const auto& passOverride = programs ? programs->plan ().particleOverride (getId ()) : *m_passOverride;
+    if (programs
+	&& (passOverride.combos != currentOverride.combos
+	    || passOverride.shaderOverride != currentOverride.shaderOverride)) {
+	throw std::runtime_error ("particle shader inputs changed after planning");
     }
 
     // Force texture 0 to use the input (particle texture) rather than the shader's
@@ -1683,7 +1685,8 @@ void CParticle::setupPass () {
     }
 
     // Create CPass with the WP particle shader
-    m_pass = new Effects::CPass (*this, m_passFBOProvider, firstPass, *m_passOverride, m_passBinds, std::nullopt);
+    m_pass
+	= new Effects::CPass (*this, m_passFBOProvider, firstPass, passOverride, m_passBinds, std::nullopt, "particle");
 
     // Set destination to scene FBO and input to particle texture
     m_pass->setDestination (getScene ().getFBO ());
@@ -1707,21 +1710,19 @@ void CParticle::setupPass () {
     glBindBuffer (GL_ARRAY_BUFFER, m_vbo);
     glBindBuffer (GL_ELEMENT_ARRAY_BUFFER, m_ebo);
 
-    const GLuint program = m_pass->getProgramID ();
-
     if (m_useRopeRenderer) {
 	// Rope vertex layout: 7 attributes, 26 floats/vertex, stride=104 bytes
 	// a_PositionVec4(4) + a_TexCoordVec4(4) + a_TexCoordVec4C1(4) + a_TexCoordVec4C2(4)
 	// + a_TexCoordVec4C3(4) + a_TexCoordC4(2) + a_Color(4) = 26
 	const GLsizei stride = sizeof (float) * ROPE_FLOATS_PER_VERTEX;
 
-	const GLint loc0 = glGetAttribLocation (program, "a_PositionVec4");
-	const GLint loc1 = glGetAttribLocation (program, "a_TexCoordVec4");
-	const GLint loc2 = glGetAttribLocation (program, "a_TexCoordVec4C1");
-	const GLint loc3 = glGetAttribLocation (program, "a_TexCoordVec4C2");
-	const GLint loc4 = glGetAttribLocation (program, "a_TexCoordVec4C3");
-	const GLint loc5 = glGetAttribLocation (program, "a_TexCoordC4");
-	const GLint loc6 = glGetAttribLocation (program, "a_Color");
+	const GLint loc0 = m_pass->floatAttributeLocation ("a_PositionVec4");
+	const GLint loc1 = m_pass->floatAttributeLocation ("a_TexCoordVec4");
+	const GLint loc2 = m_pass->floatAttributeLocation ("a_TexCoordVec4C1");
+	const GLint loc3 = m_pass->floatAttributeLocation ("a_TexCoordVec4C2");
+	const GLint loc4 = m_pass->floatAttributeLocation ("a_TexCoordVec4C3");
+	const GLint loc5 = m_pass->floatAttributeLocation ("a_TexCoordC4");
+	const GLint loc6 = m_pass->floatAttributeLocation ("a_Color");
 
 	if (loc0 >= 0) {
 	    glEnableVertexAttribArray (loc0);
@@ -1756,11 +1757,11 @@ void CParticle::setupPass () {
 	// a_Position(3) + a_TexCoordVec4(4) + a_Color(4) + a_TexCoordVec4C1(4) + a_TexCoordC2(2) = 17
 	const GLsizei stride = sizeof (float) * SPRITE_FLOATS_PER_VERTEX;
 
-	const GLint loc0 = glGetAttribLocation (program, "a_Position");
-	const GLint loc1 = glGetAttribLocation (program, "a_TexCoordVec4");
-	const GLint loc2 = glGetAttribLocation (program, "a_Color");
-	const GLint loc3 = glGetAttribLocation (program, "a_TexCoordVec4C1");
-	const GLint loc4 = glGetAttribLocation (program, "a_TexCoordC2");
+	const GLint loc0 = m_pass->floatAttributeLocation ("a_Position");
+	const GLint loc1 = m_pass->floatAttributeLocation ("a_TexCoordVec4");
+	const GLint loc2 = m_pass->floatAttributeLocation ("a_Color");
+	const GLint loc3 = m_pass->floatAttributeLocation ("a_TexCoordVec4C1");
+	const GLint loc4 = m_pass->floatAttributeLocation ("a_TexCoordC2");
 
 	if (loc0 >= 0) {
 	    glEnableVertexAttribArray (loc0);
@@ -1788,6 +1789,7 @@ void CParticle::setupPass () {
 
     setupGeometryCallbacks ();
     setupParticleUniforms ();
+    m_pass->finishSetup ();
 }
 
 void CParticle::setupGeometryCallbacks () {

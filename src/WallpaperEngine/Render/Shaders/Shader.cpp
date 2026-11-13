@@ -1,19 +1,4 @@
-#include <fstream>
-#include <string>
-#include <utility>
-
-// shader compiler
-#include <WallpaperEngine/Render/Shaders/Shader.h>
-#include <regex>
-
-#include "WallpaperEngine/Render/Shaders/Variables/ShaderVariable.h"
-
-#include "GLSLContext.h"
-#include "WallpaperEngine/Assets/AssetLoadException.h"
-#include "WallpaperEngine/Assets/AssetLocator.h"
-#include "WallpaperEngine/FileSystem/Container.h"
-
-using namespace WallpaperEngine::Assets;
+#include "Shader.h"
 
 namespace WallpaperEngine::Render::Shaders {
 Shader::Shader (
@@ -28,15 +13,18 @@ Shader::Shader (
 	GLSLContext::UnitType_Fragment, filename, assetLocator.fragmentShader (filename), assetLocator, constants,
 	textures, overrideTextures, combos, overrideCombos
     ),
-    m_file (std::move (filename)), m_combos (combos), m_passTextures (textures) {
-    // link shaders between them
-    this->m_vertex.linkToUnit (&this->m_fragment);
-    this->m_fragment.linkToUnit (&this->m_vertex);
-}
+    m_combos (combos), m_sources {
+	m_vertex.prepareSource (m_fragment, combos, overrideCombos),
+	m_fragment.prepareSource (m_vertex, combos, overrideCombos),
+    } { }
 
-const std::string& Shader::vertex () { return this->m_vertex.compile (); }
+PreparedShaderSources Shader::prepareSources () const { return this->m_sources; }
 
-const std::string& Shader::fragment () { return this->m_fragment.compile (); }
+PreparedShaderSources Shader::takeSources () { return std::move (this->m_sources); }
+
+const std::string& Shader::vertex () const { return this->m_sources.vertex; }
+
+const std::string& Shader::fragment () const { return this->m_sources.fragment; }
 
 const ShaderUnit& Shader::getVertex () const { return this->m_vertex; }
 

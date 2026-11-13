@@ -9,6 +9,7 @@ namespace WallpaperEngine::Audio {
 class AudioContext;
 namespace Drivers {
     class SDLAudioDriver;
+    class ManagedAudioDriver;
 }
 
 /** A decoded stream that remains registered with the audio driver for its lifetime.
@@ -24,6 +25,7 @@ public:
 
 private:
     friend class Drivers::SDLAudioDriver;
+    friend class Drivers::ManagedAudioDriver;
 
     void mix (uint8_t* destination, int length, int volume) noexcept;
 

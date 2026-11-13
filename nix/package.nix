@@ -8,8 +8,15 @@
 }:
 let
   inherit (pkgs) lib;
+  glfw =
+    if frozen then
+      pkgs.glfw
+    else
+      pkgs.glfw.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./patches/glfw-wayland-scaling-lifetime.patch ];
+      });
 in
-pkgs.linux-wallpaperengine.overrideAttrs (
+(pkgs.linux-wallpaperengine.override { inherit glfw; }).overrideAttrs (
   old:
   {
     inherit src version;
@@ -43,6 +50,7 @@ pkgs.linux-wallpaperengine.overrideAttrs (
     installPhase = ''
       runHook preInstall
       install -Dm755 output/tests "$out/bin/linux-wallpaperengine-tests"
+      install -Dm755 lib/liblegacy-scene.so "$out/lib/liblegacy-scene.so"
       runHook postInstall
     '';
     postInstall = null;

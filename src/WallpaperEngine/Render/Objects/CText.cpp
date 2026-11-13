@@ -1,7 +1,11 @@
 #include "CText.h"
 #include "TextGeometry.h"
+#include "WallpaperEngine/Render/Planning/BorrowedPrograms.h"
+#include "WallpaperEngine/Render/Planning/FixedShaders.h"
+#include "WallpaperEngine/Render/Planning/ScenePlan.h"
+#include "WallpaperEngine/Render/Planning/TextPlan.h"
 
-#include <filesystem>
+#include <utility>
 #include <vector>
 
 #include <ft2build.h>
@@ -21,41 +25,6 @@
 using namespace WallpaperEngine::Render::Objects;
 
 namespace {
-// TODO: Phase 2 – load font from wallpaper's materials/fonts/ using AssetLocator
-// Phase 1 uses a system font instead of the font shipped by the wallpaper.
-// Wallpaper Engine bundles .ttf files in `materials/fonts/`; wiring those in
-// is deferred to Phase 2 along with dynamic/scripted text.
-const std::vector<std::string> kFontCandidates = {
-    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/TTF/DejaVuSans.ttf",
-    "/usr/share/fonts/dejavu/DejaVuSans.ttf",
-    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-};
-
-const char* kVertexShader = R"glsl(
-#version 330 core
-layout(location = 0) in vec2 aPos;
-layout(location = 1) in vec2 aUV;
-uniform mat4 uMVP;
-out vec2 vUV;
-void main() {
-    vUV = aUV;
-    gl_Position = uMVP * vec4(aPos, 0.0, 1.0);
-}
-)glsl";
-
-const char* kFragmentShader = R"glsl(
-#version 330 core
-in vec2 vUV;
-uniform sampler2D uTexture;
-uniform vec4 uColor;
-out vec4 FragColor;
-void main() {
-    float coverage = texture(uTexture, vUV).r;
-    FragColor = vec4(uColor.rgb, uColor.a * coverage);
-}
-)glsl";
-
 GLuint compileShader (GLenum type, const char* source) {
     GLuint shader = glCreateShader (type);
     glShaderSource (shader, 1, &source, nullptr);
@@ -97,17 +66,18 @@ CText::~CText () {
     if (m_vao != 0) {
 	glDeleteVertexArrays (1, &m_vao);
     }
-    if (m_program != 0) {
-	glDeleteProgram (m_program);
+    if (m_program != GL_NONE) {
+	GLint current = GL_NONE;
+	glGetIntegerv (GL_CURRENT_PROGRAM, &current);
+	if (static_cast<GLuint> (current) == m_program) {
+	    glUseProgram (GL_NONE);
+	}
+	if (!getScene ().getBorrowedPrograms ()) {
+	    glDeleteProgram (m_program);
+	}
     }
     if (m_texture != 0) {
 	glDeleteTextures (1, &m_texture);
-    }
-    if (m_ftFace != nullptr) {
-	FT_Done_Face (m_ftFace);
-    }
-    if (m_ftLibrary != nullptr) {
-	FT_Done_FreeType (m_ftLibrary);
     }
 }
 
@@ -115,23 +85,37 @@ void CText::setup () {
     const bool scripted = m_text.text->value->getScriptSource ().has_value ();
     const auto& text = m_text.text->value->getString ();
 
-    // Nothing to render and no script to produce text later → bail.
-    if (text.empty () && !scripted) {
-	return;
-    }
-
-    if (!initFreeType ()) {
-	return;
-    }
-
-    if (!loadEmbeddedFont () && !loadSystemFont ()) {
+    auto* programs = getScene ().getBorrowedPrograms ();
+    m_font
+	= programs ? programs->plan ().takeTextFont (getId ()) : Planning::prepareTextFont (m_text, getAssetLocator ());
+    if (!m_font) {
 	return;
     }
 
     m_lastPixelSize = computeEffectivePixelSize (this->resolveTransform (m_text).scale);
-    FT_Set_Pixel_Sizes (m_ftFace, 0, static_cast<FT_UInt> (m_lastPixelSize));
+    FT_Set_Pixel_Sizes (m_font->face (), 0, static_cast<FT_UInt> (m_lastPixelSize));
 
-    buildShader ();
+    if (programs) {
+	m_program = programs->take ("object/" + std::to_string (getId ()) + "/text");
+	if (glGetAttribLocation (m_program, "aPos") != 0 || glGetAttribLocation (m_program, "aUV") != 1) {
+	    throw std::runtime_error ("prepared text program has incorrect attribute locations");
+	}
+    } else {
+	compileProgram ();
+    }
+    if (m_program != GL_NONE) {
+	m_uMVP = glGetUniformLocation (m_program, "uMVP");
+	m_uColor = glGetUniformLocation (m_program, "uColor");
+	m_uTexture = glGetUniformLocation (m_program, "uTexture");
+    }
+    if (programs) {
+	if (m_uMVP < 0 || m_uColor < 0 || m_uTexture < 0) {
+	    throw std::runtime_error ("prepared text program is missing required uniforms");
+	}
+	glGetUniformfv (m_program, m_uMVP, m_mvpDefault.data ());
+	glGetUniformfv (m_program, m_uColor, m_colorDefault.data ());
+	glGetUniformiv (m_program, m_uTexture, &m_samplerDefault);
+    }
     // Scripted text may have an empty placeholder; use a single space so the
     // glyph texture has non-zero dimensions until the script produces a value.
     rebuildTextureFrom (text.empty () ? std::string (" ") : text);
@@ -141,65 +125,9 @@ void CText::setup () {
     }
 
     m_valid = m_texture != 0 && m_program != 0 && m_vao != 0;
-}
-
-bool CText::initFreeType () {
-    if (FT_Init_FreeType (&m_ftLibrary) == 0) {
-	return true;
+    if (programs && !m_valid) {
+	throw std::runtime_error ("could not set up prepared text object " + std::to_string (getId ()));
     }
-    sLog.error ("CText: FT_Init_FreeType failed for object ", m_text.name);
-    return false;
-}
-
-bool CText::loadEmbeddedFont () {
-    // Wallpapers packed in .pkg don't expose physical paths, so we read the font
-    // into memory and use FT_New_Memory_Face. m_fontData must outlive the face.
-    // `systemfont_*` references signal "use a system font"; let the fallback handle them.
-    if (m_text.font.empty () || m_text.font.rfind ("systemfont_", 0) == 0) {
-	return false;
-    }
-
-    try {
-	auto stream = getAssetLocator ().read (m_text.font);
-	stream->seekg (0, std::ios::end);
-	const auto size = stream->tellg ();
-	stream->seekg (0, std::ios::beg);
-	m_fontData.resize (static_cast<size_t> (size));
-	stream->read (reinterpret_cast<char*> (m_fontData.data ()), size);
-
-	if (FT_New_Memory_Face (
-		m_ftLibrary, m_fontData.data (), static_cast<FT_Long> (m_fontData.size ()), 0, &m_ftFace
-	    )
-	    == 0) {
-	    return true;
-	}
-
-	sLog.error ("CText: FT_New_Memory_Face failed for '", m_text.font, "', falling back to system font");
-    } catch (const std::exception& e) {
-	sLog.error ("CText: cannot read font '", m_text.font, "': ", e.what (), ", falling back to system font");
-    }
-
-    m_fontData.clear ();
-    return false;
-}
-
-bool CText::loadSystemFont () {
-    std::string fontPath;
-    for (const auto& candidate : kFontCandidates) {
-	if (std::filesystem::exists (candidate)) {
-	    fontPath = candidate;
-	    break;
-	}
-    }
-    if (fontPath.empty ()) {
-	sLog.error ("CText: no usable system font found");
-	return false;
-    }
-    if (FT_New_Face (m_ftLibrary, fontPath.c_str (), 0, &m_ftFace) != 0) {
-	sLog.error ("CText: FT_New_Face failed for ", fontPath);
-	return false;
-    }
-    return true;
 }
 
 unsigned int CText::computeEffectivePixelSize (const glm::vec3& scale) const {
@@ -236,14 +164,15 @@ void CText::rebuildTextureFrom (const std::string& text) {
     // Safe to call repeatedly: GL handles (texture, VAO, VBO) are reused when
     // already allocated, so dynamic/scripted text can regenerate the glyph
     // bitmap every time the rendered string changes without leaking.
-    FT_GlyphSlot slot = m_ftFace->glyph;
+    const auto face = m_font->face ();
+    FT_GlyphSlot slot = face->glyph;
 
     int penX = 0;
     int maxAscent = 0;
     int maxDescent = 0;
 
     for (unsigned char c : text) {
-	if (FT_Load_Char (m_ftFace, static_cast<FT_ULong> (c), FT_LOAD_RENDER) != 0) {
+	if (FT_Load_Char (face, static_cast<FT_ULong> (c), FT_LOAD_RENDER) != 0) {
 	    continue;
 	}
 	penX += slot->advance.x >> 6;
@@ -257,7 +186,7 @@ void CText::rebuildTextureFrom (const std::string& text) {
 
     penX = 0;
     for (unsigned char c : text) {
-	if (FT_Load_Char (m_ftFace, static_cast<FT_ULong> (c), FT_LOAD_RENDER) != 0) {
+	if (FT_Load_Char (face, static_cast<FT_ULong> (c), FT_LOAD_RENDER) != 0) {
 	    continue;
 	}
 
@@ -300,9 +229,9 @@ void CText::rebuildTextureFrom (const std::string& text) {
     uploadQuadVertices ();
 }
 
-void CText::buildShader () {
-    GLuint vs = compileShader (GL_VERTEX_SHADER, kVertexShader);
-    GLuint fs = compileShader (GL_FRAGMENT_SHADER, kFragmentShader);
+void CText::compileProgram () {
+    GLuint vs = compileShader (GL_VERTEX_SHADER, Planning::textVertex);
+    GLuint fs = compileShader (GL_FRAGMENT_SHADER, Planning::textFragment);
     if (vs == 0 || fs == 0) {
 	if (vs) {
 	    glDeleteShader (vs);
@@ -330,10 +259,6 @@ void CText::buildShader () {
 	m_program = 0;
 	return;
     }
-
-    m_uMVP = glGetUniformLocation (m_program, "uMVP");
-    m_uColor = glGetUniformLocation (m_program, "uColor");
-    m_uTexture = glGetUniformLocation (m_program, "uTexture");
 }
 
 void CText::uploadQuadVertices () {
@@ -362,7 +287,8 @@ void CText::render () {
     if (!m_valid) {
 	return;
     }
-    if (!m_text.visible->value->getBool ()) {
+    const auto* evaluated = this->getScene ().evaluatedObject (m_text);
+    if (!(evaluated ? evaluated->visible : m_text.visible->value->getBool ())) {
 	return;
     }
 
@@ -376,13 +302,17 @@ void CText::render () {
 	se.tickLayer (m_layerHandle);
 	const std::string current = se.layerText (m_layerHandle);
 	renderedText = current.empty () ? std::string (" ") : current;
+	this->getScene ().refreshEvaluation ();
+    } else if (getScene ().getBorrowedPrograms ()) {
+	const auto& current = m_text.text->value->getString ();
+	renderedText = current.empty () ? std::string (" ") : current;
     }
 
     const auto transform = this->resolveTransform (m_text);
     const unsigned int pixelSize = computeEffectivePixelSize (transform.scale);
     if (pixelSize != m_lastPixelSize) {
 	m_lastPixelSize = pixelSize;
-	FT_Set_Pixel_Sizes (m_ftFace, 0, static_cast<FT_UInt> (m_lastPixelSize));
+	FT_Set_Pixel_Sizes (m_font->face (), 0, static_cast<FT_UInt> (m_lastPixelSize));
 	rebuildTextureFrom (renderedText);
     } else if (renderedText != m_lastRenderedText) {
 	rebuildTextureFrom (renderedText);
@@ -410,6 +340,11 @@ void CText::render () {
 
     glBindVertexArray (m_vao);
     glDrawArrays (GL_TRIANGLES, 0, 6);
+    if (getScene ().getBorrowedPrograms ()) {
+	glUniformMatrix4fv (m_uMVP, 1, GL_FALSE, m_mvpDefault.data ());
+	glUniform4fv (m_uColor, 1, m_colorDefault.data ());
+	glUniform1i (m_uTexture, m_samplerDefault);
+    }
     glBindVertexArray (0);
 #if !NDEBUG
     glPopDebugGroup ();

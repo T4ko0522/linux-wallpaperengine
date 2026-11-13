@@ -1,9 +1,10 @@
 #pragma once
 
 #include <iostream>
-#include <memory>
+#include <mutex>
 #include <ostream>
 #include <sstream>
+#include <utility>
 #include <vector>
 
 namespace WallpaperEngine::Logging {
@@ -16,53 +17,28 @@ public:
     void addError (std::ostream* stream);
 
     template <typename... Data> void out (Data... data) {
-	std::string str = this->buildBuffer (data...);
-
-	// then send it to all the outputs configured
-	for (const auto cur : this->mOutputs) {
-	    *cur << str << std::endl;
-	}
+	this->write (this->mOutputs, this->buildBuffer (data...));
     }
 
     template <typename... Data> void debug (Data... data) {
 #if (!NDEBUG) && (!ERRORONLY)
-	std::string str = this->buildBuffer (data...);
-
-	// then send it to all the outputs configured
-	for (const auto cur : this->mOutputs) {
-	    *cur << str << std::endl;
-	}
+	this->write (this->mOutputs, this->buildBuffer (data...));
 #endif /* DEBUG */
     }
 
     template <typename... Data> void debugerror (Data... data) {
 #if (!NDEBUG) && (ERRORONLY)
-	std::string str = this->buildBuffer (data...);
-
-	// then send it to all the outputs configured
-	for (const auto cur : this->mOutputs) {
-	    *cur << str << std::endl;
-	}
+	this->write (this->mOutputs, this->buildBuffer (data...));
 #endif /* DEBUG */
     }
 
     template <typename... Data> void error (Data... data) {
-	std::string str = this->buildBuffer (data...);
-
-	// then send it to all the outputs configured
-	for (const auto cur : this->mErrors) {
-	    *cur << str << std::endl;
-	}
+	this->write (this->mErrors, this->buildBuffer (data...));
     }
 
     template <class EX, typename... Data> [[noreturn]] void exception (Data... data) {
 	std::string str = this->buildBuffer (data...);
-	// then send it to all the outputs configured
-	for (const auto cur : this->mErrors) {
-	    *cur << str << std::endl;
-	}
-
-	// now throw the exception
+	this->write (this->mErrors, str);
 	throw EX (str);
     }
 
@@ -73,7 +49,9 @@ public:
     static Log& get ();
 
 private:
-    Log ();
+    Log () = default;
+
+    void write (const std::vector<std::ostream*>& streams, const std::string& message);
 
     template <typename... Data> std::string buildBuffer (Data... data) {
 	// buffer the string first
@@ -87,7 +65,8 @@ private:
 
     std::vector<std::ostream*> mOutputs = {};
     std::vector<std::ostream*> mErrors = {};
-    static std::unique_ptr<Log> sInstance;
+    // Output and error streams may share a buffer. Permit same-thread reentry.
+    std::recursive_mutex mMutex;
 };
 } // namespace WallpaperEngine::Logging
 

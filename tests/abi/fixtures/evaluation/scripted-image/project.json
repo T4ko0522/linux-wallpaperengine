@@ -1,0 +1,10 @@
+{
+  "title": "Evaluation ABI image and script clock",
+  "type": "scene",
+  "file": "scene.json",
+  "general": {
+    "properties": {
+      "show": {"type": "bool", "value": true}
+    }
+  }
+}

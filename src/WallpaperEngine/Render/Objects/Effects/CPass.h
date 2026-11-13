@@ -2,7 +2,9 @@
 
 #include <functional>
 #include <glm/gtc/type_ptr.hpp>
+#include <string_view>
 #include <utility>
+#include <variant>
 
 #include "../../TextureProvider.h"
 #include "WallpaperEngine/Data/Model/Material.h"
@@ -27,7 +29,7 @@ public:
 	CRenderable& renderable, std::shared_ptr<const FBOProvider> fboProvider, const MaterialPass& pass,
 	std::optional<std::reference_wrapper<const ImageEffectPassOverride>> override,
 	std::optional<std::reference_wrapper<const TextureMap>> binds,
-	std::optional<std::reference_wrapper<std::string>> target
+	std::optional<std::reference_wrapper<std::string>> target, std::string_view plannedPass = {}
     );
     ~CPass ();
 
@@ -52,11 +54,15 @@ public:
     [[nodiscard]] std::optional<std::reference_wrapper<std::string>> getTarget () const;
     [[nodiscard]] Render::Shaders::Shader* getShader () const;
     [[nodiscard]] GLuint getProgramID () const;
+    [[nodiscard]] GLint floatAttributeLocation (const char* name) const;
 
     // Custom geometry rendering support (for particles, etc.)
     using GeometryCallback = std::function<void ()>;
     void
     setGeometryCallback (GeometryCallback setupAttribs, GeometryCallback drawGeometry, GeometryCallback cleanupAttribs);
+
+    // Called after the geometry owner has registered all its uniform bindings.
+    void finishSetup ();
 
     // Public uniform setters for external callers (pointer-based, updated per-frame)
     void addUniform (const std::string& name, const float* value, int count = 1);
@@ -79,6 +85,13 @@ private:
 	Vector3 = 5,
 	Vector4 = 6,
 	Double = 7
+    };
+
+    struct UniformDefault {
+	GLint id;
+	UniformType type;
+	GLsizei count;
+	std::variant<std::vector<GLfloat>, std::vector<GLint>, std::vector<GLdouble>> values;
     };
 
     class UniformEntry {
@@ -130,7 +143,8 @@ private:
     };
 
     static GLuint compileShader (const char* shader, GLuint type);
-    void setupShaders ();
+    void setupProgram (std::string_view plannedPass);
+    void compileProgram (const std::string& shaderName);
     void setupShaderVariables ();
     void setupUniforms ();
     void setupTextureUniforms ();
@@ -171,6 +185,9 @@ private:
     void bindTextureOverrides (uint32_t currentTexture, std::shared_ptr<const TextureProvider>& texture0) const;
     void setupRenderUniforms ();
     void setupRenderReferenceUniforms ();
+    void restoreUniformDefaults () const;
+    static void uploadUniform (GLint id, UniformType type, GLsizei count, const void* values);
+    static const void* uniformAddress (UniformType type, const void* value);
     void setupRenderAttributes () const;
     void renderGeometry () const;
     void cleanupRenderSetup ();
@@ -187,10 +204,10 @@ private:
     const ImageEffectPassOverride& m_override;
     std::optional<std::reference_wrapper<std::string>> m_target;
     std::map<int, std::shared_ptr<const CFBO>> m_fbos = {};
-    std::map<std::string, int> m_combos = {};
     std::vector<std::unique_ptr<AttribEntry>> m_attribs = {};
     std::map<std::string, std::unique_ptr<UniformEntry>> m_uniforms = {};
     std::map<std::string, std::unique_ptr<ReferenceUniformEntry>> m_referenceUniforms = {};
+    std::vector<UniformDefault> m_uniformDefaults;
     BlendingMode m_blendingmode = BlendingMode_Normal;
     const glm::mat4* m_modelViewProjectionMatrix;
     const glm::mat4* m_modelViewProjectionMatrixInverse;
@@ -202,7 +219,8 @@ private:
      */
     std::map<int, std::shared_ptr<TextureChainEntry>> m_textures = {};
 
-    std::unique_ptr<Render::Shaders::Shader> m_shader;
+    std::unique_ptr<Render::Shaders::Shader> m_ownedShader;
+    Render::Shaders::Shader* m_shader = nullptr;
 
     std::shared_ptr<const CFBO> m_drawTo = nullptr;
     std::shared_ptr<const TextureProvider> m_input = nullptr;

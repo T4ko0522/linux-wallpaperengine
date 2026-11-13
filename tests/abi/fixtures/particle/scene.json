@@ -1,0 +1,34 @@
+{
+  "camera": {
+    "center": "0 0 0",
+    "eye": "0 0 1",
+    "up": "0 1 0"
+  },
+  "general": {
+    "orthogonalprojection": {
+      "width": 160,
+      "height": 96
+    },
+    "clearcolor": "0.2 0.4 0.8"
+  },
+  "objects": [
+    {
+      "id": 1,
+      "name": "Particle",
+      "origin": "80 48 0",
+      "particle": {
+        "maxcount": 4,
+        "material": "materials/particle.json",
+        "emitter": [
+          {
+            "name": "boxrandom",
+            "instantaneous": 1,
+            "rate": 0,
+            "distancemin": "0 0 0",
+            "distancemax": "0 0 0"
+          }
+        ]
+      }
+    }
+  ]
+}

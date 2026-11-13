@@ -30,13 +30,32 @@ void SDLAudioDriver::audioCallback (void* userdata, uint8_t* destination, int le
 
     // SDL holds the device lock while invoking the callback.
     for (auto* stream : driver.m_streams) {
-	stream->mix (destination, length, driver.m_volume);
+	stream->mix (destination, length, driver.m_muted || driver.m_sessionGain == 0 ? 0 : driver.m_volume);
+    }
+    const float gain = driver.m_muted ? 0.0f : driver.m_sessionGain;
+    auto* samples = reinterpret_cast<float*> (destination);
+    for (int i = 0; i < length / static_cast<int> (sizeof (float)); ++i) {
+	samples[i] *= gain;
+    }
+}
+
+void SDLAudioDriver::setSessionGain (float gain, bool muted) {
+    // The same lock protects streams and the gain/mute pair in the callback.
+    if (m_device) {
+	const DeviceLock lock (m_device);
+	m_sessionGain = gain;
+	m_muted = muted;
+    } else {
+	m_sessionGain = gain;
+	m_muted = muted;
     }
 }
 
 SDLAudioDriver::SDLAudioDriver (
     const SDLAudioSettings settings, Detectors::AudioPlayingDetector& detector, Recorders::PlaybackRecorder& recorder
-) : AudioDriver (detector, recorder), m_volume (std::clamp (settings.volume, 0, SDL_MIX_MAXVOLUME)) {
+) :
+    AudioDriver (detector, recorder), m_volume (std::clamp (settings.volume, 0, SDL_MIX_MAXVOLUME)),
+    m_sessionGain (settings.sessionGain) {
     if (!settings.enabled) {
 	sLog.out ("Audio is disabled, not opening any audio device");
 	return;
@@ -51,7 +70,7 @@ SDLAudioDriver::SDLAudioDriver (
     requestedSpec.freq = 48000;
     requestedSpec.format = AUDIO_F32SYS;
     requestedSpec.channels = 2;
-    requestedSpec.samples = 4096;
+    requestedSpec.samples = settings.requestedFrames;
     requestedSpec.callback = audioCallback;
     requestedSpec.userdata = this;
 

@@ -20,6 +20,7 @@
           ./CMakeModules
           ./LICENSE
           ./include
+          ./native
           ./tests/abi
           ./tests/rewrite/fixtures
           ./protocols
