@@ -39,6 +39,7 @@ pkgs.rustPlatform.buildRustPackage {
           "src/External"
           "src/External/stb"
           "src/External/stb/stb_image.h"
+          "src/External/stb/stb_image_write.h"
           "src/WallpaperEngine"
           "src/WallpaperEngine/Assets"
           bloomAssets
@@ -72,9 +73,11 @@ pkgs.rustPlatform.buildRustPackage {
     pkgs.wayland
     pkgs.libX11
     pkgs.libglvnd
+    pkgs.libpng
   ];
-  # Platform loads EGL dynamically from this compile-time trusted path.
+  # Platform loads EGL and GBM dynamically from compile-time trusted paths.
   LWE_EGL_LIBRARY = "${lib.getLib pkgs.libglvnd}/lib/libEGL.so.1";
+  LWE_GBM_LIBRARY = "${lib.getLib pkgs.libgbm}/lib/libgbm.so.1";
   LWE_LEGACY_SCENE_LIB_DIR = "${scene}/lib";
   # The app embeds this trusted executable path at compile time, as for EGL.
   LWE_WEB_HOST = "${webHost}/bin/wallpaperengine-web-host";

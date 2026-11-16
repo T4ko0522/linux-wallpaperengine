@@ -26,28 +26,54 @@ fn output() -> OutputId {
     OutputId::new("nonexistent-cli-fixture").unwrap()
 }
 #[test]
-fn desktop_capability_accepts_default_and_explicit_sixty_fps() {
+fn playback_capability_accepts_one_to_sixty_fps_for_desktop_window_and_capture() {
     use wallpaperengine_app::daemon::playback::supported;
     assert_eq!(wallpaper().playback.fps.get(), 30);
     for (fps, expected) in [
+        (1, true),
+        (15, true),
+        (24, true),
         (30, true),
         (60, true),
-        (59, false),
+        (59, true),
         (61, false),
         (360, false),
     ] {
         let mut wallpaper = wallpaper();
         wallpaper.playback.fps = FrameRate::new(fps).unwrap();
-        assert_eq!(
-            supported(&Operation::Select {
+        for operation in [
+            Operation::Select {
                 target: SelectionTarget::Independent {
-                    outputs: vec![output()]
+                    outputs: vec![output()],
                 },
+                wallpaper: wallpaper.clone(),
+            },
+            Operation::Window {
+                wallpaper: wallpaper.clone(),
+                geometry: WindowGeometry {
+                    position: None,
+                    size: Dimensions {
+                        width: 160.try_into().unwrap(),
+                        height: 96.try_into().unwrap(),
+                    },
+                },
+            },
+            Operation::Screenshot {
                 wallpaper,
-            }),
-            expected,
-            "desktop capability at {fps} FPS",
-        );
+                at_ms: Milliseconds(0),
+                output_path: FilePath::new("/tmp/low-fps.png").unwrap(),
+                size: Dimensions {
+                    width: 160.try_into().unwrap(),
+                    height: 96.try_into().unwrap(),
+                },
+            },
+        ] {
+            assert_eq!(
+                supported(&operation),
+                expected,
+                "capability at {fps} FPS: {operation:?}"
+            );
+        }
     }
 }
 
@@ -58,12 +84,43 @@ fn invalid_desktop_fps_still_fails_during_cli_parsing() {
         let error = cli::parse_args(["--fps", value, "--bg", "/missing/scene"]).unwrap_err();
         assert!(error.to_string().contains("fps"), "{error}");
     }
-    let cli::Command::Run(options) =
-        cli::parse_args(["--fps", "60", "--bg", "/missing/scene"]).unwrap()
-    else {
-        panic!("60 FPS must parse as a playback option");
+    for fps in [1, 15, 24, 30, 59, 60] {
+        let value = fps.to_string();
+        let cli::Command::Run(options) =
+            cli::parse_args(["--fps", &value, "--bg", "/missing/scene"]).unwrap()
+        else {
+            panic!("{fps} FPS must parse as a playback option");
+        };
+        assert_eq!(options.playback.fps, fps);
+    }
+}
+
+#[test]
+fn window_accepts_a_playlist_while_capture_still_requires_one_project() {
+    use wallpaperengine_app::daemon::playback::supported;
+    let mut wallpaper = wallpaper();
+    wallpaper.source = WallpaperSource::Playlist {
+        name: PlaylistName::new("P").unwrap(),
+        catalog_path: FilePath::new("/steam/config.json").unwrap(),
+        initial_project: None,
     };
-    assert_eq!(options.playback.fps, 60);
+    let size = Dimensions {
+        width: 160.try_into().unwrap(),
+        height: 96.try_into().unwrap(),
+    };
+    assert!(supported(&Operation::Window {
+        wallpaper: wallpaper.clone(),
+        geometry: WindowGeometry {
+            position: None,
+            size
+        },
+    }));
+    assert!(!supported(&Operation::Screenshot {
+        wallpaper,
+        at_ms: Milliseconds(0),
+        output_path: FilePath::new("/tmp/playlist.png").unwrap(),
+        size,
+    }));
 }
 fn ticks(server: &mut Server<Playback>) {
     for _ in 0..5 {

@@ -5,6 +5,8 @@ mod control;
 mod endpoint;
 mod execution;
 pub mod playback;
+mod playback_capture;
+mod playback_window;
 mod property_query;
 pub mod signal;
 pub mod threaded_backend;

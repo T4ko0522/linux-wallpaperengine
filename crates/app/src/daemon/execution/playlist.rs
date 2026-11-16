@@ -1,0 +1,165 @@
+//! Playlist selection is durable; each timer advance is a transient transition.
+use super::*;
+
+pub(super) struct PlaylistState {
+    pub cursor: Cursor,
+    next_at: Option<BootTimeMs>,
+    sampled_at: BootTimeMs,
+}
+
+impl PlaylistState {
+    pub fn new(cursor: Cursor, now: BootTimeMs) -> Self {
+        Self {
+            cursor,
+            next_at: None,
+            sampled_at: now,
+        }
+    }
+
+    pub fn presented(&mut self, now: BootTimeMs) {
+        if self.next_at.is_none() {
+            self.restart(now);
+        }
+    }
+
+    fn restart(&mut self, now: BootTimeMs) {
+        self.next_at = self.cursor.interval().map(|delay| {
+            BootTimeMs(
+                now.0
+                    .saturating_add(u64::try_from(delay.as_millis()).unwrap_or(u64::MAX)),
+            )
+        });
+        self.sampled_at = now;
+    }
+
+    fn due(&mut self, now: BootTimeMs, paused: bool) -> bool {
+        if paused && !self.cursor.update_on_pause() {
+            if let Some(deadline) = &mut self.next_at {
+                deadline.0 = deadline
+                    .0
+                    .saturating_add(now.0.saturating_sub(self.sampled_at.0));
+            }
+        }
+        self.sampled_at = now;
+        self.next_at.is_some_and(|deadline| now.0 >= deadline.0)
+            && (!paused || self.cursor.update_on_pause())
+    }
+}
+
+impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
+    pub(super) fn playlist_loaded(
+        &mut self,
+        session: NativeId,
+        result: io::Result<Cursor>,
+        ledger: &mut Ledger<Clock>,
+    ) {
+        let Some(lease) = self.leases.get(&session).filter(|l| l.playlist_pending) else {
+            return;
+        };
+        if lease.stopping {
+            let lease = self.leases.remove(&session).unwrap();
+            let actions = self
+                .transition
+                .released(lease.lease)
+                .expect("stopped pending playlist");
+            self.actions(actions, ledger);
+            return;
+        }
+        match result {
+            Ok(cursor) => {
+                let wallpaper = cursor.wallpaper();
+                let lease = self.leases.get_mut(&session).unwrap();
+                lease.playlist_pending = false;
+                lease.playlist = Some(PlaylistState::new(cursor, self.clock.now()));
+                self.backend.configure(&self.visible.general);
+                self.backend.command(BackendCommand::Prepare {
+                    session,
+                    generation: lease.request_generation,
+                    wallpaper: Box::new(wallpaper),
+                });
+            }
+            Err(error) => {
+                let attempt = lease.attempt;
+                if let Some(index) = self.attempt_index(attempt) {
+                    self.work[index].diagnostic = Some(format!("playlist load failed: {error}"));
+                }
+                let actions = self.transition.failed(&self.leases[&session].lease);
+                self.actions(actions, ledger);
+                let lease = self.leases.remove(&session).expect("failed playlist lease");
+                let actions = self
+                    .transition
+                    .released(lease.lease)
+                    .expect("failed playlist never reached backend");
+                self.actions(actions, ledger);
+            }
+        }
+    }
+
+    pub(super) fn advance_playlist(&mut self, ledger: &mut Ledger<Clock>) {
+        if !self.connected
+            || !self.work.is_empty()
+            || !self.following.is_empty()
+            || self.saving
+            || self.retry_save.is_some()
+            || self.pending_follow.is_some()
+            || self.follow_gate.is_some()
+            || self.reconnect_read.is_some()
+            || self.reconnect_wanted
+            || self.current_intent != PlaybackIntent::Playing
+            || self.transition.live_count() != 1
+            || self.transition.unsaved()
+        {
+            return;
+        }
+        let Some(displayed) = self.transition.displayed() else {
+            return;
+        };
+        let Some(lease) = self
+            .leases
+            .values_mut()
+            .find(|l| l.attempt == displayed && !l.stopping)
+        else {
+            return;
+        };
+        let paused = self.transition.lifecycle(lease.lease.id()) == Some(Lifecycle::Paused);
+        let Some(playlist) = lease.playlist.as_mut() else {
+            return;
+        };
+        if !playlist.due(self.clock.now(), paused) {
+            return;
+        }
+        let saved = playback(&self.visible, &self.output);
+        // A concurrently changed assignment must never be advanced as this playlist.
+        if saved.intent != PlaybackIntent::Playing
+            || saved.assignment.as_ref().map(|a| &a.wallpaper) != Some(&lease.assignment.wallpaper)
+        {
+            return;
+        }
+        let Ok(generation) = self.transition.next_attempt() else {
+            return;
+        };
+        let cursor = playlist.cursor.next();
+        // On a failed item, continue with the following candidate at the next deadline.
+        playlist.cursor = cursor.clone();
+        playlist.restart(self.clock.now());
+        self.following.insert(
+            generation,
+            Follow {
+                saved: saved.clone(),
+                local_frontier: self.latest.clone(),
+                playlist: Some(cursor),
+            },
+        );
+        let request = Request {
+            ticket: Ticket::Follow(generation),
+            generation,
+            persistence: Persistence::Advance(Box::new(saved)),
+        };
+        match self.transition.replace(request) {
+            Ok(actions) => self.actions(actions, ledger),
+            Err(_) => {
+                self.following.remove(&generation);
+            }
+        }
+    }
+}

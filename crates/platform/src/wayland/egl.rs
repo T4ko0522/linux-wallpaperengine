@@ -39,6 +39,9 @@ impl Gpu {
             return Err("expected Nix store libEGL loader".into());
         }
         let library = library.to_str().ok_or("non UTF8 EGL path")?.to_owned();
+        let _initializing = crate::EGL_CONTEXT_INITIALIZATION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let eg = Rc::new(unsafe { Egl::load_required_from_filename(&library)? });
         // EGL_EXT_platform_wayland, explicit platform; no GLX/default fallback.
         let display = unsafe {

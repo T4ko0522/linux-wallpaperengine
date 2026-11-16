@@ -1,0 +1,387 @@
+use super::*;
+
+fn playlist(f: &Fixture, unit: &str) -> (Operation, Vec<std::path::PathBuf>) {
+    let items: Vec<_> = ["first", "second", "third"]
+        .map(|s| f.temp.0.join(s))
+        .into();
+    for path in &items {
+        std::fs::create_dir(path).unwrap();
+    }
+    let catalog = f.temp.0.join("catalog.json");
+    std::fs::write(
+        &catalog,
+        serde_json::to_vec(&serde_json::json!({
+            "steamuser": {"general": {"playlists": [{"name": "timer", "items": items,
+                "settings": {"delay": 1, "timeunit": unit}}]}}
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let Operation::Select {
+        target,
+        mut wallpaper,
+    } = select()
+    else {
+        unreachable!()
+    };
+    wallpaper.source = WallpaperSource::Playlist {
+        name: PlaylistName::new("timer").unwrap(),
+        catalog_path: FilePath::new(catalog.to_str().unwrap()).unwrap(),
+        initial_project: None,
+    };
+    (Operation::Select { target, wallpaper }, items)
+}
+
+fn prepared_project(f: &mut Fixture) -> (NativeId, Wallpaper) {
+    f.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Prepare { .. }))
+    });
+    let mut n = f.native.lock().unwrap();
+    let index = n
+        .commands
+        .iter()
+        .position(|c| matches!(c, BackendCommand::Prepare { .. }))
+        .unwrap();
+    let BackendCommand::Prepare {
+        session, wallpaper, ..
+    } = n.commands.remove(index)
+    else {
+        unreachable!()
+    };
+    (session, *wallpaper)
+}
+
+#[test]
+fn timer_resolves_each_item_without_replacing_the_saved_playlist() {
+    let clock = FixtureClock::manual();
+    let mut f = Fixture::with_clock(None, None, clock.clone());
+    let (selection, items) = playlist(&f, "seconds");
+    let Operation::Select {
+        wallpaper: requested,
+        ..
+    } = &selection
+    else {
+        unreachable!()
+    };
+    let requested = requested.clone();
+    let key = f.submit("playlist", selection);
+    let (first, concrete) = prepared_project(&mut f);
+    assert_eq!(
+        concrete.source,
+        WallpaperSource::Path {
+            path: FilePath::new(items[0].to_str().unwrap()).unwrap()
+        }
+    );
+    f.finish(first);
+    assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
+    let saved = f.store.read().unwrap();
+    assert_eq!(saved.assignments[&output()].wallpaper, requested);
+    clock.advance(999);
+    for _ in 0..10 {
+        f.server.tick().unwrap();
+    }
+    assert!(
+        !f.native
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Prepare { .. }))
+    );
+    clock.advance(1);
+    let (second, concrete) = prepared_project(&mut f);
+    assert_eq!(
+        concrete.source,
+        WallpaperSource::Path {
+            path: FilePath::new(items[1].to_str().unwrap()).unwrap()
+        }
+    );
+    assert_eq!(f.store.read().unwrap(), saved);
+    f.finish(second);
+    f.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Stop { session } if *session == first))
+    });
+    f.event(BackendEvent::Released { session: first });
+    for _ in 0..10 {
+        f.server.tick().unwrap();
+    }
+    assert_eq!(f.store.read().unwrap(), saved);
+}
+
+#[test]
+fn minute_and_hour_timers_do_not_advance_at_the_seconds_boundary() {
+    for (unit, milliseconds) in [("minutes", 60_000), ("hours", 3_600_000)] {
+        let clock = FixtureClock::manual();
+        let mut f = Fixture::with_clock(None, None, clock.clone());
+        let (selection, items) = playlist(&f, unit);
+        let key = f.submit("playlist", selection);
+        let (first, _) = prepared_project(&mut f);
+        f.finish(first);
+        assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
+        clock.advance(milliseconds - 1);
+        for _ in 0..10 {
+            f.server.tick().unwrap();
+        }
+        assert!(
+            !f.native
+                .lock()
+                .unwrap()
+                .commands
+                .iter()
+                .any(|c| matches!(c, BackendCommand::Prepare { .. })),
+            "{unit}"
+        );
+        clock.advance(1);
+        let (_, next) = prepared_project(&mut f);
+        assert_eq!(
+            next.source,
+            WallpaperSource::Path {
+                path: FilePath::new(items[1].to_str().unwrap()).unwrap()
+            }
+        );
+    }
+}
+
+#[test]
+fn failed_item_preserves_saved_selection_and_old_session_then_advances_to_the_following_item() {
+    let clock = FixtureClock::manual();
+    let mut f = Fixture::with_clock(None, None, clock.clone());
+    let (selection, items) = playlist(&f, "seconds");
+    let key = f.submit("playlist", selection);
+    let (first, _) = prepared_project(&mut f);
+    f.finish(first);
+    assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
+    let saved = f.store.read().unwrap();
+    clock.advance(1000);
+    let (second, _) = prepared_project(&mut f);
+    f.event(BackendEvent::Failed { session: second });
+    f.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Stop { session } if *session == second))
+    });
+    f.event(BackendEvent::Released { session: second });
+    for _ in 0..10 {
+        f.server.tick().unwrap();
+    }
+    assert!(
+        !f.native
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Stop { session } if *session == first))
+    );
+    assert_eq!(f.store.read().unwrap(), saved);
+    clock.advance(1000);
+    let (_, next) = prepared_project(&mut f);
+    assert_eq!(
+        next.source,
+        WallpaperSource::Path {
+            path: FilePath::new(items[2].to_str().unwrap()).unwrap()
+        }
+    );
+}
+
+#[test]
+fn stopping_a_playlist_disarms_its_timer_and_resume_starts_from_its_initial_item() {
+    let clock = FixtureClock::manual();
+    let mut f = Fixture::with_clock(None, None, clock.clone());
+    let (selection, items) = playlist(&f, "seconds");
+    let key = f.submit("playlist", selection);
+    let (first, _) = prepared_project(&mut f);
+    f.finish(first);
+    assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
+    let stopped = f.submit("stop", stop());
+    f.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Stop { session } if *session == first))
+    });
+    f.event(BackendEvent::Released { session: first });
+    assert!(matches!(
+        f.terminal(&stopped),
+        TerminalOutcome::Success { .. }
+    ));
+    clock.advance(10_000);
+    for _ in 0..10 {
+        f.server.tick().unwrap();
+    }
+    assert!(
+        !f.native
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Prepare { .. }))
+    );
+    f.submit(
+        "resume",
+        Operation::Resume {
+            targets: Targets::Outputs {
+                outputs: vec![output()],
+            },
+        },
+    );
+    let (_, next) = prepared_project(&mut f);
+    assert_eq!(
+        next.source,
+        WallpaperSource::Path {
+            path: FilePath::new(items[0].to_str().unwrap()).unwrap()
+        }
+    );
+}
+
+#[test]
+fn an_invalid_catalog_fails_without_replacing_the_displayed_wallpaper() {
+    let mut f = Fixture::new();
+    let key = f.submit("plain", select());
+    let first = f.prepared();
+    f.finish(first);
+    assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
+    let saved = f.store.read().unwrap();
+    let (selection, _) = playlist(&f, "seconds");
+    std::fs::write(f.temp.0.join("catalog.json"), "{").unwrap();
+    let key = f.submit("invalid-playlist", selection);
+    assert!(matches!(
+        f.terminal(&key),
+        TerminalOutcome::Failed {
+            error: ProtocolError {
+                code: ErrorCode::LoadFailed,
+                ..
+            },
+            effect: FailureEffect::Unchanged
+        }
+    ));
+    assert_eq!(f.store.read().unwrap().assignments, saved.assignments);
+    assert!(
+        !f.native
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Stop { session } if *session == first))
+    );
+}
+
+#[test]
+fn a_new_selection_invalidates_an_automatic_item_before_it_can_apply() {
+    let clock = FixtureClock::manual();
+    let mut f = Fixture::with_clock(None, None, clock.clone());
+    let (selection, _) = playlist(&f, "seconds");
+    let key = f.submit("playlist", selection);
+    let (first, _) = prepared_project(&mut f);
+    f.finish(first);
+    assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
+    clock.advance(1000);
+    let (second, _) = prepared_project(&mut f);
+    let explicit = f.submit("plain", select());
+    f.event(BackendEvent::Ready { session: second });
+    f.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Stop { session } if *session == second))
+    });
+    assert!(
+        !f.native
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Present { session } if *session == second))
+    );
+    f.event(BackendEvent::Released { session: second });
+    let (third, wallpaper) = prepared_project(&mut f);
+    assert_eq!(
+        wallpaper.source,
+        WallpaperSource::Path {
+            path: FilePath::new("/fixture").unwrap()
+        }
+    );
+    f.finish(third);
+    f.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Stop { session } if *session == first))
+    });
+    f.event(BackendEvent::Released { session: first });
+    assert!(matches!(
+        f.terminal(&explicit),
+        TerminalOutcome::Success { .. }
+    ));
+    clock.advance(10_000);
+    for _ in 0..10 {
+        f.server.tick().unwrap();
+    }
+    assert!(
+        !f.native
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Prepare { .. }))
+    );
+}
+
+#[test]
+fn reconnect_reloads_the_playlist_from_the_initial_item() {
+    let clock = FixtureClock::manual();
+    let mut f = Fixture::with_clock(None, None, clock.clone());
+    let (selection, items) = playlist(&f, "seconds");
+    let key = f.submit("playlist", selection);
+    let (first, _) = prepared_project(&mut f);
+    f.finish(first);
+    assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
+    clock.advance(1000);
+    let (second, _) = prepared_project(&mut f);
+    f.finish(second);
+    f.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Stop { session } if *session == first))
+    });
+    f.event(BackendEvent::Released { session: first });
+    for _ in 0..10 {
+        f.server.tick().unwrap();
+    }
+    f.server.notify_outputs_lost();
+    f.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Stop { session } if *session == second))
+    });
+    f.event(BackendEvent::Released { session: second });
+    f.server.notify_outputs_reconnected();
+    let (_, wallpaper) = prepared_project(&mut f);
+    assert_eq!(
+        wallpaper.source,
+        WallpaperSource::Path {
+            path: FilePath::new(items[0].to_str().unwrap()).unwrap()
+        }
+    );
+}
+
+#[test]
+fn a_saved_playlist_is_resolved_when_the_execution_starts() {
+    let source = Fixture::new();
+    let (selection, items) = playlist(&source, "seconds");
+    let Operation::Select { wallpaper, .. } = selection else {
+        unreachable!()
+    };
+    let mut restored = Fixture::with_initial(Some(wallpaper.clone()));
+    let (_, concrete) = prepared_project(&mut restored);
+    assert_eq!(
+        concrete.source,
+        WallpaperSource::Path {
+            path: FilePath::new(items[0].to_str().unwrap()).unwrap()
+        }
+    );
+    assert_eq!(
+        restored.store.read().unwrap().assignments[&output()].wallpaper,
+        wallpaper
+    );
+}

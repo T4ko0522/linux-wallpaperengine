@@ -41,6 +41,48 @@ impl VideoSlot {
         playback: Playback,
         budget: &Budget,
     ) -> Result<bool> {
+        let requested = self.update_controls(proof, playback)?;
+        let resize = !self.current_size(size);
+        let result = if self.awaiting_swap {
+            if resize {
+                // Reuse the retained Complete image across a resize while
+                // this submission still owns the native presentation credit.
+                self.copy_frame(proof, size, budget)
+            } else {
+                Ok(())
+            }
+        } else {
+            (|| {
+                if (requested || resize)
+                    && self
+                        .video
+                        .next_frame_delay(proof)?
+                        .is_none_or(|delay| delay.is_zero())
+                    && self
+                        .video
+                        .prepare_frame(proof, size.pixels.0, size.pixels.1, true)?
+                {
+                    self.awaiting_swap = true;
+                    self.copy_frame(proof, size, budget)?;
+                }
+                Ok(())
+            })()
+        };
+        if let Err(error) = result
+            && !(self.displayed && resize && error.is::<wallpaperengine_resources::BudgetError>())
+        {
+            return Err(error);
+        }
+        Ok(self.target.is_some())
+    }
+
+    /// Poll control replies and apply the latest gain without taking a new
+    /// native image/presentation credit or changing the retained texture.
+    pub fn update_controls(
+        &mut self,
+        proof: &RenderContext<'_>,
+        playback: Playback,
+    ) -> Result<bool> {
         let requested = self.video.update(proof)?;
         let audio = (playback.volume, playback.gain, playback.muted);
         if self.audio != Some(audio) && self.video.controls_idle() {
@@ -61,38 +103,7 @@ impl VideoSlot {
             }
             self.playing = playing;
         }
-        let resize = !self.current_size(size);
-        let result = if self.awaiting_swap {
-            if resize {
-                // Reuse the retained Complete image across a resize while
-                // this submission still owns the native presentation credit.
-                self.copy_frame(proof, size, budget)
-            } else {
-                Ok(())
-            }
-        } else {
-            (|| {
-                if (requested || resize)
-                    && self
-                        .video
-                        .next_frame_delay(proof)?
-                        .is_none_or(|delay| delay.is_zero())
-                    && self
-                        .video
-                        .prepare_frame(proof, size.pixels.0, size.pixels.1, false)?
-                {
-                    self.awaiting_swap = true;
-                    self.copy_frame(proof, size, budget)?;
-                }
-                Ok(())
-            })()
-        };
-        if let Err(error) = result
-            && !(self.displayed && resize && error.is::<wallpaperengine_resources::BudgetError>())
-        {
-            return Err(error);
-        }
-        Ok(self.target.is_some())
+        Ok(requested)
     }
 
     pub fn gain_accepted(&self, volume: u8, gain: f32, muted: bool) -> bool {
@@ -117,7 +128,8 @@ impl VideoSlot {
                 target.framebuffer() as i32,
                 size.pixels.0,
                 size.pixels.1,
-                false,
+                // FBO textures use OpenGL's bottom-left origin, like Scene.
+                true,
             )
         };
         match (next, copied) {

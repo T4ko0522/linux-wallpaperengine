@@ -19,3 +19,7 @@ wallpaperengine-resources = { path = "../resources" }
 wallpaperengine-scene = { path = "../scene" }
 wallpaperengine-legacy-scene = { path = "../legacy-scene" }
 
+
+[build-dependencies]
+cc = "1"
+pkg-config = "0.3"

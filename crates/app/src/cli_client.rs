@@ -151,6 +151,7 @@ fn checked_reply(message: Message) -> Result<Message, Box<Failure>> {
 /// return only their matching successful Completed. All other outcomes are errors.
 /// `reconnect` must connect to the same endpoint without starting a new daemon.
 /// A read timeout after acceptance triggers Result queries, never resubmission.
+/// Accepted screenshots keep their live connection through long capture delays.
 /// This is for independent CLI operations, not connection-owned GUI previews.
 pub fn execute(
     client: &mut Client,
@@ -180,12 +181,18 @@ pub fn execute(
         scope: lease.scope,
         request_id: next_id(),
     };
+    let screenshot = matches!(operation, Operation::Screenshot { .. });
     client
         .send(key.request_id.clone(), Some(key.scope.clone()), operation)
         .map_err(|e| transport(e, Some(&key)))?;
     let mut accepted = false;
     loop {
-        let message = match client.receive() {
+        let received = if accepted && screenshot {
+            client.receive_blocking()
+        } else {
+            client.receive()
+        };
+        let message = match received {
             Ok(message) => message,
             Err(Error::Io(error))
                 if accepted

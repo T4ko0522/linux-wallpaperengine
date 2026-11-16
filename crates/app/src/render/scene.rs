@@ -48,13 +48,15 @@ mod tests {
 use legacy_scene::{Frame, Options, ProgramDescriptor, Text, ValidatedProgramSet};
 use std::sync::Arc;
 use wallpaperengine_platform::{
-    Result,
+    Extent, Result,
     gpu_cache::{ProgramArtifact, ProgramLease, ProgramQueueFull, ProgramRequest},
     wayland::{
         BufferSize, GpuResources, NativeLifetime, OutputKey, RenderBinding, RenderContext,
         WaylandHost,
     },
+    xwayland_window::{FrameWriter, ReleaseFence},
 };
+use wallpaperengine_runtime::session::SessionId;
 use wallpaperengine_scene::{
     Budget, CleanupReceipt, Continuation, Preparation, PreparedScene, ReadyPlan, Reservation,
 };
@@ -706,6 +708,7 @@ struct SceneCollection {
     scenes: Vec<OwnedScene>,
     slots: std::collections::BTreeMap<wallpaperengine_runtime::session::SessionId, WallpaperSlot>,
     compositor: Option<super::compositor::Compositor>,
+    window_buffers: std::collections::BTreeMap<SessionId, (Extent, FrameWriter)>,
     video_cleanup: std::collections::BTreeMap<
         wallpaperengine_runtime::session::SessionId,
         super::VideoCleanup,
@@ -719,6 +722,14 @@ enum WallpaperSlot {
 struct SceneSlot {
     scene: OwnedScene,
     target: super::compositor::Target,
+}
+pub(crate) struct CapturePixels {
+    pub(crate) rgba: Vec<u8>,
+    pub(crate) width: i32,
+    pub(crate) height: i32,
+    pub(crate) top_left: bool,
+    pub(crate) cpu: Budget,
+    pub(super) _reservation: wallpaperengine_scene::Reservation,
 }
 impl SceneSlot {
     fn render(
@@ -827,12 +838,18 @@ impl SceneCollection {
             scenes,
             slots: Default::default(),
             compositor: None,
+            window_buffers: Default::default(),
             video_cleanup: Default::default(),
         }
     }
 }
 impl GpuResources for SceneCollection {
     fn release(mut self, proof: RenderContext<'_>) {
+        for (_, writer) in std::mem::take(&mut self.window_buffers).into_values() {
+            writer
+                .release(&proof)
+                .expect("release Xwayland window buffer");
+        }
         for scene in &mut self.scenes {
             if scene.stop(&proof).is_err() {
                 fatal_scene();
@@ -861,6 +878,9 @@ impl GpuResources for SceneCollection {
         }
     }
     fn abandon(self) {
+        for (_, writer) in self.window_buffers.into_values() {
+            writer.abandon();
+        }
         if self.scenes.iter().any(|s| s.native.is_some()) {
             fatal_scene();
         }
@@ -953,6 +973,40 @@ impl SceneHost {
 
     pub(super) fn pump_video(&mut self, programs: &super::video::VideoPrograms) -> Result<()> {
         programs.pump(&mut self.host)
+    }
+
+    pub(super) fn set_scene_audio_gain(
+        &mut self,
+        key: OutputKey,
+        id: SessionId,
+        gain: f32,
+    ) -> Result<()> {
+        let trace = &mut self.av_trace;
+        self.host.access_resources(key, |proof, collection| {
+            let Some(WallpaperSlot::Scene(slot)) = collection.and_then(|c| c.slots.get_mut(&id)) else {
+                return Err("Scene audio slot absent".into());
+            };
+            let result = slot.scene.set_gain(&proof, gain);
+            if let Some(trace) = trace {
+                trace.record("scene_audio_control", || serde_json::json!({"session": format!("{id:?}"), "gain": gain, "accepted": result.is_ok()}));
+            }
+            result
+        })
+    }
+
+    pub(super) fn update_video_controls(
+        &mut self,
+        key: OutputKey,
+        id: SessionId,
+        playback: super::video_session::Playback,
+    ) -> Result<()> {
+        self.host.access_resources(key, |proof, collection| {
+            let Some(WallpaperSlot::Video(video)) = collection.and_then(|c| c.slots.get_mut(&id))
+            else {
+                return Err("Video controls slot absent".into());
+            };
+            video.update_controls(&proof, playback).map(|_| ())
+        })
     }
 
     pub(super) fn update_video(
@@ -1200,7 +1254,7 @@ impl SceneHost {
                 .compositor
                 .as_mut()
                 .ok_or("compositor not ready")?
-                .draw(&proof, size, &layers, crop)?;
+                .draw(&proof, size, &layers, crop, None)?;
             if read_pixel {
                 let mut pixel = [0; 4];
                 unsafe {
@@ -1219,6 +1273,116 @@ impl SceneHost {
             }
             Ok(None)
         })
+    }
+    pub(super) fn read_capture(
+        &mut self,
+        key: OutputKey,
+        id: wallpaperengine_runtime::session::SessionId,
+        cpu: &Budget,
+    ) -> Result<CapturePixels> {
+        self.host.access_resources(key, |proof, collection| {
+            let texture = collection
+                .and_then(|collection| collection.slots.get(&id))
+                .and_then(WallpaperSlot::texture)
+                .ok_or("capture texture missing")?;
+            texture.read_rgba(&proof, cpu)
+        })
+    }
+
+    pub(super) fn publish_window_frame(
+        &mut self,
+        key: OutputKey,
+        writer_id: SessionId,
+        frames: &[SceneFrame],
+        size: BufferSize,
+        gpu: &Budget,
+    ) -> Result<wallpaperengine_platform::xwayland_window::Frame> {
+        let extent = Extent::new(size.logical.0, size.logical.1)?;
+        self.host.access_resources(key, |proof, collection| {
+            let collection = collection.ok_or("wallpaper collection absent")?;
+            let layers = frames
+                .iter()
+                .map(|frame| {
+                    collection
+                        .slots
+                        .get(&frame.session)
+                        .and_then(WallpaperSlot::texture)
+                        .map(|texture| (texture, frame.mix.opacity))
+                        .ok_or("window texture missing")
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let buffers = &mut collection.window_buffers;
+            if buffers
+                .get(&writer_id)
+                .is_none_or(|(previous, _)| *previous != extent)
+            {
+                let next = FrameWriter::new(&proof, extent, gpu)?;
+                if let Some((_, old)) = buffers.insert(writer_id, (extent, next)) {
+                    old.release(&proof)?;
+                }
+            }
+            let (_, writer) = buffers.get_mut(&writer_id).unwrap();
+            let target = writer.framebuffer(&proof)?;
+            collection
+                .compositor
+                .as_mut()
+                .ok_or("compositor not ready")?
+                .draw(&proof, size, &layers, [0., 0., 1., 1.], Some(target))?;
+            writer.publish(&proof)
+        })
+    }
+
+    pub(super) fn acknowledge_window_frame(
+        &mut self,
+        key: OutputKey,
+        session: SessionId,
+        fence: ReleaseFence,
+    ) -> Result<()> {
+        self.host.access_resources(key, |proof, collection| {
+            let collection = collection.ok_or("wallpaper collection absent")?;
+            let (_, writer) = collection
+                .window_buffers
+                .get_mut(&session)
+                .ok_or("window buffer missing")?;
+            writer.wait_release(&proof, fence)?;
+            Ok(())
+        })
+    }
+
+    pub(super) fn report_window_videos_presented(
+        &mut self,
+        key: OutputKey,
+        ids: &[SessionId],
+        size: BufferSize,
+    ) -> Result<Vec<SessionId>> {
+        self.host.access_resources(key, |proof, collection| {
+            let collection = collection.ok_or("wallpaper collection absent")?;
+            let mut current = Vec::with_capacity(ids.len());
+            for id in ids {
+                if collection
+                    .slots
+                    .get(id)
+                    .and_then(WallpaperSlot::texture)
+                    .is_some_and(|texture| texture.pixels() == size.pixels)
+                {
+                    current.push(*id);
+                }
+                if let Some(WallpaperSlot::Video(video)) = collection.slots.get_mut(id) {
+                    video.presented(&proof, video.current_size(size))?;
+                }
+            }
+            Ok(current)
+        })
+    }
+
+    pub(super) fn release_window_buffer(&mut self, writer_id: SessionId) -> Result<()> {
+        self.host.access_group_resources(|proof, collection| {
+            if let Some((_, writer)) = collection.window_buffers.remove(&writer_id) {
+                writer.release(&proof)?;
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
     pub(super) fn install_empty(&mut self, key: OutputKey) -> Result<()> {
         self.host
@@ -1344,6 +1508,9 @@ impl SceneHost {
     }
     pub fn open_output(&mut self, name: &str) -> Result<OutputKey> {
         self.host.open_output(name)
+    }
+    pub(super) fn open_offscreen(&mut self) -> Result<OutputKey> {
+        self.host.open_offscreen()
     }
     pub fn open_smoke(&mut self, name: &str, size: (u32, u32)) -> Result<OutputKey> {
         self.host.open_smoke(name, size)

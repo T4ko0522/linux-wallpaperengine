@@ -1,6 +1,9 @@
 //! Settings/transition integration for one independent output. Multi-output
 //! routing and native backends are intentionally separate.
 use super::{Clock, Execution};
+mod playlist;
+use crate::playlist::playback::Cursor;
+use playlist::PlaylistState;
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
@@ -118,6 +121,7 @@ enum Ticket {
     Follow(AttemptGeneration),
 }
 enum Job {
+    Playlist(NativeId, Box<Wallpaper>),
     Read,
     Latest(RequestKey),
     Reconnect(u64),
@@ -129,6 +133,7 @@ enum Job {
     Save(SaveToken, Arc<AcceptedChange>),
 }
 enum Reply {
+    Playlist(NativeId, io::Result<Cursor>),
     Initial(Result<settings::Snapshot, StoreError>),
     Latest(RequestKey, Result<settings::Snapshot, StoreError>),
     Reconnect(u64, Result<settings::Snapshot, StoreError>),
@@ -176,6 +181,9 @@ impl Worker {
                         break;
                     }
                     let reply = match job {
+                        Job::Playlist(session, wallpaper) => {
+                            Reply::Playlist(session, Cursor::load(*wallpaper))
+                        }
                         Job::FollowGate(key, g, token) => {
                             Reply::FollowGate(key, g, store.is_current(&token))
                         }
@@ -310,6 +318,7 @@ struct RetrySave {
 struct Follow {
     saved: SavedPlayback,
     local_frontier: Option<RequestKey>,
+    playlist: Option<Cursor>,
 }
 struct Lease {
     lease: SessionLease,
@@ -319,6 +328,9 @@ struct Lease {
     assignment: Assignment,
     protocol_id: wallpaperengine_protocol::SessionId,
     error: Option<ProtocolError>,
+    playlist: Option<PlaylistState>,
+    playlist_pending: bool,
+    request_generation: RequestGeneration,
 }
 /// Opt-in adapter; Server::bind still rejects every production mutation.
 /// This owner handles only the configured independent output. Span/All/preview
@@ -728,11 +740,24 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                             saved.request_generation,
                         )
                     };
+                    let cursor = self
+                        .following
+                        .get(&generation)
+                        .and_then(|f| f.playlist.clone());
+                    let playlist_pending = matches!(
+                        assignment.wallpaper.source,
+                        WallpaperSource::Playlist { .. }
+                    ) && cursor.is_none();
                     let command = BackendCommand::Prepare {
                         session: lease.id(),
                         generation: request_generation,
-                        wallpaper: Box::new(assignment.wallpaper.clone()),
+                        wallpaper: Box::new(
+                            cursor
+                                .as_ref()
+                                .map_or_else(|| assignment.wallpaper.clone(), Cursor::wallpaper),
+                        ),
                     };
+                    let session = lease.id();
                     self.leases.insert(
                         lease.id(),
                         Lease {
@@ -747,14 +772,38 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                             checking: false,
                             assignment,
                             error: None,
+                            playlist: cursor
+                                .map(|cursor| PlaylistState::new(cursor, self.clock.now())),
+                            playlist_pending,
+                            request_generation,
                         },
                     );
                     self.backend.configure(&self.visible.general);
-                    self.backend.command(command);
+                    if playlist_pending {
+                        let BackendCommand::Prepare { wallpaper, .. } = command else {
+                            unreachable!()
+                        };
+                        if self
+                            .worker
+                            .submit(Job::Playlist(session, wallpaper))
+                            .is_err()
+                        {
+                            self.playlist_loaded(
+                                session,
+                                Err(io::Error::other("playlist worker capacity exhausted")),
+                                ledger,
+                            );
+                        }
+                    } else {
+                        self.backend.command(command);
+                    }
                 }
                 Action::Stop { session } => {
                     if let Some(l) = self.leases.get_mut(&session) {
                         l.stopping = true;
+                        if l.playlist_pending {
+                            continue;
+                        }
                     }
                     self.backend.command(BackendCommand::Stop { session });
                 }
@@ -784,16 +833,22 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                     let ticket = match ticket {
                         Ticket::Local(key) => key,
                         Ticket::Follow(g) => {
-                            self.following.remove(&g);
+                            let playlist = self
+                                .following
+                                .remove(&g)
+                                .is_some_and(|f| f.playlist.is_some());
                             if outcome == session::Outcome::Success {
                                 self.error = None;
                             }
                             if outcome == session::Outcome::Failed {
                                 self.error = Some(ProtocolError {
                                     code: ErrorCode::LoadFailed,
-                                    message:
+                                    message: if playlist {
+                                        "playlist item failed; current wallpaper retained"
+                                    } else {
                                         "shared settings follow failed; explicit retry is required"
-                                            .into(),
+                                    }
+                                    .into(),
                                 });
                             }
                             continue;
@@ -1186,6 +1241,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
     }
     fn reply(&mut self, reply: Reply, ledger: &mut Ledger<Clock>) {
         match reply {
+            Reply::Playlist(session, result) => self.playlist_loaded(session, result, ledger),
             Reply::FollowGate(key, g, result) => {
                 if self.follow_gate.as_ref() == Some(&(key.clone(), g)) {
                     self.follow_gate = None;
@@ -1576,6 +1632,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             Follow {
                 saved: saved.clone(),
                 local_frontier: self.latest.clone(),
+                playlist: None,
             },
         );
         let request = Request {
@@ -1683,6 +1740,9 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 let actions = self.transition.presented(&l.lease);
                 if self.transition.displayed() == Some(l.attempt) {
                     self.current_intent = PlaybackIntent::Playing;
+                    if let Some(playlist) = &mut l.playlist {
+                        playlist.presented(self.clock.now());
+                    }
                 }
                 actions
             }
@@ -1938,6 +1998,7 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
             }
         }
         self.try_follow(ledger);
+        self.advance_playlist(ledger);
         self.check_owner()?;
         self.backend.flush();
         if self.initialized {

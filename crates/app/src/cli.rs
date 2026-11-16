@@ -765,29 +765,140 @@ pub fn desktop_operations(
             invalid("unsupported_operation: --screen-root or --screen-span is required").into(),
         );
     }
-    if options.default.playlist.is_some()
-        || options
-            .targets
-            .iter()
-            .any(|target| target.selection.playlist.is_some())
-    {
-        return Err(invalid("unsupported_operation: desktop playlists are not connected").into());
-    }
-    let absolute = |path: &std::path::Path| -> Result<p::FilePath, InputError> {
-        if !cwd.is_absolute() {
-            return Err(invalid("caller directory must be absolute"));
-        }
-        let path = if path.is_absolute() {
-            path.to_owned()
-        } else {
-            cwd.join(path)
-        };
-        p::FilePath::new(path.to_str().ok_or_else(|| invalid("path must be UTF-8"))?)
-            .map_err(|e| invalid(e.to_string()))
+    let mut outputs_seen = BTreeSet::new();
+    options
+        .targets
+        .iter()
+        .map(|target| {
+            let outputs = target
+                .screens
+                .iter()
+                .map(|name| {
+                    let output = p::OutputId::new(name.clone())?;
+                    if !outputs_seen.insert(name) {
+                        return Err(
+                            invalid(format!("screen specified more than once: {name}")).into()
+                        );
+                    }
+                    Ok(output)
+                })
+                .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+            let destination = match outputs.len() {
+                0 => return Err(invalid("desktop selection requires an output").into()),
+                1 => p::SelectionTarget::Independent { outputs },
+                _ => p::SelectionTarget::Span { outputs },
+            };
+            let selected = target
+                .selection
+                .wallpaper
+                .as_ref()
+                .or(options.default.wallpaper.as_ref())
+                .ok_or_else(|| invalid("missing wallpaper"))?;
+            let wallpaper =
+                playback_wallpaper(options, &target.selection, selected, cwd, discovery)?;
+            Ok(p::Operation::Select {
+                target: destination,
+                wallpaper,
+            })
+        })
+        .collect()
+}
+
+/// Build an independent capture request in the caller's directory.
+pub fn screenshot_operation(
+    options: &CliOptions,
+    cwd: &std::path::Path,
+    discovery: Option<&crate::discovery::SteamDiscovery>,
+) -> Result<wallpaperengine_protocol::Operation, Box<dyn std::error::Error>> {
+    use wallpaperengine_protocol as p;
+    let Operation::Screenshot(capture) = &options.operation else {
+        return Err(invalid("expected a screenshot operation").into());
     };
+    let selected = options
+        .default
+        .wallpaper
+        .as_ref()
+        .ok_or_else(|| invalid("missing wallpaper"))?;
+    let mut wallpaper = playback_wallpaper(options, &options.default, selected, cwd, discovery)?;
+    wallpaper.playback.audio_enabled = false;
+    let (width, height) = capture
+        .geometry
+        .as_ref()
+        .map_or((1920, 1080), |size| (size.width, size.height));
+    Ok(p::Operation::Screenshot {
+        wallpaper,
+        at_ms: p::Milliseconds(capture.elapsed_ms),
+        output_path: absolute_path(cwd, &capture.output)?,
+        size: p::Dimensions {
+            width: width.try_into()?,
+            height: height.try_into()?,
+        },
+    })
+}
+
+/// Resolve an independent Xwayland window request in the caller's directory.
+pub fn window_operation(
+    options: &CliOptions,
+    cwd: &std::path::Path,
+    discovery: Option<&crate::discovery::SteamDiscovery>,
+) -> Result<wallpaperengine_protocol::Operation, Box<dyn std::error::Error>> {
+    use wallpaperengine_protocol as p;
+    let Operation::Window(geometry) = &options.operation else {
+        return Err(invalid("expected a window operation").into());
+    };
+    let selected = options
+        .default
+        .wallpaper
+        .as_ref()
+        .ok_or_else(|| invalid("missing wallpaper"))?;
+    let wallpaper = playback_wallpaper(options, &options.default, selected, cwd, discovery)?;
+    let (width, height) = geometry
+        .as_ref()
+        .map_or((1280, 720), |size| (size.width, size.height));
+    Ok(p::Operation::Window {
+        wallpaper,
+        geometry: p::WindowGeometry {
+            position: geometry.as_ref().map(|size| p::Position {
+                x: size.x,
+                y: size.y,
+            }),
+            size: p::Dimensions {
+                width: width.try_into()?,
+                height: height.try_into()?,
+            },
+        },
+    })
+}
+
+fn absolute_path(
+    cwd: &std::path::Path,
+    path: &std::path::Path,
+) -> Result<wallpaperengine_protocol::FilePath, InputError> {
+    use wallpaperengine_protocol as p;
+    if !cwd.is_absolute() {
+        return Err(invalid("caller directory must be absolute"));
+    }
+    let path = if path.is_absolute() {
+        path.to_owned()
+    } else {
+        cwd.join(path)
+    };
+    p::FilePath::new(path.to_str().ok_or_else(|| invalid("path must be UTF-8"))?)
+        .map_err(|e| invalid(e.to_string()))
+}
+
+fn playback_wallpaper(
+    options: &CliOptions,
+    selection: &Selection,
+    selected: &Wallpaper,
+    cwd: &std::path::Path,
+    discovery: Option<&crate::discovery::SteamDiscovery>,
+) -> Result<wallpaperengine_protocol::Wallpaper, Box<dyn std::error::Error>> {
+    use wallpaperengine_protocol as p;
     let assets = match options.assets_dir.as_deref() {
-        Some(path) => absolute(path)?,
-        None => absolute(
+        Some(path) => absolute_path(cwd, path)?,
+        None => absolute_path(
+            cwd,
             &discovery
                 .ok_or_else(|| invalid("--assets-dir is required without Steam discovery"))?
                 .assets_directory(None),
@@ -843,70 +954,61 @@ pub fn desktop_operations(
             .collect(),
     };
 
-    let mut outputs_seen = BTreeSet::new();
-    options
-        .targets
-        .iter()
-        .map(|target| {
-            let outputs = target
-                .screens
-                .iter()
-                .map(|name| {
-                    let output = p::OutputId::new(name.clone())?;
-                    if !outputs_seen.insert(name) {
-                        return Err(
-                            invalid(format!("screen specified more than once: {name}")).into()
-                        );
-                    }
-                    Ok(output)
-                })
-                .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
-            let destination = match outputs.len() {
-                0 => return Err(invalid("desktop selection requires an output").into()),
-                1 => p::SelectionTarget::Independent { outputs },
-                _ => p::SelectionTarget::Span { outputs },
-            };
-            let selected = target
-                .selection
-                .wallpaper
-                .as_ref()
-                .or(options.default.wallpaper.as_ref())
-                .ok_or_else(|| invalid("missing wallpaper"))?;
-            let path = match selected {
-                Wallpaper::Path(path) => path.clone(),
-                Wallpaper::WorkshopId(id) => discovery
-                    .ok_or_else(|| invalid("HOME is required for Steam discovery"))?
-                    .workshop_directory(id)?,
-                Wallpaper::PlaylistFirst(_) => {
-                    return Err(
-                        invalid("unsupported_operation: playlists are not connected").into(),
-                    );
-                }
-            };
-            let mut wallpaper = p::Wallpaper::new(p::WallpaperSource::Path {
-                path: absolute(&path)?,
-            });
-            wallpaper.assets_override = Some(assets.clone());
-            wallpaper.raw_properties = properties.clone();
-            wallpaper.playback = playback.clone();
-            wallpaper.presentation = p::PresentationOptions {
-                scaling: match target.selection.scaling {
-                    Scaling::Default => p::Scaling::Default,
-                    Scaling::Stretch => p::Scaling::Stretch,
-                    Scaling::Fit => p::Scaling::Fit,
-                    Scaling::Fill => p::Scaling::Fill,
-                },
-                clamp: match target.selection.clamp {
-                    Clamp::Clamp => p::Clamp::Clamp,
-                    Clamp::Border => p::Clamp::Border,
-                    Clamp::Repeat => p::Clamp::Repeat,
-                },
-            };
-            wallpaper.validate()?;
-            Ok(p::Operation::Select {
-                target: destination,
-                wallpaper,
-            })
-        })
-        .collect()
+    let source = if let Some(name) = &selection.playlist {
+        if !matches!(options.operation, Operation::Desktop | Operation::Window(_)) {
+            return Err(invalid("special operations require one wallpaper, not a playlist").into());
+        }
+        let catalog = discovery
+            .ok_or_else(|| invalid("HOME is required for playlist discovery"))?
+            .config_path()?;
+        let initial_project = match selected {
+            Wallpaper::Path(path) => Some(p::ProjectSource::Path {
+                path: absolute_path(cwd, path)?,
+            }),
+            Wallpaper::WorkshopId(id) => Some(p::ProjectSource::Workshop {
+                id: p::WorkshopId::new(id.clone())?,
+            }),
+            Wallpaper::PlaylistFirst(_) => None,
+        };
+        p::WallpaperSource::Playlist {
+            name: p::PlaylistName::new(name.clone())?,
+            catalog_path: absolute_path(cwd, &catalog)?,
+            initial_project,
+        }
+    } else {
+        let path = match selected {
+            Wallpaper::Path(path) => path.clone(),
+            Wallpaper::WorkshopId(id) => discovery
+                .ok_or_else(|| invalid("HOME is required for Steam discovery"))?
+                .workshop_directory(id)?,
+            Wallpaper::PlaylistFirst(_) => {
+                return Err(invalid(
+                    "unsupported_operation: desktop playlists must follow a target",
+                )
+                .into());
+            }
+        };
+        p::WallpaperSource::Path {
+            path: absolute_path(cwd, &path)?,
+        }
+    };
+    let mut wallpaper = p::Wallpaper::new(source);
+    wallpaper.assets_override = Some(assets);
+    wallpaper.raw_properties = properties.clone();
+    wallpaper.playback = playback;
+    wallpaper.presentation = p::PresentationOptions {
+        scaling: match selection.scaling {
+            Scaling::Default => p::Scaling::Default,
+            Scaling::Stretch => p::Scaling::Stretch,
+            Scaling::Fit => p::Scaling::Fit,
+            Scaling::Fill => p::Scaling::Fill,
+        },
+        clamp: match selection.clamp {
+            Clamp::Clamp => p::Clamp::Clamp,
+            Clamp::Border => p::Clamp::Border,
+            Clamp::Repeat => p::Clamp::Repeat,
+        },
+    };
+    wallpaper.validate()?;
+    Ok(wallpaper)
 }

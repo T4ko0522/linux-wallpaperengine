@@ -1,3 +1,5 @@
+pub mod playback;
+
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,

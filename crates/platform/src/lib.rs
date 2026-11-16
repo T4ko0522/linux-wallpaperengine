@@ -12,6 +12,7 @@
 //! ```
 pub mod gpu_cache;
 pub mod reflection;
+pub mod xwayland_window;
 use glow::HasContext;
 use khronos_egl as egl;
 use std::{
@@ -77,6 +78,9 @@ pub struct ReadyProgram {
     _thread: PhantomData<Rc<()>>,
 }
 static NEXT_GROUP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+// The EGL vendor can load its X11 and Wayland platform modules during first
+// context creation. Serialize that initialization across the two owners.
+static EGL_CONTEXT_INITIALIZATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 struct Worker {
     stop: Arc<AtomicBool>,
     join: Option<thread::JoinHandle<()>>,
@@ -207,13 +211,18 @@ impl X11Output {
     /// X-server loss can terminate the process via the driver/Xlib I/O handler;
     /// window closure is handled here, server restart recovery is not yet supported.
     pub fn open(extent: Extent) -> Result<Self> {
-        Self::open_inner(extent, false)
+        Self::open_inner(extent, false, None, false)
     }
     /// Small unmanaged window reserved for short desktop smoke checks.
     pub fn open_smoke_window(extent: Extent) -> Result<Self> {
-        Self::open_inner(extent, true)
+        Self::open_inner(extent, true, None, false)
     }
-    fn open_inner(extent: Extent, unmanaged: bool) -> Result<Self> {
+    fn open_inner(
+        extent: Extent,
+        unmanaged: bool,
+        position: Option<(i16, i16)>,
+        wallpaper_window: bool,
+    ) -> Result<Self> {
         let library =
             Path::new(option_env!("LWE_EGL_LIBRARY").ok_or(
                 "build platform with LWE_EGL_LIBRARY set to the trusted Nix libEGL loader",
@@ -275,6 +284,9 @@ impl X11Output {
             _thread: PhantomData,
         };
         // Every acquired resource is immediately assigned to the Drop guard.
+        let initializing = EGL_CONTEXT_INITIALIZATION
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         unsafe {
             let display =
                 output
@@ -322,14 +334,15 @@ impl X11Output {
                 .check()?;
             output.colormap = Some(map);
             let window = output.conn.generate_id()?;
+            let (x, y) = position.unwrap_or((24, 24));
             output
                 .conn
                 .create_window(
                     depth,
                     window,
                     screen.root,
-                    24,
-                    24,
+                    x,
+                    y,
                     extent.width,
                     extent.height,
                     0,
@@ -345,6 +358,9 @@ impl X11Output {
             output.window = Some(window);
             if unmanaged {
                 output.set_smoke_size_hints(extent)?;
+            }
+            if wallpaper_window {
+                output.set_wallpaper_window_properties(window, position)?;
             }
             let protocols = output
                 .conn
@@ -374,7 +390,11 @@ impl X11Output {
                     window,
                     AtomEnum::WM_NAME,
                     AtomEnum::STRING,
-                    b"wallpaper platform smoke",
+                    if wallpaper_window {
+                        b"linux-wallpaperengine"
+                    } else {
+                        b"wallpaper platform smoke"
+                    },
                 )?
                 .check()?;
             output.surface = Some(output.eg.create_window_surface(
@@ -391,10 +411,46 @@ impl X11Output {
             output.context = Some(output.eg.create_context(display, config, None, CONTEXT)?);
             output.current()?;
             output.gl = Some(load_gl(&output.eg));
-            output.conn.map_window(window)?.check()?;
-            output.conn.flush()?;
         }
+        drop(initializing);
+        output.conn.map_window(output.window.unwrap())?.check()?;
+        output.conn.flush()?;
         Ok(output)
+    }
+    fn set_wallpaper_window_properties(
+        &self,
+        window: u32,
+        position: Option<(i16, i16)>,
+    ) -> Result<()> {
+        let pid = self.conn.intern_atom(false, b"_NET_WM_PID")?.reply()?.atom;
+        self.conn
+            .change_property32(
+                PropMode::REPLACE,
+                window,
+                pid,
+                AtomEnum::CARDINAL,
+                &[std::process::id()],
+            )?
+            .check()?;
+        self.conn
+            .change_property8(
+                PropMode::REPLACE,
+                window,
+                AtomEnum::WM_CLASS,
+                AtomEnum::STRING,
+                b"linux-wallpaperengine\0LinuxWallpaperEngine\0",
+            )?
+            .check()?;
+        if let Some((x, y)) = position {
+            let mut hints = x11rb::properties::WmSizeHints::new();
+            hints.position = Some((
+                x11rb::properties::WmSizeHintsSpecification::UserSpecified,
+                i32::from(x),
+                i32::from(y),
+            ));
+            hints.set_normal_hints(&self.conn, window)?.check()?;
+        }
+        Ok(())
     }
     fn check_cache_egl<T>(&self, result: std::result::Result<T, egl::Error>) -> Result<T> {
         if result.as_ref().err() == Some(&egl::Error::ContextLost) {
@@ -449,20 +505,25 @@ impl X11Output {
         })
     }
     pub fn poll_events(&mut self) -> Result<bool> {
+        self.poll_events_with(|_| {})
+    }
+    fn poll_events_with(&mut self, mut on_event: impl FnMut(&Event)) -> Result<bool> {
         loop {
             let event = match self.conn.poll_for_event() {
-                Ok(e) => e,
+                Ok(Some(event)) => event,
+                Ok(None) => break,
                 Err(e) => {
                     self.closed = true;
                     return Err(e.into());
                 }
             };
+            on_event(&event);
             match event {
-                Some(Event::DestroyNotify(e)) if Some(e.window) == self.window => {
+                Event::DestroyNotify(e) if Some(e.window) == self.window => {
                     self.window = None;
                     self.closed = true;
                 }
-                Some(Event::ClientMessage(e))
+                Event::ClientMessage(e)
                     if Some(e.window) == self.window
                         && e.type_ == self.protocols_atom
                         && e.format == 32
@@ -470,10 +531,9 @@ impl X11Output {
                 {
                     self.closed = true
                 }
-                Some(Event::ConfigureNotify(e)) if Some(e.window) == self.window => {
+                Event::ConfigureNotify(e) if Some(e.window) == self.window => {
                     self.extent = Extent::new(e.width.into(), e.height.into())?
                 }
-                None => break,
                 _ => {}
             }
         }

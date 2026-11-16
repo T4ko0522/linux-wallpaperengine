@@ -116,17 +116,17 @@ fn unknown_result_has_nonzero_exit_and_requery_key() {
     );
 }
 #[test]
-fn unmapped_run_does_not_claim_product_playback_success() {
-    let output = Command::new(env!("CARGO_BIN_EXE_wallpaperengine-app"))
-        .arg("1234")
+fn window_command_reaches_the_daemon_and_reports_rejection() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command()
+        .args(["./wallpaper", "--assets-dir", ".", "--window", "0x0x160x96"])
         .output()
         .unwrap();
     assert!(!output.status.success());
-    assert!(
-        String::from_utf8(output.stderr)
-            .unwrap()
-            .contains("unsupported_operation")
-    );
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("request rejected"), "{error}");
+    assert!(error.contains("unsupported_operation"), "{error}");
 }
 
 #[test]

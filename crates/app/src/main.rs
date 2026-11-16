@@ -51,7 +51,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         _ => match cli::parse_args(args.iter().map(String::as_str))? {
             cli::Command::Help => {
                 println!(
-                    "linux-wallpaperengine: --status | --resync | --acquire-client | --result <request-key-json>\nScene, Video and Web desktop playback supports repeated --screen-root or --screen-span OUTPUT,OUTPUT,... and requires --scaling stretch, --layer background, --no-fullscreen-pause, --noautomute and --disable-mouse. Web additionally requires --no-audio-processing. Use --fps 60 to select 60 FPS (default 30).\nChange a running Scene property with --screen-root OUTPUT --set-property NAME=VALUE, or use --screen-span with all outputs of a span."
+                    "linux-wallpaperengine: --status | --resync | --acquire-client | --result <request-key-json>\nScene, Video and Web desktop playback supports repeated --screen-root or --screen-span OUTPUT,OUTPUT,... and requires --scaling stretch, --layer background, --no-fullscreen-pause, --noautomute and --disable-mouse. Web additionally requires --no-audio-processing. Use --fps <1-60> to set the frame rate limit (default 30).\nUse --playlist NAME in window mode or after --screen-root or --screen-span to select a configured playlist.\nChange a running Scene property with --screen-root OUTPUT --set-property NAME=VALUE, or use --screen-span with all outputs of a span.\nOpen an independent Xwayland window with --window <x>x<y>x<width>x<height> (default size 1280x720).\nCapture a wallpaper with --screenshot <ms> --screenshot-output <path>. Use --window <x>x<y>x<width>x<height> to set the capture dimensions (default 1920x1080)."
                 );
                 return Ok(());
             }
@@ -70,22 +70,28 @@ fn run() -> Result<(), Box<dyn Error>> {
             cli::Command::Run(options) if options.operation == cli::Operation::SetProperty => {
                 vec![cli::live_property_operation(&options)?]
             }
-            cli::Command::Run(_) => Vec::new(),
+            cli::Command::Run(options)
+                if matches!(options.operation, cli::Operation::Screenshot(_)) =>
+            {
+                vec![cli::screenshot_operation(
+                    &options,
+                    &std::env::current_dir()?,
+                    discovery().as_ref(),
+                )?]
+            }
+            cli::Command::Run(options) => vec![cli::window_operation(
+                &options,
+                &std::env::current_dir()?,
+                discovery().as_ref(),
+            )?],
         },
     };
-    if operations.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "unsupported_operation: renderer and configuration execution are not connected",
-        )
-        .into());
-    }
     if operations.iter().any(|operation| {
         matches!(operation, Operation::Select { .. })
             && !wallpaperengine_app::daemon::playback::supported(operation)
     }) {
         return Err(io::Error::new(io::ErrorKind::Unsupported,
-            "unsupported_operation: desktop playback requires 30 or 60 FPS, background layer, stretch/clamp, and disabled fullscreen pause, automute and mouse; typed properties and render debug are not supported (see --help)").into());
+            "unsupported_operation: desktop playback requires 1-60 FPS, background layer, stretch/clamp, and disabled fullscreen pause, automute and mouse; typed properties and render debug are not supported (see --help)").into());
     }
     let endpoint = Endpoint::from_environment()?;
     let mut client = if matches!(operations.as_slice(), [Operation::SetProperty { .. }]) {

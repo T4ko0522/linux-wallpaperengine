@@ -1767,6 +1767,9 @@ fn retry_save_reuses_applied_native_and_only_latest_request() {
 #[path = "control_integration/follow.rs"]
 mod follow;
 
+#[path = "control_integration/playlists.rs"]
+mod playlists;
+
 #[test]
 fn reconnect_reloads_saved_but_never_undoes_explicit_stop() {
     let mut f = Fixture::new();

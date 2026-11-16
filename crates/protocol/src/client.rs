@@ -100,6 +100,15 @@ impl Client {
             message
         })
     }
+    /// Keep the live completion subscription for an accepted long-running
+    /// operation. The ordinary read timeout still applies to later requests.
+    pub fn receive_blocking(&mut self) -> Result<Message, Error> {
+        let timeout = self.socket.read_timeout()?;
+        self.socket.set_read_timeout(None)?;
+        let message = self.receive();
+        self.socket.set_read_timeout(timeout)?;
+        message
+    }
     /// A new connection and every discontinuity require an explicit Resync.
     pub fn needs_resync(&self) -> bool {
         self.cursor.is_none()

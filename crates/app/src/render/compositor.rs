@@ -158,6 +158,48 @@ impl Texture {
         Self::new(proof, pixels, Some(bytes), budget)
     }
 
+    pub(super) fn read_rgba(
+        &self,
+        proof: &RenderContext<'_>,
+        budget: &Budget,
+    ) -> Result<super::scene::CapturePixels> {
+        self.binding.validate(proof)?;
+        let bytes = texture_bytes(self.pixels)?;
+        let reservation = budget.reserve(bytes)?;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(bytes)?;
+        rgba.resize(bytes, 0);
+        let gl = proof.gl();
+        check_gl(gl, "before screenshot readback")?;
+        let (width, height) = self.pixels;
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, self.name);
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+            gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::PACK_SKIP_ROWS, 0);
+            gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, 0);
+            gl.get_tex_image(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut rgba)),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        check_gl(gl, "read screenshot pixels")?;
+        Ok(super::scene::CapturePixels {
+            rgba,
+            width,
+            height,
+            top_left: self.top_left,
+            cpu: budget.clone(),
+            _reservation: reservation,
+        })
+    }
+
     pub(super) fn pixels(&self) -> (i32, i32) {
         self.pixels
     }
@@ -428,6 +470,7 @@ impl Compositor {
         size: BufferSize,
         layers: &[(&Texture, f32)],
         crop: [f32; 4],
+        framebuffer: Option<NativeFramebuffer>,
     ) -> Result<()> {
         let completed = self.binding.completed_program(proof, &self.lease)?;
         let program =
@@ -453,7 +496,7 @@ impl Compositor {
         reset_raster_state(proof);
         unsafe {
             gl.disable(glow::DITHER);
-            gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            gl.bind_framebuffer(glow::FRAMEBUFFER, framebuffer);
             gl.viewport(0, 0, width, height);
             if layers.is_empty() {
                 gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 1.0]);

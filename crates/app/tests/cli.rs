@@ -1,4 +1,42 @@
 use wallpaperengine_app::cli::*;
+
+#[test]
+fn window_request_preserves_signed_position_and_resolves_caller_paths() {
+    use std::path::Path;
+    use wallpaperengine_protocol as p;
+
+    let options = run(&[
+        "./wallpaper",
+        "--assets-dir",
+        "assets",
+        "--window",
+        "-10x20x160x96",
+        "--silent",
+    ]);
+    let p::Operation::Window {
+        wallpaper,
+        geometry,
+    } = window_operation(&options, Path::new("/caller"), None).unwrap()
+    else {
+        panic!("expected a window request");
+    };
+    assert_eq!(geometry.position, Some(p::Position { x: -10, y: 20 }));
+    assert_eq!(
+        (geometry.size.width.get(), geometry.size.height.get()),
+        (160, 96)
+    );
+    assert_eq!(
+        wallpaper.assets_override.unwrap().as_str(),
+        "/caller/assets"
+    );
+    assert_eq!(
+        wallpaper.source,
+        p::WallpaperSource::Path {
+            path: p::FilePath::new("/caller/./wallpaper").unwrap()
+        }
+    );
+    assert!(!wallpaper.playback.audio_enabled);
+}
 fn run(args: &[&str]) -> CliOptions {
     match parse_args(args).unwrap() {
         Command::Run(options) => *options,
@@ -25,6 +63,44 @@ fn screenshot_uses_elapsed_milliseconds_and_separate_output() {
     assert!(!options.playback.audio_enabled);
 }
 
+#[test]
+fn screenshot_request_uses_caller_paths_and_window_dimensions() {
+    use std::path::Path;
+    use wallpaperengine_protocol as p;
+
+    let options = run(&[
+        "./wallpaper",
+        "--assets-dir",
+        "assets",
+        "--window",
+        "10x20x160x96",
+        "--screenshot",
+        "750",
+        "--screenshot-output",
+        "shots/frame.png",
+    ]);
+    let p::Operation::Screenshot {
+        wallpaper,
+        at_ms,
+        output_path,
+        size,
+    } = screenshot_operation(&options, Path::new("/caller"), None).unwrap()
+    else {
+        panic!("expected screenshot request");
+    };
+    let p::WallpaperSource::Path { path } = wallpaper.source else {
+        panic!("expected local wallpaper path");
+    };
+    assert_eq!(path.as_str(), "/caller/./wallpaper");
+    assert_eq!(
+        wallpaper.assets_override.unwrap().as_str(),
+        "/caller/assets"
+    );
+    assert!(!wallpaper.playback.audio_enabled);
+    assert_eq!(at_ms, p::Milliseconds(750));
+    assert_eq!(output_path.as_str(), "/caller/shots/frame.png");
+    assert_eq!((size.width.get(), size.height.get()), (160, 96));
+}
 #[test]
 fn targets_inherit_defaults_and_following_options_modify_only_latest_target() {
     let options = run(&[

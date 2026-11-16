@@ -93,6 +93,44 @@ fn acquires_scope_and_waits_for_matching_completion() {
     );
 }
 
+#[test]
+fn accepted_screenshot_waits_on_its_live_connection() {
+    let (socket, mut peer) = UnixStream::pair().unwrap();
+    let output = FilePath::new("/tmp/frame.png").unwrap();
+    let path = output.clone();
+    let server = thread::spawn(move || {
+        let key = mutation(&mut peer);
+        send(&mut peer, Message::Accepted { key: key.clone() });
+        thread::sleep(Duration::from_millis(300));
+        send(
+            &mut peer,
+            Message::Completed {
+                key,
+                outcome: TerminalOutcome::Success {
+                    result: SuccessResult::ScreenshotSaved { path },
+                },
+            },
+        );
+    });
+    let mut client = Client::from_stream(socket, Duration::from_millis(100)).unwrap();
+    let operation = Operation::Screenshot {
+        wallpaper: Wallpaper::new(WallpaperSource::Path {
+            path: FilePath::new("/tmp/project").unwrap(),
+        }),
+        at_ms: Milliseconds(300),
+        output_path: output,
+        size: Dimensions {
+            width: 16.try_into().unwrap(),
+            height: 16.try_into().unwrap(),
+        },
+    };
+    let reply = cli_client::execute(&mut client, operation, || {
+        panic!("keep the accepted socket")
+    });
+    server.join().unwrap();
+    assert!(reply.is_ok());
+}
+
 fn run_peer(
     script: impl FnOnce(&mut UnixStream) + Send + 'static,
 ) -> Result<Message, Box<cli_client::Failure>> {

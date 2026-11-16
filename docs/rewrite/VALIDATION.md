@@ -1,6 +1,123 @@
 # Rust rewrite 検証記録
 
-2026-11-15 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
+2026-11-17 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
+
+## P2 — AV再測定と20msキューの通常／高負荷10分試験（2026-11-17）
+
+30秒warmup後60秒×3回のソフトウェア観測を実施し、区間内の39切替のdrawable変色区間は284.161〜316.548msだった。録音と診断ログの欠落はなかったが、Web音声に32frame（0.667ms）の無音を検出した。Pulseモデル時刻の非単調と物理表示・音響出力の未校正も残るため、正式AV合格にはしない。[条件・一次記録・除外試行](../../.cache/rewrite/p2-av-soak/RESULTS.md)
+
+同じ3素材・45秒timerで通常／高負荷各10分も完了した。高負荷はCPU 24 workerとRTX 4070のoffscreen描画を併用し、使用率medianはCPU 81.04%、GPU 90%（通常6.79%、29%）だった。両録音は連続性を再照合し有効だったが、Webの両ch完全無音は通常114件・合計76.0ms、高負荷47件・合計149.2msで、最長は0.667→15.750msだった。各条件1回の観測であり、件数だけで改善とは判断しない。補助診断の完結したSDL生成トレースでも末尾32frame無音を確認し、同形の途切れがPulseより前にもあることを切り分けた。補助試行のPulse録音は無効のため、AV判定には使っていない。
+
+Videoは通常／高負荷とも素材のループ境界付近で8件の無音を検出した。旧100ms設定の90秒対照でもループ時の無音が再現し、Webの32frame無音も保存済み旧試行にあった。どちらも20ms化で初めて生じた現象ではないが、キュー長の寄与や内部の発生箇所は未確定。音切れなしの判定、物理AV校正、他AO、24時間耐久は未完了。今回は計測用helperと記録のみを更新し、製品コードは変更していない。
+
+## P2 — VideoのPulse出力キュー修正（2026-11-17）
+
+mpvの`pulse-buffer`要求を既定100msから20msへ変更した。AO選択、個別音量の名目カーブv³、線形fade gain、mute／unmuteのFIFO順序は維持した。診断用差し替えを使わない通常製品経路のScene→Video→Web・28秒試行では、mpvの実キューは約15〜20ms、同じ録音PCM上の新旧音源50%点差はVideo入で約7〜8ms、Video出で約−5msへ縮小した。前回の約75〜82msの遅れは再現しなかった。20ms包絡窓・5ms hopの観測幅では残差は0を含み、確定した物理AV差とはしない。[修正・実PCM・再現条件](../../.cache/rewrite/p2-video-queue/RESULTS.md)
+
+実mpv probeでは音量1／0.5／15/128の定常PCMが入力×v³と一致し、300ms上下fadeの10→90%は239.876〜240.334msだった。ミュート中のraw stereo PCMは無音で、gain 0.125での解除時にもfullへの飛びはなかった。非表示workspaceのVideo同士・音量64の試験でも、約997msの提示待ち中にmixとPCMが進行した。この修正時点では正式AV、他AO、30秒warmup後60秒×3、長時間高負荷は未完了だった。20msは要求バッファであり、実機の上限保証ではない。
+
+## P2 — AV同期の遅れと出力キューの切り分け（2026-11-17）
+
+正式AV受け入れは未完了。Scene→Video→Webの可視・focusした28秒試行を、観測器あり／なしで各1回実施した。録音PCMの同じサンプル軸で新旧音源の50%点を比べると、Video側の変化が約75〜82ms遅れた。mpvのPulse出力キューは約81〜100ms、Scene／Webは約3〜8msだった。製品コードを変えず、private sinkへの接続要求だけを100msから20msへ縮めた診断試行では、実キューが約13〜20msへ縮み、差の推定値も約4〜9msへ縮んだ。残差は20ms包絡窓・5ms hopの観測幅内であり、確定したAV差とはしない。出力キューを主要因へ絞ったが、この切り分け時点では20ms設定の製品採用や他AOの検証は行っていない。[条件・一次記録・診断介入](../../.cache/rewrite/p2-formal-av/RESULTS.md)
+
+Videoの実定常色が期待と1階調違い、解析器がVideoを飛ばして異なる切替を誤対応させる問題も見つかった。rawを維持し、色だけを校正した派生解析では通常2試行12切替のdrawable変色区間は288.580〜313.002msだった。Pulseモデル時刻の後退も残り、絶対AV差には使っていない。画面の物理提示と音響出力は未測定。正式30秒warmup後60秒×3は、出力キューと計測校正の課題を残して未実施とした。有効3試行の録音欠落はなく、解析helper7件も成功。重複実行中に録音が無効となった2試行は除外した。
+
+## P2 — Videoの線形PCMフェード（2026-11-17）
+
+mpvはvolumeプロパティを三乗してPCMへ掛けるため、以前の指定100×個別音量v×fade gain gでは実効係数がv³g³になっていた。100v∛gへ補正し、名目上の個別音量カーブv³を保ってfade gainを線形PCM乗算にした。整数AOの1/256 gain量子化を避けるためfloat出力を要求した。初期gain 0、Loading中の非0拒否、異常値拒否、mute→音量0／補正音量→unmuteのFIFO順序は維持した。[一次記録・条件・再現手順](../../.cache/rewrite/p2-video-linear/RESULTS.md)
+
+private Pulseのmedia API probeで、AO・sink・monitorすべて48kHz stereo float32を確認した。128/128・64/128・15/128の3音量で、300ms rampのPCM 10→90%は上り／下りとも推定239.74〜240.59ms。全窓の直線からの最大残差は定常振幅比0.00314、逆方向の段差は観測しなかった。gain=1の振幅はv³と一致し、再生中muteでgainを上下させても安定区間1.575秒のraw stereo peakは0。gain=0.125で解除した際のraw peakも、その個別音量の全gain定常値の12.5%だった。維持したのは名目音量カーブで、旧整数AOが15/128を無音へ丸めていた結果まで維持したものではない。
+
+製品windowでもScene→Video→Webのvolume 128と、2 Video間のvolume 64／15を、非表示workspaceへの移動・復帰を含めて測った。timer切替の10→90%推定は238.77〜241.00ms、mpv出力・sinkはfloat32le、定常振幅は各入力clipのv³と一致した。起動時の約255〜256msとcloseの急減はtimer切替へ含めない。windowの動的mute操作は未接続で、再生中mute/解除はmedia API seamの実PCM試験として区別する。
+
+AudioMixの3件は旧版で2件Red、修正版で成功。実mpvの準備・mute/解除・音量1件、core終了1件、FIFO 2件と合わせ7件、実PCM probe、関連window実機4件、対象binary build・media lib/testsのstrict Clippy・変更Rustのformatが成功した。独立コード・測定・文書レビューを実施した。全体test/buildは行っていない。初回window-15の録音backlogは無効とし、同じ条件の再試行を採用した。
+
+解析は20ms窓・5ms hopのサンプル軸で、media API probeの10→90%区間幅215〜265ms（windowは210〜270ms）から、0→100%の300ms±1frameや物理AV差の正式合格までは導かない。mpvのfloat指定はidealで、他AOの最終形式は未検証。s16 sinkの別対照では通常のサンプル量子化も確認した。正式AV、他出力経路、30秒warmup後60秒×3・3画面／span・耐久は残る。
+
+## P2 — 非表示ウィンドウのフェード・音声進行（2026-11-17）
+
+非表示workspaceのeglSwapBuffers待ちでin_flightが残る間、ActiveWindowの早期returnが準備・フェード時計・音声制御まで止めていた。旧版の意図的な非表示試験では、約1秒の提示待ちに対してmix終端が約998msへ遅れ、PCMの増減が一段へ飛ぶ例を再現した。時計とScene/Web/Videoの音声制御、未提出候補の準備を提示待ちから分離した。提示済みstateが参照する画像・Video credit・停止解放とwriter再利用は、引き続きconsumer fenceまで保留する。終端gainとclose時の無音化も再試行する。[条件・一次記録・再現手順](../../.cache/rewrite/p2-hidden-swap/RESULTS.md)
+
+提出時のsession・mix・最終要求を保存し、古いmixのackを現在の最終要求の成功へ使わない。途中mix 0.8467のフレームを保持した試験では、内部mixは300.265msで完了し、785.196ms後の旧frame ackでは完了せず、1780.137ms後の最終frame ackを待った。held中のWeb host失敗では旧Sceneのgainと実PCMを復帰させ、対象フレームのack後に失敗sessionを回収した。
+
+Scene→Video→Web→Sceneの32秒試験では、5切替中4切替が約995〜998msの提示待ちと重なり、mix終端は299.27〜300.66ms、候補Readyはすべて期限前だった。Scene/Webのcallback PCMの10→90%推定は234.90〜245.25msで、生成時刻の診断として段階的な増減を確認した。Videoの800Hz Pulse monitor包絡も停止せず進んだが、10→90%は125〜180ms。採用mpvがvolumeを三乗してPCMへ掛ける既存の非線形カーブと整合し、全種類の線形PCMフェード合格とはしない。物理AV差は測定していない。初回表示確認も含む最終版のGL観測器なし23秒追試では、最大999.94msの提示待ち中も4切替のmix終端299.19〜300.28ms、期限→開始0.05〜0.47msを確認した。Pulse monitorのScene/Web包絡も進行した。
+
+初回CLI成功直後に旧mixの画素を読む2件の回帰を検出し、起動中の全フレームをPresentCompleteで直列確認するよう修正した。初回成功後はConsumerReadに固定し、通常再生へPresentComplete待ちを追加しない。新しい非表示workspace E2Eは旧版でRed、修正版でGreen。フェード途中のWM_DELETE試験は要求時と実際の閉鎖処理時を区別し、daemon生存中の音声回収と終了を確認した。提示完了・旧回収・次timer開始を300msへ偽って前倒しせず、非表示中の物理描画や4秒周期全体を保証した結果とはしない。
+
+新しいsnapshot unit 1件・timer unit 2件、window実機14件、platform実機1件、解析helper 7件、対象binary build・app限定strict Clippy・変更Rustのformatが成功した。全体test/buildは実行していない。独立コード・測定・文書レビューを実施した。CEF store pathの利用不能、録音backlogの無効試行、host特定失敗の試行は成功へ含めず再実施した。正式AV、Videoの線形PCM gain、30秒warmup後60秒×3、3画面／span・耐久の受け入れは残る。
+
+## P2 — ウィンドウの切替遅延修正と再測定（2026-11-16）
+
+4秒timerの遅延を、旧contentの回収後にタイマーを始め、期限後に次項目を準備する順序へ切り分けた。期限は最終フレームのconsumer ackに対応するPresentedから測り、表示中に次の1項目をgain/opacity 0で準備するよう修正した。Readyでも期限まではfadeせず、最大2contentとfence・旧回収の待機を維持する。失敗後はintervalを置く。Videoは準備直後のpauseと未開始候補の描画除外で、期限まで先頭フレームを保持する。描画間隔もrender開始から測り、描画コストの加算を避けた。[修正と測定の詳細](../../.cache/rewrite/p2-window-timing/RESULTS.md)
+
+前回の340.65〜348.16msの変色中にはeglSwapBuffersの133.94ms停止が、5.773秒滞在中には約1秒の停止が重なっていた。swap interval 0だけにした対照でも約980msの停止が残ったため、そのEGL変更は撤回した。前回は開始時focusだけを記録しており、測定中の前面・可視状態は保証できていなかった。試験窓だけを320×192のfloating配置にし、workspace activeを約0.2秒間隔で記録した追試では、667〜997msのswap停止4件の区間内のworkspace観測がすべてinactiveだった。非表示状態との関連は確認したが、WM/ドライバー内部の発生源や被覆状態は未確定。
+
+同じfloating配置・Scene／Webの旧版は画素の端点滞在4.044〜4.271秒、新版は4.004〜4.014秒だった。新版の6切替はすべて期限前にReady、内部期限からfade開始まで0.49〜1.06ms。Scene／Video／Webの34秒×3では、1秒級のswap待ちが入った2試行を合格へ含めず、残る試行の7切替は0.07〜1.07ms、画素滞在4.000〜4.034秒、変色区間の観測上下限285.98〜310.90msだった。可視状態を追跡した別の34秒試行の7切替は0.14〜1.25ms、内部mix終端299.12〜300.70ms。変色の観測上下限は285.64〜316.69msで、最後の1件は固定上限316.667msと境界が重なるため厳密合格にしない。その後の非表示workspaceではswap待ちを再観測した。
+
+timer unit 2件、動画保持の負対照Red・修正版Green、window実機E2E 13件、対象binary build・app限定strict Clippy・変更Rustのformatが成功した。音声測定は専用Pulse null sinkで行い、完了runはvalid=true／issues=0、close後はデーモン生存中に無音用pacatの1本へ回収した。独立コード・測定レビューを実施し、動画の期限前再生を修正した。全体test/buildは行っていない。
+
+先行準備したWebのJS・animation・AudioContextは既存どおり準備開始から進み、表示前に一回限りの動作・音声が進むことがある。Web時計の凍結や全素材の先頭時刻保持は実装していない。非表示時の描画・音声進行、物理提示・正式AV同期、30秒warmup後60秒×3、3画面／span・分／時の受け入れは残る。X drawableの観測区間、内部mix終端、consumer ack、物理scanoutを同じ時刻として扱わない。
+
+## P2 — 独立ウィンドウの実音声・切替時刻の診断（2026-11-16）
+
+niri／Xwayland・RTX 4070、60fps、4秒timer、音量128の隔離デーモンで、Scene（400Hz）・Video（800Hz）・Web（1200Hz）の実PCMと中央画素を測定した。要求160×96に対し、WM配置後の実ウィンドウは935×1009。音声は専用Pulse null sinkに隔離した。製品コードは変更していない。[条件・結果・再現手順](../../.cache/rewrite/p2-window-av/RESULTS.md)
+
+| 開始時focusの条件 | 切替数 | 変色区間の観測上下限（全件を通じた範囲） |
+| --- | --- | --- |
+| Scene／Web、26秒、SDL/EGL観測器なし | 5 | 279.78〜309.66ms |
+| Scene／Video／Web、34秒、SDL/EGL観測器なし | 6 | 275.76〜301.55ms |
+| Scene／Web、26秒、SDL/EGL観測器あり | 5 | 4件は294.71〜305.80ms、1件は340.65〜348.16ms |
+
+Videoの実測定常色(0,255,1)に合わせた解析は、raw指定色(0,255,0)を残して別ディレクトリに保存した。上表はX drawableの端点近傍4観測による区間であり、全フレームや物理提示時刻を捕捉した結果ではない。観測器自身も描画時刻に影響する。非focusの初回では中間色なし・端点間隔約3msを観測し、focus照合に失敗した別runはsampling前に中止した。これらを合格へ含めず、300ms±1frameの基準も変更していない。
+
+開始時にfocusした3runはrecorder valid=true／issues=0で、停止後もデーモン生存中に音声入力が無音用pacatの1本へ戻った。実音声の段階的な増減は確認したが、Pulse時刻モデルはブロック境界でサンプル時刻が逆行するため、絶対AV差の算出を抑止した。SDL callbackのPCM生成時刻と画素の比較では、Web流入3件の10%到達差が推定+50.63／+51.05／+1.49msだった。これは音声機器から聞こえる時刻の差ではない。4秒指定の完全な端点間の滞在は、観測器なしのScene／Webで4.046〜4.282秒、混在で4.239〜4.397秒。観測器ありでは約5.773秒の滞在も記録し、いずれも準備と観測の影響を含む。
+
+解析の合成信号・異常入力・時刻逆行6件とデバイスID再利用1件が成功し、独立測定レビューでブロック境界の逆行検知を修正した。製品の全体test/buildは実行していない。正式なAV同期・切替精度は未合格。物理時刻の校正、観測器なしでの範囲外区間の再現と原因切分け、内部期限・準備・提示の分離、30秒warmup後60秒×3、3画面／span・分／時・ミュート／個別音量・失敗回復は残る。現行の受け入れ条件に独立したAV差・期限遅延のms閾値はなく、今回追加していない。
+
+## P2 — 独立ウィンドウのプレイリスト接続（2026-11-16）
+
+通常 CLI の `--playlist <name> --window <geometry>` を接続した。カタログはウィンドウごとの worker で読み、項目の選択はデスクトップと同じ Cursor を使う。保存を行わない `Persistence::Volatile` の遷移で最大2項目を保持し、300msの同じ mix を映像・ゲインへ渡す。ウィンドウIDと表示用DMA-BUFは項目から独立させ、提示fenceの返却後に次のフレームを作る。最終フレームの表示と旧項目の回収が済んでから切替を完了する。初回のCLI成功後にウィンドウを再作成しない。
+
+niri／Xwayland・RTX 4070 の隔離デーモンで、同一ウィンドウの赤→緑→赤、Scene→Video→Web→Scene、受付後のCLI切断、破損項目の失敗後の継続、フェード途中のcloseと再オープン、不正カタログ、2ウィンドウの独立した寿命を確認した。本番の割当・設定世代は変えず、close後に公開windowセッションと提示スレッドが消えた。混在試験ではCEF子プロセスの終了も確認した。初期のsingle Videoの提示待ちは、音声無効時のgain条件修正が入る前のバイナリで失敗し、更新後は成功した。[初回 Red](../../.cache/rewrite/p2-window-playlist/window-red.log) · [Video の途中失敗](../../.cache/rewrite/p2-window-playlist/video-first-present-red.log) · [E2E](../../tests/rewrite/test_daemon_window.py) · [最終結果](../../.cache/rewrite/p2-window-playlist/e2e-final.log)
+
+レビューで、旧項目のゲイン受付漏れ、Webが以前のmixの送信成功を参照する経路、描画owner喪失後の終了待ちを修正した。Webは送信成功した音量・gain値を照合する。専用のnested niriを終了させる試験は、window消滅と約0.096秒後のデーモンexit 1を確認した。音声有効設定の混在試験はSDL dummy出力・音声ストリームなしの素材で通過したが、この時点では実音声のフェード・AV同期は未検証で、後続の限定測定を上記に記す。[Web受理のRed](../../.cache/rewrite/p2-window-playlist/web-gain-red.log) · [Web受理2件](../../.cache/rewrite/p2-window-playlist/web-gain-green.log) · [owner喪失](../../.cache/rewrite/p2-window-playlist/owner-loss.log) · [音声設定](../../.cache/rewrite/p2-window-playlist/audio-enabled.log)
+
+appの関連109件、runtimeのsession47件、Web受理の2件が成功した。最終実機グループはwindow12件・撮影4件が成功し、実3画面を指定する撮影1件は未実施。外部の障害注入を要する既存5件も未実施。Webのlib単体試験は既存のPNGリンク順で通常入口のlinkに失敗したため、その対象だけ末尾に `-lpng16` を指定して実行した。対象バイナリのビルド、限定strict Clippy・format、デスクトップのScene／Web playlistと通常ウィンドウの再生併用も成功した。全体テスト・buildは行っていない。[app](../../.cache/rewrite/p2-window-playlist/app-final.log) · [runtime](../../.cache/rewrite/p2-window-playlist/runtime-final.log) · [lib試験のlink](../../.cache/rewrite/p2-window-playlist/web-gain-test-link.log) · [Clippy](../../.cache/rewrite/p2-window-playlist/clippy-final.log) · [デスクトップ回帰](../../.cache/rewrite/p2-window-playlist/desktop-regression.log) · [併用](../../.cache/rewrite/p2-window-playlist/coexist.log)
+
+秒・分・時の変換と順序は既存Cursorを共有し、今回の実機window試験は秒指定。windowでの分・時の実時間計測、実音声の正式AV同期、正式な提示時刻・性能・資源予算・耐久の受け入れは残る。読み込み中のカタログI/Oの強制中断は行わず、close／終了時は開始済みworkerを待つ。P2-2全体の完了とはしない。
+
+## P2 — プレイリストの通常再生接続（2026-11-16）
+
+通常 CLI の画面別 `--playlist` を接続した。カタログ名・パス・明示初期項目を保存し、各項目のパスと共通設定を既存の非同期準備・300ms遷移へ渡す。カタログは設定 worker で読み、timer の秒・分・時、逐次順・各周ランダム順を扱う。自動送りは `Persistence::Advance` で保存を行わず、反映前に保存済み割当・世代と新しい要求の有無を確認する。項目失敗時は旧表示を維持し、次の期限に次候補へ進む。
+
+制御試験では、初回解決・保存指定の維持、秒／分／時の期限、項目失敗後の継続、Stop／Resume、通常選択による失効、復元・再接続を確認した。旧実行経路では具体的な項目パスが渡らず Red、初期実装では失敗後に送りが止まった。専用の Advance 契約へ分離して Green とした。初期項目の `/./` を含む表記差も、カタログと同じ正規化に揃えた。[初回 Red](../../.cache/rewrite/p2-playlist/integration-red.log) · [失敗後の送りの Red](../../.cache/rewrite/p2-playlist/failure-red.log) · [制御試験](../../.cache/rewrite/p2-playlist/app-final.log) · [復元](../../.cache/rewrite/p2-playlist/restore.log) · [Advance 43件](../../.cache/rewrite/p2-playlist/advance-green.log)
+
+隔離 niri／RTX 4070 の通常 CLI で、Scene・Video・Web の2秒指定を実行し、CLI終了後の赤→緑→赤の画素変化と、保存済みプレイリスト・設定世代の不変を確認した。Video は初回の厳密な赤判定でRGB(255,1,1)を観測し、YUV/RGB変換を考慮したチャンネル差4以内で赤・緑を判定した。経過時間は初回CLIの成功応答後を起点とした。1分指定の Scene は59.5秒未満に赤を繰り返し確認し、約65.3秒で緑を観測した。秒指定の Scene／Web の後続試験は約2.6秒で緑になった。時間単位の反映は確認できたが、準備・提示・観測の遅延を分離しておらず、指定期限から最終提示までの精度・性能の合格とはしない。時指定は時計注入で検証し、実時間1時間の試験は行っていない。[Scene／Web](../../.cache/rewrite/p2-playlist/live-seconds-web.log) · [Video](../../.cache/rewrite/p2-playlist/live-video.log) · [1分試験](../../.cache/rewrite/p2-playlist/live-minutes.log) · [E2E](../../tests/rewrite/test_daemon_playlist.py)
+
+関連 app 122件（復元の追加1件を含む）、runtime の session 43件、実機 E2E 4件が成功した。外部の障害注入を要する既存5件は未実施。対象バイナリのビルド、app／runtime限定の strict Clippy、変更範囲の format と差分検査も成功した。独立コードレビューで見つかった2件を修正し、再レビューで修正必須の指摘はなかった。全体テスト・buildは行っていない。[app Clippy](../../.cache/rewrite/p2-playlist/app-clippy.log) · [runtime Clippy](../../.cache/rewrite/p2-playlist/advance-clippy.log) · [format](../../.cache/rewrite/p2-playlist/format-final.log)
+
+今回の上限はカタログ1MiB・256項目。遅延0と `videosequence=true` は明示的に拒否し、timer以外は自動送りしない。この時点では独立ウィンドウのプレイリストは未接続で、後続結果は上記に記す。3画面／span、音声付き切替、必須環境の正式な切替時刻・性能・耐久の受け入れは残る。P2-2全体の完了とはしない。
+
+## P2 — 動画の上下方向・撮影併用・低FPS（2026-11-16）
+
+- **P2-1／動画** — 報告素材 `3314492008` の4K撮影で上下反転を再現した。libmpv のフレーム準備と保持画像のコピーを、Scene と同じ OpenGL の下端原点に揃えた。上下が赤・青の動画は修正前に PNG・BMP・JPEG すべてで失敗し、修正後は撮影と Xwayland ウィンドウの双方で期待色になった。実素材も0msのPNG・900msのJPEGを3840×2160で保存し、元動画との向きを確認した。再生位相と色変換は固定しておらず、全画素互換の判定には使わない。[Red](../../.cache/rewrite/p2-capture-remaining/orientation-red.log) · [Green](../../.cache/rewrite/p2-capture-remaining/orientation-green.log) · [実素材](../../.cache/rewrite/p2-capture-remaining/reported-video-green.log)
+- **P2-1／併用** — 実機 niri／RTX 4070 の DP-2・HDMI-A-1・DP-1 で、3画面独立と span の Scene 再生中に0ms・150ms撮影を行い、撮影画素と、本番の割当・設定世代・セッションの不変を確認した。稼働中の Xwayland Scene ウィンドウとの併用では、撮影後も期待画素と提示スレッド1本を維持し、閉じた後に回収された。試験は隔離したデーモンを使用し、終了後に元のレイヤー構成へ戻った。[E2E 9件](../../.cache/rewrite/p2-capture-remaining/final-e2e.log)
+- **P2-2／低FPS** — 製品の受理範囲を30／60限定から1〜60 FPSへ変更し、既定30・上限60を維持した。desktop・window・撮影の公開受付、CLI の値保持、既存の提示間隔・CEF 設定への転送を確認した。隔離 niri では Scene／Video／Web × 1・15・24・30・59・60 FPS の18条件で受付・status反映・描画提出・正常終了が成功した。ただし30／60の各条件でも2.2秒の観測中に提出1回に留まり、指定した頻度や負荷の受け入れは未判定。Scene の評価・描画は提示間隔の判定より前に実行されるため、今回の接続を負荷削減の証拠にしない。[Red](../../.cache/rewrite/p2-low-fps/red.log) · [実機ログ](../../.cache/rewrite/p2-low-fps/live.log) · [観測値](../../.cache/rewrite/p2-low-fps/results.json)
+
+関連 Rust 46件、撮影・ウィンドウ E2E 9件、対象バイナリのビルド、app 限定の strict Clippy と変更した Rust 4ファイルの format が成功し、独立コードレビューで修正必須の指摘はなかった。依存全体を含む Clippy は未変更の scene 内の既存7件、全体 format は今回の変更外の `crates/app/tests/scene_backend.rs` で停止した。全体テスト・build は実行していない。[Rust](../../.cache/rewrite/p2-capture-remaining/rust-final.log) · [app Clippy](../../.cache/rewrite/p2-capture-remaining/clippy-final.log) · [対象 format](../../.cache/rewrite/p2-capture-remaining/format-scoped.log) · [全体 format](../../.cache/rewrite/p2-capture-remaining/format-final.log) · [既存 lint](../../.cache/rewrite/p2-low-fps/clippy.log)
+
+未入手の報告動画 `3005368270`、最終 Nix 配置、下記の Web 撮影の一時的な黒画素、低FPSの実頻度・負荷とその他の既存再生オプションは残る。この時点で未接続だったplaylistの後続結果は上記に記す。P2-1・P2-2全体の完了とはしない。
+
+## 画面外撮影・物理切断・互換性の検証（2026-11-16）
+
+- **P2-1／#469** — 通常 Rust CLI と隔離した実行プロセスを使い、niri／RTX 4070 で Scene の PNG・BMP・JPEG、動画の 0 ms と 900 ms（赤→青）、Web の上下方向、欠落した保存先での失敗、受付直後の切断後の保存を確認した。隔離 niri 上で稼働中の Scene と撮影を併用し、割当・設定世代・セッションが変わらないことを確認した。撮影は既定 1920×1080、同時に1件で、解像度は `--window` で指定できる。この時点では報告動画、複数画面と Xwayland での撮影、最終 Nix パッケージは未検証だった。後続の結果は上記の「動画の上下方向・撮影併用・低FPS」を参照する。[撮影試験](../../tests/rewrite/test_daemon_capture.py) · [試験結果](../../.cache/rewrite/p2-capture/final-check.log) · [併用ログ](../../.cache/rewrite/p2-capture/coexist.log)
+- **P2-1／Web 撮影の未解決事項** — 撮影の回帰試験では Web の上部の検査画素が初回実行で黒になった。再試行3回はすべて期待画素と一致し、原因は未特定。[初回ログ](../../.cache/rewrite/p2-window/regression-final.log) · [再試行](../../.cache/rewrite/p2-window/capture-recheck.log)
+- **P2-1／独立ウィンドウ** — niri／Xwayland・RTX 4070 で通常 Rust CLI を実行し、ウィンドウマネージャーが指定寸法を変えた場合も、成功応答直後に Scene の期待画素を確認した。CLI 終了・受付後の切断で表示は継続し、`WM_DELETE_WINDOW` 後にウィンドウ・セッション・提示スレッドが消え、再び開けた。Video の初回と後続フレーム、Web の上下方向も画素で確認した。隔離 niri の稼働中の Scene と併用し、割当・設定世代・本番セッションが変わらないことを確認した。GPU の直接試験では、共有 DMA-BUF を再利用した2フレームと、回収後の追跡予算 0 を確認した。[E2E 試験](../../tests/rewrite/test_daemon_window.py) · [試験結果](../../.cache/rewrite/p2-window/e2e-final.log) · [GPU 試験](../../.cache/rewrite/p2-window/platform-size-live.log)
+- **P1** — 専用ホストで DP-2、HDMI-A-1、DP-1 を順に切断した。一部切断時は同じ Scene と期待画素を維持し、全切断後に Scene 所有 GL 資源、借用 FBO・テクスチャ、EGL コンテキストの順に解放した。再接続した出力で新しい EGL 世代を作り、同じ画素を確認した。既存のモノリシック C ABI ホストを使用した。製品の割当復旧、ドライバー内の資源、PSS の増加は別途検証する。[物理切断ログ](../../.cache/rewrite/p1-hotplug-integration/physical.mzjYXl/run/host.log)
+- **P1 LSan** — 独立した Fontconfig 診断を再実行し、設定保持で 288 bytes、設定破棄で報告が消えることを再現した。実プロセスでは Pango と Text の利用終了順と明示回収が未確認で、Wayland LSan は未合格。
+- **P3-2** — `input_mdl` 39 件、`evaluation_puppet` 6 件、ハッシュを照合したローカル素材試験 3 件が成功した。原版 build 26168761 の命令 `0x1401d71e1–0x1401d7437` から、sora の MDLS0002 の骨別 76 バイト列が平面上の点を矩形内判定または距離で骨に割り当てることを確認した。Rust はこの列を読み飛ばす。点配列の用途と描画への影響、特殊フラグ付き子骨、グループをまたぐ共有 IK は未照合。報告素材 `3796026374` と `3113287126` は未入手。
+- **P3-3／#731** — `Simple_Audio_Bars` の整数バーと真偽値マスクの乗算を変換時に補正した。未加工の Steam 作品 `3299228616` を niri／RTX 4070 で撮影し、英語の中央・右上、ベトナム語・ロシア語の右上で、選択位置に時計が1組だけ表示された。隔離 niri で通常再生中に位置と言語を変更し、中央から右上へ移った後も中央に時計が残らないことを確認した。`project.json` と `scene.pkg` の SHA-256 は撮影前後で一致した。原版との全体比較と、診断時に観測した `getTextureAnimation` の対応は残る。[撮影ログ](../../.cache/rewrite/p3-731/unmodified/capture.log) · [中央・右上の比較](../../.cache/rewrite/p3-731/unmodified/clock-comparison.png) · [再生中の切替](../../.cache/rewrite/p3-731/unmodified/live-clock-comparison.png)
+- **P3-4** — Particle 評価15件、TEX 読込20件、TEX メタデータ8件と、埋め込みフレーム表の優先順位を再確認した。原版命令 `0x140236573` と呼出先 `0x140251f00` は活動終了した子を別配列に保持する。現行 C++ は終了した子を破棄し、新規確保する。再利用時の初期化、FFT 帯域・ノイズ、作者による複数シーケンスの選択は原版との比較が残る。
 
 ## 残件の再監査（2026-11-15）
 
@@ -34,7 +151,7 @@ Issue 以外にも、次の「未接続・未照合」という概要記載を�
 - **TEX 移管済みの範囲**：Image/Particle の転送枠内の TEX と動画ストリーム、親子 Particle の埋め込み TEXS 優先。生成リソース、転送枠外の読込、作者指定の複数シーケンスは残る。
 - **worker 回収済みの範囲**：Settings と Project 準備 worker の停止・join。property query は JoinHandle を保持しておらず、全 worker の join 完了とはしない。
 
-通常 CLI の独立ウィンドウ・撮影・playlist・ポインター入力・Web プロパティ/音声解析、MPRIS 接続、稼働中の独立↔span再割当は引き続き残る。Rust レンダラー・SceneScript ホストへの移行と旧 C++ 削除、GUI/プレビュー/自動起動、正式 AV・性能・資源・耐久試験も完了の根拠は得られていない。既存の成功記録をこれら全体の合格へ拡張しない。
+11月15日時点では通常 CLI の独立ウィンドウ・撮影・playlist・ポインター入力・Web プロパティ／音声解析、MPRIS 接続、稼働中の独立↔span再割当が残っていた。Rust レンダラー・SceneScript ホストへの移行と旧 C++ 削除、GUI/プレビュー/自動起動、正式 AV・性能・資源・耐久試験も完了の根拠は得られていない。既存の成功記録をこれら全体の合格へ拡張しない。
 
 ## 移行の進捗と残件（2026-11-13）
 
@@ -65,7 +182,7 @@ SceneScript の `Date` とタイマーは生成時からホストのフレーム
 
 GLFW上流の6行の修正をbackportし、Waylandの192 bytes/windowを解消した。Nix評価でdefault／testsのみ修正版を使い、固定比較2系統は元版を維持することを確認した。既存lifecycle実行ファイルへの修正版差替えでは残留が480から288 bytes／2 allocationsへ減ったが、LSanは不合格のままである。今回の実lifecycleのleak-check直前には、生存するFontconfig設定が288 bytesを所有することをGDBで確認し、256＋32 bytesのアドレスが後続のLSan報告と一致した。相対offsetによる所有関係をLSanが追えないことを確認したが、外部資源を明示回収した証拠ではなく、LSan不合格は維持する。観測の限界・証拠・再現手順は[ローカル調査記録](../../.cache/rewrite/p1-wayland-lifetime/RESULTS.md)に保持する。
 
-専用hotplugホストは人工イベント列の試験と実Wayland上のpreflightで、既知画素・GL資源解放・コンテキスト破棄を確認した（ローカル証拠 `.cache/rewrite/p1-hotplug-integration/` の `tests.log` と `preflight/run/`）。ホストの準備と独立レビューは完了したが、現在は実モニターの切断操作を実施できないため、切断・再接続は未実施のまま持ち越す。P1の実機条件は未完了であり、実機操作が可能になった時点で再開する。再開時は2出力以上を接続した状態で `tools/run-scene-hotplug-test.sh build/p0-runtime/output/scene-abi-hotplug --observe /tmp/lwe-hotplug-physical 300` を実行し、一部切断→最後の出力切断→再接続を順に行う。これは専用ホストの検証であり、製品の出力復旧や内部GPU資源の回収を証明しない。全種類のシーンも未検証で、P1全体の完了判定は保留する。未実施項目の理由・必要環境・再開条件を保持してP2基盤の実装へ進む。未実施を合格・完了に読み替えず、段階・製品の最終受け入れは全条件の充足で判定する。
+専用 hotplug ホストの人工イベント列と実 Wayland の preflight で、期待画素と GL 資源・EGL コンテキストの解放を確認した。[準備試験](../../.cache/rewrite/p1-hotplug-integration/tests.log) · [物理切断の結果](#画面外撮影物理切断互換性の検証2026-11-16)
 
 独立レビューで、ABI のプロパティ入力検証、共通の16進色解析、アルバムアート解除後の描画候補保持を修正した。現在の ABI は GLEW の共有状態に合わせ、同時に生存するセッションを同じ GL コンテキストに限定する。P2 では C++ セッションを同じ描画コンテキストに限定したまま、独立した GL ローダーを使う準備用共有コンテキストと完成済みプログラムの受渡しを追加する。GLEW と準備側の関数・機能判定の干渉を防ぐ。現行 ABI の同一描画コンテキスト制約の撤廃は必須ではない。
 

@@ -199,7 +199,7 @@
       "reproduction": "3005368270 と 3314492008 で screenshot-delay 5/10/20 と初回 decoded frame の時点を記録し、Intel と dGPU で JPEG の画素・寸法を比較する。",
       "environment": "Arch/CachyOS、Niri/Hyprland Wayland、Intel iGPU、NVIDIA hybrid、AMD の成功例。",
       "upstream_findings": "上流では黒または乱れた撮影画像、3840×2160素材から4096×2304の出力が報告され、待機上限を外して10フレーム以上で成功した追試がある。ローカルでは5フレーム上限を撤廃し、指定フレーム数と初回動画描画の両方を待つよう修正した。",
-      "wait_reason": "Rust 通常 CLI の Screenshot dispatch と動画撮影を接続し、複数画面の寸法を検証する。",
+      "wait_reason": "未入手の報告動画3005368270と最終 Nix 配置を確認する。3314492008の4K撮影、3画面独立／span・Xwayland ウィンドウと撮影の併用は確認済み。",
       "review_basis": {
         "source_sha256": "55c4ee3ee01e14cf360d280cbd4b928aea29349348234c6db1673ba390139722",
         "comment_count": 6,
@@ -226,12 +226,14 @@
       },
       "local_validation": "Xvfb／Mesaの統合バイナリで、D-Bus不在のまま動画撮影3テストが通過。5/10/20フレーム待機、delay=0の初回フレーム待ち、デコード不能時に撮影しないこと、80×48動画から160×96 BMPの寸法・画素を確認。Workshop素材、Wayland、実GPU、複数画面の合成寸法は未検証。",
       "local_verification": {
-        "date": "2026-11-15",
+        "date": "2026-11-16",
         "status": "partially_resolved",
-        "confirmed": "旧 C++ の初回動画フレーム準備待ちと撮影は fixture で検証済み。",
+        "confirmed": "旧 C++ と通常 Rust CLI の合成動画で初回フレーム待ちを確認した。Rust Video の上下反転を修正し、PNG・BMP・JPEGとXwayland表示で上下の期待色を確認した。3314492008の0ms PNG・900ms JPEGは3840×2160で保存できた。3画面独立／span・Xwayland ウィンドウとの撮影併用も確認済み。全画素互換は未判定。",
         "evidence": [
           "../../tests/rewrite/test_video_screenshot.py",
-          "../../crates/app/src/main.rs"
+          "../../tests/rewrite/test_daemon_capture.py",
+          "../../tests/rewrite/test_daemon_window.py",
+          "../../.cache/rewrite/p2-capture-remaining/reported-video-green.log"
         ]
       }
     },
@@ -457,7 +459,7 @@
       "reproduction": "CEF で Web 壁紙を起動し、5120×1440 で --fps 30 の描画・停止を反復する。CWAV Engine 1509243786 と Audio Visualizer 893418273 で画像ファイルのプロパティ、音声連動、通常撮影、停止後の一時プロファイルを確認する。",
       "environment": "b016d7d1／3c674782、CachyOS、Hyprland Wayland、RTX 3080／610.57.04、CEF 135.0.17。",
       "upstream_findings": "P0でWeb終了処理は変更済み。今回のローカル修正ではCEFのwindowless_frame_rateを1～60FPSへclampし、低FPS指定の60FPSへの引き上げを解消した。撮影はメインページのロード後に受け取った描画を待つ。旧停止クラッシュとfile://アクセスは今回の対象外。",
-      "wait_reason": "Rust 通常 CLI は30/60 FPSのみ。低 FPS 指定の製品接続と実 GPU 上の描画頻度・負荷を検証する。",
+      "wait_reason": "Rust 通常 CLI の1〜60 FPS指定は接続済み。実 GPU 上の描画頻度・負荷を検証する。隔離 niri では30/60の各条件も2.2秒に提出1回に留まり、頻度・負荷は受け入れ未判定。",
       "related_issues": [
         628,
         629,
@@ -477,13 +479,15 @@
         ]
       },
       "local_verification": {
-        "date": "2026-11-15",
+        "date": "2026-11-16",
         "status": "partially_resolved",
-        "confirmed": "CEF host へ1〜60 FPSの範囲で指定し、旧製品の低 FPS fixture を検証済み。",
+        "confirmed": "CEF host へ1〜60 FPSの範囲で指定し、旧製品の低 FPS fixture を検証済み。Rust 通常 CLI も1〜60 FPSを受理し、Scene／Video／Webの1・15・24・30・59・60指定でstatus反映・描画提出を確認した。実頻度・負荷は未判定。",
         "evidence": [
           "../../crates/media/src/web/session.rs",
           "../../tests/rewrite/test_web_runtime.py",
-          "../../crates/app/src/render/scene_backend.rs"
+          "../../crates/app/src/render/scene_backend.rs",
+          "../../.cache/rewrite/p2-low-fps/live.log",
+          "../../.cache/rewrite/p2-low-fps/results.json"
         ]
       }
     },
@@ -595,12 +599,12 @@
       "reproduction": "Web 壁紙2件以上で timer プレイリストを作り、delay:15／timeunit:seconds で開始する。window と --screen-root で2回以上切り替え、分・時間の単位も時刻を注入して確認する。",
       "environment": "Fedora 44、Plasma 6.8.2 Wayland、RTX 3060／615.78.08、2026-11-01 の配布バイナリ、GUI 0.4.12 が出力する config.json。",
       "upstream_findings": "現行はplaylistのtimeunitを読み取らず、切替時刻をstd::chrono::minutesで設定する。Web切替の解放処理はP0で変更済みで、当該クラッシュを現在も残ると判断しない。",
-      "wait_reason": "通常 CLI の desktop playlist は拒否される。再生・切替へ接続し、秒と分の切替時刻を検証する。",
+      "wait_reason": "Rust の desktop timer playlistを接続し、秒・分の実切替と時の時計注入を確認済み。準備開始・最終提示・観測の遅延を分けた正式な切替時刻の受け入れを残す。独立ウィンドウも秒指定の切替・周回・失敗回復・closeを確認済み。windowでの分・時の実時間検証と正式な提示時刻の受け入れは残る。",
       "related_issues": [
         680,
         468
       ],
-      "local_validation": "現行製品CLIをXvfb／Mesaで実行し、1分間隔のScene→Web→Sceneを画素で確認。次のWebのHTMLを欠落させた切替は拒否され、元のScene画素を維持した。SIGTERM後exit 0とCEF終了ログを確認。CEF遅延初期化によるSIGINT/SIGTERM上書きを保存・復元で修正し、opt-inの1分回帰テストも成功。timeunit解釈、Web→Web反復、Wayland・実GPUは未検証／未対応。",
+      "local_validation": "当時の旧C++製品CLIをXvfb／Mesaで実行し、1分間隔のScene→Web→Sceneを画素で確認。次のWebのHTMLを欠落させた切替は拒否され、元のScene画素を維持した。SIGTERM後exit 0とCEF終了ログを確認。CEF遅延初期化によるSIGINT/SIGTERM上書きを保存・復元で修正し、opt-inの1分回帰テストも成功。当時はtimeunit解釈、Web→Web反復、Wayland・実GPUは未検証／未対応だった。",
       "selection": {
         "status": "included",
         "category": "reproducible_bug",
@@ -612,13 +616,17 @@
         ]
       },
       "local_verification": {
-        "date": "2026-11-15",
+        "date": "2026-11-16",
         "status": "partially_resolved",
-        "confirmed": "Rust の秒・分・時の単位変換と filesystem テストは実装済み。",
+        "confirmed": "通常 Rust CLI の画面別timer playlistを接続した。秒・分・時の期限と失敗・停止・復元を制御試験で確認し、隔離niri／RTX 4070でScene・Video・Webの秒指定の自動切替・周回とSceneの1分指定を画素で確認した。保存したplaylistと設定世代は維持した。独立ウィンドウでも秒指定の切替・周回・失敗回復・closeを確認した。windowは設定を保存しない。準備・提示・観測の遅延を含むため正式な切替時刻の精度は未合格。",
         "evidence": [
           "../../crates/app/src/playlist.rs",
           "../../crates/app/tests/filesystem.rs",
-          "../../crates/app/src/cli.rs"
+          "../../crates/app/src/cli.rs",
+          "../../tests/rewrite/test_daemon_playlist.py",
+          "../../.cache/rewrite/p2-playlist/live-seconds-web.log",
+          "../../.cache/rewrite/p2-playlist/live-minutes.log",
+          "../../.cache/rewrite/p2-window-playlist/e2e-final.log"
         ]
       }
     },
@@ -644,7 +652,7 @@
       "reproduction": "Workshop 3299228616 を起動し、clocklocation と言語を切り替える。親が非表示で自身は表示設定の画像・テキスト・パーティクルを持つ最小シーンも使う。",
       "environment": "a0ddce58、Omarchy／Hyprland 0.56.2 Wayland、Intel HD 530。",
       "upstream_findings": "#688 の差分にグループ可視性を調べる処理があるが未マージ。選定時の旧C++の画像・テキスト・パーティクルは自身の visible を確認する。",
-      "wait_reason": "元作品3299228616の言語・位置の組合せによるグループ選択を検証する。",
+      "wait_reason": "時計の重複表示は未加工作品で解消を確認済み。原版との全体比較は別途行う。",
       "related_issues": [
         735
       ],
@@ -656,12 +664,15 @@
         "local_reproduction": "not_run_in_this_selection"
       },
       "local_verification": {
-        "date": "2026-11-15",
-        "status": "partially_resolved",
-        "confirmed": "祖先の非表示が子へ伝播しない症状は、Image/Text と Particle の通常再生で解消確認済み。複数階層と表示復帰も fixture で確認済み。",
+        "date": "2026-11-16",
+        "status": "resolved",
+        "confirmed": "祖先の非表示が子へ伝播しない症状は、Image/Text と Particle の通常再生で解消確認済み。複数階層と表示復帰も fixture で確認済み。Simple_Audio_Bars の GLSL 変換修正後、未加工の3299228616で英語の中央・右上、ベトナム語・ロシア語の右上に時計が1組だけ表示された。隔離 niri の通常再生中に位置と言語を変えても時計は重複しなかった。",
         "evidence": [
           "../../crates/scene/tests/evaluation_hierarchy.rs",
-          "../../.cache/rewrite/p3-particle-hierarchy/cli.log"
+          "../../.cache/rewrite/p3-particle-hierarchy/cli.log",
+          "../../.cache/rewrite/p3-731/unmodified/capture.log",
+          "../../.cache/rewrite/p3-731/unmodified/clock-comparison.png",
+          "../../.cache/rewrite/p3-731/unmodified/live-clock-comparison.png"
         ]
       }
     },

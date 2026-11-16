@@ -19,7 +19,7 @@ pub(super) struct WebSession {
     epoch: u64,
     pending: Option<PlaybackFrame>,
     readiness: Readiness,
-    gain_accepted: bool,
+    gain_accepted: GainAcceptance,
     refused_resize: Option<Extent>,
 }
 impl WebSession {
@@ -38,7 +38,7 @@ impl WebSession {
             epoch: 0,
             pending: None,
             readiness: Readiness::default(),
-            gain_accepted: false,
+            gain_accepted: GainAcceptance::default(),
             refused_resize: None,
         })
     }
@@ -46,19 +46,22 @@ impl WebSession {
         self.readiness.ready
     }
     pub(super) fn gain_accepted(&self) -> bool {
-        self.gain_accepted
+        self.gain_accepted.accepted
+    }
+    pub(super) fn gain_accepted_for(&self, volume: u8, gain: f32) -> bool {
+        self.gain_accepted.matches(volume, gain)
     }
     pub(super) fn current_frame(&self) -> bool {
         self.readiness.uploaded
     }
     pub(super) fn update_gain(&mut self, volume: u8, gain: f32) -> Result<()> {
-        self.gain_accepted = false;
+        self.gain_accepted.begin();
         match self
             .playback
             .set_gain(web::AudioGain::new(f32::from(volume) / 128.0, gain, false)?)
         {
             Ok(()) => {
-                self.gain_accepted = true;
+                self.gain_accepted.accept(volume, gain);
                 Ok(())
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
@@ -139,6 +142,24 @@ impl WebSession {
 }
 
 #[derive(Default)]
+struct GainAcceptance {
+    accepted: bool,
+    value: Option<(u8, u32)>,
+}
+impl GainAcceptance {
+    fn begin(&mut self) {
+        self.accepted = false;
+    }
+    fn accept(&mut self, volume: u8, gain: f32) {
+        self.value = Some((volume, gain.to_bits()));
+        self.accepted = true;
+    }
+    fn matches(&self, volume: u8, gain: f32) -> bool {
+        self.accepted && self.value == Some((volume, gain.to_bits()))
+    }
+}
+
+#[derive(Default)]
 struct Readiness {
     uploaded: bool,
     ready: bool,
@@ -161,6 +182,31 @@ impl Readiness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gain_acceptance_belongs_to_the_exact_submitted_mix() {
+        let mut state = GainAcceptance::default();
+        assert!(!state.matches(128, 0.));
+        state.begin();
+        state.accept(128, 0.);
+        assert!(state.matches(128, 0.));
+        assert!(
+            !state.matches(128, 1.),
+            "a new fade gain has not been submitted"
+        );
+        assert!(
+            !state.matches(64, 0.),
+            "a new volume has not been submitted"
+        );
+        state.begin();
+        assert!(
+            !state.matches(128, 0.),
+            "a refused update invalidates current acceptance"
+        );
+        state.accept(128, 1.);
+        assert!(state.matches(128, 1.));
+        assert!(!state.matches(128, 0.));
+    }
 
     #[test]
     fn resize_before_audio_ready_requires_a_frame_for_the_new_extent() {

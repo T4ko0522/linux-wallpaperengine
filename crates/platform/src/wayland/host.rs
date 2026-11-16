@@ -55,6 +55,7 @@ pub struct WaylandHost<R: GpuResources = ()> {
     programs: BTreeMap<usize, glow::NativeProgram>,
     next_program: usize,
     drawables: BTreeMap<OutputKey, Drawable>,
+    offscreen: BTreeMap<OutputKey, bool>,
     gpu: Option<Gpu>,
     client: Client,
     queue: EventQueue<Client>,
@@ -79,6 +80,7 @@ impl<R: GpuResources> WaylandHost<R> {
             programs: BTreeMap::new(),
             next_program: 0,
             drawables: BTreeMap::new(),
+            offscreen: BTreeMap::new(),
             gpu: None,
             client,
             queue,
@@ -97,6 +99,23 @@ impl<R: GpuResources> WaylandHost<R> {
     }
     pub fn open_output(&mut self, name: &str) -> Result<OutputKey> {
         self.open(name, None)
+    }
+    /// Reserve access to the shared GL context without creating a Wayland
+    /// surface. Drawing with this key requires a caller-owned framebuffer.
+    pub fn open_offscreen(&mut self) -> Result<OutputKey> {
+        if self.poisoned {
+            return Err("EGL group quarantined; restart the execution process".into());
+        }
+        let key = OutputKey(crate::NEXT_GROUP.fetch_add(1, Ordering::Relaxed));
+        self.offscreen.insert(key, false);
+        Ok(key)
+    }
+    fn has_active_target(&self) -> bool {
+        self.client
+            .surfaces
+            .values()
+            .any(|surface| !surface.retired)
+            || self.offscreen.values().any(|retired| !retired)
     }
     /// Small background-layer surface for authorized, bounded live checks.
     pub fn open_smoke(&mut self, name: &str, size: (u32, u32)) -> Result<OutputKey> {
@@ -153,6 +172,9 @@ impl<R: GpuResources> WaylandHost<R> {
         std::mem::take(&mut self.client.events)
     }
     fn retire_all(&mut self) {
+        for retired in self.offscreen.values_mut() {
+            *retired = true;
+        }
         let keys: Vec<_> = self.client.surfaces.keys().copied().collect();
         for key in keys {
             self.client.retire(key);
@@ -192,7 +214,11 @@ impl<R: GpuResources> WaylandHost<R> {
         std::os::fd::AsFd::as_fd(&self.conn)
     }
     pub fn close(&mut self, key: OutputKey) {
-        self.client.retire(key);
+        if let Some(retired) = self.offscreen.get_mut(&key) {
+            *retired = true;
+        } else {
+            self.client.retire(key);
+        }
     }
     /// Retired surfaces remain alive until this explicit release point. On last
     /// loss: worker joins, host resources release, cached programs delete, EGL
@@ -206,17 +232,23 @@ impl<R: GpuResources> WaylandHost<R> {
         self.release_retired_with(|gpu| gpu.current(None))
     }
     fn release_retired_with(&mut self, cleanup: impl FnOnce(&Gpu) -> Result<()>) -> Result<()> {
-        let retired: Vec<_> = self
+        let mut retired: Vec<_> = self
             .client
             .surfaces
             .iter()
             .filter(|(_, s)| s.retired)
             .map(|(k, _)| *k)
             .collect();
+        retired.extend(
+            self.offscreen
+                .iter()
+                .filter(|(_, retired)| **retired)
+                .map(|(key, _)| *key),
+        );
         if retired.is_empty() {
             return Ok(());
         }
-        let all = retired.len() == self.client.surfaces.len();
+        let all = retired.len() == self.client.surfaces.len() + self.offscreen.len();
         if let Some(gpu) = &self.gpu {
             if let Err(e) = cleanup(gpu) {
                 self.retire_all();
@@ -244,6 +276,7 @@ impl<R: GpuResources> WaylandHost<R> {
         for key in retired {
             self.drawables.remove(&key);
             self.client.surfaces.remove(&key);
+            self.offscreen.remove(&key);
         }
         if all {
             self.gpu.take();
@@ -271,6 +304,18 @@ impl<R: GpuResources> WaylandHost<R> {
         Ok(())
     }
     fn current(&mut self, key: OutputKey) -> Result<()> {
+        if let Some(retired) = self.offscreen.get(&key) {
+            if *retired {
+                return Err("offscreen target retired".into());
+            }
+            if self.gpu.is_none() {
+                self.gpu = Some(Gpu::new(&self.conn)?);
+            }
+            return self.gpu.as_ref().unwrap().current(None);
+        }
+        self.current_drawable(key)
+    }
+    fn current_drawable(&mut self, key: OutputKey) -> Result<()> {
         self.current_with(key, Drawable::new)
     }
     fn current_with(
@@ -353,7 +398,7 @@ impl<R: GpuResources> WaylandHost<R> {
         Ok(())
     }
     pub fn drawable_size(&mut self, key: OutputKey) -> Result<(i32, i32)> {
-        self.current(key)?;
+        self.current_drawable(key)?;
         let gpu = self.gpu.as_ref().unwrap();
         let surface = self.drawables[&key].surface;
         Ok((
@@ -418,7 +463,7 @@ impl<R: GpuResources> WaylandHost<R> {
         key: OutputKey,
         draw: impl FnOnce(RenderContext<'_>, Option<&mut R>, BufferSize) -> Result<T>,
     ) -> Result<T> {
-        self.current(key)?;
+        self.current_drawable(key)?;
         let gpu = self.gpu.as_ref().unwrap();
         let size = self.drawables[&key].size;
         self.drawables.get_mut(&key).unwrap().rendered = None;
@@ -459,7 +504,7 @@ impl<R: GpuResources> WaylandHost<R> {
         if configured.is_none() || self.drawables.get(&key).and_then(|d| d.rendered) != configured {
             return Err("output changed or no frame rendered; redraw before present".into());
         }
-        self.current(key)?;
+        self.current_drawable(key)?;
         if self.drawables[&key].rendered != configured {
             return Err("drawable resized; redraw before present".into());
         }
@@ -515,7 +560,7 @@ impl<R: GpuResources> WaylandHost<R> {
         if self.next_program == usize::MAX {
             return Err("program IDs exhausted".into());
         }
-        if self.client.surfaces.values().all(|s| s.retired) || self.gpu.is_none() {
+        if !self.has_active_target() || self.gpu.is_none() {
             return Err("no active GPU group".into());
         }
         if self
@@ -578,7 +623,7 @@ impl<R: GpuResources> WaylandHost<R> {
         Ok(())
     }
     pub fn poll_program(&mut self) -> Result<Option<ReadyProgram>> {
-        if self.client.surfaces.values().all(|s| s.retired) {
+        if !self.has_active_target() {
             return Err("all outputs retired".into());
         }
         let Some(worker) = self.worker.as_mut() else {
@@ -625,7 +670,7 @@ impl<R: GpuResources> WaylandHost<R> {
         program: &ReadyProgram,
         draw: impl FnOnce(&glow::Context, glow::NativeProgram, BufferSize) -> Result<T>,
     ) -> Result<T> {
-        self.current(key)?;
+        self.current_drawable(key)?;
         let gpu = self.gpu.as_ref().unwrap();
         if program.group != gpu.generation {
             return Err("stale or foreign program generation".into());
@@ -657,7 +702,7 @@ impl<R: GpuResources> WaylandHost<R> {
         &mut self,
         artifact: Arc<crate::gpu_cache::ProgramArtifact>,
     ) -> Result<crate::gpu_cache::ProgramRequest> {
-        if self.client.surfaces.values().all(|s| s.retired) {
+        if !self.has_active_target() {
             return Err("all outputs retired".into());
         }
         let gpu = self.gpu.as_ref().ok_or("no GPU generation")?;
@@ -777,7 +822,7 @@ impl<R: GpuResources> WaylandHost<R> {
             BufferSize,
         ) -> Result<T>,
     ) -> Result<T> {
-        self.current(key)?;
+        self.current_drawable(key)?;
         self.cache
             .as_ref()
             .ok_or("no program cache")?
@@ -845,6 +890,7 @@ impl<R: GpuResources> WaylandHost<R> {
         }
         self.drawables.clear();
         self.client.surfaces.clear();
+        self.offscreen.clear();
         self.gpu.take();
     }
     fn release_group(&mut self) -> Result<()> {
@@ -888,6 +934,7 @@ impl<R: GpuResources> Drop for WaylandHost<R> {
         }
         self.drawables.clear();
         self.client.surfaces.clear();
+        self.offscreen.clear();
         self.gpu.take();
         let _ = self.conn.flush();
     }
@@ -927,6 +974,9 @@ impl<'a> RenderContext<'a> {
     }
     pub fn gl(&self) -> &glow::Context {
         self.gpu.gl.as_ref().unwrap()
+    }
+    pub(crate) fn egl(&self) -> (&crate::Egl, crate::egl::Display) {
+        (&self.gpu.eg, self.gpu.display)
     }
     pub fn resolve(&self, name: &std::ffi::CStr) -> *mut c_void {
         name.to_str()

@@ -148,6 +148,7 @@ struct Slot<'a> {
     failed: bool,
     mix: Mix,
     av_last_web_gain: Option<(u32, u8, bool)>,
+    window_scene_gain: Option<f32>,
     present: Option<BTreeSet<OutputKey>>,
     started: Instant,
     last: Instant,
@@ -156,6 +157,38 @@ struct Slot<'a> {
     cpu_receipt: Option<CleanupReceipt>,
     displayed: bool,
 }
+/// State of the exact image handed to the Xwayland consumer. Current slot
+/// values can advance while that consumer is blocked in swap.
+pub(crate) struct WindowFrameState(Vec<WindowContentFrame>);
+
+impl WindowFrameState {
+    pub(crate) fn diagnostic(&self) -> serde_json::Value {
+        serde_json::Value::Array(
+            self.0
+                .iter()
+                .map(|frame| {
+                    serde_json::json!({
+                        "session": frame.session.get(), "opacity": frame.mix.opacity,
+                        "gain": frame.mix.gain, "final_requested": frame.final_requested,
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
+struct WindowContentFrame {
+    session: NativeId,
+    mix: Mix,
+    final_requested: bool,
+}
+
+impl WindowContentFrame {
+    fn confirms_endpoint(&self, requested: bool, current: Mix) -> bool {
+        self.final_requested && requested && self.mix == current
+    }
+}
+
 /// One Wayland assignment. Construct inside the owning render thread after
 /// Preparation; all stored continuations borrow that service, avoiding self-reference.
 /// Native attach, SDL, swap and teardown may stall: this adapter does not claim
@@ -174,6 +207,7 @@ pub struct SceneBackend<'a> {
     geometry: BTreeMap<OutputId, OutputGeometry>,
     layout: Option<OutputLayout>,
     smoke: Option<(u32, u32)>,
+    offscreen: bool,
     catalog: SceneCatalog,
     cpu: Budget,
     gpu: Budget,
@@ -438,6 +472,41 @@ impl<'a> SceneBackend<'a> {
         }
         let surfaces = open_surfaces(&mut host.0.borrow_mut().host, &outputs, smoke)?;
         let key = surfaces.values().next().copied();
+        let mut backend = Self::new(service, catalog, cpu, gpu, host);
+        backend.outputs = outputs;
+        backend.surfaces = surfaces;
+        backend.key = key;
+        backend.smoke = smoke;
+        let monitor = backend.monitor.clone();
+        Ok((backend, monitor))
+    }
+
+    pub(crate) fn connect_offscreen(
+        service: &'a Preparation,
+        cpu: Budget,
+        gpu: Budget,
+        host: SharedSceneHost,
+        size: Dimensions,
+    ) -> Result<Self> {
+        let canvas = BufferSize::new((size.width.get(), size.height.get()), 1)?;
+        let key = host.0.borrow_mut().host.open_offscreen()?;
+        let mut backend = Self::new(service, SceneCatalog::product(), cpu, gpu, host);
+        backend.key = Some(key);
+        backend.offscreen = true;
+        backend.layout = Some(OutputLayout {
+            canvas,
+            crops: BTreeMap::new(),
+        });
+        Ok(backend)
+    }
+
+    fn new(
+        service: &'a Preparation,
+        catalog: SceneCatalog,
+        cpu: Budget,
+        gpu: Budget,
+        host: SharedSceneHost,
+    ) -> Self {
         let monitor = SceneMonitor(Rc::new(RefCell::new(Observation::default())));
         let web_budget = host
             .0
@@ -451,40 +520,352 @@ impl<'a> SceneBackend<'a> {
                 )
             })
             .clone();
-        Ok((
-            Self {
-                audio_client: None,
-                projects: ProjectPreparer::new(cpu.clone()),
-                videos: VideoPreparer::new(std::num::NonZeroUsize::new(2).unwrap()),
-                web_budget,
-                failed_frame: false,
-                service,
-                host,
-                key,
-                outputs,
-                surfaces,
-                geometry: BTreeMap::new(),
-                layout: None,
-                smoke,
-                catalog,
-                cpu,
-                gpu,
-                compositing: false,
-                slots: BTreeMap::new(),
-                events: VecDeque::new(),
-                monitor: monitor.clone(),
-                want_reopen: false,
-                reconnect_configuring: false,
-                transport_failed: false,
-                lost_group_released: true,
-                retry_open: false,
-                reopen_missing: false,
-                last_present: BTreeMap::new(),
-                av_trace: av_trace::optional("render"),
-                wall_clock: Box::new(WallClockSnapshot::system),
-            },
+        Self {
+            audio_client: None,
+            projects: ProjectPreparer::new(cpu.clone()),
+            videos: VideoPreparer::new(std::num::NonZeroUsize::new(2).unwrap()),
+            web_budget,
+            failed_frame: false,
+            service,
+            host,
+            key: None,
+            outputs: Vec::new(),
+            surfaces: BTreeMap::new(),
+            geometry: BTreeMap::new(),
+            layout: None,
+            smoke: None,
+            offscreen: false,
+            catalog,
+            cpu,
+            gpu,
+            compositing: false,
+            slots: BTreeMap::new(),
+            events: VecDeque::new(),
             monitor,
-        ))
+            want_reopen: false,
+            reconnect_configuring: false,
+            transport_failed: false,
+            lost_group_released: true,
+            retry_open: false,
+            reopen_missing: false,
+            last_present: BTreeMap::new(),
+            av_trace: av_trace::optional("render"),
+            wall_clock: Box::new(WallClockSnapshot::system),
+        }
+    }
+
+    pub(crate) fn capture_frame(
+        &mut self,
+        id: NativeId,
+        time: Duration,
+        delta: Duration,
+        read: bool,
+    ) -> Result<Option<scene::CapturePixels>> {
+        let key = self.key.ok_or("capture target retired")?;
+        let Some(frame) = self.render_offscreen(id, time, delta)? else {
+            return Err("capture frame is not ready".into());
+        };
+        let host = &mut self.host.0.borrow_mut().host;
+        if read {
+            host.read_capture(key, id, &self.cpu).map(Some)
+        } else {
+            host.report_video_presented(key, &[frame], &[id])?;
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn resize_window(&mut self, extent: wallpaperengine_platform::Extent) -> Result<()> {
+        let layout = self.layout.as_mut().ok_or("window target retired")?;
+        layout.canvas =
+            BufferSize::new((u32::from(extent.width()), u32::from(extent.height())), 1)?;
+        Ok(())
+    }
+
+    pub(crate) fn window_frames(
+        &mut self,
+        writer: NativeId,
+        frames: &[(NativeId, Duration, Duration)],
+    ) -> Result<
+        Option<(
+            wallpaperengine_platform::xwayland_window::Frame,
+            WindowFrameState,
+        )>,
+    > {
+        if frames.is_empty() || frames.len() > 2 || frames.len() == 2 && frames[0].0 == frames[1].0
+        {
+            return Err("window requires one or two distinct content sessions".into());
+        }
+        let key = self.key.ok_or("window target retired")?;
+        let now = Instant::now();
+        let wall = (self.wall_clock)()?;
+        let mut rendered = Vec::with_capacity(frames.len());
+        for &(id, time, delta) in frames {
+            let slot = self.slots.get(&id).ok_or("window session retired")?;
+            if slot.stopping
+                || !(matches!(
+                    slot.phase,
+                    Phase::Live { .. } | Phase::Video { ready: true, .. }
+                ) || matches!(&slot.phase, Phase::Web(web) if web.ready()))
+            {
+                return Ok(None);
+            }
+            rendered.push(SceneFrame {
+                session: id,
+                generation: slot.generation.current(),
+                time: time.as_secs_f32(),
+                delta: if slot.paused { 0. } else { delta.as_secs_f32() },
+                mix: slot.mix,
+                preserve_resize: slot.displayed,
+                wall,
+                bands: slot
+                    .audio_monitor
+                    .as_ref()
+                    .map_or_else(AudioBands::default, |monitor| {
+                        monitor.borrow_mut().sample(now)
+                    }),
+            });
+        }
+        let canvas = self.canvas()?;
+        let report = self
+            .host
+            .0
+            .borrow_mut()
+            .host
+            .render_sessions(key, &rendered, canvas, &self.gpu)?;
+        if !report.failed.is_empty() {
+            for id in report.failed {
+                if let Some(mut slot) = self.slots.remove(&id) {
+                    self.failed(id, &mut slot, "window content frame failed");
+                    self.slots.insert(id, slot);
+                }
+            }
+            return Ok(None);
+        }
+        if rendered
+            .iter()
+            .any(|frame| !report.current_size.contains(&frame.session))
+        {
+            return Ok(None);
+        }
+        let state = WindowFrameState(
+            rendered
+                .iter()
+                .map(|frame| WindowContentFrame {
+                    session: frame.session,
+                    mix: frame.mix,
+                    final_requested: self.slots[&frame.session].present.is_some(),
+                })
+                .collect(),
+        );
+        self.host
+            .0
+            .borrow_mut()
+            .host
+            .publish_window_frame(key, writer, &rendered, canvas, &self.gpu)
+            .map(|frame| Some((frame, state)))
+    }
+
+    pub(crate) fn window_frames_presented(
+        &mut self,
+        writer: NativeId,
+        state: &WindowFrameState,
+        fence: wallpaperengine_platform::xwayland_window::ReleaseFence,
+    ) -> Result<()> {
+        let key = self.key.ok_or("window target retired")?;
+        let canvas = self.canvas()?;
+        let shared = self.host.clone();
+        let mut shared = shared.0.borrow_mut();
+        shared.host.acknowledge_window_frame(key, writer, fence)?;
+        let ids: Vec<_> = state.0.iter().map(|frame| frame.session).collect();
+        let current_size = shared
+            .host
+            .report_window_videos_presented(key, &ids, canvas)?;
+        // Completion covers the whole submitted mix, including an outgoing
+        // stream whose zero gain may still be queued in its native backend.
+        let mut gains_accepted = true;
+        for id in &ids {
+            let slot = self.slots.get(id).ok_or("window session retired")?;
+            if slot.stopping {
+                continue;
+            }
+            match &slot.phase {
+                Phase::Web(web) => {
+                    gains_accepted &=
+                        web.gain_accepted_for(slot.wallpaper.playback.volume.get(), slot.mix.gain);
+                }
+                Phase::Video { .. } if slot.wallpaper.playback.audio_enabled => {
+                    gains_accepted &= shared.host.video_gain_accepted(
+                        key,
+                        *id,
+                        slot.wallpaper.playback.volume.get(),
+                        slot.mix.gain,
+                        false,
+                    )?;
+                }
+                _ => {}
+            }
+        }
+        for frame in &state.0 {
+            let id = &frame.session;
+            let slot = self.slots.get_mut(id).ok_or("window session retired")?;
+            slot.displayed = true;
+            if !gains_accepted
+                || slot.stopping
+                || !frame.confirms_endpoint(slot.present.is_some(), slot.mix)
+                || !current_size.contains(id)
+            {
+                continue;
+            }
+            let accepted = match &slot.phase {
+                Phase::Web(web) => web.current_frame(),
+                Phase::Video { .. } | Phase::Live { .. } => true,
+                _ => false,
+            };
+            if accepted {
+                slot.present = None;
+                self.events
+                    .push_back(BackendEvent::Presented { session: *id });
+            }
+        }
+        Ok(())
+    }
+
+    /// Advance preparation/cleanup only for content not referenced by the
+    /// submitted image. Held Video targets and native presentation credits
+    /// remain unchanged until their exact consumer fence is returned.
+    pub(crate) fn window_progress(&mut self, held: &WindowFrameState) {
+        if self.transport_failed {
+            return;
+        }
+        let wall = match (self.wall_clock)() {
+            Ok(wall) => wall,
+            Err(error) => {
+                self.diagnostic(error);
+                self.owner_lost();
+                return;
+            }
+        };
+        let ids: Vec<_> = self
+            .slots
+            .keys()
+            .copied()
+            .filter(|id| !held.0.iter().any(|frame| frame.session == *id))
+            .collect();
+        for id in ids {
+            let mut slot = self.slots.remove(&id).unwrap();
+            if self.progress(id, &mut slot, wall) {
+                self.events
+                    .push_back(BackendEvent::Released { session: id });
+            } else {
+                self.slots.insert(id, slot);
+            }
+            if self.transport_failed {
+                break;
+            }
+        }
+    }
+
+    /// Audio/control-only progress. This must not render/resize a target,
+    /// prepare a new Video image, or retire any slot held by an in-flight image.
+    pub(crate) fn window_audio_tick(&mut self, silence: bool) {
+        let Some(key) = self.key else {
+            return;
+        };
+        let ids: Vec<_> = self.slots.keys().copied().collect();
+        for id in ids {
+            let mut slot = self.slots.remove(&id).unwrap();
+            let gain = if silence || slot.stopping || slot.paused {
+                0.
+            } else {
+                slot.mix.gain
+            };
+            let result = match &mut slot.phase {
+                Phase::Live { .. } if slot.window_scene_gain != Some(gain) => self
+                    .host
+                    .0
+                    .borrow_mut()
+                    .host
+                    .set_scene_audio_gain(key, id, gain)
+                    .inspect(|_| slot.window_scene_gain = Some(gain)),
+                Phase::Web(web) => web.update_gain(slot.wallpaper.playback.volume.get(), gain),
+                Phase::Video { programs, .. } => {
+                    let mut shared = self.host.0.borrow_mut();
+                    shared.host.pump_video(programs).and_then(|()| {
+                        shared.host.update_video_controls(
+                            key,
+                            id,
+                            video_session::Playback {
+                                paused: slot.paused,
+                                visible: slot.mix.opacity > 0.,
+                                gain: if slot.wallpaper.playback.audio_enabled {
+                                    gain
+                                } else {
+                                    0.
+                                },
+                                volume: slot.wallpaper.playback.volume.get(),
+                                muted: !slot.wallpaper.playback.audio_enabled,
+                            },
+                        )
+                    })
+                }
+                _ => Ok(()),
+            };
+            if let Err(error) = result {
+                if error.is::<ContextLost>() {
+                    self.owner_lost();
+                }
+                self.failed(id, &mut slot, error);
+            }
+            self.slots.insert(id, slot);
+        }
+    }
+
+    pub(crate) fn release_window_buffer(&mut self, writer: NativeId) -> Result<()> {
+        self.host.0.borrow_mut().host.release_window_buffer(writer)
+    }
+
+    fn render_offscreen(
+        &mut self,
+        id: NativeId,
+        time: Duration,
+        delta: Duration,
+    ) -> Result<Option<SceneFrame>> {
+        let key = self.key.ok_or("offscreen target retired")?;
+        let slot = self.slots.get(&id).ok_or("offscreen session retired")?;
+        let now = Instant::now();
+        let frame = SceneFrame {
+            session: id,
+            generation: slot.generation.current(),
+            time: time.as_secs_f32(),
+            delta: delta.as_secs_f32(),
+            mix: Mix {
+                opacity: 1.,
+                gain: slot.mix.gain,
+            },
+            preserve_resize: slot.displayed,
+            wall: (self.wall_clock)()?,
+            bands: slot
+                .audio_monitor
+                .as_ref()
+                .map_or_else(AudioBands::default, |monitor| {
+                    monitor.borrow_mut().sample(now)
+                }),
+        };
+        let canvas = self.canvas()?;
+        let report = self.host.0.borrow_mut().host.render_sessions(
+            key,
+            std::slice::from_ref(&frame),
+            canvas,
+            &self.gpu,
+        )?;
+        if report.failed.contains(&id) {
+            return Err("offscreen frame failed".into());
+        }
+        Ok(report.current_size.contains(&id).then_some(frame))
+    }
+
+    pub(crate) fn take_diagnostics(&self) -> Vec<String> {
+        self.monitor.take_errors()
     }
     fn matches_outputs(&self, outputs: &[OutputId]) -> bool {
         outputs.len() == self.outputs.len()
@@ -538,7 +919,7 @@ impl<'a> SceneBackend<'a> {
     }
     fn reject_prepare(&mut self, id: NativeId) {
         self.events.push_back(BackendEvent::Failed { session: id });
-        if self.catalog.dynamic && self.slots.is_empty() {
+        if !self.offscreen && self.catalog.dynamic && self.slots.is_empty() {
             if let Err(error) = self.retire_surface() {
                 self.diagnostic(error);
                 self.owner_lost();
@@ -631,6 +1012,7 @@ impl<'a> SceneBackend<'a> {
                             gain: 0.,
                         },
                         av_last_web_gain: None,
+                        window_scene_gain: None,
                         present: None,
                         started: now,
                         last: now,
@@ -735,7 +1117,9 @@ impl<'a> SceneBackend<'a> {
                                 }
                                 LoadedKind::Web { entry, host } => {
                                     let result = (|| -> Result<WebSession> {
-                                        if slot.wallpaper.playback.audio_processing {
+                                        if slot.wallpaper.playback.audio_processing
+                                            && !self.offscreen
+                                        {
                                             return Err("Web audio processing is unsupported. Use --no-audio-processing".into());
                                         }
                                         let extent = self.web_extent()?;
@@ -1260,6 +1644,9 @@ impl<'a> SceneBackend<'a> {
     }
 
     fn configure_layout(&mut self) -> Result<bool> {
+        if self.offscreen {
+            return Ok(self.key.is_some());
+        }
         let shared = self.host.0.borrow();
         let mut changed = false;
         for (name, key) in &self.surfaces {
@@ -1308,7 +1695,7 @@ impl<'a> SceneBackend<'a> {
 
     fn retire_surface(&mut self) -> Result<()> {
         self.last_present.clear();
-        self.key = None;
+        let previous_key = self.key.take();
         self.reconnect_configuring = false;
         self.reopen_missing = false;
         self.layout = None;
@@ -1318,6 +1705,11 @@ impl<'a> SceneBackend<'a> {
         let host = &mut shared.host;
         let surfaces = std::mem::take(&mut self.surfaces);
         self.lost_group_released = false;
+        if self.offscreen
+            && let Some(key) = previous_key
+        {
+            host.close(key);
+        }
         for key in surfaces.into_values() {
             host.close(key);
         }
@@ -1334,7 +1726,7 @@ impl<'a> SceneBackend<'a> {
     }
 
     fn lose_output(&mut self) {
-        if !self.surfaces.is_empty() {
+        if !self.surfaces.is_empty() || self.offscreen && self.key.is_some() {
             self.events.push_back(BackendEvent::OutputsLost);
             for slot in self.slots.values_mut() {
                 slot.stopping = true;
@@ -1352,6 +1744,9 @@ impl<'a> SceneBackend<'a> {
         let mut shared = host.0.borrow_mut();
         let host = &mut shared.host;
         let _ = host.poll_events()?;
+        if self.offscreen {
+            return Ok(());
+        }
         if !self.surfaces.is_empty() {
             let active = self
                 .surfaces
@@ -1491,7 +1886,11 @@ impl<'a> SceneBackend<'a> {
                 }
             }
         }
-        if self.slots.is_empty() && self.catalog.dynamic && !self.reconnect_configuring {
+        if self.slots.is_empty()
+            && !self.offscreen
+            && self.catalog.dynamic
+            && !self.reconnect_configuring
+        {
             if let Err(error) = self.retire_surface() {
                 self.diagnostic(error);
                 self.owner_lost();
@@ -1870,14 +2269,14 @@ impl Backend for SceneBackend<'_> {
     }
 }
 impl SceneCatalog {
-    const PRODUCT_RATES: [u32; 2] = [30, 60];
+    const MAX_PRODUCT_FPS: u32 = 60;
 
     /// Desktop selects an FPS per wallpaper. A mixed transition may use the
     /// faster rate while both wallpapers are visible on the same output.
     pub fn product() -> Self {
         Self {
             projects: BTreeMap::new(),
-            fps: Self::PRODUCT_RATES[1],
+            fps: Self::MAX_PRODUCT_FPS,
             dynamic: true,
             product_rates: true,
         }
@@ -1956,7 +2355,7 @@ impl SceneCatalog {
                 .as_ref()
                 .is_none_or(|a| a.as_str() == assets)
             && (if self.product_rates {
-                Self::PRODUCT_RATES.contains(&p.fps.get())
+                (1..=Self::MAX_PRODUCT_FPS).contains(&p.fps.get())
             } else {
                 p.fps.get() == self.fps
             })
@@ -2078,6 +2477,44 @@ fn wait_cleanup<E>(mut poll: impl FnMut() -> std::result::Result<bool, E>) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_ack_cannot_complete_a_new_endpoint_with_an_old_submitted_frame() {
+        let lease = wallpaperengine_runtime::session::SessionLease::allocate().unwrap();
+        let endpoint = Mix {
+            opacity: 1.,
+            gain: 1.,
+        };
+        let old = WindowContentFrame {
+            session: lease.id(),
+            mix: Mix {
+                opacity: 0.5,
+                gain: 0.5,
+            },
+            final_requested: false,
+        };
+        assert!(!old.confirms_endpoint(true, endpoint));
+        let early_full = WindowContentFrame {
+            session: lease.id(),
+            mix: endpoint,
+            final_requested: false,
+        };
+        assert!(!early_full.confirms_endpoint(true, endpoint));
+        let final_frame = WindowContentFrame {
+            session: lease.id(),
+            mix: endpoint,
+            final_requested: true,
+        };
+        assert!(final_frame.confirms_endpoint(true, endpoint));
+        assert!(!final_frame.confirms_endpoint(false, endpoint));
+        assert!(!final_frame.confirms_endpoint(
+            true,
+            Mix {
+                opacity: 1.,
+                gain: 0.
+            }
+        ));
+    }
 
     #[test]
     fn span_canvas_crops_rotated_negative_origin_and_scaled_outputs() {

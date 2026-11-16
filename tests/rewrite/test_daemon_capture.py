@@ -1,0 +1,235 @@
+import json
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+BINARY = os.getenv("WALLPAPERENGINE_CAPTURE_TEST_BINARY")
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+@unittest.skipUnless(BINARY and shutil.which("ffmpeg") and os.getenv("WAYLAND_DISPLAY"),
+                     "set WALLPAPERENGINE_CAPTURE_TEST_BINARY in a Wayland session")
+class DaemonCaptureTest(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="lwe-shot-", dir="/tmp")))
+        self.binary = Path(BINARY).resolve()
+        outer = Path(os.environ["WAYLAND_DISPLAY"])
+        if not outer.is_absolute():
+            outer = Path(os.environ["XDG_RUNTIME_DIR"]) / outer
+        self.env = dict(os.environ, XDG_RUNTIME_DIR=str(self.root), WAYLAND_DISPLAY=str(outer),
+                        XDG_CONFIG_HOME=str(self.root / "config"), XDG_SESSION_ID="capture-test")
+        self.env.pop("WAYLAND_SOCKET", None)
+        self.assets = self.root / "assets"
+        self.assets.mkdir()
+        self.log_path = self.root / "daemon.log"
+        log = self.enterContext(self.log_path.open("wb"))
+        self.daemon = subprocess.Popen([self.binary, "--daemon"], env=self.env, cwd=self.root,
+                                       stdout=log, stderr=subprocess.STDOUT)
+        self.addCleanup(self.stop_daemon)
+        self.control = self.wait_for(lambda: next(self.root.glob("we-*/control.sock"), None))
+
+    def stop_daemon(self):
+        if self.daemon.poll() is None:
+            self.daemon.terminate()
+        try:
+            self.daemon.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.daemon.kill()
+            self.daemon.wait(timeout=5)
+            raise
+        self.assertEqual(self.daemon.returncode, 0, self.log_path.read_text(errors="replace"))
+
+    def wait_for(self, probe, seconds=10):
+        deadline = time.monotonic() + seconds
+        while time.monotonic() < deadline and self.daemon.poll() is None:
+            if result := probe():
+                return result
+            time.sleep(0.02)
+        self.fail(self.log_path.read_text(errors="replace"))
+
+    def cli(self, *args, succeed=True):
+        result = subprocess.run([self.binary, *args], env=self.env, cwd=self.root,
+                                capture_output=True, text=True, timeout=25)
+        if succeed:
+            self.assertEqual(result.returncode, 0, result.stderr + self.log_path.read_text(errors="replace"))
+            return json.loads(result.stdout)
+        self.assertNotEqual(result.returncode, 0)
+        return result.stderr
+
+    def capture(self, project, delay, name, succeed=True):
+        return self.cli(project, "--assets-dir", "assets", "--no-audio-processing",
+                        "--window", "0x0x160x96", "--screenshot", str(delay),
+                        "--screenshot-output", name, succeed=succeed)
+
+    def pixel(self, path, x=80, y=48):
+        raw = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", self.root / path, "-frames:v", "1",
+            "-threads", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-",
+        ], timeout=10)
+        self.assertEqual(len(raw), 160 * 96 * 3)
+        offset = (y * 160 + x) * 3
+        return tuple(raw[offset:offset + 3])
+
+    def status(self):
+        return self.cli("--status")["result"]["snapshot"]
+
+    def mutate(self, operation):
+        def exchange(peer, response, identity, operation, scope=None):
+            body = json.dumps({"version": 1, "message": {
+                "type": "request", "id": identity, "scope": scope, "operation": operation,
+            }}).encode()
+            peer.sendall(struct.pack("!I", len(body)) + body)
+            size, = struct.unpack("!I", response.read(4))
+            return json.loads(response.read(size))["message"]
+
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(25)
+            peer.connect(str(self.control))
+            with peer.makefile("rb") as response:
+                scope = exchange(peer, response, "lease", {"op": "acquire_client"})["result"]["lease"]["scope"]
+                accepted = exchange(peer, response, "mutation", operation, scope)
+                self.assertEqual(accepted["type"], "accepted", accepted)
+                size, = struct.unpack("!I", response.read(4))
+                completed = json.loads(response.read(size))["message"]
+                self.assertEqual(completed["type"], "completed", completed)
+                self.assertEqual(completed["key"], accepted["key"])
+                self.assertEqual(completed["outcome"]["status"], "success", completed)
+
+    @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_OUTPUTS"),
+                         "set comma-separated output names for a temporary background playback check")
+    def test_capture_preserves_independent_and_span_playback(self):
+        outputs = os.environ["WALLPAPERENGINE_CAPTURE_TEST_OUTPUTS"].split(",")
+        self.assertGreaterEqual(len(outputs), 2)
+        self.assertEqual(len(outputs), len(set(outputs)))
+        shutil.copytree(FIXTURES / "authored-size", self.root / "scene")
+        options = ["--assets-dir", "assets", "--scaling", "stretch", "--layer", "background",
+                   "--no-fullscreen-pause", "--noautomute", "--disable-mouse",
+                   "--no-audio-processing", "--silent"]
+        for mode in ("independent", "span"):
+            with self.subTest(mode=mode):
+                selections = ([["--screen-root", output, "./scene"] for output in outputs]
+                              if mode == "independent" else
+                              [["--screen-span", ",".join(outputs), "./scene"]])
+                for selection in selections:
+                    self.cli(*options, *selection)
+                before = self.status()
+                self.assertEqual(len(before["outputs"]), len(outputs))
+                self.assertTrue(all(output["connected"] and output["displayed"]
+                                    for output in before["outputs"]))
+                for delay, name in ((0, f"{mode}-first.png"), (150, f"{mode}-later.bmp")):
+                    self.capture("./scene", delay, name)
+                    self.assertEqual(self.pixel(name), (224, 80, 32))
+                    self.assertEqual(self.status(), before)
+                groups = [[output] for output in outputs] if mode == "independent" else [outputs]
+                for group in groups:
+                    self.mutate({"op": "stop", "targets": {"kind": "outputs", "outputs": group}})
+
+    def test_scene_saves_and_reclaims_after_errors_and_client_disconnect(self):
+        project = self.root / "scene"
+        shutil.copytree(FIXTURES / "authored-size", project)
+        before = self.status()
+        for name, delay in [("first.png", 0), ("later.bmp", 150), ("first.jpg", 0)]:
+            start = time.monotonic()
+            reply = self.capture("./scene", delay, name)
+            self.assertGreaterEqual(time.monotonic() - start, delay / 1000)
+            self.assertEqual(reply["outcome"]["result"], {
+                "kind": "screenshot_saved", "path": str(self.root / name),
+            })
+            if name.endswith(".jpg"):
+                for actual, expected in zip(self.pixel(name), (224, 80, 32)):
+                    self.assertAlmostEqual(actual, expected, delta=4)
+            else:
+                self.assertEqual(self.pixel(name), (224, 80, 32))
+        self.assertIn('"code":"io"', self.capture("./scene", 0, "missing/shot.png", succeed=False))
+        self.assertFalse(list(self.root.glob(".lwe-capture-*")))
+
+        def request(peer, response, identity, operation, scope=None):
+            body = json.dumps({"version": 1, "message": {
+                "type": "request", "id": identity, "scope": scope, "operation": operation,
+            }}).encode()
+            peer.sendall(struct.pack("!I", len(body)) + body)
+            size, = struct.unpack("!I", response.read(4))
+            return json.loads(response.read(size))["message"]
+
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(5)
+            peer.connect(str(self.control))
+            with peer.makefile("rb") as response:
+                scope = request(peer, response, "scope", {"op": "acquire_client"})["result"]["lease"]["scope"]
+                accepted = request(peer, response, "disconnect", {
+                    "op": "screenshot",
+                    "wallpaper": {"source": {"kind": "path", "path": str(project)},
+                                  "properties": [], "assets_override": str(self.assets),
+                                  "playback": {"audio_processing": False}},
+                    "at_ms": 350, "output_path": str(self.root / "disconnected.png"),
+                    "size": {"width": 160, "height": 96},
+                }, scope)
+                self.assertEqual(accepted["type"], "accepted", accepted)
+
+        def completed():
+            with socket.socket(socket.AF_UNIX) as peer:
+                peer.settimeout(5)
+                peer.connect(str(self.control))
+                with peer.makefile("rb") as response:
+                    reply = request(peer, response, "result", {"op": "result", "target": accepted["key"]})
+            result = reply["result"]["result"]
+            return result if result["state"] == "terminal" else None
+
+        self.assertEqual(self.wait_for(completed)["outcome"]["status"], "success")
+        self.assertEqual(self.pixel("disconnected.png"), (224, 80, 32))
+        self.assertEqual(self.status(), before)
+        self.capture("./scene", 0, "next.png")
+
+    @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_MEDIA"), "enable patched mpv and CEF")
+    def test_video_first_frame_and_timed_capture(self):
+        project = self.root / "video"
+        project.mkdir()
+        (project / "project.json").write_text('{"title":"Capture video fixture","type":"video","file":"clip.mp4"}')
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=160x96:r=30:d=0.5",
+            "-f", "lavfi", "-i", "color=blue:s=160x96:r=30:d=1.5",
+            "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0", "-c:v", "mpeg4", project / "clip.mp4",
+        ], check=True, timeout=10)
+        self.capture("./video", 0, "video-first.png")
+        self.capture("./video", 900, "video-later.png")
+        self.assertGreater(self.pixel("video-first.png")[0], 240)
+        self.assertGreater(self.pixel("video-later.png")[2], 240)
+
+    @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_MEDIA"), "enable patched mpv and CEF")
+    def test_video_capture_keeps_top_and_bottom_in_source_order(self):
+        project = self.root / "video"
+        project.mkdir()
+        (project / "project.json").write_text('{"title":"Video orientation fixture","type":"video","file":"clip.mp4"}')
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=red:s=160x96:r=30:d=2",
+            "-vf", "drawbox=x=0:y=48:w=160:h=48:color=blue:t=fill",
+            "-c:v", "mpeg4", project / "clip.mp4",
+        ], check=True, timeout=10)
+        for name in ("video.png", "video.bmp", "video.jpg"):
+            with self.subTest(format=Path(name).suffix):
+                self.capture("./video", 0, name)
+                top = self.pixel(name, y=20)
+                bottom = self.pixel(name, y=75)
+                self.assertGreater(top[0], 240, f"video top: {top}")
+                self.assertLess(top[2], 16, f"video top: {top}")
+                self.assertGreater(bottom[2], 240, f"video bottom: {bottom}")
+                self.assertLess(bottom[0], 16, f"video bottom: {bottom}")
+
+    @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_MEDIA"), "enable patched mpv and CEF")
+    def test_web_capture_keeps_top_and_bottom_in_order(self):
+        project = self.root / "web"
+        project.mkdir()
+        (project / "project.json").write_text('{"title":"Capture Web fixture","type":"web","file":"index.html"}')
+        (project / "index.html").write_text(
+            '<style>html{background:linear-gradient(red 50%, blue 50%)}</style>'
+        )
+        self.capture("./web", 0, "web.png")
+        self.assertEqual(self.pixel("web.png", y=20), (255, 0, 0))
+        self.assertEqual(self.pixel("web.png", y=75), (0, 0, 255))

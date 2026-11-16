@@ -1,6 +1,6 @@
 # Wallpaper Engine との互換性調査
 
-2026-11-15 時点の差分と残件。未コミット変更を含む通常 Rust CLI を基準に、コードと保存済みの検証結果を照合した。原版の実行・命令・実素材との限定比較は実施済みで、各結果の範囲は[検証記録](VALIDATION.md)に記す。報告症状の解消と、作品全体の画素互換・段階全体の受け入れは分ける。採用Issueごとの現在判定は[残件の再監査](VALIDATION.md#残件の再監査2026-11-15)を参照する。
+2026-11-16 時点の差分と残件。未コミット変更を含む通常 Rust CLI を基準に、コードと保存済みの検証結果を照合した。原版の実行・命令・実素材との限定比較は実施済みで、各結果の範囲は[検証記録](VALIDATION.md)に記す。報告症状の解消と、作品全体の画素互換・段階全体の受け入れは分ける。採用Issueごとの現在判定は[Issue 台帳](ISSUES.json)を参照する。
 
 ## コードで確認した差と未接続の機能
 
@@ -8,10 +8,12 @@
 | --- | --- |
 | タイムラインとフレームイベント | Rust の位置・拡大率・回転・可視性・alpha・シェーダー定数と、リンクしたトラックの評価は通常 CLI に接続済み。実素材由来の Bézier と `wraploop`、イベントを追記した MDL の引数・周回順は原版と限定照合済み。作者自身が非空イベントを設定した MDL、親子トラックの同時刻イベント順、再生中のプロパティ変更から音声反映までの原版比較は残る。[タイムラインの検証](VALIDATION.md#タイムライン補間とイベント配送2026-11-14) |
 | SceneScript のメディア連携 | 公式仕様ではアルバムアートから抽出した色を取得できる。現行 C++ は色を固定値で返し、メディア情報の通知時に曲情報・再生状態・再生位置・サムネイルの4コールバックをまとめて呼ぶ。曲の切替、シーク、一時停止ごとにイベントの種類、順序、値を確認する。[公式メディアイベント](https://docs.wallpaperengine.io/en/scene/scenescript/reference/event/media.html) · [現行の配信処理](../../src/WallpaperEngine/Scripting/ScriptEngine.cpp) |
-| Scene・Particle の音声反応 | 通常 CLI のシステム音キャプチャ、無音・解析無効の対照、切替後の解放は確認済み。Particle の発生・寿命・運動・曲線・力・動的な子の生成判定は Rust 評価器へ接続し、左右・平均チャンネルの反応も確認した。本体の FFT 帯域分割・ノイズ・時間刻みと、一部の子の再利用境界は未照合。#659 の低遅延・長時間 backlog は未解消。[Particle・音声の検証](VALIDATION.md#particletex親付き-text-と依存順2026-11-14) |
+| Scene・Particle の音声反応 | 通常 CLI のシステム音キャプチャ、無音・解析無効の対照、切替後の解放は確認済み。Particle の発生・寿命・運動・曲線・力・動的な子の生成判定は Rust 評価器へ接続し、左右・平均チャンネルの反応も確認した。本体の FFT 帯域分割・ノイズ・時間刻みと、活動終了した子は原版で別配列に保持され、現行 C++ は破棄する。再利用時の初期化と表示差は未照合。#659 の低遅延・長時間 backlog は未解消。[Particle・音声の検証](VALIDATION.md#particletex親付き-text-と依存順2026-11-14) |
+| #731 の時計グループ | `Simple_Audio_Bars` のチャンネルマスクを変換時に数値化した。未加工の元作品 `3299228616` で、英語・ベトナム語・ロシア語の時計が選択位置だけに表示されることを確認した。原版との全体比較と `getTextureAnimation` の対応は残る。[検証記録](VALIDATION.md#画面外撮影物理切断互換性の検証2026-11-16) |
 | 光源とボリュームライト | 現行パーサーは `Light` と `VolumeLight` を未対応として扱う。照明、反射、ボリューム効果を使う素材で表示を確認する。[現行パーサー](../../src/WallpaperEngine/Data/Parsers/ObjectParser.cpp) · [公式の照明仕様](https://docs.wallpaperengine.io/en/scene/lighting/introduction.html) · [公式のボリューム照明](https://docs.wallpaperengine.io/en/scene/models/lighting.html) |
 | Web のプロパティ・入力・音声 | Web ホストに `applyUserProperties` とポインター処理がある。通常 CLI はプロパティ上書き・マウス・音声処理を有効にした再生を拒否する。公式の初期値と差分通知、一般設定、メディアリスナー、左右の周波数データを検証対象とする。CEF の PCM 再生は Web が出す音の経路で、システム音の周波数データは別の入力経路。[Web ホスト](../../native/web-host/main.cpp) · [プロジェクト準備](../../crates/app/src/render/project.rs) · [公式設定イベント](https://docs.wallpaperengine.io/en/web/api/propertylistener.html) · [公式音声可視化](https://docs.wallpaperengine.io/en/web/audio/visualizer.html) · [公式メディア連携](https://docs.wallpaperengine.io/en/web/audio/media.html) |
-| Video・複数画面・プレイリスト | 新 CLI は Scene／Video／Web の3画面独立再生と span 再生を実機 niri で限定検証済み。稼働中の独立・span 間の切替と、プレイリストの接続が残る。[Video の受付判定](../../crates/app/src/render/scene_backend.rs) · [出力とプレイリストの制約](../../crates/app/src/cli.rs) · [検証記録](VALIDATION.md#p2--基盤の実装2026-11-13) |
+| Video・複数画面・プレイリスト | 新 CLI は Scene／Video／Web の3画面独立再生と span 再生を実機 niri で限定検証済み。画面別timerプレイリストは単一出力で秒・分の実切替、独立ウィンドウでも秒指定の周回・失敗回復・closeを確認し、次項目の先行準備と4秒期限を限定再測定した。非表示のswap待ち中も時計・音声を更新し、表示/回収はfenceを待つ。Webページ内の時計は準備中も進み、Videoは個別音量の名目カーブを維持した線形PCM gainをprivate float Pulseで限定確認した。Pulse要求キュー20msで音源間の遅れを低減した。長時間試験でWebの短無音とVideoループ境界の無音を検出しており、正式AVと他AOは未合格。稼働中の独立・span 間の切替、プレイリストの3画面・実音声・正式時刻の受け入れは残る。[Video の受付判定](../../crates/app/src/render/scene_backend.rs) · [出力とプレイリストの制約](../../crates/app/src/cli.rs) · [検証記録](VALIDATION.md#p2--av再測定と20msキューの通常高負荷10分試験2026-11-17) |
+| Video の上下方向・低FPS | Video のテクスチャ原点を修正し、上下が異なる動画の撮影と Xwayland 表示で期待色を確認した。通常 CLI は1〜60 FPSを受理する。実 GPU の描画頻度・負荷は未判定で、Scene の評価・描画自体の頻度削減は未接続。[検証記録](VALIDATION.md#p2--動画の上下方向撮影併用低fps2026-11-16) |
 
 ## 本体との照合が必要な描画・評価
 

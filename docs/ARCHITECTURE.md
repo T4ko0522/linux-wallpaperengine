@@ -52,7 +52,7 @@ GUI／CLI は共通の操作契約を使う。
 
 | 操作 | 完了・寿命 |
 | --- | --- |
-| `--window` | 独立セッションの最初のフレーム表示で CLI は成功終了。ウィンドウを閉じると破棄する |
+| `--window` | 初回フェードの最終フレーム表示を確認して CLI は成功終了。ウィンドウを閉じると破棄する |
 | `--screenshot <ms>` | 非負整数のミリ秒を指定。読込・シェーダー準備を除いた再生開始から指定時間を進め、その時刻以降の最初のフレームを撮影する。0 は最初の描画可能なフレーム。音声を出さず、画像保存・撮影用セッション回収後に結果を返す |
 | `--list-properties` | 描画・音声を起動せず指定壁紙のプロパティを取得し、CLI の標準出力へ一覧を出して終了する |
 
@@ -102,7 +102,9 @@ Sceneの製品経路はdaemon mainのAudioRuntimeへdevice所有を集約し、c
 
 本番・プレビューの描画は実行プロセス内の一つの描画スレッドで管理する。通常の GL 操作と GPU 資源の生成・描画・解放はここに限定する。ファイル読込・画像デコードは CPU ワーカーで処理し、データを渡す。GUI は壁紙の GPU ハンドルを操作せず、プレビュー画像を受け取る。転送は後述の共有メモリ方式から実証する。
 
-単一出力向けThreadedBackendは制御側と描画所有スレッドを有界transportで分離する。最大2セッションにStop枠を予約し、両セッションのMix／Pause／Presentを一括公開する。イベントは16件と未送信1件に制限し、native操作・破棄は同じ描画所有スレッドで行う。正常終了は所有closure全体の終了receiptで確認する。所有者の致命的喪失を観測したら新規受付・保存の派生を止め、Serverを終端する。既に送信済み／競合した保存は結果不明とし、次bootで成功を捏造しない。通常CLI Runは明示単一出力・対応optionのSceneに限定して接続済みだが、隔離nested niriで実表示と保存を含む通し検証が成功した段階で、必須環境全体の受け入れは未合格（[検証記録](rewrite/VALIDATION.md)）。
+単一出力向けThreadedBackendは制御側と描画所有スレッドを有界transportで分離する。最大2セッションにStop枠を予約し、両セッションのMix／Pause／Presentを一括公開する。イベントは16件と未送信1件に制限し、native操作・破棄は同じ描画所有スレッドで行う。正常終了は所有closure全体の終了receiptで確認する。所有者の致命的喪失を観測したら新規受付・保存の派生を止め、Serverを終端する。既に送信済み／競合した保存は結果不明とし、次bootで成功を捏造しない。通常CLI Runは対応optionのScene／Video／Web、複数出力の独立・span再生へ接続済み。画面別timerプレイリストも、保存した名前・カタログ・明示初期項目を保ち、各項目を通常の準備・遷移へ渡す。項目送りは保存済み割当内のAdvanceとして扱い、反映前の世代確認を行い、項目ごとに設定を保存しない。独立ウィンドウのplaylistは永続化しないVolatile遷移で最大2項目を合成し、同じwindow・表示用bufferを維持する。最終提示と旧項目回収後に切替を完了し、close時は提示ownerと読み込みworkerの終了を待ってからbuffer・内容を回収する。必須環境全体の受け入れは未合格（[検証記録](rewrite/VALIDATION.md)）。
+
+独立ウィンドウの提示中も、フェード時計・音声制御と未参照候補の準備は進める。提出時のsession・mix・最終要求を保持し、対象の画像・Video credit・停止解放とwriter再利用はconsumer fenceまで保留する。古いmixのackを新しい最終要求の完了へ使わない。起動中は全フレームのX PresentCompleteを直列に確認してからCLIを成功させ、以後はconsumer-read fenceだけを扱う。物理scanoutの保証とは区別する。Videoはmpvの三乗応答に対しvolumeを100×個別音量×∛(session gain)で指定し、名目上の個別音量カーブを保ってsession gainを線形化する。float出力を要求して整数AOのgain量子化を避け、private Pulseで実PCMを限定確認した。他AO・物理AVの受け入れは残る。
 
 描画コンテキスト一つと、同じ共有グループのシェーダー準備専用コンテキスト一つを基本にする。描画スレッドは画面ごとの出力 surface を切り替える。FBO・VAO は描画側で作り、準備側から渡す対象は完成済みプログラムに限定する。
 
@@ -175,6 +177,6 @@ CEF 画像は実行側で GPU へ転送して合成し、プレビューは描�
 
 残る実証は、非同期準備中の本番フレーム時間、CEF の正式AVクロスフェード・統合時の二重出力防止、共有メモリのプロセス間転送と GPUI 表示を含む統合負荷、実際のモニター切断と耐久試験。限定試験の条件と結果は[検証記録](rewrite/VALIDATION.md)に記録する。
 
-現行 C ABIにはGL不要のplan／CPU変換・program-set検証と、描画context上で完成programを借用するnative attachを追加した。RustのCPU worker・有界scheduler・CPU／disk cache・typed PlanHandoffは実装済み。GPU program cacheと共通予算型も単位実装済みで、無音owned Scene adapterまでの接続と、artifact／reflectionの共有CPU予約・programの共有GPU台帳は限定検証済み。Sceneのsession gain APIとplayback契約の型・保存単位は実装済み。通常CLI mappingと単一出力のmanaged音声Scene backend、Scene準備・描画の共有CPU／GPU予算注入まで接続した。製品の通し受け入れ、開始済みownerへの予算動的更新・disk cache設定、runtime全体への予算注入・動画TEX供給は未完了。Videoは単一出力の通常CLIへ接続し、音声ゲインはlibmpvで適用する。隔離sinkでVideo単独の音声出力と停止後の回収を確認した。音声付き壁紙どうしの切替とAV同期は未検証。CPU payload予算はnative asset heap全体の容量保証ではない。旧同期createは比較・旧CLI用に維持する。C++ セッションを同一描画コンテキストに限定する制約の撤廃は必須としない。現行契約は[シーン C ABI](SCENE_ABI.md)を参照する。
+現行 C ABIにはGL不要のplan／CPU変換・program-set検証と、描画context上で完成programを借用するnative attachを追加した。RustのCPU worker・有界scheduler・CPU／disk cache・typed PlanHandoffは実装済み。GPU program cacheと共通予算型も単位実装済みで、無音owned Scene adapterまでの接続と、artifact／reflectionの共有CPU予約・programの共有GPU台帳は限定検証済み。Sceneのsession gain APIとplayback契約の型・保存単位は実装済み。通常CLI mappingと単一出力のmanaged音声Scene backend、Scene準備・描画の共有CPU／GPU予算注入まで接続した。製品の通し受け入れ、開始済みownerへの予算動的更新・disk cache設定、runtime全体への予算注入・動画TEX供給は未完了。Videoは単一出力の通常CLIへ接続し、音声ゲインはlibmpvで適用する。隔離sinkでVideo単独の音声出力と停止後の回収を確認した。音声付きScene／Video／Webの切替と線形PCMフェードは隔離sinkで限定検証済み。VideoはPulse要求キューを20msへ縮めて音源間の遅れを低減した。長時間試験ではWebの短無音とVideoループ境界の無音を検出し、正式AV受け入れは未完了。CPU payload予算はnative asset heap全体の容量保証ではない。旧同期createは比較・旧CLI用に維持する。C++ セッションを同一描画コンテキストに限定する制約の撤廃は必須としない。現行契約は[シーン C ABI](SCENE_ABI.md)を参照する。
 
 Scene 製品経路は、初回描画前に Rust フレーム評価器を登録する。C++ SceneScript のプロパティ通知・タイムラインイベント・全レイヤーの更新を処理した後、ローカル値を同期 callback に渡して Rust が一度だけ評価する。親子変換、継承可視性、パペット頂点に加え、主要な Particle 演算も Rust 評価器へ接続済み。TEX は検証済みの画素・フレーム表・動画バイト列を準備枠内で渡し、枠外の読込などは native に残る。準備には[現行の予約定義](../crates/app/src/render/scene_evaluation.rs)に従う固定352 MiBの追跡予約が必要で、予算不足なら小規模 Scene でも拒否する。この予約で全ヒープを計測・制限するわけではない。native 初期化・描画・SceneScript ホストと一部の Particle 組立は C++ が担当する。製品の3画面独立・spanは限定検証済みだが、正式AV・性能・耐久の受け入れは未完了。[現在の判定](rewrite/VALIDATION.md#残件の再監査2026-11-15)を参照する。

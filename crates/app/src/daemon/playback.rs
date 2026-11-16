@@ -1,4 +1,6 @@
 //! Product desktop playback activation. Settings metadata precedes any render owner.
+use super::playback_capture::{self, Capture, CaptureEvent, CaptureJob};
+use super::playback_window::{ActiveWindow, WindowEvent, WindowJob};
 use super::threaded_backend::{RenderWorker, ShutdownReceipt, ShutdownState, ThreadedBackend};
 use super::{Backend, BackendCommand, BackendEvent, Clock, Execution, SettingsExecution};
 use crate::render::scene_backend::{
@@ -9,13 +11,17 @@ use std::{
     collections::{BTreeMap, VecDeque},
     io,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 use wallpaperengine_media::audio_runtime::AudioClient;
 use wallpaperengine_protocol::*;
 use wallpaperengine_runtime::{
-    Dispatch, Ledger, StateHub,
+    CompletionToken, Dispatch, Ledger, Phase, StateHub,
     settings::{self, SettingsStore},
 };
 use wallpaperengine_scene::{Budget, Preparation};
@@ -24,6 +30,20 @@ type Capabilities = Box<dyn Fn(&Operation) -> bool>;
 
 const MAX_GROUPS: usize = 16;
 const MAX_GROUP_OUTPUTS: usize = 16;
+const MAX_WINDOWS: usize = 8;
+
+pub(super) fn standalone_options(wallpaper: &mut Wallpaper) {
+    let playback = &mut wallpaper.playback;
+    playback.layer = Layer::Background;
+    playback.pause_on_fullscreen = false;
+    playback.fullscreen_pause_only_active = false;
+    playback.fullscreen_pause_ignore_app_ids.clear();
+    playback.automute = false;
+    playback.mouse_enabled = false;
+    if wallpaper.presentation.scaling == Scaling::Default {
+        wallpaper.presentation.scaling = Scaling::Stretch;
+    }
+}
 
 fn outputs(operation: &Operation) -> Option<&[OutputId]> {
     match operation {
@@ -45,14 +65,56 @@ fn outputs(operation: &Operation) -> Option<&[OutputId]> {
     }
 }
 
+fn supported_wallpaper(wallpaper: &Wallpaper) -> bool {
+    if let WallpaperSource::Playlist { catalog_path, .. } = &wallpaper.source {
+        if !Path::new(catalog_path.as_str()).is_absolute() || wallpaper.validate().is_err() {
+            return false;
+        }
+        let mut concrete = wallpaper.clone();
+        concrete.source = WallpaperSource::Path {
+            path: FilePath::new("/playlist-item").unwrap(),
+        };
+        SceneCatalog::product().supports(&concrete)
+    } else {
+        SceneCatalog::product().supports(wallpaper)
+    }
+}
+
 pub fn supported(operation: &Operation) -> bool {
     match operation {
+        Operation::Window {
+            wallpaper,
+            geometry,
+        } => {
+            let mut wallpaper = wallpaper.clone();
+            standalone_options(&mut wallpaper);
+            u16::try_from(geometry.size.width.get()).is_ok()
+                && u16::try_from(geometry.size.height.get()).is_ok()
+                && geometry.position.is_none_or(|position| {
+                    i16::try_from(position.x).is_ok() && i16::try_from(position.y).is_ok()
+                })
+                && supported_wallpaper(&wallpaper)
+        }
+        Operation::Screenshot {
+            wallpaper,
+            output_path,
+            size,
+            ..
+        } => {
+            let mut wallpaper = wallpaper.clone();
+            playback_capture::options(&mut wallpaper);
+            (u64::from(size.width.get()) * u64::from(size.height.get())) <= 8192 * 4096
+                && size.width.get() <= 8192
+                && size.height.get() <= 8192
+                && playback_capture::valid_path(output_path)
+                && SceneCatalog::product().supports(&wallpaper)
+        }
         Operation::Select { target, wallpaper } => {
             let size = target.outputs().len();
             (match target {
                 SelectionTarget::Independent { .. } => size == 1,
                 SelectionTarget::Span { .. } => (2..=MAX_GROUP_OUTPUTS).contains(&size),
-            }) && SceneCatalog::product().supports(wallpaper)
+            }) && supported_wallpaper(wallpaper)
         }
         Operation::Stop { .. }
         | Operation::Resume { .. }
@@ -67,7 +129,8 @@ pub fn supported(operation: &Operation) -> bool {
 fn supports_with_audio(operation: &Operation, has_audio: bool) -> bool {
     supported(operation)
         && (has_audio
-            || !matches!(operation, Operation::Select { wallpaper, .. } if wallpaper.playback.audio_enabled))
+            || !matches!(operation, Operation::Select { wallpaper, .. } | Operation::Window { wallpaper, .. }
+                if wallpaper.playback.audio_enabled))
 }
 
 fn group_target(snapshot: &settings::Snapshot, output: &OutputId) -> SelectionTarget {
@@ -120,6 +183,9 @@ pub struct Playback {
     groups: Groups,
     retired: Vec<Group>,
     renderer: Option<RenderOwner>,
+    capture_key: Option<RequestKey>,
+    capture: Option<CaptureWork>,
+    windows: Vec<(RequestKey, Option<WindowWork>)>,
     activation_error: Option<String>,
     failed: Vec<Dispatch>,
     cancel_dispatches: Vec<(Dispatch, RequestKey)>,
@@ -130,6 +196,28 @@ pub struct Playback {
     metadata_error: Option<ProtocolError>,
     publication_error: Option<ProtocolError>,
 }
+
+struct CaptureWork {
+    token: CompletionToken,
+    path: FilePath,
+    release: Arc<AtomicBool>,
+    replies: mpsc::Receiver<CaptureEvent>,
+    stage: CaptureStage,
+}
+
+struct WindowWork {
+    token: Option<CompletionToken>,
+    session: Option<SessionId>,
+    stop: Arc<AtomicBool>,
+    replies: mpsc::Receiver<WindowEvent>,
+}
+
+enum CaptureStage {
+    Rendering,
+    Saving(std::thread::JoinHandle<wallpaperengine_platform::Result<()>>),
+    Releasing(wallpaperengine_platform::Result<()>),
+}
+
 impl Playback {
     /// Called only after the socket lock, before the control loop.
     pub fn open(directory: impl AsRef<Path>, restore: bool) -> io::Result<Self> {
@@ -144,6 +232,9 @@ impl Playback {
             groups: BTreeMap::new(),
             retired: Vec::new(),
             renderer: None,
+            capture_key: None,
+            capture: None,
+            windows: Vec::new(),
             activation_error: None,
             failed: vec![],
             cancel_dispatches: vec![],
@@ -245,6 +336,257 @@ impl Playback {
         Ok(())
     }
 
+    fn start_window(&mut self, dispatch: Dispatch) {
+        let Operation::Window {
+            mut wallpaper,
+            geometry,
+        } = dispatch.operation
+        else {
+            unreachable!("window dispatch");
+        };
+        let (reply, replies) = mpsc::channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let result = self.ensure_renderer().and_then(|()| {
+            let registration = self.renderer.as_ref().unwrap().registration();
+            standalone_options(&mut wallpaper);
+            let job = WindowJob {
+                wallpaper,
+                geometry,
+                audio: self.audio.clone(),
+                stop: stop.clone(),
+                reply: reply.clone(),
+            };
+            registration
+                .windows
+                .try_send((job, self.snapshot.general.clone()))
+                .map_err(|_| io::Error::other("window renderer unavailable"))?;
+            registration.thread.unpark();
+            Ok(())
+        });
+        if let Err(error) = result {
+            let _ = reply.send(WindowEvent::Released(Err(error.into())));
+        }
+        let (_, work) = self
+            .windows
+            .iter_mut()
+            .find(|(key, _)| *key == dispatch.key)
+            .expect("admitted window");
+        *work = Some(WindowWork {
+            token: Some(dispatch.token),
+            session: None,
+            stop,
+            replies,
+        });
+    }
+
+    fn tick_windows(
+        &mut self,
+        ledger: &mut Ledger<Clock>,
+        completions: &mut Vec<ValidatedMessage>,
+    ) {
+        self.windows.retain_mut(|(key, slot)| {
+            let Some(work) = slot else {
+                return matches!(ledger.result(key), ResultState::Pending {});
+            };
+            let cancelled = work
+                .token
+                .as_ref()
+                .is_some_and(|token| ledger.phase(token) == Some(Phase::Cancelling));
+            if cancelled {
+                work.stop.store(true, Ordering::Release);
+            }
+            let result = loop {
+                match work.replies.try_recv() {
+                    Ok(WindowEvent::Opened(session_id)) => {
+                        if let Some(token) = &work.token
+                            && ledger.begin_apply(token)
+                        {
+                            completions.extend(ledger.complete(
+                                token,
+                                TerminalOutcome::Success {
+                                    result: SuccessResult::SessionOpened {
+                                        session_id: session_id.clone(),
+                                    },
+                                },
+                            ));
+                            work.token = None;
+                            work.session = Some(session_id);
+                        } else {
+                            work.stop.store(true, Ordering::Release);
+                        }
+                    }
+                    Ok(WindowEvent::Released(result)) => break result,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        break Err("window renderer stopped".into());
+                    }
+                    Err(mpsc::TryRecvError::Empty) => return true,
+                }
+            };
+            if let Some(token) = &work.token {
+                let outcome = if cancelled {
+                    TerminalOutcome::Cancelled {
+                        reason: CancellationReason::Requested,
+                    }
+                } else {
+                    TerminalOutcome::Failed {
+                        error: ProtocolError {
+                            code: ErrorCode::Io,
+                            message: result.err().map_or_else(
+                                || "Xwayland window closed before its first frame".into(),
+                                |error| error.to_string(),
+                            ),
+                        },
+                        effect: FailureEffect::Unchanged,
+                    }
+                };
+                completions.extend(ledger.complete(token, outcome));
+            } else if let Err(error) = result {
+                eprintln!("Xwayland window session ended: {error}");
+            }
+            false
+        });
+    }
+
+    fn start_capture(&mut self, dispatch: Dispatch) {
+        let Operation::Screenshot {
+            mut wallpaper,
+            at_ms,
+            output_path,
+            size,
+        } = dispatch.operation
+        else {
+            unreachable!("capture dispatch");
+        };
+        let (reply, replies) = mpsc::channel();
+        let release = Arc::new(AtomicBool::new(false));
+        let result = self.ensure_renderer().and_then(|()| {
+            let renderer = self.renderer.as_ref().unwrap().registration();
+            playback_capture::options(&mut wallpaper);
+            let job = CaptureJob {
+                wallpaper,
+                delay: Duration::from_millis(at_ms.0),
+                size,
+                release: release.clone(),
+                reply: reply.clone(),
+            };
+            renderer
+                .capture
+                .try_send((job, self.snapshot.general.clone()))
+                .map_err(|_| io::Error::other("screenshot render worker unavailable"))?;
+            renderer.thread.unpark();
+            Ok(())
+        });
+        if let Err(error) = result {
+            let _ = reply.send(CaptureEvent::Released(Err(error.into())));
+        }
+        self.capture = Some(CaptureWork {
+            token: dispatch.token,
+            path: output_path,
+            release,
+            replies,
+            stage: CaptureStage::Rendering,
+        });
+    }
+
+    fn tick_capture(
+        &mut self,
+        ledger: &mut Ledger<Clock>,
+        completions: &mut Vec<ValidatedMessage>,
+    ) {
+        let Some(mut work) = self.capture.take() else {
+            if self
+                .capture_key
+                .as_ref()
+                .is_some_and(|key| !matches!(ledger.result(key), ResultState::Pending {}))
+            {
+                self.capture_key = None;
+            }
+            return;
+        };
+        let cancelled = ledger.phase(&work.token) == Some(Phase::Cancelling);
+        if cancelled {
+            work.release.store(true, Ordering::Relaxed);
+        }
+        let result = match work.stage {
+            CaptureStage::Rendering => match work.replies.try_recv() {
+                Ok(CaptureEvent::Frame(pixels)) => {
+                    if !cancelled && ledger.begin_apply(&work.token) {
+                        let path = work.path.clone();
+                        match std::thread::Builder::new()
+                            .name("screenshot-save".into())
+                            .spawn(move || playback_capture::save(pixels, &path))
+                        {
+                            Ok(worker) => work.stage = CaptureStage::Saving(worker),
+                            Err(error) => {
+                                work.release.store(true, Ordering::Relaxed);
+                                work.stage = CaptureStage::Releasing(Err(error.into()));
+                            }
+                        }
+                    } else {
+                        work.release.store(true, Ordering::Relaxed);
+                    }
+                    self.capture = Some(work);
+                    return;
+                }
+                Ok(CaptureEvent::Released(result)) => {
+                    result.and(Err("screenshot has no frame".into()))
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.capture = Some(work);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err("screenshot render worker stopped".into())
+                }
+            },
+            CaptureStage::Saving(worker) if worker.is_finished() => {
+                let saved = worker
+                    .join()
+                    .unwrap_or_else(|_| Err("screenshot save worker stopped".into()));
+                work.release.store(true, Ordering::Relaxed);
+                work.stage = CaptureStage::Releasing(saved);
+                self.capture = Some(work);
+                return;
+            }
+            CaptureStage::Saving(_) => {
+                self.capture = Some(work);
+                return;
+            }
+            CaptureStage::Releasing(saved) => match work.replies.try_recv() {
+                Ok(CaptureEvent::Released(released)) => saved.and(released),
+                Ok(CaptureEvent::Frame(_)) => unreachable!("one readback per screenshot"),
+                Err(mpsc::TryRecvError::Empty) => {
+                    work.stage = CaptureStage::Releasing(saved);
+                    self.capture = Some(work);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Err("screenshot render worker stopped".into())
+                }
+            },
+        };
+        let outcome = if cancelled {
+            TerminalOutcome::Cancelled {
+                reason: CancellationReason::Requested,
+            }
+        } else {
+            match result {
+                Ok(()) => TerminalOutcome::Success {
+                    result: SuccessResult::ScreenshotSaved { path: work.path },
+                },
+                Err(error) => TerminalOutcome::Failed {
+                    error: ProtocolError {
+                        code: ErrorCode::Io,
+                        message: error.to_string(),
+                    },
+                    effect: FailureEffect::Unchanged,
+                },
+            }
+        };
+        self.capture_key = None;
+        completions.extend(ledger.complete(&work.token, outcome));
+    }
+
     fn retire_group(&mut self, key: &[OutputId]) {
         let mut group = self.groups.remove(key).expect("existing group");
         group.execution.begin_retirement();
@@ -323,6 +665,15 @@ impl Playback {
             }
             sessions.extend(snapshot.sessions.iter().cloned());
         }
+        sessions.extend(self.windows.iter().filter_map(|(_, work)| {
+            Some(SessionState {
+                session_id: work.as_ref()?.session.clone()?,
+                purpose: SessionPurpose::Window,
+                outputs: vec![],
+                lifecycle: Lifecycle::Running,
+                error: None,
+            })
+        }));
         let outputs = outputs.into_values().collect::<Vec<_>>();
         let current = hub.snapshot();
         if current.outputs != outputs
@@ -337,6 +688,17 @@ impl Playback {
 impl Execution for Playback {
     fn shutdown(&mut self) -> io::Result<()> {
         let mut result = Ok(());
+        for (_, work) in &self.windows {
+            if let Some(work) = work {
+                work.stop.store(true, Ordering::Release);
+            }
+        }
+        if let Some(capture) = self.capture.take() {
+            if let CaptureStage::Saving(worker) = capture.stage {
+                let _ = worker.join();
+            }
+            capture.release.store(true, Ordering::Relaxed);
+        }
         for group in self.groups.values_mut().chain(&mut self.retired) {
             result = group.execution.shutdown().and(result);
         }
@@ -349,10 +711,12 @@ impl Execution for Playback {
     }
 
     fn restart_required(&self) -> bool {
-        self.groups
-            .values()
-            .chain(&self.retired)
-            .any(|group| group.execution.restart_required())
+        self.renderer.as_ref().is_some_and(RenderOwner::lost)
+            || self
+                .groups
+                .values()
+                .chain(&self.retired)
+                .any(|group| group.execution.restart_required())
     }
 
     fn supports(&self, operation: &Operation) -> bool {
@@ -360,7 +724,10 @@ impl Execution for Playback {
             return false;
         }
         match operation {
-            Operation::Cancel { .. } | Operation::RetrySave { .. } => true,
+            Operation::Cancel { .. }
+            | Operation::RetrySave { .. }
+            | Operation::Window { .. }
+            | Operation::Screenshot { .. } => true,
             Operation::Resume { .. } | Operation::Retry { .. } => {
                 self.target(operation).is_some_and(|target| {
                     let output = &target.outputs()[0];
@@ -375,7 +742,7 @@ impl Execution for Playback {
                         .get(output)
                         .is_some_and(|assignment| {
                             (self.audio.is_some() || !assignment.wallpaper.playback.audio_enabled)
-                                && SceneCatalog::product().supports(&assignment.wallpaper)
+                                && supported_wallpaper(&assignment.wallpaper)
                         })
                 })
             }
@@ -386,6 +753,22 @@ impl Execution for Playback {
     fn admission(&self, operation: &Operation) -> Result<(), ErrorCode> {
         if !self.supports(operation) {
             return Err(ErrorCode::UnsupportedOperation);
+        }
+        if matches!(operation, Operation::Window { .. }) {
+            return if self.restart_required() {
+                Err(ErrorCode::Io)
+            } else if self.windows.len() >= MAX_WINDOWS {
+                Err(ErrorCode::CapacityExceeded)
+            } else {
+                Ok(())
+            };
+        }
+        if matches!(operation, Operation::Screenshot { .. }) {
+            return if self.capture_key.is_some() {
+                Err(ErrorCode::CapacityExceeded)
+            } else {
+                Ok(())
+            };
         }
         if self.metadata_error.is_some()
             || self.activation_error.is_some()
@@ -453,6 +836,14 @@ impl Execution for Playback {
     }
 
     fn admitted(&mut self, key: RequestKey, operation: Operation) {
+        if matches!(operation, Operation::Window { .. }) {
+            self.windows.push((key, None));
+            return;
+        }
+        if matches!(operation, Operation::Screenshot { .. }) {
+            self.capture_key = Some(key);
+            return;
+        }
         let Some(route) = self.route(&operation) else {
             if !matches!(operation, Operation::Cancel { .. }) {
                 self.failed_keys.push(key);
@@ -505,6 +896,14 @@ impl Execution for Playback {
     }
 
     fn start(&mut self, dispatch: Dispatch) {
+        if matches!(dispatch.operation, Operation::Window { .. }) {
+            self.start_window(dispatch);
+            return;
+        }
+        if let Operation::Screenshot { .. } = dispatch.operation {
+            self.start_capture(dispatch);
+            return;
+        }
         if let Some(index) = self.failed_keys.iter().position(|key| *key == dispatch.key) {
             self.failed_keys.swap_remove(index);
         } else if let Some(group) = self
@@ -559,7 +958,7 @@ impl Execution for Playback {
                 .filter(|(id, assignment)| {
                     self.snapshot.intents.get(*id) != Some(&settings::PlaybackIntent::Stopped)
                         && (self.audio.is_some() || !assignment.wallpaper.playback.audio_enabled)
-                        && SceneCatalog::product().supports(&assignment.wallpaper)
+                        && supported_wallpaper(&assignment.wallpaper)
                 })
                 .map(|(id, _)| {
                     let target = group_target(&self.snapshot, id);
@@ -580,7 +979,14 @@ impl Execution for Playback {
         for group in self.groups.values_mut() {
             match group.execution.tick(ledger, &mut group.state) {
                 Ok(completions) => result.extend(completions),
-                Err(code) if result.is_empty() => return Err(code),
+                Err(code) if result.is_empty() => {
+                    self.tick_capture(ledger, &mut result);
+                    self.tick_windows(ledger, &mut result);
+                    if result.is_empty() {
+                        return Err(code);
+                    }
+                    break;
+                }
                 Err(_) => break,
             }
             let visible = group.execution.visible_snapshot();
@@ -588,10 +994,6 @@ impl Execution for Playback {
                 self.snapshot = visible.clone();
             }
         }
-        self.publication_error = self.publish(hub).err().map(|code| ProtocolError {
-            code,
-            message: "desktop playback state exceeds publication capacity".into(),
-        });
         result.extend(self.failed.drain(..).filter_map(|dispatch| {
             ledger.complete(
                 &dispatch.token,
@@ -629,6 +1031,12 @@ impl Execution for Playback {
             };
             result.extend(ledger.complete(&dispatch.token, outcome));
         }
+        self.tick_capture(ledger, &mut result);
+        self.tick_windows(ledger, &mut result);
+        self.publication_error = self.publish(hub).err().map(|code| ProtocolError {
+            code,
+            message: "desktop playback state exceeds publication capacity".into(),
+        });
         Ok(result)
     }
 }
@@ -706,9 +1114,12 @@ struct RenderGroup {
 struct RenderRegistration {
     thread: std::thread::Thread,
     sender: mpsc::SyncSender<RenderGroup>,
+    capture: mpsc::SyncSender<(CaptureJob, settings::GeneralSettings)>,
+    windows: mpsc::SyncSender<(WindowJob, settings::GeneralSettings)>,
 }
 
 struct RenderOwner {
+    health_lost: Arc<AtomicBool>,
     registration: Option<RenderRegistration>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -716,12 +1127,19 @@ struct RenderOwner {
 impl RenderOwner {
     fn start() -> io::Result<Self> {
         let (sender, incoming) = mpsc::sync_channel::<RenderGroup>(MAX_GROUPS);
+        let (capture, captures) = mpsc::sync_channel::<(CaptureJob, settings::GeneralSettings)>(1);
+        let (windows, window_requests) =
+            mpsc::sync_channel::<(WindowJob, settings::GeneralSettings)>(MAX_WINDOWS);
+        let health_lost = Arc::new(AtomicBool::new(false));
+        let render_lost = health_lost.clone();
         let join = std::thread::Builder::new()
             .name("wayland-render".into())
             .spawn(move || {
                 let configuration = std::cell::OnceCell::<RenderConfiguration>::new();
                 let mut groups = Vec::<(LazyScene<'_>, RenderWorker)>::new();
                 let mut disconnected = false;
+                let mut active_capture = None;
+                let mut active_windows = Vec::new();
                 loop {
                     match incoming.try_recv() {
                         Ok(group) => groups.push((
@@ -749,19 +1167,105 @@ impl RenderOwner {
                             drop(worker);
                         }
                     }
-                    if disconnected && groups.is_empty() {
+                    if !disconnected
+                        && active_capture.is_none()
+                        && let Ok((job, settings)) = captures.try_recv()
+                    {
+                        let reply = job.reply.clone();
+                        let result = render_configuration(&configuration, &settings)
+                            .and_then(|(service, cpu, gpu, host)| {
+                                SceneBackend::connect_offscreen(
+                                    service,
+                                    cpu.clone(),
+                                    gpu.clone(),
+                                    host.clone(),
+                                    job.size,
+                                )
+                            })
+                            .and_then(|backend| Capture::new(job, backend));
+                        match result {
+                            Ok(capture) => active_capture = Some(capture),
+                            Err(error) => {
+                                let _ = reply.send(CaptureEvent::Released(Err(error)));
+                            }
+                        }
+                    }
+                    if let Some(capture) = &mut active_capture
+                        && let Some(outcome) = capture.tick(disconnected)
+                    {
+                        if capture.owner_lost()
+                            || outcome.as_ref().is_err_and(|error| {
+                                error.is::<wallpaperengine_platform::wayland::ContextLost>()
+                            })
+                        {
+                            render_lost.store(true, Ordering::Release);
+                        }
+                        active_capture.take().unwrap().finish(outcome);
+                    }
+                    if !disconnected && let Ok((job, settings)) = window_requests.try_recv() {
+                        let reply = job.reply.clone();
+                        let result = render_configuration(&configuration, &settings)
+                            .and_then(|(service, cpu, gpu, host)| {
+                                SceneBackend::connect_offscreen(
+                                    service,
+                                    cpu.clone(),
+                                    gpu.clone(),
+                                    host.clone(),
+                                    job.geometry.size,
+                                )
+                            })
+                            .and_then(|backend| ActiveWindow::new(job, backend));
+                        match result {
+                            Ok(window) => active_windows.push(window),
+                            Err(error) => {
+                                let _ = reply.send(WindowEvent::Released(Err(error)));
+                            }
+                        }
+                    }
+                    let mut index = 0;
+                    while index < active_windows.len() {
+                        let window = &mut active_windows[index];
+                        if let Some(result) = window.tick(disconnected) {
+                            if window.owner_lost()
+                                || result.as_ref().is_err_and(|error| {
+                                    error.is::<wallpaperengine_platform::wayland::ContextLost>()
+                                })
+                            {
+                                render_lost.store(true, Ordering::Release);
+                            }
+                            active_windows.swap_remove(index).finish(result);
+                        } else {
+                            index += 1;
+                        }
+                    }
+                    if disconnected
+                        && groups.is_empty()
+                        && active_capture.is_none()
+                        && active_windows.is_empty()
+                    {
                         break;
                     }
                     std::thread::park_timeout(Duration::from_millis(1));
                 }
             })?;
         Ok(Self {
+            health_lost,
             registration: Some(RenderRegistration {
                 thread: join.thread().clone(),
                 sender,
+                capture,
+                windows,
             }),
             join: Some(join),
         })
+    }
+
+    fn lost(&self) -> bool {
+        self.health_lost.load(Ordering::Acquire)
+            || self
+                .join
+                .as_ref()
+                .is_some_and(|thread| thread.is_finished())
     }
 
     fn registration(&self) -> RenderRegistration {
@@ -950,32 +1454,39 @@ struct LazyScene<'a> {
     settings: settings::GeneralSettings,
     events: VecDeque<BackendEvent>,
 }
+fn render_configuration<'a>(
+    configuration: &'a std::cell::OnceCell<RenderConfiguration>,
+    settings: &settings::GeneralSettings,
+) -> wallpaperengine_platform::Result<&'a RenderConfiguration> {
+    if configuration.get().is_none() {
+        let cpu = Budget::new(usize::try_from(settings.cpu_active_bytes)?)?;
+        let gpu = Budget::new(usize::try_from(settings.gpu_active_bytes)?)?;
+        let config = wallpaperengine_scene::Config {
+            queue_capacity: usize::try_from(settings.cpu_queue)?,
+            queue_bytes: usize::try_from(settings.cpu_queue_bytes)?,
+            unused_cache_bytes: usize::try_from(settings.cpu_cache_bytes)?,
+            disk_bytes: settings.disk_cache_bytes,
+            ..Default::default()
+        };
+        let service = Preparation::new(config, cpu.clone())?;
+        let host = SharedSceneHost::connect(
+            60,
+            gpu.clone(),
+            wallpaperengine_platform::gpu_cache::CacheLimits {
+                in_use_bytes: usize::try_from(settings.gpu_active_bytes)?,
+                unused_bytes: usize::try_from(settings.gpu_cache_bytes)?,
+                unused_programs: usize::try_from(settings.gpu_cache_programs)?,
+                ..Default::default()
+            },
+        )?;
+        let _ = configuration.set((service, cpu, gpu, host));
+    }
+    Ok(configuration.get().unwrap())
+}
+
 impl<'a> LazyScene<'a> {
     fn initialize(&mut self) -> wallpaperengine_platform::Result<()> {
-        if self.configuration.get().is_none() {
-            let cpu = Budget::new(usize::try_from(self.settings.cpu_active_bytes)?)?;
-            let gpu = Budget::new(usize::try_from(self.settings.gpu_active_bytes)?)?;
-            let config = wallpaperengine_scene::Config {
-                queue_capacity: usize::try_from(self.settings.cpu_queue)?,
-                queue_bytes: usize::try_from(self.settings.cpu_queue_bytes)?,
-                unused_cache_bytes: usize::try_from(self.settings.cpu_cache_bytes)?,
-                disk_bytes: self.settings.disk_cache_bytes,
-                ..Default::default()
-            };
-            let service = Preparation::new(config, cpu.clone())?;
-            let host = SharedSceneHost::connect(
-                60,
-                gpu.clone(),
-                wallpaperengine_platform::gpu_cache::CacheLimits {
-                    in_use_bytes: usize::try_from(self.settings.gpu_active_bytes)?,
-                    unused_bytes: usize::try_from(self.settings.gpu_cache_bytes)?,
-                    unused_programs: usize::try_from(self.settings.gpu_cache_programs)?,
-                    ..Default::default()
-                },
-            )?;
-            let _ = self.configuration.set((service, cpu, gpu, host));
-        }
-        let (service, cpu, gpu, host) = self.configuration.get().unwrap();
+        let (service, cpu, gpu, host) = render_configuration(self.configuration, &self.settings)?;
         let (mut backend, _) = SceneBackend::connect_shared(
             service,
             SceneCatalog::product(),
