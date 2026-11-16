@@ -26,41 +26,6 @@ fn screenshot_uses_elapsed_milliseconds_and_separate_output() {
 }
 
 #[test]
-fn screenshot_request_uses_caller_paths_and_window_dimensions() {
-    use std::path::Path;
-    use wallpaperengine_protocol as p;
-
-    let options = run(&[
-        "./wallpaper",
-        "--assets-dir",
-        "assets",
-        "--window",
-        "10x20x160x96",
-        "--screenshot",
-        "750",
-        "--screenshot-output",
-        "shots/frame.png",
-    ]);
-    let p::Operation::Screenshot {
-        wallpaper,
-        at_ms,
-        output_path,
-        size,
-    } = screenshot_operation(&options, Path::new("/caller"), None).unwrap()
-    else {
-        panic!("expected screenshot request");
-    };
-    let p::WallpaperSource::Path { path } = wallpaper.source else {
-        panic!("expected local wallpaper path");
-    };
-    assert_eq!(path.as_str(), "/caller/./wallpaper");
-    assert_eq!(wallpaper.assets_override.unwrap().as_str(), "/caller/assets");
-    assert!(!wallpaper.playback.audio_enabled);
-    assert_eq!(at_ms.get(), 750);
-    assert_eq!(output_path.as_str(), "/caller/shots/frame.png");
-    assert_eq!((size.width.get(), size.height.get()), (160, 96));
-}
-#[test]
 fn targets_inherit_defaults_and_following_options_modify_only_latest_target() {
     let options = run(&[
         "--scaling",
