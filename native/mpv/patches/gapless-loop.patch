@@ -1,0 +1,157 @@
+--- a/demux/demux.h
++++ b/demux/demux.h
+@@ -66,6 +66,7 @@
+ struct demux_opts {
+     int enable_cache;
+     bool disk_cache;
++    bool lwe_loop;
+     int64_t max_bytes;
+     int64_t max_bytes_bw;
+     bool donate_fw;
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -94,6 +94,7 @@
+         {"cache", OPT_CHOICE(enable_cache,
+             {"no", 0}, {"auto", -1}, {"yes", 1})},
+         {"cache-on-disk", OPT_BOOL(disk_cache)},
++        {"demuxer-lwe-loop", OPT_BOOL(lwe_loop)},
+         {"demuxer-readahead-secs", OPT_DOUBLE(min_secs), M_RANGE(0, DBL_MAX)},
+         {"demuxer-hysteresis-secs", OPT_DOUBLE(hyst_secs), M_RANGE(0, DBL_MAX)},
+         {"demuxer-max-bytes", OPT_BYTE_SIZE(max_bytes),
+@@ -3362,6 +3363,16 @@
+         struct demuxer *sub = NULL;
+         if (!(params && params->disable_timeline)) {
+             struct timeline *tl = timeline_load(global, log, demuxer);
++            if (opts->lwe_loop && params && params->is_top_level &&
++                !params->timeline) {
++                if (tl || !demuxer->seekable ||
++                    !isfinite(demuxer->duration) || demuxer->duration <= 0) {
++                    mp_err(log, "Continuous loop needs a finite seekable file without a nested timeline.\n");
++                    timeline_destroy(tl);
++                    goto fail;
++                }
++                tl = timeline_create_loop(global, log, demuxer);
++            }
+             if (tl) {
+                 struct demuxer_params params2 = {0};
+                 params2.timeline = tl;
+@@ -3390,6 +3401,7 @@
+         return demuxer;
+     }
+ 
++fail:
+     demuxer->stream = NULL;
+     demux_free(demuxer);
+     return NULL;
+--- a/demux/timeline.h
++++ b/demux/timeline.h
+@@ -22,6 +22,7 @@
+ // would conflict in demux_timeline.c.
+ // "par" is short for parallel stream.
+ struct timeline_par {
++    double loop_period; // nonzero: reuse this single segment with continuous PTS
+     bstr init_fragment;
+     bool dash, no_clip, delay_open;
+ 
+@@ -67,6 +68,8 @@
+ 
+ struct timeline *timeline_load(struct mpv_global *global, struct mp_log *log,
+                                struct demuxer *demuxer);
++struct timeline *timeline_create_loop(struct mpv_global *global, struct mp_log *log,
++                                      struct demuxer *demuxer);
+ void timeline_destroy(struct timeline *tl);
+ 
+ #endif
+--- a/demux/timeline.c
++++ b/demux/timeline.c
+@@ -39,3 +39,23 @@
+     }
+     talloc_free(tl);
+ }
++
++// One source and one segment for every cycle. Packet range changes cause the
++// existing decoder segment transition to drain delayed frames without resetting
++// the output device or the player's presentation clock.
++struct timeline *timeline_create_loop(struct mpv_global *global, struct mp_log *log,
++                                      struct demuxer *demuxer)
++{
++    struct timeline *tl = talloc_zero(NULL, struct timeline);
++    *tl = (struct timeline){.global = global, .log = log,
++        .cancel = demuxer->cancel, .demuxer = demuxer, .meta = demuxer,
++        .format = "lwe-loop", .stream_origin = demuxer->stream_origin};
++    struct timeline_par *par = talloc_zero(tl, struct timeline_par);
++    par->loop_period = demuxer->duration;
++    par->track_layout = demuxer;
++    struct timeline_part part = {.start = 0, .end = demuxer->duration,
++        .source_start = demuxer->start_time, .source = demuxer};
++    MP_TARRAY_APPEND(par, par->parts, par->num_parts, part);
++    MP_TARRAY_APPEND(tl, tl->pars, tl->num_pars, par);
++    return tl;
++}
+--- a/demux/demux_timeline.c
++++ b/demux/demux_timeline.c
+@@ -17,6 +17,7 @@
+ 
+ #include <assert.h>
+ #include <limits.h>
++#include <math.h>
+ 
+ #include "common/common.h"
+ #include "common/msg.h"
+@@ -309,6 +310,18 @@
+                 break;
+             }
+         }
++        if (!next && src->tl->loop_period > 0) {
++            double start = seg->end;
++            double end = start + src->tl->loop_period;
++            if (!isfinite(end) || end <= start) {
++                MP_ERR(demuxer, "Continuous loop timestamp overflow.\n");
++                src->eof_reached = true;
++                return;
++            }
++            seg->start = start;
++            seg->end = end;
++            next = seg;
++        }
+         if (!next) {
+             src->eof_reached = true;
+             return;
+@@ -338,7 +351,9 @@
+ 
+     // for refresh seeks, demux.c prefers monotonically increasing packet pos
+     // since the packet pos is meaningless anyway for timeline, use it
+-    if (pkt->pos >= 0)
++    if (src->tl->loop_period > 0)
++        pkt->pos = -1; // repeated byte positions are not a monotonic cache key
++    else if (pkt->pos >= 0)
+         pkt->pos |= (seg->index & 0x7FFFULL) << 48;
+ 
+     if (pkt->pts != MP_NOPTS_VALUE && !src->no_clip && pkt->pts >= seg->end) {
+@@ -400,6 +415,17 @@
+                         double pts, int flags)
+ {
+     struct segment *new = src->segments[src->num_segments - 1];
++    if (src->tl->loop_period > 0) {
++        double period = src->tl->loop_period;
++        pts = fmax(0, pts);
++        double start = floor(pts / period) * period;
++        if (!isfinite(start) || !isfinite(start + period) || start + period <= start) {
++            src->eof_reached = true;
++            return;
++        }
++        new->start = start;
++        new->end = start + period;
++    }
+     for (int n = 0; n < src->num_segments; n++) {
+         if (pts < src->segments[n]->end) {
+             new = src->segments[n];
+@@ -665,7 +691,7 @@
+     demuxer->is_network |= p->tl->is_network;
+     demuxer->is_streaming |= p->tl->is_streaming;
+ 
+-    demuxer->duration = p->duration;
++    demuxer->duration = p->sources[0]->tl->loop_period > 0 ? -1 : p->duration;
+ 
+     print_timeline(demuxer);
+ 

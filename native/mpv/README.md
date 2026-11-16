@@ -1,6 +1,6 @@
-# libmpv の非同期 OpenGL 拡張
+# libmpv の拡張
 
-`nix/mpv-async.nix` は mpv 0.41.0 に [パッチ](patches/async-gl.patch) を適用する。拡張を使うホストは、リンク済み libmpv から `mpv_lwe_async_abi_version` とバージョン付き関数を解決し、ABI 1 を確認する。C の宣言と定数はインストールされる `mpv/lwe_async.h` にある。
+`nix/mpv-async.nix` は mpv 0.41.0 に[非同期GL](patches/async-gl.patch)と[連続ループ](patches/gapless-loop.patch)のパッチを適用する。拡張を使うホストは、リンク済み libmpv から `mpv_lwe_async_abi_version` とバージョン付き関数を解決し、ABI 1 を確認する。C の宣言と定数はインストールされる `mpv/lwe_async.h` にある。
 
 ## レンダラーの登録と所有権
 
@@ -36,3 +36,11 @@ VO の待機は画像の期限と 200 ms のうち早い方で打ち切る。200
 ## CPU 検証
 
 `bash native/mpv/tests/run.sh <パッチ適用済みソース> <libmpv のディレクトリー> <出力ディレクトリー>` を実行する。リースの返却、登録のスレッド分離、最初の Pending 以降の要求抑止、フレーム状態、表示報告の一回限りの受理と失効、再生画像の期限境界とオーバーフロー、偽の GL 関数で初期化中のコンテキスト消失を検証する。
+
+## 連続ファイルループ
+
+Videoは初期化時に`demuxer-lwe-loop=yes`、`loop-file=no`を指定する。有限の正のdurationを持つseek可能な通常ファイルを、demux timelineの単一segmentで繰り返す。次周packetを既存cacheの範囲で先読みし、連続PTSとsegment境界を付けて既存decoderの遅延frame処理へ渡す。playerのEOF待ち・AO／VOのresetを伴わず、既存のゲイン適用位置は変えない。周回数に比例するsegment／demuxerの追加は行わない。native内部のcache・decoder heap全体をRustの予約が追跡する保証ではない。
+
+時刻はループごとの0へ戻らず連続する。absolute seekは該当周期へ移動する。duration不明、seek不可、既存の複雑なtimelineを持つ入力は明示的に失敗し、従来方式へ自動で切り替えない。containerのdurationとsource開始時刻が周回範囲を定義する。
+
+`python native/mpv/tests/loop.py --mpv <patched-mpv-binary> <new-output-directory>`で、Bframeを含む2秒H.264素材の3周分の画像順序・PCM周期と、周回後のseek画像順序を確認する。`--audio-codec aac`も指定できる。画像は各周期で一致し、lossless PCMはsample列を比較する。AACはencoder paddingをdeclared period外として扱い、PNSによる微小なdecoder差を考慮してcarrierの位相・振幅を比較する。`--length`の最終sample境界と、機器へ出さないPCM AOの検査範囲を結果に記録する。実時間Pulse出力と物理AVは別途検証する。
