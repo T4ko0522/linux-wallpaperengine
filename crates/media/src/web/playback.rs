@@ -1,4 +1,5 @@
 //! Render-independent ownership of a CEF session. No GL work occurs here.
+use super::audio_output::{AudioDrainProgress, AudioDrainReceipt};
 use super::{
     AudioCallbackStats, AudioGain, AudioGainSample, AudioInput, AudioOutput, AudioProgress,
     AudioReceipt, AudioStream, Extent, Frame, PcmPacket, PcmStatus, Session, SessionConfig,
@@ -475,18 +476,21 @@ fn run(shared: &Shared, source: &mut impl Source, sink: &mut Sink) {
             if sink.update(gain).is_err() {
                 shared.fail(PlaybackFailure::Audio);
             }
+            let mut pcm_drained = false;
             for _ in 0..16 {
                 if shared.stop.load(Ordering::Acquire) {
                     break;
                 }
                 if matches!(sink.mode, PlaybackAudio::Silent) {
                     if !source.discard_pcm()? {
+                        pcm_drained = true;
                         break;
                     }
                     shared.lock().status.pcm_packets += 1;
                     continue;
                 }
                 let Some(packet) = source.pcm()? else {
+                    pcm_drained = true;
                     break;
                 };
                 shared.lock().status.pcm_packets += 1;
@@ -496,8 +500,8 @@ fn run(shared: &Shared, source: &mut impl Source, sink: &mut Sink) {
                 }
             }
             let pcm = source.pcm_status();
-            if !pcm.active && pcm.stops > 0 {
-                sink.retire();
+            if !pcm.active && pcm.stops > 0 && pcm_drained {
+                sink.finish();
             }
             let mut m = shared.lock();
             m.status.pcm = pcm;
@@ -603,6 +607,7 @@ struct Sink {
     mode: PlaybackAudio,
     budget: SharedBudget,
     active: Option<(AudioOutput, AudioInput)>,
+    finishing: Option<AudioDrainReceipt>,
     closing: Option<(AudioReceipt, PlaybackSinkStats)>,
     stream: Option<AudioStream>,
     gain: AudioGain,
@@ -616,6 +621,7 @@ impl Sink {
             mode,
             budget,
             active: None,
+            finishing: None,
             closing: None,
             stream: None,
             gain: AudioGain::default(),
@@ -645,7 +651,15 @@ impl Sink {
         }
         self.active.is_none() && self.closing.is_none()
     }
+    fn finish(&mut self) {
+        if self.finishing.is_none() {
+            if let Some((_, input)) = &self.active {
+                self.finishing = Some(input.finish());
+            }
+        }
+    }
     fn retire(&mut self) {
+        self.finishing = None;
         if let Some((output, input)) = self.active.take() {
             let stream = self.stream.take().expect("active audio stream identity");
             self.closing = Some((output.stop(), Self::stats(stream, &output)));
@@ -655,6 +669,14 @@ impl Sink {
     fn update(&mut self, gain: AudioGain) -> io::Result<()> {
         self.gain = gain;
         self.reclaimed();
+        if self
+            .finishing
+            .as_ref()
+            .is_some_and(|receipt| receipt.poll() == AudioDrainProgress::Cancelled)
+        {
+            self.failed = true;
+            self.retire();
+        }
         if self.failed {
             return Err(io::Error::other("retired audio sink failed"));
         }

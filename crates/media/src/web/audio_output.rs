@@ -15,6 +15,10 @@ use std::{
 compile_error!("audio output requires lock-free 64-bit gain publication");
 const FRAMES: usize = 480;
 const SAMPLES: usize = FRAMES * 2;
+// Web packets cover 10ms, while SDL may request 512 frames (10.667ms).
+// Keep enough source data for that phase difference and up to 16ms packet
+// delivery jitter. Gain is still applied only when the callback consumes PCM.
+const START_PACKETS: usize = 4;
 const PENDING: u8 = 0;
 const RUNNING: u8 = 1;
 const COMPLETE: u8 = 2;
@@ -116,6 +120,34 @@ impl Signal {
 struct InputSignal {
     playback: Signal,
     released: AtomicBool,
+    finished: AtomicBool,
+    drained: AtomicBool,
+}
+/// Source PCM consumption only, not native close or physical playback.
+#[derive(Clone)]
+pub(super) struct AudioDrainReceipt {
+    control: Arc<Control>,
+    index: usize,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum AudioDrainProgress {
+    Pending,
+    Consumed,
+    Cancelled,
+}
+impl AudioDrainReceipt {
+    pub(super) fn poll(&self) -> AudioDrainProgress {
+        let input = self.control.input(self.index);
+        if input.drained.load(Ordering::Acquire) {
+            AudioDrainProgress::Consumed
+        } else if input.playback.stop.load(Ordering::Acquire)
+            || self.control.group.stop.load(Ordering::Acquire)
+        {
+            AudioDrainProgress::Cancelled
+        } else {
+            AudioDrainProgress::Pending
+        }
+    }
 }
 /// Completion means no further access to this input and ring payload/budget release.
 /// Already mixed audio in the device/server can finish playing. Group completion
@@ -256,6 +288,8 @@ impl Ring {
             release: RingRelease(Arc::new(InputSignal {
                 playback: Signal::new(),
                 released: AtomicBool::new(false),
+                finished: AtomicBool::new(false),
+                drained: AtomicBool::new(false),
             })),
         }))
     }
@@ -295,6 +329,11 @@ impl AudioInput {
             || self
                 .control
                 .input(self.index)
+                .finished
+                .load(Ordering::Acquire)
+            || self
+                .control
+                .input(self.index)
                 .playback
                 .stop
                 .load(Ordering::Acquire)
@@ -322,6 +361,18 @@ impl AudioInput {
         slot.ready.store(true, Ordering::Release);
         self.cursor = (self.cursor + 1) % ring.slots.len();
         Ok(())
+    }
+    /// Ends this source without cancelling its queued PCM. Keep the input
+    /// alive until consumption completes; Drop/stop still abort immediately.
+    pub(super) fn finish(&self) -> AudioDrainReceipt {
+        self.control
+            .input(self.index)
+            .finished
+            .store(true, Ordering::Release);
+        AudioDrainReceipt {
+            control: self.control.clone(),
+            index: self.index,
+        }
     }
     pub fn stop(&self) -> AudioReceipt {
         self.control
@@ -405,6 +456,9 @@ impl AudioOutput {
         client.submit(Box::new(handler))?;
         Ok((output, input))
     }
+    /// Playback uses four packets of source headroom before first consumption
+    /// and after a real shortage. Sample loudness does not affect priming; gain
+    /// remains a callback-time operation rather than part of the queued PCM.
     pub(super) fn open_single_primed(
         client: &AudioClient,
         budget: &SharedBudget,
@@ -428,8 +482,14 @@ impl AudioOutput {
         prime: impl FnOnce(&mut AudioInput) -> io::Result<()>,
     ) -> io::Result<(Self, AudioInput, OutputHandler)> {
         Self::check_slots(slots)?;
-        let (mut output, [mut input], handler) =
+        if slots < START_PACKETS {
+            return Err(invalid("Web priming requires at least four audio packets"));
+        }
+        let (mut output, [mut input], mut handler) =
             Self::prepare([Ring::new(budget, slots)?], [stream]);
+        let reader = handler.callback.get_mut().readers[0].as_mut().unwrap();
+        reader.start_frames = START_PACKETS * FRAMES;
+        reader.buffering = true;
         output.set_gain(gain);
         prime(&mut input)?;
         Ok((output, input, handler))
@@ -520,10 +580,27 @@ struct Reader {
     cursor: usize,
     frame: usize,
     sequence: u64,
+    start_frames: usize,
+    buffering: bool,
+    started: bool,
 }
 impl Reader {
     fn stop_requested(&self) -> bool {
         self.ring.release.0.playback.stop.load(Ordering::Acquire)
+    }
+    fn available_frames(&self) -> usize {
+        let mut frames = 0;
+        for offset in 0..self.ring.slots.len() {
+            let slot = &self.ring.slots[(self.cursor + offset) % self.ring.slots.len()];
+            if !slot.ready.load(Ordering::Acquire) {
+                break;
+            }
+            frames += FRAMES - if offset == 0 { self.frame } else { 0 };
+            if frames >= self.start_frames {
+                break;
+            }
+        }
+        frames
     }
 }
 
@@ -542,6 +619,9 @@ impl Callback {
                     cursor: 0,
                     frame: 0,
                     sequence: 0,
+                    start_frames: 0,
+                    buffering: false,
+                    started: false,
                 })
             }),
         }
@@ -564,6 +644,7 @@ impl Callback {
         let mut consumed = [0; 2];
         let mut sequences = [0; 2];
         let mut first_sequence = 0;
+        let mut completed_eof = false;
         for (index, reader) in self.readers.iter_mut().enumerate() {
             let Some(reader) = reader else {
                 continue;
@@ -571,10 +652,38 @@ impl Callback {
             if reader.stop_requested() {
                 continue;
             }
+            let finished = reader.ring.release.0.finished.load(Ordering::Acquire);
+            if reader.ring.release.0.drained.load(Ordering::Acquire) {
+                completed_eof = true;
+                continue;
+            }
+            let frames = output.len() / 2;
+            if reader.buffering && !finished {
+                if reader.available_frames() < reader.start_frames {
+                    // Initial buffering is not a running-stream underflow.
+                    // Recovery after a real shortage remains fully counted.
+                    if reader.started {
+                        self.control.underflow_frames[index]
+                            .fetch_add(frames as u64, Ordering::Relaxed);
+                    }
+                    continue;
+                }
+                reader.buffering = false;
+                reader.started = true;
+            }
             let mut missing = 0;
-            for frame in output.chunks_exact_mut(2) {
+            let mut read_frames = 0;
+            for (frame_index, frame) in output.chunks_exact_mut(2).enumerate() {
                 let slot = &reader.ring.slots[reader.cursor];
                 if !slot.ready.load(Ordering::Acquire) {
+                    if finished {
+                        break;
+                    }
+                    if reader.start_frames != 0 {
+                        missing = (frames - frame_index) as u64;
+                        reader.buffering = true;
+                        break;
+                    }
                     missing += 1;
                     continue;
                 }
@@ -593,6 +702,7 @@ impl Callback {
                     f32::from_bits(slot.samples[FRAMES + reader.frame].load(Ordering::Relaxed))
                         * gains[index];
                 reader.frame += 1;
+                read_frames += 1;
                 if reader.frame == FRAMES {
                     slot.ready.store(false, Ordering::Release);
                     reader.cursor = (reader.cursor + 1) % reader.ring.slots.len();
@@ -600,15 +710,25 @@ impl Callback {
                 }
             }
             self.control.underflow_frames[index].fetch_add(missing, Ordering::Relaxed);
-            consumed[index] = output.len() as u64 / 2 - missing;
+            if finished {
+                // End padding is silence, not consumed source or an underflow.
+                // Count actual PCM separately because the rest may be EOF pad.
+                if reader.available_frames() == 0 {
+                    reader.ring.release.0.drained.store(true, Ordering::Release);
+                    completed_eof = true;
+                }
+            }
+            consumed[index] = read_frames;
         }
         for sample in output.iter_mut() {
             *sample = sample.clamp(-1.0, 1.0);
         }
         if !output.is_empty() {
-            if self.control.single && consumed[0] != 0 {
+            if self.control.single && (consumed[0] != 0 || completed_eof) {
                 self.control.applied_pcm_gain.store(pair, Ordering::Relaxed);
-                if self.control.first_consumed_sequence.load(Ordering::Relaxed) == 0 {
+                if consumed[0] != 0
+                    && self.control.first_consumed_sequence.load(Ordering::Relaxed) == 0
+                {
                     self.control
                         .first_consumed_sequence
                         .store(first_sequence, Ordering::Relaxed);
@@ -838,11 +958,282 @@ mod tests {
         assert!(output.has_consumed_pcm());
     }
     #[test]
-    fn first_callback_consumes_primed_packet_using_the_published_gain() {
+    fn primed_web_output_absorbs_480_packet_512_callback_phase_and_bounded_jitter() {
+        let budget = SharedBudget::default();
+        let stream = AudioStream::new(42, 7).unwrap();
+        let (output, mut input, handler) =
+            AudioOutput::prepare_single_primed(&budget, stream, 16, gain(1.0), |input| {
+                input.enqueue_samples(stream, &[1. / 1024.; SAMPLES], 1)
+            })
+            .unwrap();
+        unsafe { handler.opened() };
+        let mut rendered = [9.; 1024];
+        unsafe { handler.render(&mut rendered) };
+        assert_eq!(rendered, [0.; 1024]);
+        assert!(!output.has_consumed_pcm());
+        // A finite prebuffer is based on packet count, never sample loudness.
+        for sequence in 2..=4 {
+            input
+                .enqueue_samples(stream, &[sequence as f32 / 1024.; SAMPLES], sequence)
+                .unwrap();
+        }
+        // Producer releases 480 frames every 10ms, occasionally up to 16ms
+        // late. Later packets remain in FIFO order.
+        let mut sequence = 5;
+        for tick in 0..900 {
+            let now = tick * 512;
+            while (sequence - 4) * 480 + (if sequence % 7 == 0 { 768 } else { 0 }) <= now {
+                input
+                    .enqueue_samples(stream, &[sequence as f32 / 1024.; SAMPLES], sequence as u64)
+                    .unwrap();
+                sequence += 1;
+            }
+            unsafe { handler.render(&mut rendered) };
+            for (frame, sample) in rendered.chunks_exact(2).enumerate() {
+                let expected = ((tick * 512 + frame) / 480 + 1) as f32 / 1024.;
+                assert_eq!(
+                    sample,
+                    [expected, expected],
+                    "callback {tick}, frame {frame}"
+                );
+            }
+        }
+        assert_eq!(output.underflow_frames()[0], 0);
+        assert!(output.has_consumed_pcm());
+        drop(input);
+        assert!(unsafe { handler.closed(None) });
+    }
+    #[test]
+    fn explicit_eof_drains_one_to_three_packets_without_the_start_watermark() {
+        for packets in 1..=3 {
+            let budget = SharedBudget::default();
+            let stream = AudioStream::new(42, 7).unwrap();
+            let (mut output, mut input, handler) =
+                AudioOutput::prepare_single_primed(&budget, stream, 4, gain(0.5), |input| {
+                    input.enqueue_samples(stream, &[0.5; SAMPLES], 1)
+                })
+                .unwrap();
+            for sequence in 2..=packets {
+                input
+                    .enqueue_samples(stream, &[0.5; SAMPLES], sequence)
+                    .unwrap();
+            }
+            unsafe { handler.opened() };
+            let mut samples = [1.; 1024];
+            unsafe { handler.render(&mut samples) };
+            assert!(!output.has_consumed_pcm());
+            let drained = input.finish();
+            assert_eq!(drained.poll(), AudioDrainProgress::Pending);
+            let mut played = 0;
+            while drained.poll() == AudioDrainProgress::Pending {
+                unsafe { handler.render(&mut samples) };
+                let count = (packets as usize * FRAMES - played).min(512);
+                assert_eq!(&samples[..count * 2], &vec![0.25; count * 2]);
+                assert!(samples[count * 2..].iter().all(|&v| v == 0.));
+                played += count;
+            }
+            assert_eq!(drained.poll(), AudioDrainProgress::Consumed);
+            assert_eq!(played, packets as usize * FRAMES);
+            assert_eq!(output.underflow_frames()[0], 0);
+            assert!(
+                !unsafe { handler.poll(false) },
+                "natural EOF retains the native device"
+            );
+            output.set_gain(AudioGain::new(0.25, 0.3, true).unwrap());
+            unsafe { handler.render(&mut samples) };
+            assert_eq!(samples, [0.; 1024]);
+            assert_eq!(
+                output.single_stats().applied_pcm_gain,
+                Some(output.published_gain())
+            );
+            output.set_gain(AudioGain::new(0.25, 1.0, false).unwrap());
+            unsafe { handler.render(&mut samples) };
+            assert_eq!(samples, [0.; 1024]);
+            assert_eq!(
+                output.single_stats().applied_pcm_gain,
+                Some(output.published_gain())
+            );
+            assert_eq!(output.published_gain().effective, 0.25);
+            assert!(output.has_consumed_pcm());
+            assert_eq!(
+                input
+                    .enqueue_samples(stream, &[0.5; SAMPLES], 9)
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::BrokenPipe
+            );
+            let receipt = output.stop();
+            assert!(unsafe { handler.closed(None) });
+            assert!(receipt.reclaimed());
+            assert_eq!(budget.cpu_used(), 0);
+        }
+    }
+    #[test]
+    fn eof_while_rebuffering_drains_tail_but_abort_and_failure_cancel_it() {
+        let budget = SharedBudget::default();
+        let stream = AudioStream::new(42, 7).unwrap();
+        let (output, mut input, handler) =
+            AudioOutput::prepare_single_primed(&budget, stream, 4, gain(1.), |input| {
+                input.enqueue_samples(stream, &[0.25; SAMPLES], 1)
+            })
+            .unwrap();
+        for sequence in 2..=4 {
+            input
+                .enqueue_samples(stream, &[0.25; SAMPLES], sequence)
+                .unwrap();
+        }
+        unsafe { handler.opened() };
+        let mut samples = [0.; 1024];
+        for _ in 0..4 {
+            unsafe { handler.render(&mut samples) };
+        }
+        assert_eq!(output.underflow_frames()[0], 128);
+        input.enqueue_samples(stream, &[0.75; SAMPLES], 5).unwrap();
+        let receipt = input.finish();
+        unsafe { handler.render(&mut samples) };
+        assert_eq!(&samples[..960], &[0.75; 960]);
+        assert_eq!(&samples[960..], &[0.; 64]);
+        assert_eq!(receipt.poll(), AudioDrainProgress::Consumed);
+        assert_eq!(output.underflow_frames()[0], 128);
+        assert!(unsafe { handler.closed(None) });
+        for failure in [
+            None,
+            Some(AudioFailure::OpenFailed),
+            Some(AudioFailure::OwnerLost),
+        ] {
+            let (output, input, handler) =
+                AudioOutput::prepare_single_primed(&budget, stream, 4, gain(1.), |i| {
+                    i.enqueue_samples(stream, &[0.25; SAMPLES], 1)
+                })
+                .unwrap();
+            let drained = input.finish();
+            if failure.is_none() {
+                let stopped = output.stop();
+                unsafe { handler.render(&mut samples) };
+                assert_eq!(samples, [0.; 1024]);
+                assert_eq!(drained.poll(), AudioDrainProgress::Cancelled);
+                assert!(unsafe { handler.closed(None) });
+                assert!(stopped.reclaimed());
+            } else {
+                assert_eq!(drained.poll(), AudioDrainProgress::Pending);
+                assert!(unsafe { handler.closed(failure) });
+                assert_eq!(drained.poll(), AudioDrainProgress::Cancelled);
+            }
+            assert!(!output.has_consumed_pcm());
+        }
+        let next = AudioStream::new(42, 8).unwrap();
+        let (output, mut input, handler) =
+            AudioOutput::prepare_single_primed(&budget, next, 4, gain(1.), |i| {
+                i.enqueue_samples(next, &[0.5; SAMPLES], 1)
+            })
+            .unwrap();
+        assert!(input.enqueue_samples(stream, &[0.25; SAMPLES], 2).is_err());
+        let receipt = input.finish();
+        unsafe { handler.render(&mut samples) };
+        assert_eq!(&samples[..960], &[0.5; 960]);
+        assert_eq!(receipt.poll(), AudioDrainProgress::Consumed);
+        assert_eq!(output.single_stats().consumed_frames, 480);
+        assert!(unsafe { handler.closed(None) });
+        assert_eq!(budget.cpu_used(), 0);
+    }
+    #[test]
+    fn primed_web_output_rebuffers_real_shortage_without_discarding_or_repeating_pcm() {
         let budget = SharedBudget::default();
         let stream = AudioStream::new(42, 7).unwrap();
         let (mut output, mut input, handler) =
-            AudioOutput::prepare_single_primed(&budget, stream, 2, gain(0.5), |input| {
+            AudioOutput::prepare_single_primed(&budget, stream, 16, gain(1.), |input| {
+                input.enqueue_samples(stream, &[0.25; SAMPLES], 1)
+            })
+            .unwrap();
+        for sequence in 2..=4 {
+            input
+                .enqueue_samples(stream, &[0.25; SAMPLES], sequence)
+                .unwrap();
+        }
+        unsafe { handler.opened() };
+        let mut samples = [0.; 1024];
+        for _ in 0..3 {
+            unsafe { handler.render(&mut samples) };
+        }
+        unsafe { handler.render(&mut samples) };
+        assert_eq!(&samples[..768], &[0.25; 768]);
+        assert_eq!(&samples[768..], &[0.; 256]);
+        assert_eq!(output.underflow_frames()[0], 128);
+        input.enqueue_samples(stream, &[0.5; SAMPLES], 5).unwrap();
+        unsafe { handler.render(&mut samples) };
+        assert_eq!(samples, [0.; 1024]);
+        assert_eq!(output.single_stats().consumed_frames, 1920);
+        for sequence in 6..=7 {
+            input
+                .enqueue_samples(stream, &[0.5; SAMPLES], sequence)
+                .unwrap();
+        }
+        unsafe { handler.render(&mut samples) };
+        assert_eq!(samples, [0.; 1024]);
+        assert_eq!(output.single_stats().consumed_frames, 1920);
+        input.enqueue_samples(stream, &[0.5; SAMPLES], 8).unwrap();
+        output.set_gain(gain(0.5));
+        unsafe { handler.render(&mut samples) };
+        assert_eq!(samples, [0.25; 1024]);
+        assert_eq!(output.single_stats().consumed_frames, 2432);
+        assert_eq!(output.single_stats().consumed_sequence, Some(6));
+        assert_eq!(output.underflow_frames()[0], 128 + 2 * 512);
+        drop(input);
+        assert!(unsafe { handler.closed(None) });
+        assert_eq!(budget.cpu_used(), 0);
+    }
+    #[test]
+    fn silent_packets_prime_without_loudness_checks_and_stop_reclaims_while_priming() {
+        let budget = SharedBudget::default();
+        let stream = AudioStream::new(42, 7).unwrap();
+        let (mut output, mut input, handler) =
+            AudioOutput::prepare_single_primed(&budget, stream, 4, gain(1.), |input| {
+                input.enqueue_samples(stream, &[0.; SAMPLES], 1)
+            })
+            .unwrap();
+        unsafe { handler.opened() };
+        let mut samples = [1.; 1024];
+        for sequence in 2..=3 {
+            input
+                .enqueue_samples(stream, &[0.; SAMPLES], sequence)
+                .unwrap();
+            unsafe { handler.render(&mut samples) };
+            assert!(!output.has_consumed_pcm());
+        }
+        output.set_gain(AudioGain::new(0.25, 0.5, true).unwrap());
+        input.enqueue_samples(stream, &[0.; SAMPLES], 4).unwrap();
+        unsafe { handler.render(&mut samples) };
+        assert_eq!(samples, [0.; 1024]);
+        assert!(output.has_consumed_pcm());
+        assert_eq!(
+            output.single_stats().applied_pcm_gain.unwrap().effective,
+            0.
+        );
+        assert_eq!(output.underflow_frames()[0], 0);
+        assert!(unsafe { handler.closed(None) });
+        let (output, input, handler) =
+            AudioOutput::prepare_single_primed(&budget, stream, 4, gain(1.), |input| {
+                input.enqueue_samples(stream, &[0.5; SAMPLES], 1)
+            })
+            .unwrap();
+        let receipt = input.stop();
+        assert!(unsafe { handler.poll(false) });
+        assert!(unsafe { handler.closed(None) });
+        assert_eq!(receipt.poll(), AudioProgress::Complete);
+        assert!(receipt.reclaimed());
+        assert_eq!(output.callbacks(), 0);
+        assert_eq!(budget.cpu_used(), 0);
+        assert!(
+            AudioOutput::prepare_single_primed(&budget, stream, 3, gain(1.), |_| Ok(())).is_err()
+        );
+        assert_eq!(budget.cpu_used(), 0);
+    }
+    #[test]
+    fn primed_buffer_consumes_in_order_and_applies_the_latest_gain_when_muted() {
+        let budget = SharedBudget::default();
+        let stream = AudioStream::new(42, 7).unwrap();
+        let (mut output, mut input, handler) =
+            AudioOutput::prepare_single_primed(&budget, stream, 4, gain(0.5), |input| {
                 input.enqueue_samples(stream, &[0.5; SAMPLES], 19)
             })
             .unwrap();
@@ -850,7 +1241,11 @@ mod tests {
         assert_eq!(output.single_stats(), AudioCallbackStats::default());
         unsafe { handler.opened() };
         let mut frames = [0.; 2 * 512];
-        input.enqueue_samples(stream, &[0.5; SAMPLES], 20).unwrap();
+        for sequence in 20..=22 {
+            input
+                .enqueue_samples(stream, &[0.5; SAMPLES], sequence)
+                .unwrap();
+        }
         unsafe { handler.render(&mut frames) };
         assert_eq!(frames, [0.25; 2 * 512]);
         assert_eq!(
@@ -880,10 +1275,10 @@ mod tests {
             receipt.single_stats(),
             AudioCallbackStats {
                 callbacks: 2,
-                consumed_frames: 960,
-                underflow_frames: 64,
+                consumed_frames: 1024,
+                underflow_frames: 0,
                 first_consumed_sequence: Some(19),
-                consumed_sequence: Some(20),
+                consumed_sequence: Some(21),
                 applied_pcm_gain: Some(AudioGainSample {
                     revision: 2,
                     effective: 0.0

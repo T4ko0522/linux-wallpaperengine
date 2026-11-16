@@ -2,6 +2,8 @@
 pub mod audio_runtime;
 mod compiler;
 mod control;
+#[cfg(test)]
+mod pcm_probe;
 mod preparation;
 mod stream;
 pub mod web;
@@ -49,11 +51,13 @@ impl AudioMix {
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
     }
+    /// mpv's volume property has a cubic PCM response. Preserve its individual
+    /// volume curve while applying the session gain linearly to PCM amplitude.
     pub fn effective_percent(self) -> f64 {
         if self.muted {
             0.0
         } else {
-            self.volume * self.gain * 100.0
+            self.volume * self.gain.cbrt() * 100.0
         }
     }
 }
@@ -185,8 +189,15 @@ fn prepare_core_with_wakeup(
             ("hwdec", "no"),
             ("idle", "yes"),
             ("keep-open", "yes"),
-            ("loop-file", "inf"),
+            ("loop-file", "no"),
+            ("demuxer-lwe-loop", "yes"),
             ("pause", "yes"),
+            // Integer AO gain is quantized to 1/256 in the pinned mpv. Float
+            // output keeps small session gains from becoming staircase fades.
+            ("audio-format", "float"),
+            // Gain is applied before PCM enters the AO queue. Pulse defaults
+            // to 100ms, delaying session fades relative to Scene/Web output.
+            ("pulse-buffer", "20"),
             ("volume", "0"),
             ("mute", if muted { "yes" } else { "no" }),
         ] {
@@ -1293,6 +1304,35 @@ mod tests {
         }
     }
     #[test]
+    fn actual_mpv_limits_pulse_output_queue_for_session_gain_changes() {
+        let session = VideoSession::base(
+            MemoryAsset::new(wav()),
+            1.0,
+            false,
+            AudioOutput::Null,
+            "null",
+        )
+        .unwrap();
+        assert_eq!(
+            session
+                .mpv
+                .as_ref()
+                .unwrap()
+                .get_property::<i64>("options/pulse-buffer")
+                .unwrap(),
+            20
+        );
+        assert!(
+            session
+                .mpv
+                .as_ref()
+                .unwrap()
+                .get_property::<bool>("options/demuxer-lwe-loop")
+                .unwrap()
+        );
+        wait_receipt(session.into_stop_receipt());
+    }
+    #[test]
     fn actual_mpv_stream_is_silent_prepared_and_closed_before_stop_returns() {
         let bytes = wav();
         let weak = Arc::downgrade(&bytes);
@@ -1314,9 +1354,42 @@ mod tests {
         // This headless unit tests the audio seam; the GL example establishes Ready.
         session.state = State::Ready;
         session.set_audio(0.8, 0.5, false).unwrap();
-        assert_eq!(volume(&mut session), 40.0);
+        assert!((volume(&mut session) - 63.49604207872798).abs() < 1e-4);
         session.set_audio(0.8, 1.0, true).unwrap();
         assert_eq!(volume(&mut session), 0.0);
+        for gain in [0.125, 0.5, 1.] {
+            session.set_audio(0.8, gain, true).unwrap();
+            assert_eq!(volume(&mut session), 0.0);
+            assert!(
+                session
+                    .mpv
+                    .as_ref()
+                    .unwrap()
+                    .get_property::<bool>("mute")
+                    .unwrap()
+            );
+        }
+        session.set_audio(0.8, 0.125, false).unwrap();
+        assert!((volume(&mut session) - 40.).abs() < 1e-4);
+        assert!(
+            !session
+                .mpv
+                .as_ref()
+                .unwrap()
+                .get_property::<bool>("mute")
+                .unwrap()
+        );
+        session.set_audio(0.8, 1., false).unwrap();
+        assert!((volume(&mut session) - 80.).abs() < 1e-4);
+        assert_eq!(
+            session
+                .mpv
+                .as_ref()
+                .unwrap()
+                .get_property::<String>("options/audio-format")
+                .unwrap(),
+            "float"
+        );
         session
             .mpv
             .as_ref()
