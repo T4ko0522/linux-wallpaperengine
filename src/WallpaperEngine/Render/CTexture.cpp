@@ -3,6 +3,7 @@
 #include "WallpaperEngine/Logging/Log.h"
 
 #include <lz4.h>
+#include <utility>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "RenderContext.h"
@@ -12,11 +13,10 @@
 using namespace WallpaperEngine::Render;
 using WallpaperEngine::Data::Utils::ScopeGuard;
 
-CTexture::CTexture (RenderContext& context, TextureUniquePtr header) :
-    Helpers::ContextAware (context), m_header (std::move (header)) {
+CTexture::CTexture (RenderContext& context, TextureUniquePtr header, std::function<void (Texture&)> loadSpritesheet) :
+    Helpers::ContextAware (context), m_header (std::move (header)), m_loadSpritesheet (std::move (loadSpritesheet)) {
     // ensure the header is parsed
     this->setupResolution ();
-    const GLint internalFormat = this->setupInternalFormat ();
 
     ScopeGuard releaseTextures ([this] {
 	this->m_player.reset ();
@@ -49,10 +49,24 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header) :
 	return;
     }
 
+    const GLint internalFormat = this->setupInternalFormat ();
     // allocate texture ids list
     this->m_textureID.resize (this->m_header->imageCount);
     // ask opengl for the correct amount of textures and framebuffers
     glGenTextures (this->m_textureID.size (), this->m_textureID.data ());
+
+    const bool tightlyPacked = this->m_header->freeImageFormat == FIF_UNKNOWN
+	&& (this->m_header->format == TextureFormat_R8 || this->m_header->format == TextureFormat_RG88);
+    GLint previousAlignment = 0;
+    if (tightlyPacked) {
+	glGetIntegerv (GL_UNPACK_ALIGNMENT, &previousAlignment);
+	glPixelStorei (GL_UNPACK_ALIGNMENT, 1);
+    }
+    ScopeGuard restoreAlignment ([&] {
+	if (tightlyPacked) {
+	    glPixelStorei (GL_UNPACK_ALIGNMENT, previousAlignment);
+	}
+    });
 
     for (const auto& [index, mipmaps] : this->m_header->images) {
 	this->setupOpenGLParameters (index);
@@ -68,17 +82,28 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header) :
 	    const uint32_t bufferSize = mipmap->uncompressedSize;
 	    GLenum textureFormat = GL_RGBA;
 
-	    if (this->m_header->freeImageFormat != FIF_UNKNOWN) {
+	    if (mipmap->decodedWidth != 0 && !this->m_header->deferredImageDecode) {
+		width = mipmap->decodedWidth;
+		height = mipmap->decodedHeight;
+	    } else if (this->m_header->freeImageFormat != FIF_UNKNOWN) {
 		int fileChannels;
+		const auto* encoded = reinterpret_cast<const stbi_uc*> (mipmap->uncompressedData.get ());
+		const auto matchesInspectedSize = [&] {
+		    return width == static_cast<int> (mipmap->decodedWidth)
+			&& height == static_cast<int> (mipmap->decodedHeight);
+		};
+		if (this->m_header->deferredImageDecode
+		    && (!stbi_info_from_memory (encoded, bufferSize, &width, &height, &fileChannels)
+			|| !matchesInspectedSize ())) {
+		    sLog.exception ("Imported TEX image dimensions do not match");
+		}
 
-		dataptr = handle = stbi_load_from_memory (
-		    reinterpret_cast<unsigned char*> (mipmap->uncompressedData.get ()), mipmap->uncompressedSize,
-		    &width, &height, &fileChannels, 4
-		);
+		dataptr = handle = stbi_load_from_memory (encoded, bufferSize, &width, &height, &fileChannels, 4);
+		if (this->m_header->deferredImageDecode && (!handle || !matchesInspectedSize ())) {
+		    sLog.exception ("Cannot decode imported TEX image");
+		}
 	    } else {
 		if (this->m_header->format == TextureFormat_R8) {
-		    // red textures are 1-byte-per-pixel, so it's alignment has to be set manually
-		    glPixelStorei (GL_UNPACK_ALIGNMENT, 1);
 		    textureFormat = GL_RED;
 		} else if (this->m_header->format == TextureFormat_RG88) {
 		    textureFormat = GL_RG;
@@ -193,7 +218,7 @@ void CTexture::setupOpenGLParameters (const uint32_t textureID) const {
 
 GLuint CTexture::getTextureID (const uint32_t imageIndex) const {
     // ensure we do not go out of bounds
-    if (imageIndex >= this->m_header->imageCount) {
+    if (imageIndex >= this->m_textureID.size ()) {
 	return this->m_textureID[0];
     }
 
@@ -236,13 +261,21 @@ const std::vector<FrameSharedPtr>& CTexture::getFrames () const { return this->g
 
 bool CTexture::isAnimated () const { return this->getHeader ().isAnimated (); }
 
-uint32_t CTexture::getSpritesheetCols () const { return this->getHeader ().spritesheetCols; }
+const Texture& CTexture::getSpritesheet () const {
+    // Particle fallback is the only consumer. Images use the original TEX frame records.
+    if (auto load = std::exchange (m_loadSpritesheet, {})) {
+	load (*m_header);
+    }
+    return *m_header;
+}
 
-uint32_t CTexture::getSpritesheetRows () const { return this->getHeader ().spritesheetRows; }
+uint32_t CTexture::getSpritesheetCols () const { return this->getSpritesheet ().spritesheetCols; }
 
-uint32_t CTexture::getSpritesheetFrames () const { return this->getHeader ().spritesheetFrames; }
+uint32_t CTexture::getSpritesheetRows () const { return this->getSpritesheet ().spritesheetRows; }
 
-float CTexture::getSpritesheetDuration () const { return this->getHeader ().spritesheetDuration; }
+uint32_t CTexture::getSpritesheetFrames () const { return this->getSpritesheet ().spritesheetFrames; }
+
+float CTexture::getSpritesheetDuration () const { return this->getSpritesheet ().spritesheetDuration; }
 
 void CTexture::incrementUsageCount () const {
     if (this->m_player) {

@@ -9,7 +9,12 @@ fn drop_waits_for_started_accept_and_does_not_run_queued_accepts() {
     let path = std::env::temp_dir().join(format!("lwe-settings-drain-{}", std::process::id()));
     let store = SettingsStore::open(&path).unwrap();
     let output = OutputId::new("worker-output").unwrap();
-    let worker = Worker::new(SettingsStore::open(&path).unwrap(), output.clone()).unwrap();
+    let worker = Worker::new(
+        SettingsStore::open(&path).unwrap(),
+        output.clone(),
+        vec![output.clone()],
+    )
+    .unwrap();
     assert!(matches!(
         worker
             .receive
@@ -55,7 +60,6 @@ fn drop_waits_for_started_accept_and_does_not_run_queued_accepts() {
         );
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(worker.submit(Job::Bind(output.clone())).is_ok());
     assert!(worker.submit(Job::Accept(key, change())).is_ok());
     let (done, finished) = mpsc::channel();
     let owner = std::thread::spawn(move || {
@@ -90,6 +94,7 @@ fn shutdown_disconnects_reply_backpressure_and_is_idempotent() {
     let mut worker = Worker::new(
         SettingsStore::open(&path).unwrap(),
         OutputId::new("pressure").unwrap(),
+        vec![OutputId::new("pressure").unwrap()],
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);

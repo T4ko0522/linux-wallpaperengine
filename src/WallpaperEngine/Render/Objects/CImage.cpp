@@ -4,6 +4,8 @@
 #include "ImageGeometry.h"
 #include "PuppetAnimation.h"
 
+#include <algorithm>
+#include <cmath>
 #include <functional>
 #include <iterator>
 #include <optional>
@@ -23,27 +25,52 @@
 #include "WallpaperEngine/Data/Model/UserSetting.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Logging/Log.h"
+#include "WallpaperEngine/Scripting/ScriptEngine.h"
 
 using namespace WallpaperEngine;
 using namespace WallpaperEngine::Render::Objects;
 using namespace WallpaperEngine::Render::Objects::Effects;
 
-CImage::CImage (Wallpapers::CScene& scene, const Image& image, std::optional<Planning::ImagePlan> plan) :
-    CObject (scene, image), CRenderable (scene, image, *image.model->material), ScriptableObject (scene, image),
+CImage::CImage (
+    Wallpapers::CScene& scene, const Image& image, std::optional<Planning::ImagePlan> plan, bool deferResources
+) :
+    CObject (scene, image), CRenderable (scene, image, *image.model->material), ScriptableObject (scene, image, true),
     m_sceneSpacePosition (GL_NONE), m_copySpacePosition (GL_NONE), m_passSpacePosition (GL_NONE),
     m_texcoordCopy (GL_NONE), m_texcoordPass (GL_NONE), m_modelViewProjectionScreen (),
     m_modelViewProjectionPass (glm::mat4 (1.0)), m_modelViewProjectionCopy (), m_modelViewProjectionScreenInverse (),
     m_modelViewProjectionPassInverse (glm::inverse (m_modelViewProjectionPass)), m_modelViewProjectionCopyInverse (),
     m_modelMatrix (), m_viewProjectionMatrix (), m_image (image), m_pos (), m_initialized (false) {
     // register any properties in use on this object
-    this->registerProperty ("origin", *image.origin->value);
-    this->registerProperty ("scale", *image.scale->value);
-    this->registerProperty ("angles", *image.angles->value);
-    this->registerProperty ("visible", *image.visible->value);
-    this->registerProperty ("alpha", *image.alpha->value);
-    this->registerProperty ("color", *image.color->value);
-    this->registerProperty ("parallaxDepth", *image.parallaxDepth->value);
+    this->registerProperty ("alpha", *image.alpha);
+    this->registerProperty ("color", *image.color);
+    this->registerProperty ("parallaxDepth", *image.parallaxDepth);
 
+    // Register authored tracks before any module can look them up, including effects with no active passes.
+    auto& scripts = scene.getScriptEngine ();
+    m_effectVisibility.resize (image.effects.size ());
+    for (size_t index = 0; index < image.effects.size (); ++index) {
+	const auto& effect = *image.effects[index];
+	if (const auto& track = effect.visible->timelineEvents) {
+	    const auto timeline = scripts.registerTimelineEvents (*track, *this, "effect/" + std::to_string (index) + "/visible");
+	    if (track->hasVisibilityKeys && !Planning::usesCompositeTint (effect)) {
+		m_effectVisibility[index].timeline = timeline;
+	    }
+	}
+    }
+
+    if (plan) {
+	this->m_puppet = std::move (plan->puppet);
+	this->m_passPlan.emplace (std::move (plan->passPlan));
+    } else {
+	this->m_puppet = Planning::loadImagePuppet (image, scene.getScene ().project);
+    }
+    if (!deferResources) {
+	this->prepareResources ();
+    }
+}
+
+void CImage::prepareResources () {
+    auto& scene = this->getScene ();
     // get scene width and height to calculate positions
     auto scene_width = static_cast<float> (scene.getWidth ());
     auto scene_height = static_cast<float> (scene.getHeight ());
@@ -110,10 +137,10 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image, std::optional<Pla
     nameA << "_rt_imageLayerComposite_" << this->getImage ().id << "_a";
     nameB << "_rt_imageLayerComposite_" << this->getImage ().id << "_b";
 
-    this->m_currentMainFBO = this->m_mainFBO = scene.create (
+    this->m_mainFBO = scene.create (
 	nameA.str (), TextureFormat_ARGB8888, this->m_texture->getFlags (), 1, { size.x, size.y }, { size.x, size.y }
     );
-    this->m_currentSubFBO = this->m_subFBO = scene.create (
+    this->m_subFBO = scene.create (
 	nameB.str (), TextureFormat_ARGB8888, this->m_texture->getFlags (), 1, { size.x, size.y }, { size.x, size.y }
     );
 
@@ -213,12 +240,6 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image, std::optional<Pla
     glBindBuffer (GL_ARRAY_BUFFER, this->m_texcoordPass);
     glBufferData (GL_ARRAY_BUFFER, sizeof (texcoordPass), texcoordPass, GL_STATIC_DRAW);
 
-    if (plan) {
-	this->m_puppet = std::move (plan->puppet);
-	this->m_passPlan.emplace (std::move (plan->passPlan));
-    } else {
-	this->m_puppet = Planning::loadImagePuppet (image, scene.getScene ().project);
-    }
     if (!this->m_puppet.mesh.vertices.empty ()) {
 	this->uploadPuppetMesh ();
     }
@@ -242,30 +263,28 @@ CImage::CImage (Wallpapers::CScene& scene, const Image& image, std::optional<Pla
     // ensure the input texture is marked as used
     // this makes video playback start if it's not already
     this->m_texture->incrementUsageCount ();
+    m_textureInUse = true;
     rollback.cancel ();
 }
 
 CImage::~CImage () {
-    this->m_texture->decrementUsageCount ();
+    if (m_textureInUse) {
+	this->m_texture->decrementUsageCount ();
+    }
 
-    this->m_passes.clear ();
+    this->m_passGroups.clear ();
     this->releaseBuffers ();
 }
 
 void CImage::releaseBuffers () {
-    glDeleteBuffers (1, &this->m_sceneSpacePosition);
-    glDeleteBuffers (1, &this->m_copySpacePosition);
-    glDeleteBuffers (1, &this->m_passSpacePosition);
-    glDeleteBuffers (1, &this->m_texcoordCopy);
-    glDeleteBuffers (1, &this->m_texcoordPass);
-    if (this->m_puppetSpacePosition != GL_NONE) {
-	glDeleteBuffers (1, &this->m_puppetSpacePosition);
-    }
-    if (this->m_puppetTexCoord != GL_NONE) {
-	glDeleteBuffers (1, &this->m_puppetTexCoord);
-    }
-    if (this->m_puppetIndices != GL_NONE) {
-	glDeleteBuffers (1, &this->m_puppetIndices);
+    for (auto* buffer : {
+	     &m_sceneSpacePosition, &m_copySpacePosition, &m_passSpacePosition, &m_texcoordCopy, &m_texcoordPass,
+	     &m_puppetSpacePosition, &m_puppetTexCoord, &m_puppetIndices,
+	 }) {
+	if (*buffer != GL_NONE) {
+	    glDeleteBuffers (1, buffer);
+	    *buffer = GL_NONE;
+	}
     }
 }
 
@@ -292,19 +311,76 @@ void CImage::uploadPuppetMesh () {
 void CImage::updatePuppetPositions () {
     this->m_puppetLayers.clear ();
     for (const auto& layer : this->getImage ().animationLayers) {
+	const auto clipId = static_cast<uint32_t> (layer->animation->value->getInt ());
 	this->m_puppetLayers.push_back (
 	    {
-		.animationId = static_cast<uint32_t> (layer->animation->value->getInt ()),
+		.animationId = clipId,
 		.rate = layer->rate->value->getFloat (),
 		.blend = layer->blend->value->getFloat (),
 		.visible = layer->visible->value->getBool (),
 		.additive = layer->additive,
+		.clipTime = puppetClipTime (m_puppetLayers.size (), clipId),
 	    }
 	);
     }
 
     skinPuppet (this->m_puppet.mesh, this->m_puppetLayers, this->getScene ().getTime (), this->m_puppetPositions);
     this->uploadPuppetPositions (this->m_puppetPositions, this->m_puppet.mesh.clips.empty () ? GL_STATIC_DRAW : GL_DYNAMIC_DRAW);
+}
+
+std::optional<float> CImage::puppetClipTime (size_t layer, uint32_t clipId) const {
+    if (m_puppet.mesh.clips.empty () && m_puppet.eventTracks.empty ()) {
+	return std::nullopt;
+    }
+    if (layer < m_puppetClocks.size () && m_puppetClocks[layer] && m_puppetClocks[layer]->clipId == clipId) {
+	return m_puppetClocks[layer]->clock.position ();
+    }
+    return 0.0f;
+}
+
+void CImage::collectPuppetEvents (std::vector<Evaluation::CrossedPuppetEvent>& events, size_t limit) {
+    if (m_puppet.mesh.clips.empty () && m_puppet.eventTracks.empty ()) {
+	return;
+    }
+    const auto frame = getScene ().getContext ().getFrame ().number;
+    if (m_lastPuppetFrame == frame) {
+	return;
+    }
+    m_lastPuppetFrame = frame;
+    const float delta = getScene ().getDeltaTime ();
+    m_puppetClocks.resize (m_image.animationLayers.size ());
+    for (size_t index = 0; index < m_image.animationLayers.size (); ++index) {
+	const auto& layer = m_image.animationLayers[index];
+	const auto id = static_cast<uint32_t> (layer->animation->value->getInt ());
+	auto& entry = m_puppetClocks[index];
+	if (!entry || entry->clipId != id) {
+	    auto& clock = entry.emplace (PuppetClock { id, {} });
+	    const auto track = std::ranges::find (m_puppet.eventTracks, id, &Evaluation::PuppetEventTrack::clipId);
+	    if (track != m_puppet.eventTracks.end ()) {
+		clock.track = &*track;
+		clock.duration = track->duration;
+		clock.looped = track->looped;
+	    } else {
+		const auto clip = std::ranges::find (m_puppet.mesh.clips, id, &Data::Model::PuppetClip::id);
+		if (clip != m_puppet.mesh.clips.end () && !clip->tracks.empty ()
+		    && !clip->tracks.front ().empty () && clip->fps > 0.0f) {
+		    const float duration = static_cast<float> (clip->tracks.front ().size () - 1) / clip->fps;
+		    if (std::isfinite (duration)) {
+			clock.duration = duration;
+		    }
+		    clock.looped = clip->loop;
+		}
+	    }
+	}
+	if (!layer->visible->value->getBool ()) {
+	    continue;
+	}
+	auto& clock = *entry;
+	const auto interval = clock.clock.advance (delta * layer->rate->value->getFloat (), clock.duration, clock.looped);
+	if (interval && clock.track) {
+	    Evaluation::appendPuppetEvents (*clock.track, getId (), interval->first, interval->second, events, limit);
+	}
+    }
 }
 
 void CImage::uploadPuppetPositions (std::span<const glm::vec3> positions, GLenum usage) {
@@ -327,10 +403,13 @@ void CImage::setup () {
 	));
     }
     if (!this->m_passPlan->renderable) {
+	this->queueDeferredPropertyScripts ();
 	return;
     }
 
+    size_t passCount = 0;
     for (auto& group : this->m_passPlan->groups) {
+	auto& prepared = this->m_passGroups.emplace_back (PreparedPassGroup { group.effectIndex, {} });
 	const auto fboProvider = std::make_shared<FBOProvider> (this);
 	if (group.effect != nullptr) {
 	    for (const auto& fbo : group.effect->fbos) {
@@ -343,64 +422,105 @@ void CImage::setup () {
 	    const auto target = pass.target ? std::make_optional (std::ref (*pass.target)) : std::nullopt;
 	    auto renderPass = std::make_unique<CPass> (*this, fboProvider, *pass.material, override, binds, target, pass.id);
 	    renderPass->finishSetup ();
-	    this->m_passes.push_back (std::move (renderPass));
+	    prepared.passes.push_back (std::move (renderPass));
 	}
+	passCount += prepared.passes.size ();
     }
-
-    // if there's more than one pass the blendmode has to be moved from the beginning to the end
-    if (this->m_passes.size () > 1) {
-	const auto first = this->m_passes.begin ();
-	const auto last = this->m_passes.rbegin ();
-
-	(*last)->setBlendingMode ((*first)->getBlendingMode ());
-	(*first)->setBlendingMode (BlendingMode_Normal);
-    }
+    m_activePasses.reserve (passCount);
+    m_nextPasses.reserve (passCount);
 
     CRenderable::setup ();
 
-    this->setupPasses ();
+    this->queueDeferredPropertyScripts ();
+    auto& scripts = this->getScene ().getScriptEngine ();
+    const auto effectKey = "effect_visible_" + std::to_string (this->getId ()) + "_";
+    for (size_t index = 0; index < this->m_image.effects.size (); ++index) {
+	const auto& effect = *this->m_image.effects[index];
+	if (effect.visible->value->getScriptSource () && !Planning::usesCompositeTint (effect)) {
+	    scripts.queueScript (
+		effectKey + std::to_string (index), *effect.visible->value, *this, Scripting::ScriptEngine::Target::Effect
+	    );
+	}
+    }
     this->m_initialized = true;
 }
 
-void CImage::setupPasses () {
-    // do a pass on everything and setup proper inputs and values
-    std::shared_ptr<const CFBO> drawTo = this->m_currentMainFBO;
-    std::shared_ptr<const TextureProvider> asInput = this->getTexture ();
+void CImage::updateActivePasses () {
+    const auto& scene = this->getScene ();
+    const auto& evaluate = scene.evaluateEffectVisibility;
+    for (size_t index = 0; index < m_effectVisibility.size (); ++index) {
+	const auto& value = *m_image.effects[index]->visible->value;
+	auto& visibility = m_effectVisibility[index];
+	const bool current = value.getBool ();
+	visibility.visible = current;
+	if (!evaluate || !visibility.timeline || value.wasWrittenByScript ()) {
+	    continue;
+	}
+	if (const auto elapsed = scene.getScriptEngine ().timelineElapsed (*visibility.timeline)) {
+	    visibility.visible = evaluate (getId (), static_cast<uint32_t> (index), *elapsed, current).value_or (current);
+	}
+    }
 
-    auto cur = this->m_passes.begin ();
-    auto end = this->m_passes.end ();
+    m_nextPasses.clear ();
+    if (!m_image.model->passthrough || std::ranges::any_of (m_effectVisibility, &EffectVisibility::visible)) {
+	for (const auto& group : m_passGroups) {
+	    if (!group.effectIndex || m_effectVisibility[*group.effectIndex].visible) {
+		for (const auto& pass : group.passes) {
+		    m_nextPasses.push_back (pass.get ());
+		}
+	    }
+	}
+    }
+    if (m_activePasses != m_nextPasses) {
+	m_activePasses.swap (m_nextPasses);
+	setupPasses ();
+    }
+}
+
+void CImage::setupPasses () {
+    auto main = m_mainFBO;
+    auto sub = m_subFBO;
+    std::shared_ptr<const CFBO> drawTo = main;
+    std::shared_ptr<const TextureProvider> asInput = this->getTexture ();
+    const auto& model = *this->getImage ().model;
+
+    const auto end = m_activePasses.end ();
     bool first = true;
     bool inTargetEffectSequence = false;
     std::shared_ptr<const TextureProvider> effectInput = nullptr;
 
-    for (; cur != end; ++cur) {
-	// TODO: PROPERLY CHECK EFFECT'S VISIBILITY AND TAKE IT INTO ACCOUNT
-	// TODO: THIS REQUIRES ON-THE-FLY EVALUATION OF EFFECTS VISIBILITY TO FIGURE OUT
-	// TODO: WHICH ONE IS THE LAST + A FEW OTHER THINGS
-	Effects::CPass* pass = cur->get ();
+    for (auto cur = m_activePasses.begin (); cur != end; ++cur) {
+	Effects::CPass* pass = *cur;
 	std::shared_ptr<const CFBO> prevDrawTo = drawTo;
 	bool writesToTarget = false;
 	const bool isFirstPass = first;
 	GLuint spacePosition = isFirstPass ? this->getCopySpacePosition () : this->getPassSpacePosition ();
 	GLuint texcoord = isFirstPass ? this->getTexCoordCopy () : this->getTexCoordPass ();
+	// Fullscreen passthrough copy vertices are already in clip space.
+	const bool useCopyProjection = isFirstPass && !(model.fullscreen && model.passthrough);
 	const glm::mat4* projection
-	    = (isFirstPass) ? &this->m_modelViewProjectionCopy : &this->m_modelViewProjectionPass;
+	    = useCopyProjection ? &this->m_modelViewProjectionCopy : &this->m_modelViewProjectionPass;
 	const glm::mat4* inverseProjection
-	    = (isFirstPass) ? &this->m_modelViewProjectionCopyInverse : &this->m_modelViewProjectionPassInverse;
+	    = useCopyProjection ? &this->m_modelViewProjectionCopyInverse : &this->m_modelViewProjectionPassInverse;
 	first = false;
 
+	pass->setGeometryCallback ({}, {}, {});
+	pass->setBlendingMode (pass->getPass ().blending);
 	pass->setModelMatrix (&this->m_modelMatrix);
 	pass->setViewProjectionMatrix (&this->m_viewProjectionMatrix);
 
 	writesToTarget = this->configurePassTarget (pass, drawTo, asInput, effectInput, inTargetEffectSequence);
-	// determine if it's the last element in the list as this is a screen-copy-like process
-	// TODO: PROPERLY CHECK IF THIS IS ALL THAT'S NEEDED
 	if (!writesToTarget && this->shouldRenderFinalPass (std::next (cur) == end)) {
-	    // TODO: PROPERLY CHECK EFFECT'S VISIBILITY AND TAKE IT INTO ACCOUNT
-	    spacePosition = this->getSceneSpacePosition ();
 	    drawTo = this->getScene ().getFBO ();
-	    projection = &this->m_modelViewProjectionScreen;
-	    inverseProjection = &this->m_modelViewProjectionScreenInverse;
+	    if (model.fullscreen) {
+		spacePosition = this->getPassSpacePosition ();
+		projection = &this->m_modelViewProjectionPass;
+		inverseProjection = &this->m_modelViewProjectionPassInverse;
+	    } else {
+		spacePosition = this->getSceneSpacePosition ();
+		projection = &this->m_modelViewProjectionScreen;
+		inverseProjection = &this->m_modelViewProjectionScreenInverse;
+	    }
 
 	    if (!this->m_puppet.mesh.vertices.empty ()) {
 		spacePosition = this->m_puppetSpacePosition;
@@ -433,17 +553,23 @@ void CImage::setupPasses () {
 	    asInput = drawTo;
 	    drawTo = prevDrawTo;
 	} else {
-	    drawTo = prevDrawTo;
-	    this->pinpongFramebuffer (&drawTo, &asInput);
+	    asInput = main;
+	    std::swap (main, sub);
+	    drawTo = main;
 	    inTargetEffectSequence = false;
 	    effectInput = nullptr;
 	}
     }
+    if (m_activePasses.size () > 1) {
+	m_activePasses.back ()->setBlendingMode (m_activePasses.front ()->getBlendingMode ());
+	m_activePasses.front ()->setBlendingMode (BlendingMode_Normal);
+    }
 }
 
 bool CImage::shouldRenderFinalPass (bool isLastPass) const {
-    const auto* evaluated = this->getScene ().evaluatedObject (this->getImage ());
-    if (!isLastPass || !(evaluated ? evaluated->visible : this->getImage ().visible->value->getBool ())) {
+    // The pass target is set during setup, before a script can show the layer.
+    // render() checks the current visibility before issuing any passes.
+    if (!isLastPass) {
 	return false;
     }
 
@@ -480,23 +606,6 @@ bool CImage::configurePassTarget (
     return true;
 }
 
-void CImage::pinpongFramebuffer (std::shared_ptr<const CFBO>* drawTo, std::shared_ptr<const TextureProvider>* asInput) {
-    // temporarily store FBOs used
-    std::shared_ptr<const CFBO> currentMainFBO = this->m_currentMainFBO;
-    std::shared_ptr<const CFBO> currentSubFBO = this->m_currentSubFBO;
-
-    if (drawTo != nullptr) {
-	*drawTo = currentSubFBO;
-    }
-    if (asInput != nullptr) {
-	*asInput = currentMainFBO;
-    }
-
-    // swap the FBOs
-    this->m_currentMainFBO = currentSubFBO;
-    this->m_currentSubFBO = currentMainFBO;
-}
-
 void CImage::render () {
     // do not try to render something that did not initialize successfully
     if (!this->m_initialized) {
@@ -504,10 +613,15 @@ void CImage::render () {
     }
 
     const auto* evaluated = this->getScene ().evaluatedObject (this->getImage ());
+    m_renderAlpha = evaluated ? evaluated->alpha : m_image.alpha->value->getFloat ();
     if (this->m_puppet.imported && (!evaluated || evaluated->positions.size () != this->m_puppet.mesh.vertices.size ())) {
 	throw std::runtime_error ("imported puppet mesh requires a matching evaluated pose");
     }
     if (!(evaluated ? evaluated->visible : this->getImage ().visible->value->getBool ())) {
+	return;
+    }
+    this->updateActivePasses ();
+    if (m_activePasses.empty ()) {
 	return;
     }
 
@@ -537,9 +651,7 @@ void CImage::render () {
     glPushDebugGroup (GL_DEBUG_SOURCE_APPLICATION, 0, -1, str.c_str ());
 #endif /* DEBUG */
 
-    auto cur = this->m_passes.begin ();
-
-    for (const auto end = this->m_passes.end (); cur != end; ++cur) {
+    for (auto cur = m_activePasses.begin (), end = m_activePasses.end (); cur != end; ++cur) {
 	if (std::next (cur) == end) {
 	    glColorMask (true, true, true, false);
 	}
@@ -554,9 +666,9 @@ void CImage::render () {
 
 const float& CImage::getBrightness () const { return this->m_image.brightness->value->getFloat (); }
 
-const float& CImage::getUserAlpha () const { return this->m_image.alpha->value->getFloat (); }
+const float& CImage::getUserAlpha () const { return m_renderAlpha; }
 
-const float& CImage::getAlpha () const { return this->m_image.alpha->value->getFloat (); }
+const float& CImage::getAlpha () const { return m_renderAlpha; }
 
 const glm::vec3& CImage::getColor () const { return this->m_image.color->value->getVec3 (); }
 
@@ -689,15 +801,17 @@ void CImage::updateScreenSpacePosition () {
     // Build rotation from angles (already in radians from scene.json — see CParticle.cpp:2119)
     // Negate X and Z rotations to account for Y-flipped coordinate system (CParticle.cpp:2120)
     const float angle = transform.angle;
-    glm::mat4 rotModel = glm::mat4 (1.0f);
+    // The screen-space quad and the final puppet mesh have local Z=0.
+    // Place both at the resolved layer depth before applying the camera.
+    auto model = glm::translate (glm::mat4 (1.0f), { 0.0f, 0.0f, transform.origin.z });
     if (angle != 0.0f) {
-	rotModel = glm::translate (rotModel, this->m_sceneCenter);
-	rotModel = glm::rotate (rotModel, -angle, glm::vec3 (0.0f, 0.0f, 1.0f));
-	rotModel = glm::translate (rotModel, -this->m_sceneCenter);
+	model = glm::translate (model, this->m_sceneCenter);
+	model = glm::rotate (model, -angle, glm::vec3 (0.0f, 0.0f, 1.0f));
+	model = glm::translate (model, -this->m_sceneCenter);
     }
 
     glm::mat4 mvp
-	= this->getScene ().getCamera ().getProjection () * this->getScene ().getCamera ().getLookAt () * rotModel;
+	= this->getScene ().getCamera ().getProjection () * this->getScene ().getCamera ().getLookAt () * model;
 
     // Apply parallax displacement if enabled
     if (this->getScene ().getScene ().camera.parallax.enabled

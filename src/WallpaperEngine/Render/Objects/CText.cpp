@@ -5,6 +5,8 @@
 #include "WallpaperEngine/Render/Planning/ScenePlan.h"
 #include "WallpaperEngine/Render/Planning/TextPlan.h"
 
+#include <algorithm>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -45,14 +47,12 @@ GLuint compileShader (GLenum type, const char* source) {
 
 CText::CText (Wallpapers::CScene& scene, const Text& text) :
     CObject (scene, text), ScriptableObject (scene, text), m_text (text) {
-    this->registerProperty ("color", *text.color->value);
-    this->registerProperty ("alpha", *text.alpha->value);
-    this->registerProperty ("origin", *text.origin->value);
-    this->registerProperty ("scale", *text.scale->value);
-    this->registerProperty ("visible", *text.visible->value);
-    this->registerProperty ("pointSize", *text.pointSize->value);
-    this->registerProperty ("text", *text.text->value);
-    this->registerProperty ("pointSize", *text.pointSize->value);
+    this->registerProperty ("color", *text.color);
+    this->registerProperty ("alpha", *text.alpha);
+    this->registerProperty ("pointSize", *text.pointSize);
+    // The dedicated layer script updates the string before scene evaluation.
+    this->registerProperty ("text", *text.text, false);
+    this->registerProperty ("pointSize", *text.pointSize);
 }
 
 CText::~CText () {
@@ -81,6 +81,8 @@ CText::~CText () {
     }
 }
 
+bool CText::acceptsEvaluation () const { return m_valid || !Planning::needsTextFont (m_text); }
+
 void CText::setup () {
     const bool scripted = m_text.text->value->getScriptSource ().has_value ();
     const auto& text = m_text.text->value->getString ();
@@ -92,7 +94,7 @@ void CText::setup () {
 	return;
     }
 
-    m_lastPixelSize = computeEffectivePixelSize (this->resolveTransform (m_text).scale);
+    m_lastPixelSize = pixelSize ();
     FT_Set_Pixel_Sizes (m_font->face (), 0, static_cast<FT_UInt> (m_lastPixelSize));
 
     if (programs) {
@@ -130,14 +132,11 @@ void CText::setup () {
     }
 }
 
-unsigned int CText::computeEffectivePixelSize (const glm::vec3& scale) const {
-    // WE text objects often come with scale ~0.09 that, combined with a modest
-    // pointsize, would rasterize glyphs to ~2px on screen (invisible). Rasterize
-    // at higher resolution so that after the model scale is applied in render()
-    // the on-screen size matches the intended pointsize.
-    const float avgScale = (scale.x + scale.y) * 0.5f;
-    const float compensate = (avgScale > 0.0f && avgScale < 1.0f) ? std::min (1.0f / avgScale, 32.0f) : 1.0f;
-    return std::max<unsigned int> (1u, static_cast<unsigned int> (m_text.pointSize->value->getFloat () * compensate));
+unsigned int CText::pixelSize () const {
+    const double size = m_text.pointSize->value->getFloat ();
+    return static_cast<unsigned int> (
+	std::min (std::max (1.0, size), static_cast<double> (std::numeric_limits<unsigned int>::max ()))
+    );
 }
 
 void CText::initScriptLayer () {
@@ -148,7 +147,7 @@ void CText::initScriptLayer () {
     }
 
     m_layerHandle = this->getScene ().getScriptEngine ().createLayerScript (
-	*script, m_text.text->value->getProperties (), m_text.text->value->getString ()
+	*script, m_text.text->value->getProperties (), m_text.text->value->getString (), *this
     );
 
     if (m_layerHandle == Scripting::kInvalidLayerHandle) {
@@ -166,13 +165,14 @@ void CText::rebuildTextureFrom (const std::string& text) {
     // bitmap every time the rendered string changes without leaking.
     const auto face = m_font->face ();
     FT_GlyphSlot slot = face->glyph;
+    const auto codepoints = Planning::textCodepoints (text);
 
     int penX = 0;
     int maxAscent = 0;
     int maxDescent = 0;
 
-    for (unsigned char c : text) {
-	if (FT_Load_Char (face, static_cast<FT_ULong> (c), FT_LOAD_RENDER) != 0) {
+    for (auto codepoint : codepoints) {
+	if (FT_Load_Char (face, codepoint, FT_LOAD_RENDER) != 0) {
 	    continue;
 	}
 	penX += slot->advance.x >> 6;
@@ -185,8 +185,8 @@ void CText::rebuildTextureFrom (const std::string& text) {
     std::vector<uint8_t> pixels (static_cast<size_t> (width) * height, 0);
 
     penX = 0;
-    for (unsigned char c : text) {
-	if (FT_Load_Char (face, static_cast<FT_ULong> (c), FT_LOAD_RENDER) != 0) {
+    for (auto codepoint : codepoints) {
+	if (FT_Load_Char (face, codepoint, FT_LOAD_RENDER) != 0) {
 	    continue;
 	}
 
@@ -298,20 +298,17 @@ void CText::render () {
 #endif /* DEBUG */
     std::string renderedText = m_lastRenderedText;
     if (m_layerHandle != Scripting::kInvalidLayerHandle) {
-	auto& se = this->getScene ().getScriptEngine ();
-	se.tickLayer (m_layerHandle);
-	const std::string current = se.layerText (m_layerHandle);
+	const std::string current = this->getScene ().getScriptEngine ().layerText (m_layerHandle);
 	renderedText = current.empty () ? std::string (" ") : current;
-	this->getScene ().refreshEvaluation ();
     } else if (getScene ().getBorrowedPrograms ()) {
 	const auto& current = m_text.text->value->getString ();
 	renderedText = current.empty () ? std::string (" ") : current;
     }
 
     const auto transform = this->resolveTransform (m_text);
-    const unsigned int pixelSize = computeEffectivePixelSize (transform.scale);
-    if (pixelSize != m_lastPixelSize) {
-	m_lastPixelSize = pixelSize;
+    const auto size = pixelSize ();
+    if (size != m_lastPixelSize) {
+	m_lastPixelSize = size;
 	FT_Set_Pixel_Sizes (m_font->face (), 0, static_cast<FT_UInt> (m_lastPixelSize));
 	rebuildTextureFrom (renderedText);
     } else if (renderedText != m_lastRenderedText) {
@@ -319,7 +316,8 @@ void CText::render () {
     }
 
     const glm::vec4 color = m_text.color->value->getVec4 ();
-    const float alpha = m_text.alpha->value->getFloat ();
+    const auto* current = getScene ().evaluatedObject (m_text);
+    const float alpha = current ? current->alpha : m_text.alpha->value->getFloat ();
 
     const auto& camera = getScene ().getCamera ();
     const auto model = textModelMatrix (

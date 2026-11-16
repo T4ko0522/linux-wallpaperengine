@@ -34,6 +34,10 @@ const CAPACITY: usize = 160; // all queued + executing Ledger lanes
 /// callbacks and native resources have been reclaimed, including failed loads.
 /// IDs are process-unique. Delayed events for retired IDs are ignored.
 pub trait Backend {
+    fn begin_retirement(&mut self) {}
+    fn retired(&self) -> bool {
+        true
+    }
     /// Terminal owner reclamation after serving; unlike tick, this may block.
     /// Repeated calls must not repeat reclamation or lose a failed outcome.
     fn shutdown(&mut self) -> io::Result<()> {
@@ -77,6 +81,11 @@ pub enum BackendCommand {
     Present {
         session: NativeId,
     },
+    SetProperty {
+        session: NativeId,
+        request: RequestKey,
+        property: RawProperty,
+    },
 }
 #[derive(Debug)]
 pub enum BackendEvent {
@@ -98,6 +107,10 @@ pub enum BackendEvent {
     Released {
         session: NativeId,
     },
+    PropertyUpdated {
+        request: RequestKey,
+        result: Result<(), ProtocolError>,
+    },
 }
 #[derive(Debug)]
 enum Ticket {
@@ -105,7 +118,6 @@ enum Ticket {
     Follow(AttemptGeneration),
 }
 enum Job {
-    Bind(OutputId),
     Read,
     Latest(RequestKey),
     Reconnect(u64),
@@ -144,7 +156,7 @@ struct Worker {
     failed: bool,
 }
 impl Worker {
-    fn new(store: SettingsStore, mut output: OutputId) -> io::Result<Self> {
+    fn new(store: SettingsStore, output: OutputId, outputs: Vec<OutputId>) -> io::Result<Self> {
         let (send, jobs) = mpsc::sync_channel(CAPACITY);
         let (results, receive) = mpsc::sync_channel(CAPACITY);
         let stopping = Arc::new(AtomicBool::new(false));
@@ -164,10 +176,6 @@ impl Worker {
                         break;
                     }
                     let reply = match job {
-                        Job::Bind(next) => {
-                            output = next;
-                            continue;
-                        }
                         Job::FollowGate(key, g, token) => {
                             Reply::FollowGate(key, g, store.is_current(&token))
                         }
@@ -177,10 +185,7 @@ impl Worker {
                         Job::Accept(key, change) => {
                             let resume = matches!(change, Change::Resume { .. });
                             let result = store
-                                .accept_within(
-                                    change,
-                                    &std::collections::BTreeSet::from([output.clone()]),
-                                )
+                                .accept_within(change, &outputs.iter().cloned().collect())
                                 .map(Arc::new);
                             let visible = matches!(result, Err(StoreError::DurabilityUnknown(_)))
                                 .then(|| store.read());
@@ -205,6 +210,7 @@ impl Worker {
                                 let actual = playback(&s, &output);
                                 actual.generation >= expected.generation
                                     && same_saved_target(&actual, &expected)
+                                    && matches_saved_outputs(&s, &output, &outputs)
                             }),
                         ),
                         Job::Check(g, token) => Reply::Checked(g, store.is_current(&token)),
@@ -287,6 +293,7 @@ struct Work {
     token: Option<CompletionToken>,
     accepted: Option<Arc<AcceptedChange>>,
     attempt: Option<AttemptGeneration>,
+    property_target: Option<NativeId>,
     error: Option<ErrorCode>,
     saved: Option<ConfigGeneration>,
     stop_check: Option<bool>,
@@ -318,11 +325,14 @@ struct Lease {
 /// operations are rejected rather than claiming unimplemented work.
 pub struct SettingsExecution<B, C = Clock> {
     output: OutputId,
+    outputs: Vec<OutputId>,
+    span: bool,
     backend: B,
     worker: Worker,
     transition: Transition<Ticket, C>,
     clock: C,
     work: Vec<Work>,
+    property_update: Option<(RequestKey, SessionId)>,
     leases: BTreeMap<NativeId, Lease>,
     latest: Option<RequestKey>,
     completions: Vec<ValidatedMessage>,
@@ -353,8 +363,6 @@ pub struct SettingsExecution<B, C = Clock> {
     reconnect_origin: Option<RequestKey>,
     owner_lost: bool,
     follow_enabled: bool,
-    restore_single: bool,
-    restore_selected: bool,
 }
 impl<B, C> Drop for SettingsExecution<B, C> {
     fn drop(&mut self) {
@@ -369,19 +377,28 @@ impl<B: Backend> SettingsExecution<B> {
     pub fn new(output: OutputId, store: SettingsStore, backend: B) -> io::Result<Self> {
         Self::with_clock(output, store, backend, Clock(Instant::now()))
     }
-    /// Seed metadata without restoring playback. The store was read before the loop.
-    pub(crate) fn dormant(
-        output: OutputId,
+    pub(crate) fn group(
+        target: SelectionTarget,
         store: SettingsStore,
         backend: B,
         snapshot: settings::Snapshot,
+        restore: bool,
     ) -> io::Result<Self> {
-        let mut execution = Self::new(output, store, backend)?;
-        execution.observed = Some(playback(&snapshot, &execution.output));
-        execution.visible = snapshot;
-        execution.initialized = true;
-        execution.publication_error = None;
-        execution.follow_enabled = false;
+        let span = matches!(target, SelectionTarget::Span { .. });
+        let mut execution = Self::with_outputs(
+            target.outputs().to_vec(),
+            span,
+            store,
+            backend,
+            Clock(Instant::now()),
+        )?;
+        if !restore {
+            execution.observed = Some(playback(&snapshot, &execution.output));
+            execution.visible = snapshot;
+            execution.initialized = true;
+            execution.publication_error = None;
+            execution.follow_enabled = false;
+        }
         Ok(execution)
     }
 }
@@ -394,7 +411,23 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         backend: B,
         clock: C,
     ) -> io::Result<Self> {
-        if serde_json::to_vec(&output).map_or(true, |bytes| bytes.len() > MAX_OUTPUT_JSON_BYTES) {
+        Self::with_outputs(vec![output], false, store, backend, clock)
+    }
+
+    fn with_outputs(
+        outputs: Vec<OutputId>,
+        span: bool,
+        store: SettingsStore,
+        backend: B,
+        clock: C,
+    ) -> io::Result<Self> {
+        let output = outputs
+            .first()
+            .ok_or_else(|| io::Error::other("empty playback group"))?
+            .clone();
+        if outputs.iter().any(|output| {
+            serde_json::to_vec(output).map_or(true, |bytes| bytes.len() > MAX_OUTPUT_JSON_BYTES)
+        }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "output ID exceeds 4096 JSON bytes of execution-state metadata",
@@ -404,10 +437,13 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         Ok(Self {
             output: output.clone(),
             backend,
-            worker: Worker::new(store, output)?,
+            worker: Worker::new(store, output, outputs.clone())?,
+            outputs,
+            span,
             transition: Transition::new(clock.clone()),
             clock,
             work: vec![],
+            property_update: None,
             leases: BTreeMap::new(),
             latest: None,
             completions: vec![],
@@ -442,15 +478,13 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             reconnect_origin: None,
             owner_lost: false,
             follow_enabled: true,
-            restore_single: false,
-            restore_selected: false,
         })
     }
-    pub(crate) fn restored_output(&self) -> Option<OutputId> {
-        self.restore_selected.then(|| self.output.clone())
+    pub(crate) fn backend_mut(&mut self) -> &mut B {
+        &mut self.backend
     }
-    pub(crate) fn require_single_restore(&mut self) {
-        self.restore_single = true;
+    pub(crate) fn backend(&self) -> &B {
+        &self.backend
     }
     pub(crate) fn visible_snapshot(&self) -> &settings::Snapshot {
         &self.visible
@@ -458,34 +492,19 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
     pub(crate) fn idle(&self) -> bool {
         self.work.is_empty() && self.leases.is_empty() && !self.saving && self.following.is_empty()
     }
-    pub(crate) fn can_retarget_dormant(&self) -> bool {
-        self.initialized && self.publication_error.is_none() && !self.follow_enabled && self.idle()
+    pub(crate) fn evictable(&self) -> bool {
+        self.idle() && self.retry_save.is_none()
     }
-    /// Only dormant Stop-only execution may be rebound before the first Select.
-    pub(crate) fn retarget_dormant(
-        &mut self,
-        output: OutputId,
-        bind: impl FnOnce(&mut B),
-    ) -> Result<(), ErrorCode> {
-        if output == self.output {
-            return Ok(());
-        }
-        if !self.can_retarget_dormant() {
-            return Err(ErrorCode::CapacityExceeded);
-        }
+    pub(crate) fn begin_retirement(&mut self) {
+        self.worker.stop();
+        self.backend.begin_retirement();
+    }
+    pub(crate) fn retired(&self) -> bool {
         self.worker
-            .submit(Job::Bind(output.clone()))
-            .map_err(|_| ErrorCode::CapacityExceeded)?;
-        bind(&mut self.backend);
-        self.output = output;
-        self.transition = Transition::new(self.clock.clone());
-        self.current_intent = PlaybackIntent::Stopped;
-        self.request_generation = RequestGeneration(0);
-        self.latest = None;
-        self.retry_save = None;
-        self.error = None;
-        self.observed = Some(playback(&self.visible, &self.output));
-        Ok(())
+            .thread
+            .as_ref()
+            .is_none_or(|thread| thread.is_finished())
+            && self.backend.retired()
     }
     /// A supervisor must retire this daemon boot; pending results remain unknown
     /// after restart, never synthetic success or resource-release acknowledgments.
@@ -543,6 +562,12 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
     fn attempt_index(&self, g: AttemptGeneration) -> Option<usize> {
         self.work.iter().position(|w| w.attempt == Some(g))
     }
+    fn displayed_lease(&self) -> Option<&Lease> {
+        let displayed = self.transition.displayed()?;
+        self.leases
+            .values()
+            .find(|lease| lease.attempt == displayed && !lease.stopping && lease.error.is_none())
+    }
     fn finish(&mut self, key: &RequestKey, mut outcome: TerminalOutcome, _: &mut Ledger<Clock>) {
         let Some(i) = self.index(key) else { return };
         if self.work[i].token.is_none() || self.terminal.iter().any(|(k, _)| k == key) {
@@ -568,14 +593,20 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         self.terminal.push((key.clone(), outcome));
     }
     fn saved_assignment(&self) -> Option<Assignment> {
-        self.visible.assignments.get(&self.output).map(|a| {
+        self.saved_assignment_for(&self.visible, &self.output)
+    }
+    fn saved_assignment_for(
+        &self,
+        snapshot: &settings::Snapshot,
+        output: &OutputId,
+    ) -> Option<Assignment> {
+        snapshot.assignments.get(output).map(|a| {
             let target = match a.ownership {
                 settings::Ownership::Independent => SelectionTarget::Independent {
-                    outputs: vec![self.output.clone()],
+                    outputs: vec![output.clone()],
                 },
                 settings::Ownership::Span { id } => SelectionTarget::Span {
-                    outputs: self
-                        .visible
+                    outputs: snapshot
                         .assignments
                         .iter()
                         .filter(|(_, a)| a.ownership == settings::Ownership::Span { id })
@@ -605,20 +636,26 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         {
             return Err(ErrorCode::CapacityExceeded);
         }
-        let saved_intent = match self.visible.intents.get(&self.output) {
-            Some(settings::PlaybackIntent::Stopped) => PlaybackIntent::Stopped,
-            _ => PlaybackIntent::Playing,
-        };
-        let outputs = vec![OutputState {
-            output_id: self.output.clone(),
-            connected: self.connected && self.backend.output_observed(),
-            saved,
-            displayed,
-            saved_intent,
-            current_intent: self.current_intent,
-            request_generation: self.request_generation,
-            error: self.error.clone(),
-        }];
+        let outputs = self
+            .outputs
+            .iter()
+            .map(|output| OutputState {
+                output_id: output.clone(),
+                connected: self.connected && self.backend.output_observed(),
+                saved: self.saved_assignment_for(&self.visible, output),
+                displayed: displayed.clone(),
+                saved_intent: if self.visible.intents.get(output)
+                    == Some(&settings::PlaybackIntent::Stopped)
+                {
+                    PlaybackIntent::Stopped
+                } else {
+                    PlaybackIntent::Playing
+                },
+                current_intent: self.current_intent,
+                request_generation: self.request_generation,
+                error: self.error.clone(),
+            })
+            .collect();
         let sessions = self
             .leases
             .values()
@@ -628,7 +665,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                     .map(|lifecycle| SessionState {
                         session_id: l.protocol_id.clone(),
                         purpose: SessionPurpose::Production,
-                        outputs: vec![self.output.clone()],
+                        outputs: l.assignment.target.outputs().to_vec(),
                         lifecycle,
                         error: l.error.clone(),
                     })
@@ -656,9 +693,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                     {
                         let assignment = if let Some(saved) = &self.work[i].playback {
                             Assignment {
-                                target: SelectionTarget::Independent {
-                                    outputs: vec![self.output.clone()],
-                                },
+                                target: self.target(),
                                 wallpaper: saved.assignment.as_ref().unwrap().wallpaper.clone(),
                             }
                         } else {
@@ -687,9 +722,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                         let saved = &self.following[&generation].saved;
                         (
                             Assignment {
-                                target: SelectionTarget::Independent {
-                                    outputs: vec![self.output.clone()],
-                                },
+                                target: self.target(),
                                 wallpaper: saved.assignment.as_ref().unwrap().wallpaper.clone(),
                             },
                             saved.request_generation,
@@ -703,16 +736,16 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                     self.leases.insert(
                         lease.id(),
                         Lease {
+                            protocol_id: wallpaperengine_protocol::SessionId::new(format!(
+                                "control-{}",
+                                lease.id().get()
+                            ))
+                            .expect("bounded generated ID"),
                             lease,
                             attempt: generation,
                             stopping: false,
                             checking: false,
                             assignment,
-                            protocol_id: wallpaperengine_protocol::SessionId::new(format!(
-                                "control-{}",
-                                generation.0
-                            ))
-                            .expect("bounded generated ID"),
                             error: None,
                         },
                     );
@@ -833,6 +866,38 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             }
             if let Some(code) = self.work[i].error {
                 self.finish(&key, failure(code, FailureEffect::Unchanged), ledger);
+                continue;
+            }
+            if let Operation::SetProperty { property, .. } = &self.work[i].operation {
+                if self.property_update.is_some() {
+                    continue;
+                }
+                let Some(lease) = self.displayed_lease() else {
+                    self.finish(
+                        &key,
+                        failure(ErrorCode::NotFound, FailureEffect::Unchanged),
+                        ledger,
+                    );
+                    continue;
+                };
+                let session = lease.lease.id();
+                if self.work[i].property_target != Some(session) {
+                    self.finish(
+                        &key,
+                        failure(ErrorCode::StaleGeneration, FailureEffect::Unchanged),
+                        ledger,
+                    );
+                    continue;
+                }
+                let protocol_id = lease.protocol_id.clone();
+                if ledger.begin_apply(self.work[i].token.as_ref().unwrap()) {
+                    self.property_update = Some((key.clone(), protocol_id));
+                    self.backend.command(BackendCommand::SetProperty {
+                        session,
+                        request: key,
+                        property: property.clone(),
+                    });
+                }
                 continue;
             }
             if let Operation::RetrySave {
@@ -957,7 +1022,12 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             let Some(accepted) = self.work[i].accepted.as_ref() else {
                 continue;
             };
-            if accepted.outputs().len() != 1 || !accepted.outputs().contains(&self.output) {
+            if accepted.outputs().len() != self.outputs.len()
+                || !self
+                    .outputs
+                    .iter()
+                    .all(|output| accepted.outputs().contains(output))
+            {
                 self.finish(
                     &key,
                     failure(ErrorCode::UnsupportedOperation, FailureEffect::Unchanged),
@@ -1184,16 +1254,10 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                                 saved.intent = PlaybackIntent::Playing;
                             }
                             let assignment = saved.assignment.as_ref().map(|a| Assignment {
-                                target: SelectionTarget::Independent {
-                                    outputs: vec![self.output.clone()],
-                                },
+                                target: self.target(),
                                 wallpaper: a.wallpaper.clone(),
                             });
-                            if saved
-                                .assignment
-                                .as_ref()
-                                .is_some_and(|a| a.ownership != settings::Ownership::Independent)
-                            {
+                            if !self.matches_saved(&snapshot) {
                                 self.work[i].error = Some(ErrorCode::UnsupportedOperation);
                             } else if assignment.as_ref().is_some_and(|a| !assignment_fits(a)) {
                                 self.work[i].error = Some(ErrorCode::CapacityExceeded);
@@ -1215,21 +1279,6 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 }
             }
             Reply::Initial(Ok(snapshot)) => {
-                if std::mem::take(&mut self.restore_single) {
-                    let playing = snapshot
-                        .assignments
-                        .iter()
-                        .filter(|(id, _)| {
-                            snapshot.intents.get(*id) != Some(&settings::PlaybackIntent::Stopped)
-                        })
-                        .collect::<Vec<_>>();
-                    if !matches!(playing.as_slice(), [(id, a)] if **id == self.output && a.ownership == settings::Ownership::Independent && self.supports_playback(&playback(&snapshot, &self.output)))
-                    {
-                        self.follow_enabled = false;
-                    } else {
-                        self.restore_selected = true;
-                    }
-                }
                 self.initial_read_pending = false;
                 self.read_error = None;
                 self.initialized = true;
@@ -1355,19 +1404,51 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             }
         }
     }
+    fn target(&self) -> SelectionTarget {
+        if self.span {
+            SelectionTarget::Span {
+                outputs: self.outputs.clone(),
+            }
+        } else {
+            SelectionTarget::Independent {
+                outputs: self.outputs.clone(),
+            }
+        }
+    }
+
+    fn matches_outputs(&self, outputs: &[OutputId]) -> bool {
+        outputs.len() == self.outputs.len()
+            && self.outputs.iter().all(|output| outputs.contains(output))
+    }
+
+    fn matches_target(&self, target: &SelectionTarget) -> bool {
+        self.span == matches!(target, SelectionTarget::Span { .. })
+            && self.matches_outputs(target.outputs())
+    }
+
+    fn matches_saved(&self, snapshot: &settings::Snapshot) -> bool {
+        matches_saved_outputs(snapshot, &self.output, &self.outputs)
+    }
+
+    pub(crate) fn handles(&self, key: &RequestKey) -> bool {
+        self.index(key).is_some()
+            || self
+                .retry_save
+                .as_ref()
+                .is_some_and(|retry| &retry.key == key)
+    }
+
     fn supports_playback(&self, saved: &SavedPlayback) -> bool {
         if saved.intent == PlaybackIntent::Stopped {
             self.backend.supports(&Operation::Stop {
                 targets: Targets::Outputs {
-                    outputs: vec![self.output.clone()],
+                    outputs: self.outputs.clone(),
                 },
             })
         } else {
             saved.assignment.as_ref().is_some_and(|a| {
                 self.backend.supports(&Operation::Select {
-                    target: SelectionTarget::Independent {
-                        outputs: vec![self.output.clone()],
-                    },
+                    target: self.target(),
                     wallpaper: a.wallpaper.clone(),
                 })
             })
@@ -1423,11 +1504,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         {
             return;
         }
-        if saved
-            .assignment
-            .as_ref()
-            .is_some_and(|a| a.ownership != settings::Ownership::Independent)
-        {
+        if !self.matches_saved(&self.visible) {
             self.error = Some(ProtocolError {
                 code: ErrorCode::UnsupportedOperation,
                 message: "shared span requires a multi-output router".into(),
@@ -1520,6 +1597,26 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         }
     }
     fn event(&mut self, event: BackendEvent, ledger: &mut Ledger<Clock>) {
+        if let BackendEvent::PropertyUpdated { request, result } = event {
+            if self
+                .property_update
+                .as_ref()
+                .is_some_and(|(key, _)| key == &request)
+            {
+                let (_, session_id) = self.property_update.take().unwrap();
+                let outcome = match result {
+                    Ok(()) => TerminalOutcome::Success {
+                        result: SuccessResult::PropertyUpdated { session_id },
+                    },
+                    Err(error) => TerminalOutcome::Failed {
+                        error,
+                        effect: FailureEffect::Unchanged,
+                    },
+                };
+                self.finish(&request, outcome, ledger);
+            }
+            return;
+        }
         match &event {
             BackendEvent::OutputsLost => {
                 self.notify_outputs_lost();
@@ -1553,7 +1650,8 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         let actions = match event {
             BackendEvent::OutputsLost
             | BackendEvent::OutputsReconnected
-            | BackendEvent::OwnerLost => unreachable!(),
+            | BackendEvent::OwnerLost
+            | BackendEvent::PropertyUpdated { .. } => unreachable!(),
             BackendEvent::Ready { .. } => {
                 if l.stopping || l.checking || !self.transition.first_frame(&l.lease) {
                     return;
@@ -1630,11 +1728,8 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
     }
     fn supports(&self, operation: &Operation) -> bool {
         let supported = match operation {
-            Operation::Select {
-                target: SelectionTarget::Independent { outputs },
-                ..
-            }
-            | Operation::Stop {
+            Operation::Select { target, .. } => self.matches_target(target),
+            Operation::Stop {
                 targets: Targets::Outputs { outputs },
             }
             | Operation::Retry {
@@ -1642,7 +1737,11 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
             }
             | Operation::Resume {
                 targets: Targets::Outputs { outputs },
-            } => outputs.as_slice() == [self.output.clone()],
+            }
+            | Operation::SetProperty {
+                targets: Targets::Outputs { outputs },
+                ..
+            } => self.matches_outputs(outputs),
             Operation::Cancel { .. } | Operation::RetrySave { .. } => true,
             _ => false,
         };
@@ -1682,6 +1781,9 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
                 return Err(ErrorCode::CapacityExceeded);
             }
         }
+        if matches!(operation, Operation::SetProperty { .. }) && self.displayed_lease().is_none() {
+            return Err(ErrorCode::NotFound);
+        }
         Ok(())
     }
     fn state_error(&self) -> Option<ProtocolError> {
@@ -1694,7 +1796,10 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
         ) {
             self.follow_enabled = true;
         }
-        if !matches!(operation, Operation::Cancel { .. }) {
+        if !matches!(
+            operation,
+            Operation::Cancel { .. } | Operation::SetProperty { .. }
+        ) {
             if let Some((_, explicit)) = &mut self.pending_follow {
                 *explicit = false;
             }
@@ -1708,10 +1813,10 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
                 wallpaper: Box::new(wallpaper.clone()),
             }),
             Operation::Resume { .. } => Some(Change::Resume {
-                outputs: vec![self.output.clone()],
+                outputs: self.outputs.clone(),
             }),
             Operation::Stop { .. } => Some(Change::Stop {
-                outputs: vec![self.output.clone()],
+                outputs: self.outputs.clone(),
             }),
             _ => None,
         };
@@ -1741,12 +1846,18 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
         } else {
             None
         };
+        let property_target = if matches!(operation, Operation::SetProperty { .. }) {
+            self.displayed_lease().map(|lease| lease.lease.id())
+        } else {
+            None
+        };
         self.work.push(Work {
             key,
             operation,
             token: None,
             accepted: None,
             attempt: None,
+            property_target,
             error,
             saved: None,
             stop_check: None,
@@ -1917,6 +2028,27 @@ fn same_saved_target(a: &SavedPlayback, b: &SavedPlayback) -> bool {
     a.request_generation == b.request_generation
         && a.assignment == b.assignment
         && a.intent == b.intent
+}
+
+fn matches_saved_outputs(
+    snapshot: &settings::Snapshot,
+    output: &OutputId,
+    outputs: &[OutputId],
+) -> bool {
+    let Some(assignment) = snapshot.assignments.get(output) else {
+        return outputs.len() == 1;
+    };
+    match assignment.ownership {
+        settings::Ownership::Independent => outputs.len() == 1,
+        ownership @ settings::Ownership::Span { .. } => {
+            let mut members = snapshot
+                .assignments
+                .iter()
+                .filter(|(_, assignment)| assignment.ownership == ownership)
+                .map(|(output, _)| output);
+            members.clone().count() == outputs.len() && members.all(|id| outputs.contains(id))
+        }
+    }
 }
 
 #[cfg(test)]

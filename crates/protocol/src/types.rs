@@ -277,6 +277,10 @@ pub enum Operation {
         targets: Targets,
         properties: Vec<Property>,
     },
+    SetProperty {
+        targets: Targets,
+        property: RawProperty,
+    },
     /// This connection owns the preview; disconnect must reclaim it.
     OpenPreview {
         wallpaper: Wallpaper,
@@ -334,6 +338,10 @@ impl Operation {
             } => {
                 validate_targets(targets)?;
                 validate_properties(properties)?;
+            }
+            Self::SetProperty { targets, property } => {
+                validate_targets(targets)?;
+                validate_raw_properties(std::slice::from_ref(property), Default::default())?;
             }
             _ => {}
         }

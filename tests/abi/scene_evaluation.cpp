@@ -7,14 +7,18 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
+#include <cmath>
 #include <cstdlib>
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string_view>
+#include <thread>
 #include <utility>
 
 namespace {
@@ -144,7 +148,7 @@ private:
 
 class Scene {
 public:
-    Scene (const fs::path& project, const fs::path& assets) {
+    Scene (const fs::path& project, const fs::path& assets, bool audio = false) {
 	const auto projectPath = project.string ();
 	const auto assetsPath = assets.string ();
 	lwe_scene_options options {};
@@ -157,6 +161,8 @@ public:
 	options.assets_directory = text (assetsPath);
 	options.width = width;
 	options.height = height;
+	options.audio_enabled = audio;
+	options.volume = 128;
 	expectStatus (lwe_scene_create (&options, &handle));
     }
 
@@ -169,13 +175,18 @@ public:
     Scene (const Scene&) = delete;
     Scene& operator= (const Scene&) = delete;
 
-    void update (float time) const {
+    void update (
+	float time, const lwe_scene_audio_bands& bands = {}, std::string_view title = {}, std::string_view artwork = {}
+    ) const {
 	lwe_scene_update update {};
 	update.struct_size = sizeof (update);
 	update.generation = identity.generation;
 	update.time = time;
 	update.delta_time = 1.0f / 60;
 	update.unix_time_ms = 1700000000123LL;
+	update.title = text (title);
+	update.artwork_url = text (artwork);
+	update.bands = bands;
 	expectStatus (lwe_scene_update_frame (handle, &update));
     }
 
@@ -215,7 +226,7 @@ class WirePacket {
 public:
     explicit WirePacket (uint16_t kind) {
 	bytes = { 'L', 'W', 'E', 'T' };
-	integer (uint16_t { 1 });
+	integer (static_cast<uint16_t> (kind == 2 ? 6 : 1));
 	integer (kind);
 	integer (uint64_t { 0 }); // Filled once the packet is complete.
     }
@@ -273,7 +284,10 @@ Bytes assetLayout (std::span<const Eval::ObjectLayout> objects, Eval::SceneIdent
     return packet.finish ();
 }
 
-Bytes outputPacket (const Eval::AssetLayout& layout, Eval::FrameKey key, std::span<const Eval::FrameObject> objects) {
+Bytes outputPacket (
+    const Eval::AssetLayout& layout, Eval::FrameKey key, std::span<const Eval::FrameObject> objects, float zoom,
+    const glm::vec3& origin, const glm::quat& orientation, bool selected
+) {
     WirePacket packet (2);
     packet.integer (layout.identity ().sceneId);
     packet.integer (layout.identity ().generation);
@@ -292,14 +306,20 @@ Bytes outputPacket (const Eval::AssetLayout& layout, Eval::FrameKey key, std::sp
 	packet.integer (static_cast<uint8_t> (!object.positions.empty ()));
 	packet.integer (uint16_t { 0 });
 	packet.integer (static_cast<uint32_t> (object.positions.size ()));
+	packet.f32 (object.alpha);
 	for (const auto& value : object.positions) {
 	    packet.vec (value);
 	}
     }
+    packet.f32 (zoom);
+    packet.vec (origin);
+    packet.vec ({ orientation.x, orientation.y, orientation.z });
+    packet.f32 (orientation.w);
+    packet.integer (static_cast<uint32_t> (selected));
     return packet.finish ();
 }
 
-enum class Reply { Valid, WrongDigest, Short, Fail, StaleRevision };
+enum class Reply { Valid, WrongDigest, Short, Fail, WrongRevision };
 
 struct Callback {
     Eval::AssetLayout layout;
@@ -307,18 +327,14 @@ struct Callback {
     std::vector<Eval::FrameObject> objects;
     std::vector<Eval::InputObject> expectedInputs;
     uint64_t expectedFrame = 1;
-    uint64_t expectedRevision = 0;
-    struct Revision {
-	size_t imageSlot;
-	float localX;
-	float outputX;
-    };
-    std::optional<Revision> afterText = std::nullopt;
     float time = 0;
     Reply reply = Reply::Valid;
     unsigned calls = 0;
     bool checkReentry = false;
-    bool staleRevisionAfterText = false;
+    float cameraZoom = 1.0f;
+    glm::vec3 cameraOrigin {};
+    glm::quat cameraOrientation { 1, 0, 0, 0 };
+    bool cameraSelected = false;
     std::string failure;
 };
 
@@ -329,14 +345,16 @@ lwe_status evaluate (
     ++state.calls;
     try {
 	const auto expected = Eval::encodeInputSnapshot (
-	    state.layout, { identity, state.expectedFrame, state.expectedRevision }, state.time, state.expectedInputs
+	    state.layout, { identity, state.expectedFrame, 0 }, state.time, state.expectedInputs
 	);
 	const std::span actual (input, inputSize);
 	const auto [actualByte, expectedByte] = std::ranges::mismatch (actual, expected);
 	require (
 	    actualByte == actual.end () && expectedByte == expected.end (),
-	    "unexpected post-tick scene snapshot for frame " + std::to_string (state.expectedFrame) + " revision "
-		+ std::to_string (state.expectedRevision) + " at byte " + std::to_string (actualByte - actual.begin ())
+	    "unexpected post-tick scene snapshot for frame " + std::to_string (state.expectedFrame) + " at byte " + std::to_string (actualByte - actual.begin ())
+		+ (actualByte != actual.end () && expectedByte != expected.end () ? " (actual "
+			   + std::to_string (*actualByte) + ", expected " + std::to_string (*expectedByte) + ")"
+										  : "")
 	);
 	require (capacity == Eval::frameEncodedSize (state.layout), "unexpected callback output capacity");
 	if (state.checkReentry) {
@@ -348,25 +366,17 @@ lwe_status evaluate (
 	if (state.reply == Reply::Fail) {
 	    return LWE_FAILED;
 	}
-	const auto revision = state.reply == Reply::StaleRevision ? uint64_t { 0 } : state.expectedRevision;
-	auto packet = outputPacket (state.layout, { identity, state.expectedFrame, revision }, state.objects);
+	const auto revision = state.reply == Reply::WrongRevision ? uint64_t { 1 } : uint64_t { 0 };
+	auto packet = outputPacket (
+	    state.layout, { identity, state.expectedFrame, revision }, state.objects,
+	    state.cameraZoom, state.cameraOrigin, state.cameraOrientation, state.cameraSelected
+	);
 	require (packet.size () == capacity, "unexpected test packet length");
 	if (state.reply == Reply::WrongDigest) {
 	    packet[48] ^= 1;
 	}
 	std::ranges::copy (packet, output);
 	*written = state.reply == Reply::Short ? packet.size () - 1 : packet.size ();
-	if (state.afterText && state.expectedRevision == 0) {
-	    const auto change = *state.afterText;
-	    state.expectedRevision = 1;
-	    state.expectedInputs[change.imageSlot].origin.x = change.localX;
-	    state.objects[change.imageSlot].origin.x = change.outputX;
-	    state.afterText.reset ();
-	    if (state.staleRevisionAfterText) {
-		state.reply = Reply::StaleRevision;
-		state.staleRevisionAfterText = false;
-	    }
-	}
 	return LWE_OK;
     } catch (const std::exception& error) {
 	state.failure = error.what ();
@@ -416,7 +426,7 @@ void checkImageAndFrames (const fs::path& project, const fs::path& assets, const
 	.layout = Eval::decodeAssetLayout (packet),
 	.scene = scene.handle,
 	.objects = { { 1, { 40, 48, 0 }, { 1, 1, 1 }, 0, true, {} } },
-	.expectedInputs = { { { 81, 48, 0 }, { 1, 1, 1 }, { 0, 0, 0 }, false, {} } },
+	.expectedInputs = { { { 81, 48, 0 }, { 1, 1, 1 }, { 0, 0, 0 }, false, {}, std::nullopt, true } },
 	.checkReentry = true,
 	.failure = {},
     };
@@ -503,6 +513,37 @@ void checkImageAndFrames (const fs::path& project, const fs::path& assets, const
 }
 
 void checkText (const fs::path& project, const GlContext& gl) {
+    {
+	const Scene native (project, project);
+	native.update (0);
+	expectStatus (lwe_scene_render (native.handle, &gl.target));
+	// Scale the child offset (10,2) to (20,3), then rotate it to (-3,20).
+	// The resulting (107,56) anchor is top-center before rotation. The
+	// fixture's 16px F has 4px strokes and a 12px middle bar.
+	struct Sample {
+	    int x;
+	    int y;
+	    Pixel color;
+	};
+	for (const auto& [x, y, color] : std::array<Sample, 9> { {
+	    { 110, 27, { 255, 255, 255, 255 } },
+	    { 121, 37, { 255, 255, 255, 255 } },
+	    { 128, 51, { 255, 255, 255, 255 } },
+	    { 121, 27, background },
+	    { 128, 38, background },
+	    { 105, 51, background },
+	    { 132, 51, background },
+	    { 110, 22, background },
+	    { 110, 57, background },
+	} }) {
+	    const auto actual = gl.pixel (x, y);
+	    require (
+		std::abs (actual[0] - color[0]) <= 1 && std::abs (actual[1] - color[1]) <= 1
+		    && std::abs (actual[2] - color[2]) <= 1,
+		"native Text parent rotation, scale or glyph boundary at " + std::to_string (x) + "," + std::to_string (y)
+	    );
+	}
+    }
     const Scene scene (project, project);
     const std::array<Eval::ObjectLayout, 3> objects { {
 	{ 1, Eval::ObjectKind::Base, {}, {}, {} },
@@ -514,13 +555,13 @@ void checkText (const fs::path& project, const GlContext& gl) {
         .layout = Eval::decodeAssetLayout (packet),
         .scene = scene.handle,
         .objects = {
-            {1, {110, 36, 0}, {1, 1, 1}, 1.5707963267948966f, true, {}},
+            {1, {110, 36, 0}, {2, 1.5f, 1}, 1.5707963267948966f, true, {}},
             {2, {50, 48, 0}, {1, 1, 1}, 0, true, {}},
             {3, {34, 66, 0}, {1, 1, 1}, 0, false, {}},
         },
         .expectedInputs = {
-            {{110, 36, 0}, {1, 1, 1}, {0, 0, 1.5707963267948966f}, true, {}},
-            {{10, 0, 0}, {1, 1, 1}, {0, 0, 0}, true, {}},
+            {{110, 36, 0}, {2, 1.5f, 1}, {0, 0, 1.5707963267948966f}, true, {}},
+            {{10, 2, 0}, {1, 1, 1}, {0, 0, 0}, true, {}},
             {{34, 66, 0}, {1.5f, 2, 1}, {0, 0, 0}, true, {}},
         },
         .failure = {},
@@ -580,84 +621,131 @@ void checkText (const fs::path& project, const GlContext& gl) {
     }
 }
 
-void checkTextScriptRevisions (
+void checkScriptPropertyNotifications (const fs::path& project, const fs::path& assets, const GlContext& gl) {
+    const Scene scene (project, assets);
+    const std::array<Eval::ObjectLayout, 1> objects { { { 1, Eval::ObjectKind::Image, {}, {}, {} } } };
+    const auto packet = assetLayout (objects);
+    Callback callback {
+	.layout = Eval::decodeAssetLayout (packet),
+	.scene = scene.handle,
+	.objects = { { 1, { 40, 48, 0 }, { 1, 1, 1 }, 0, true, {} } },
+	.expectedInputs = { { { 40, 48, 0 }, { 1, 1, 1 }, { 0, 0, 0 }, true, {}, std::nullopt, true } },
+	.time = 1.0f,
+	.failure = {},
+    };
+    expectStatus (install (scene, packet, callback));
+    scene.update (callback.time);
+    render (scene, gl, callback);
+    require (gl.pixel (40, 48) == rectangle && gl.pixel (80, 48) == background, "initial user properties");
+
+    expectStatus (lwe_scene_set_property (scene.handle, text ("position"), text ("110")));
+    callback.expectedFrame = 2;
+    callback.time = 2.0f;
+    callback.objects[0].origin.x = 120;
+    callback.expectedInputs[0].origin.x = 120;
+    scene.update (callback.time);
+    render (scene, gl, callback);
+    require (gl.pixel (120, 48) == rectangle && gl.pixel (40, 48) == background, "changed user property");
+
+    expectStatus (lwe_scene_set_property (scene.handle, text ("position"), text ("110.0")));
+    callback.expectedFrame = 3;
+    callback.time = 3.0f;
+    scene.update (callback.time);
+    render (scene, gl, callback);
+    require (gl.pixel (120, 48) == rectangle, "unchanged user property produced an event");
+
+    for (const auto frame : { 4, 5, 6 }) {
+	callback.expectedFrame = frame;
+	callback.time = static_cast<float> (frame);
+	scene.update (callback.time);
+	render (scene, gl, callback);
+	require (gl.pixel (120, 48) == rectangle, "invalid script return value changed the image");
+    }
+}
+
+void checkTextScriptWritesBeforeEvaluation (
     const fs::path& project, const fs::path& assets, const fs::path& fonts, const GlContext& gl
 ) {
+    constexpr int earlyImageY = 80;
+    constexpr int earlyPixelY = height - earlyImageY; // Authored y is measured from the top.
+    constexpr int earlyOutputX = 110;
     const TemporaryProject temporary (project);
     const auto fontPath = fs::path ("materials/fonts/fixture.ttf");
     fs::create_directories ((temporary.path / fontPath).parent_path ());
     fs::copy_file (fonts / fontPath, temporary.path / fontPath);
     const Scene scene (temporary.path, assets);
-    const std::array<Eval::ObjectLayout, 2> objects { {
+    const std::array<Eval::ObjectLayout, 4> objects { {
+	{ 3, Eval::ObjectKind::Image, {}, {}, {} },
 	{ 1, Eval::ObjectKind::Text, {}, {}, {} },
 	{ 2, Eval::ObjectKind::Image, {}, {}, {} },
+	{ 4, Eval::ObjectKind::Text, {}, {}, {} },
     } };
     const auto packet = assetLayout (objects);
     Callback callback {
-        .layout = Eval::decodeAssetLayout (packet),
-        .scene = scene.handle,
-        .objects = {
-            {1, {20, 24, 0}, {1, 1, 1}, 0, true, {}},
-            {2, {40, 48, 0}, {1, 1, 1}, 0, true, {}},
-        },
-        .expectedInputs = {
-            {{20, 24, 0}, {1, 1, 1}, {0, 0, 0}, true, {}},
-            {{80, 48, 0}, {1, 1, 1}, {0, 0, 0}, true, {}},
-        },
-        .afterText = Callback::Revision {1, 90, 120},
-        .time = 1.0f,
-        .failure = {},
+	.layout = Eval::decodeAssetLayout (packet),
+	.scene = scene.handle,
+	.objects = {
+	    {3, {earlyOutputX, earlyImageY, 0}, {1, 1, 1}, 0, true, {}},
+	    {1, {20, 24, 0}, {1, 1, 1}, 0, false, {}},
+	    {2, {120, 48, 0}, {1, 1, 1}, 0, true, {}},
+	    {4, {20, 24, 0}, {1, 1, 1}, 0, false, {}},
+	},
+	.expectedInputs = {
+	    {{85, earlyImageY, 0}, {1, 1, 1}, {0, 0, 0}, true, {}},
+	    {{20, 24, 0}, {1, 1, 1}, {0, 0, 0}, false, {}},
+	    {{90, 48, 0}, {1, 1, 1}, {0, 0, 0}, true, {}},
+	    {{20, 24, 0}, {1, 1, 1}, {0, 0, 0}, false, {}},
+	},
+	.time = 1.0f,
+	.failure = {},
     };
 
     expectStatus (install (scene, packet, callback));
+    callback.expectedInputs[0].scriptWroteOrigin = true;
+    callback.expectedInputs[2].scriptWroteOrigin = true;
+    callback.expectedInputs[3].originTimelineTime = 0.0f;
     scene.update (callback.time);
     render (scene, gl, callback);
+    require (callback.calls == 1, "Text wrote after the initial evaluation");
     require (
-	callback.calls == 2, "Text script did not produce revision 1; callback count=" + std::to_string (callback.calls)
+	gl.pixel (earlyOutputX, earlyPixelY) == rectangle && gl.pixel (60, earlyPixelY) == background,
+	"Image drawn before Text did not use the same frame's write"
     );
-    const auto stalePixel = gl.pixel (40, 48);
-    const auto revisedPixel = gl.pixel (120, 48);
-    const auto rgb = [] (const Pixel& pixel) {
-	return std::to_string (pixel[0]) + "," + std::to_string (pixel[1]) + "," + std::to_string (pixel[2]);
-    };
     require (
-	revisedPixel == rectangle && stalePixel == background,
-	"Image did not use revision 1; old position RGB=" + rgb (stalePixel)
-	    + ", revised position RGB=" + rgb (revisedPixel)
+	gl.pixel (120, 48) == rectangle && gl.pixel (40, 48) == background,
+	"Image drawn after Text did not use the same frame's write"
     );
     render (scene, gl, callback);
-    require (callback.calls == 2, "successful frame reran the Text script or evaluator");
+    require (callback.calls == 1, "successful frame reran the Text script or evaluator");
 
     callback.expectedFrame = 2;
-    callback.expectedRevision = 0;
     callback.time = 2.0f;
+    callback.expectedInputs[3].originTimelineTime = 1.0f;
+    callback.reply = Reply::WrongRevision;
     scene.update (callback.time);
-    render (scene, gl, callback);
+    gl.clearTarget ();
+    render (scene, gl, callback, LWE_FAILED, "frame identity");
+    constexpr Pixel cleared { 0, 0, 0, 255 };
     require (
-	callback.calls == 3 && gl.pixel (120, 48) == rectangle, "unchanged Text script inputs triggered evaluation"
+	callback.calls == 2 && gl.pixel (earlyOutputX, earlyPixelY) == cleared && gl.pixel (120, 48) == cleared,
+	"invalid evaluation revision drew to the target"
     );
+    render (scene, gl, callback, LWE_FAILED, "already attempted");
+    require (callback.calls == 2, "failed-frame retry reran the evaluator");
 
     callback.expectedFrame = 3;
     callback.time = 3.0f;
-    callback.afterText = Callback::Revision { 1, 100, 40 };
-    scene.update (callback.time);
-    gl.clearTarget ();
-    callback.reply = Reply::Valid;
-    // Return the earlier revision when the script has changed the snapshot.
-    callback.staleRevisionAfterText = true;
-    render (scene, gl, callback, LWE_FAILED, "frame identity");
-    require (callback.calls == 5 && gl.pixel (120, 48) == Pixel { 0, 0, 0, 255 }, "stale revision drew to the target");
-    render (scene, gl, callback, LWE_FAILED, "already attempted");
-    require (callback.calls == 5, "stale-revision frame reran the evaluator");
-
-    callback.expectedFrame = 4;
-    callback.expectedRevision = 0;
-    callback.time = 4.0f;
+    callback.expectedInputs[0].origin.x = 130;
+    callback.expectedInputs[2].origin.x = 100;
+    callback.expectedInputs[3].originTimelineTime = 2.0f;
+    callback.objects[0].origin.x = 25;
+    callback.objects[2].origin.x = 40;
     callback.reply = Reply::Valid;
     scene.update (callback.time);
     render (scene, gl, callback);
     require (
-	callback.calls == 6 && gl.pixel (40, 48) == rectangle && gl.pixel (120, 48) == background,
+	callback.calls == 3 && gl.pixel (25, earlyPixelY) == rectangle && gl.pixel (earlyOutputX, earlyPixelY) == background
+	    && gl.pixel (40, 48) == rectangle && gl.pixel (120, 48) == background,
 	"Text script advanced on a failed-frame retry or evaluation did not recover"
     );
 }
@@ -671,6 +759,14 @@ Eval::Sha256Digest readMdlDigest (const fs::path& path) {
 
 void checkPuppet (const fs::path& project, const GlContext& gl) {
     const TemporaryProject temporary (project);
+    const auto scenePath = temporary.path / "scene.json";
+    auto sceneInput = nlohmann::json::parse (std::ifstream (scenePath));
+    sceneInput["objects"][0]["animationlayers"][0]["rate"] = { { "value", 1 }, { "user", "rate" } };
+    std::ofstream (scenePath) << sceneInput;
+    const auto projectPath = temporary.path / "project.json";
+    auto projectInput = nlohmann::json::parse (std::ifstream (projectPath));
+    projectInput["general"]["properties"]["rate"] = { { "type", "slider" }, { "value", 1 }, { "min", -1 }, { "max", 1 } };
+    std::ofstream (projectPath) << projectInput;
     const auto mdlPath = temporary.path / "models/card.mdl";
     const Eval::PuppetLayout mdl { 4, readMdlDigest (mdlPath) };
     const auto initialLegacyCalls = legacySkinCalls;
@@ -689,8 +785,8 @@ void checkPuppet (const fs::path& project, const GlContext& gl) {
             {2, {40, 48, 0}, {1, 1, 1}, 0, false, {{-12, 12, 0}, {12, 12, 0}, {12, -12, 0}, {-12, -12, 0}}},
         },
         .expectedInputs = {
-            {{80, 48, 0}, {1, 1, 1}, {0, 0, 0}, true, {{7, 1, 0.5f, true}, {256, 1, 0.5f, true}}},
-            {{40, 48, 0}, {1, 1, 1}, {0, 0, 0}, true, {{7, 1, 1, false}}},
+            {{80, 48, 0}, {1, 1, 1}, {0, 0, 0}, true, {{7, 1, 0.5f, true, 1.0f / 60}, {256, 1, 0.5f, true, 1.0f / 60}}},
+            {{40, 48, 0}, {1, 1, 1}, {0, 0, 0}, true, {{7, 1, 1, false, 0.0f}}},
         },
         .time = 0.25f,
         .failure = {},
@@ -715,6 +811,695 @@ void checkPuppet (const fs::path& project, const GlContext& gl) {
 	"puppet did not use supplied displaced pose and hidden sibling"
     );
     require (legacySkinCalls == initialLegacyCalls, "external puppet used native skinning");
+
+    auto& layers = callback.expectedInputs[0].layers;
+    expectStatus (lwe_scene_set_property (scene.handle, text ("rate"), text ("0")));
+    callback.time = 4.0f;
+    callback.expectedFrame = 2;
+    layers[0].rate = 0.0f;
+    layers[1].clipTime = 2.0f / 60.0f;
+    scene.update (callback.time);
+    render (scene, gl, callback);
+
+    expectStatus (lwe_scene_set_property (scene.handle, text ("rate"), text ("-1")));
+    callback.time = 8.0f;
+    callback.expectedFrame = 3;
+    layers[0].rate = -1.0f;
+    layers[0].clipTime = 0.0f;
+    layers[1].clipTime = *layers[1].clipTime + 1.0f / 60.0f;
+    scene.update (callback.time);
+    render (scene, gl, callback);
+
+    callback.time = 12.0f;
+    callback.expectedFrame = 4;
+    callback.cameraSelected = true;
+    callback.cameraOrigin = { -69.282032f, 0, 40.0f };
+    callback.cameraOrientation = glm::angleAxis (-glm::radians (60.0f), glm::vec3 (0, 1, 0));
+    callback.objects[0].origin.z = -24.0f;
+    expectStatus (lwe_scene_set_property (scene.handle, text ("rate"), text ("0")));
+    layers[0].rate = 0.0f;
+    layers[1].clipTime = *layers[1].clipTime + 1.0f / 60.0f;
+    scene.update (callback.time);
+    render (scene, gl, callback);
+    require (
+	gl.pixel (80, 48) != background && gl.pixel (100, 48) == background,
+	"the final puppet pass must project the evaluated layer depth"
+    );
+}
+
+void checkEffectVisibility (const fs::path& project, const GlContext& gl) {
+    TemporaryProject fixture (project);
+    std::ifstream sceneInput (fixture.path / "scene.json");
+    auto sceneJson = nlohmann::json::parse (sceneInput);
+    sceneJson["objects"].erase (1);
+    auto& image = sceneJson["objects"].at (0);
+    image["effects"] = nlohmann::json::parse (R"([
+        {"id": 1, "file": "effects/intermediate.json", "visible": {"value": false, "user": "mirror"}},
+        {"id": 2, "file": "effects/mirror.json", "visible": {"value": true, "user": "final"}}
+    ])");
+    std::ofstream (fixture.path / "scene.json") << sceneJson;
+    std::ofstream (fixture.path / "effects/intermediate.json") << R"({
+        "fbos": [{"name": "_rt_intermediate"}],
+        "passes": [{"material": "materials/mirror.json", "target": "_rt_intermediate"}]
+    })";
+    std::ofstream (fixture.path / "project.json") << R"({
+        "title": "Live effect visibility", "type": "scene", "file": "scene.json",
+        "general": {"properties": {
+            "mirror": {"type": "bool", "value": false},
+            "final": {"type": "bool", "value": true}
+        }}
+    })";
+
+    const Scene scene (fixture.path, fixture.path);
+    const auto draw = [&] (float time, Pixel expected) {
+	scene.update (time);
+	gl.clearTarget ();
+	expectStatus (lwe_scene_render (scene.handle, &gl.target));
+	const auto pixel = gl.pixel (119, 48);
+	require (gl.pixel (80, 48) == background && pixel == expected,
+	    "effect visibility at " + std::to_string (time) + " drew RGB "
+		+ std::to_string (pixel[0]) + "," + std::to_string (pixel[1]) + "," + std::to_string (pixel[2]));
+    };
+    constexpr Pixel green { 32, 184, 144, 255 };
+    draw (0.25f, green);
+    expectStatus (lwe_scene_set_property (scene.handle, text ("mirror"), text ("true")));
+    draw (1, rectangle);
+    expectStatus (lwe_scene_set_property (scene.handle, text ("final"), text ("false")));
+    draw (2, green);
+    expectStatus (lwe_scene_set_property (scene.handle, text ("mirror"), text ("false")));
+    draw (3, rectangle);
+}
+
+void checkEffectThumbnail (const fs::path& project, const fs::path& art, const GlContext& gl) {
+    TemporaryProject fixture (project);
+    fs::create_directory (fixture.path / "effects");
+    std::ifstream sceneInput (fixture.path / "scene.json");
+    auto sceneJson = nlohmann::json::parse (sceneInput);
+    sceneJson["objects"][0]["effects"] = nlohmann::json::array ({
+	{
+	    { "file", "effects/cover.json" },
+	    { "visible", {
+		{ "value", false },
+		{ "script", R"(
+		    let cancelHide;
+		    export function mediaThumbnailChanged(event) {
+			if (cancelHide) cancelHide();
+			thisObject.visible = event.hasThumbnail;
+			if (event.hasThumbnail) {
+			    cancelHide = engine.setTimeout(() => { thisObject.visible = false; }, 250);
+			}
+		    }
+		)" },
+	    } },
+	},
+    });
+    std::ofstream (fixture.path / "scene.json") << sceneJson;
+    std::ofstream (fixture.path / "effects/cover.json") << R"({
+        "passes": [{"material": "materials/cover-effect.json"}]
+    })";
+    std::ofstream (fixture.path / "materials/cover-effect.json") << R"({
+        "passes": [{"shader": "cover-effect"}]
+    })";
+    fs::copy_file (fixture.path / "shaders/rectangle.vert", fixture.path / "shaders/cover-effect.vert");
+    std::ofstream (fixture.path / "shaders/cover-effect.frag") << R"(
+        uniform sampler2D g_Texture0;
+        varying vec2 v_TexCoord;
+        void main() { gl_FragColor = texSample2D(g_Texture0, v_TexCoord).bgra; }
+    )";
+
+    const Scene scene (fixture.path, fixture.path);
+    const auto url = "file://" + art.string ();
+    constexpr Pixel swapped { 32, 80, 224, 255 };
+    const auto draw = [&] (float time, std::string_view artwork, Pixel expected) {
+	scene.update (time, {}, {}, artwork);
+	gl.clearTarget ();
+	expectStatus (lwe_scene_render (scene.handle, &gl.target));
+	require (gl.pixel (80, 48) == expected, "thumbnail effect visibility at " + std::to_string (time));
+    };
+    draw (0, {}, rectangle);
+    draw (0.25f, url, swapped);
+    draw (0.375f, url, swapped);
+    draw (0.5f, url, rectangle);
+    draw (0.75f, {}, rectangle);
+    draw (1.0f, url, swapped);
+    draw (1.125f, {}, rectangle);
+}
+
+void checkEvaluatedAlpha (const fs::path& project, const GlContext& gl) {
+    TemporaryProject fixture (project);
+    std::ofstream (fixture.path / "materials/rectangle.json") << R"({
+        "passes": [{"shader": "rectangle", "textures": ["rectangle"], "blending": "translucent"}]
+    })";
+    std::ofstream (fixture.path / "shaders/rectangle.frag") << R"(
+        uniform sampler2D g_Texture0;
+        uniform float g_Alpha;
+        varying vec2 v_TexCoord;
+        void main() {
+            gl_FragColor = texSample2D(g_Texture0, v_TexCoord);
+            gl_FragColor.a *= g_Alpha;
+        }
+    )";
+    const Scene scene (fixture.path, fixture.path);
+    const std::array<Eval::ObjectLayout, 1> objects { { { 1, Eval::ObjectKind::Image, {}, {}, {} } } };
+    const auto packet = assetLayout (objects);
+    Callback callback {
+	.layout = Eval::decodeAssetLayout (packet),
+	.scene = scene.handle,
+	.objects = { { 1, { 80, 48, 0 }, { 1, 1, 1 }, 0, true, {}, 0.5f } },
+	.expectedInputs = { { { 80, 48, 0 }, { 1, 1, 1 }, {}, true, {} } },
+	.failure = {},
+    };
+    expectStatus (install (scene, packet, callback));
+    scene.update (callback.time);
+    render (scene, gl, callback);
+    const auto sample = gl.pixel (80, 48);
+    const Pixel midpoint { 138, 91, 118, 255 };
+    for (size_t channel = 0; channel < sample.size (); ++channel) {
+	require (std::abs (sample[channel] - midpoint[channel]) <= 1, "evaluated alpha blend differs");
+    }
+    ++callback.expectedFrame;
+    callback.time += 0.1f;
+    callback.objects[0].alpha = 1.0f;
+    scene.update (callback.time);
+    render (scene, gl, callback);
+    require (gl.pixel (80, 48) == rectangle, "evaluated alpha did not update the existing pass");
+}
+
+void checkEvaluatedCameraProjection (const fs::path& project, const GlContext& gl, float commonZoom = 1.0f) {
+    TemporaryProject fixture (project);
+    const auto file = fixture.path / "scene.json";
+    std::ifstream input (file);
+    auto sceneJson = nlohmann::json::parse (input);
+    input.close ();
+    sceneJson["general"]["zoom"] = commonZoom;
+    std::ofstream (file) << sceneJson;
+    const Scene scene (fixture.path, fixture.path);
+    const std::array<Eval::ObjectLayout, 1> objects { { { 1, Eval::ObjectKind::Image, {}, {}, {} } } };
+    const auto packet = assetLayout (objects);
+    Callback callback {
+	.layout = Eval::decodeAssetLayout (packet),
+	.scene = scene.handle,
+	.objects = { { 1, { 80, 48, 0 }, { 1, 1, 1 }, 0, true, {} } },
+	.expectedInputs = { { { 80, 48, 0 }, { 1, 1, 1 }, {}, true, {} } },
+	.failure = {},
+    };
+    expectStatus (install (scene, packet, callback));
+    callback.cameraSelected = true;
+    const auto draw = [&] (float zoom, Pixel edge) {
+	callback.cameraZoom = zoom;
+	scene.update (callback.time);
+	render (scene, gl, callback);
+	require (gl.pixel (80, 48) == rectangle && gl.pixel (44, 48) == edge, "camera zoom projection");
+	++callback.expectedFrame;
+	callback.time += 0.1f;
+    };
+    draw (1.0f, background);
+    draw (2.0f, rectangle);
+    draw (1e-30f, background);
+    draw (2.0f, rectangle);
+    callback.cameraOrigin.z = 20.0f;
+    draw (1.0f, background);
+    callback.cameraOrigin.z = 1200.0f;
+    scene.update (callback.time);
+    render (scene, gl, callback);
+    require (gl.pixel (80, 48) == background, "selected camera depth must apply the far clip plane");
+}
+
+void checkSelectedCameraViewOverride (const fs::path& project, const GlContext& gl) {
+    TemporaryProject fixture (project);
+    const auto file = fixture.path / "scene.json";
+    std::ifstream input (file);
+    auto authored = nlohmann::json::parse (input);
+    input.close ();
+    authored["camera"]["up"] = "1 0 0";
+    std::ofstream (file) << authored;
+    const Scene scene (fixture.path, fixture.path);
+    const std::array<Eval::ObjectLayout, 1> objects { { { 1, Eval::ObjectKind::Image, {}, {}, {} } } };
+    const auto packet = assetLayout (objects);
+    Callback callback {
+	.layout = Eval::decodeAssetLayout (packet),
+	.scene = scene.handle,
+	.objects = { { 1, { 80, 48, 0 }, { 1, 1, 1 }, 0, true, {} } },
+	.expectedInputs = { { { 80, 48, 0 }, { 1, 1, 1 }, {}, true, {} } },
+	.failure = {},
+    };
+    expectStatus (install (scene, packet, callback));
+    for (const bool selected : { false, true, false }) {
+	callback.cameraSelected = selected;
+	scene.update (callback.time);
+	render (scene, gl, callback);
+	require (gl.pixel (56, 48) == (selected ? rectangle : background), "selected camera must replace the base view");
+	++callback.expectedFrame;
+	callback.time += 0.1f;
+    }
+}
+
+void checkTimelineEvent (const fs::path& project, const fs::path& assets, const fs::path& tone, const GlContext& gl) {
+    using namespace std::chrono_literals;
+    TemporaryProject fixture (project);
+    fs::copy_file (tone, fixture.path / "tone.wav");
+    const auto pcm = fixture.path / "output.pcm";
+    require (setenv ("SDL_AUDIODRIVER", "disk", 1) == 0, "could not select isolated audio output");
+    require (setenv ("SDL_DISKAUDIOFILE", pcm.c_str (), 1) == 0, "could not set isolated audio output");
+
+    const Scene scene (fixture.path, assets, true);
+    static size_t selected = 0;
+    selected = 0;
+    const auto select = [] (
+	uint32_t mode, uint32_t fps, uint32_t length, float elapsed, const uint64_t* frames, size_t events,
+	lwe_scene_timeline_event_cursor* cursor, lwe_scene_timeline_event_range* ranges, size_t capacity,
+	size_t* written
+    ) -> lwe_status {
+	if (mode != 0 || fps != 10 || length != 10 || events != 3 || capacity == 0 || cursor->cycle != 0.0
+	    || cursor->next > events || frames[0] != 5 || frames[1] != 7 || frames[2] != 7) {
+	    return LWE_INVALID_ARGUMENT;
+	}
+	++selected;
+	const auto first = cursor->next;
+	while (cursor->next < events && static_cast<float> (frames[cursor->next]) / fps <= elapsed) {
+	    ++cursor->next;
+	}
+	*written = 0;
+	if (cursor->next != first) {
+	    ranges[0] = { 0.0, first, cursor->next - first };
+	    *written = 1;
+	}
+	return LWE_OK;
+    };
+    expectStatus (lwe_scene_set_timeline_event_selector_v1 (scene.handle, identity.generation + 1, select), LWE_STALE_GENERATION);
+    expectStatus (lwe_scene_set_timeline_event_selector_v1 (scene.handle, identity.generation, select));
+    expectStatus (lwe_scene_set_timeline_event_selector_v1 (scene.handle, identity.generation, select), LWE_INVALID_ARGUMENT);
+    const std::array<Eval::ObjectLayout, 2> objects {
+	{ { 1, Eval::ObjectKind::Image, {}, {}, {} }, { 2, Eval::ObjectKind::Sound, {}, {}, {} } }
+    };
+    const auto packet = assetLayout (objects);
+    Callback callback {
+	.layout = Eval::decodeAssetLayout (packet),
+	.scene = scene.handle,
+	.objects = {
+	    { 1, { 30, 48, 0 }, { 1, 1, 1 }, 0, false, {} },
+	    { 2, {}, { 1, 1, 1 }, 0, true, {} },
+	},
+	.expectedInputs = {
+	    { .origin = { 30, 48, 0 }, .scale = { 1, 1, 1 }, .angles = {}, .visible = false,
+	      .layers = {}, .scriptWroteVisible = true },
+	    { {}, { 1, 1, 1 }, {}, true, {} },
+	},
+	.failure = {},
+    };
+    expectStatus (install (scene, packet, callback));
+    const auto drawAt = [&] (float time) {
+	callback.time = time;
+	scene.update (time);
+	render (scene, gl, callback);
+	++callback.expectedFrame;
+    };
+    const auto audible = [&] {
+	std::ifstream output (pcm, std::ios::binary);
+	float sample = 0;
+	while (output.read (reinterpret_cast<char*> (&sample), sizeof sample)) {
+	    if (std::abs (sample) > 0.001f) {
+		return true;
+	    }
+	}
+	return false;
+    };
+    const auto waitForPcm = [&] (uintmax_t after) {
+	const auto until = std::chrono::steady_clock::now () + 2s;
+	std::error_code error;
+	while (std::chrono::steady_clock::now () < until) {
+	    if (const auto size = fs::file_size (pcm, error); !error && size > after) {
+		return size;
+	    }
+	    std::this_thread::sleep_for (5ms);
+	}
+	throw std::runtime_error ("isolated audio output did not write PCM");
+    };
+
+    drawAt (0.4f);
+    require (gl.pixel (30, 48) == background, "rectangle visible before the cue");
+    const auto beforeUpdate = waitForPcm (65536);
+    require (!audible (), "sound before the timeline cue");
+
+    expectStatus (lwe_scene_set_property (scene.handle, text ("position"), text ("100")));
+    callback.time = 0.8f;
+    scene.update (callback.time);
+    waitForPcm (beforeUpdate + 65536);
+    require (!audible (), "frame update played audio before rendering the cue frame");
+    callback.expectedInputs[0].visible = true;
+    callback.objects[0].visible = true;
+    render (scene, gl, callback);
+    ++callback.expectedFrame;
+    require (gl.pixel (30, 48) == rectangle, "crossed events must run in order before script update and drawing");
+    const auto until = std::chrono::steady_clock::now () + 2s;
+    while (!audible () && std::chrono::steady_clock::now () < until) {
+	std::this_thread::sleep_for (5ms);
+    }
+    require (audible (), "timeline cue did not reach the PCM output");
+
+    for (const float time : { 0.8f, 0.6f, 1.1f }) {
+	drawAt (time);
+	require (gl.pixel (30, 48) == rectangle, "single timeline replayed a delivered cue");
+    }
+    require (selected == 5, "every rendered cue frame must call the host selector");
+}
+
+void checkScriptAudioBuffers (const fs::path& project, const fs::path& assets, const GlContext& gl) {
+    TemporaryProject fixture (project);
+    const auto path = fixture.path / "scene.json";
+    std::ifstream input (path);
+    auto authored = nlohmann::json::parse (input);
+    input.close ();
+    authored["objects"][0]["origin"]["script"] = R"js(
+	const small = engine.registerAudioBuffers(engine.AUDIO_RESOLUTION_16);
+	const medium = engine.registerAudioBuffers(engine.AUDIO_RESOLUTION_32);
+	const large = engine.registerAudioBuffers(engine.AUDIO_RESOLUTION_64);
+	const held = small.average;
+	let valid = [small, medium, large].every((bands, i) =>
+	    ['average', 'left', 'right'].every(key =>
+		bands[key] instanceof Float32Array && bands[key].length === 16 * (2 ** i))
+	    && bands.left !== bands.right && bands.right !== bands.average && bands.average !== bands.left);
+	try { engine.registerAudioBuffers(16.5); valid = false; } catch (error) {}
+	let sampled = 0;
+	let mediaSample = 0;
+	engine.setTimeout(() => { sampled = held[15]; }, 0);
+	export function mediaPropertiesChanged(event) {
+	    if (event.title === 'Audio test') mediaSample = held[15];
+	}
+	export function update(value) {
+	    const current = held[15];
+	    const matches = engine.runtime === 1
+		? sampled === 0.25 && mediaSample === 0.25 && current === 0.25
+		    && small.left[15] === 0.5 && small.right[15] === 0
+		    && medium.left[31] === 0.5 && medium.right[31] === 0.25
+		    && large.left[63] === 0 && large.right[63] === 1.5 && large.average[63] === 0.75
+		: current === 0.5 && small.left[15] === 0.25 && small.right[15] === 0.75
+		    && medium.left.length === 0 && medium.right[31] === 0.125 && large.right[63] === 0;
+	    if (engine.runtime === 1) medium.left.buffer.transfer();
+	    return { x: valid && held === small.average && matches ? (engine.runtime === 1 ? 40 : 110) : 80,
+		     y: value.y, z: value.z };
+	}
+    )js";
+    std::ofstream (path) << authored;
+    const Scene scene (fixture.path, assets);
+    lwe_scene_audio_bands bands {};
+    bands.left.audio16[15] = 0.5f;
+    bands.left.audio32[31] = 0.5f;
+    bands.right.audio32[31] = 0.25f;
+    bands.right.audio64[63] = 1.5f;
+    scene.update (1, bands, "Audio test");
+    expectStatus (lwe_scene_render (scene.handle, &gl.target));
+    require (gl.pixel (40, 48) == rectangle, "script must see current audio in media, timer and update callbacks");
+    bands = {};
+    bands.left.audio16[15] = 0.25f;
+    bands.right.audio16[15] = 0.75f;
+    bands.right.audio32[31] = 0.125f;
+    scene.update (2, bands);
+    expectStatus (lwe_scene_render (scene.handle, &gl.target));
+    require (gl.pixel (110, 48) == rectangle, "retained audio array must contain the second frame's spectrum");
+}
+
+void checkShaderAudioUniforms (const fs::path& project, const GlContext& gl) {
+    TemporaryProject fixture (project);
+    std::ofstream (fixture.path / "shaders/rectangle.frag") << R"(
+	uniform float g_AudioSpectrum16Left[16];
+	uniform float g_AudioSpectrum16Right[16];
+	uniform float g_AudioSpectrum32Left[32];
+	uniform float g_AudioSpectrum32Right[32];
+	uniform float g_AudioSpectrum64Left[64];
+	uniform float g_AudioSpectrum64Right[64];
+	void main() {
+	    vec3 left = vec3(g_AudioSpectrum16Left[15], g_AudioSpectrum32Left[31], g_AudioSpectrum64Left[63]);
+	    vec3 right = vec3(g_AudioSpectrum16Right[15], g_AudioSpectrum32Right[31], g_AudioSpectrum64Right[63]);
+	    gl_FragColor = vec4(0.5 * (left - right) + vec3(0.5), 1.0);
+	}
+    )";
+    const Scene scene (fixture.path, fixture.path);
+    lwe_scene_audio_bands bands {};
+    bands.left.audio16[15] = 0.75f;
+    bands.right.audio16[15] = 0.25f;
+    bands.left.audio32[31] = 0.25f;
+    bands.right.audio32[31] = 0.75f;
+    bands.left.audio64[63] = 0.875f;
+    bands.right.audio64[63] = 0.125f;
+    const auto draw = [&] (float time, Pixel expected) {
+	scene.update (time, bands);
+	expectStatus (lwe_scene_render (scene.handle, &gl.target));
+	const auto actual = gl.pixel (80, 48);
+	for (size_t channel = 0; channel < actual.size (); ++channel) {
+	    require (std::abs (actual[channel] - expected[channel]) <= 1, "shader stereo spectrum differs");
+	}
+    };
+    draw (1, { 191, 64, 223, 255 });
+    std::swap (bands.left, bands.right);
+    draw (2, { 64, 191, 32, 255 });
+}
+
+void checkRepeatingTimelineEvents (
+    const fs::path& project, const fs::path& assets, const GlContext& gl, std::string_view mode,
+    const nlohmann::json& events, std::string_view trace, std::span<const std::pair<float, Pixel>> samples,
+    unsigned fps = 10, unsigned length = 10
+) {
+    TemporaryProject fixture (project);
+    const auto path = fixture.path / "scene.json";
+    std::ifstream input (path);
+    auto sceneJson = nlohmann::json::parse (input);
+    input.close ();
+    auto& objects = sceneJson.at ("objects");
+    objects.erase (1);
+    auto& object = objects.at (0);
+    auto& options = object.at ("origin").at ("animation").at ("options");
+    options["mode"] = mode;
+    options["events"] = events;
+    options["fps"] = fps;
+    options["length"] = length;
+    object.at ("visible")["script"]
+	= "let trace = ''; export function animationEvent(event) { trace += event.name; } "
+	  "export function update() { return trace === '" + std::string (trace) + "'; }";
+    std::ofstream (path) << sceneJson;
+
+    const Scene scene (fixture.path, assets);
+    for (const auto& [time, expected] : samples) {
+	scene.update (time);
+	expectStatus (lwe_scene_render (scene.handle, &gl.target));
+	require (gl.pixel (30, 48) == expected, std::string (mode) + " timeline event order or count changed");
+    }
+}
+
+void checkRepeatingTimelineEvents (const fs::path& project, const fs::path& assets, const GlContext& gl) {
+    const std::array<std::pair<float, Pixel>, 5> loop { { { 0.0f, background }, { 0.9f, background },
+	{ 1.0f, rectangle }, { 1.0f, rectangle }, { 2.1f, background } } };
+    checkRepeatingTimelineEvents (
+	project, assets, gl, "loop", nlohmann::json::array ({
+	    { { "frame", 0 }, { "name", "S" } }, { { "frame", 10 }, { "name", "E" } }
+	}), "SES", loop
+    );
+    constexpr float boundary = static_cast<float> (17.0 / 30.0);
+    const std::array<std::pair<float, Pixel>, 3> roundedLoop {{
+	{ std::nextafter (boundary, 0.0f), background },
+	{ boundary, rectangle },
+	{ boundary, rectangle },
+    }};
+    checkRepeatingTimelineEvents (
+	project, assets, gl, "loop", nlohmann::json::array ({
+	    { { "frame", 0 }, { "name", "S" } }, { { "frame", 17 }, { "name", "E" } }
+	}), "SES", roundedLoop, 30, 17
+    );
+    const std::array<std::pair<float, Pixel>, 4> mirror { { { 0.0f, background }, { 1.0f, background },
+	{ 2.0f, rectangle }, { 2.0f, rectangle } } };
+    checkRepeatingTimelineEvents (
+	project, assets, gl, "mirror", nlohmann::json::array ({
+	    { { "frame", 0 }, { "name", "S" } }, { { "frame", 4 }, { "name", "A" } },
+	    { { "frame", 4 }, { "name", "B" } }, { { "frame", 10 }, { "name", "E" } }
+	}), "SABEABS", mirror
+    );
+}
+
+void checkStartsPausedTimeline (
+    const fs::path& project, const fs::path& assets, const GlContext& gl, bool withCue, unsigned links = 0
+) {
+    TemporaryProject fixture (project);
+    const auto path = fixture.path / "scene.json";
+    std::ifstream input (path);
+    auto json = nlohmann::json::parse (input);
+    input.close ();
+    auto& objects = json.at ("objects");
+    objects.erase (1);
+    auto& options = objects.at (0).at ("origin").at ("animation").at ("options");
+    options["startpaused"] = true;
+    options["name"] = "position";
+    options["events"] = withCue ? nlohmann::json::array ({ { { "frame", 5 }, { "name", "cue" } } })
+				: nlohmann::json (nullptr);
+    if (links != 0) {
+	options["children"] = nlohmann::json::array ({ { { "key", "scale" } } });
+	auto child = objects[0]["origin"]["animation"];
+	child["options"].erase ("startpaused");
+	child["options"].erase ("name");
+	child["options"].erase ("children");
+	child["options"]["parent"] = { { "key", "origin" } };
+	child["options"]["events"] = nlohmann::json::array ({ { { "frame", 5 }, { "name", "cue" } } });
+	if (links == 2) {
+	    auto leaf = child;
+	    leaf["options"]["parent"]["key"] = "scale";
+	    objects[0]["angles"] = { { "value", "0 0 0" }, { "animation", std::move (leaf) } };
+	    child["options"].erase ("events");
+	    child["options"]["children"] = nlohmann::json::array ({ nlohmann::json { { "key", "angles" } } });
+	}
+	objects[0]["scale"] = { { "value", "1 1 1" }, { "animation", std::move (child) } };
+    }
+    if (links == 3) {
+	objects[0]["scale"]["animation"]["options"]["parent"]["key"] = "missing";
+    } else if (links == 4) {
+	options["parent"] = { { "key", "scale" } };
+	objects[0]["scale"]["animation"]["options"]["children"] = nlohmann::json::array ({ { { "key", "origin" } } });
+    }
+    objects.at (0).at ("visible")["script"] = R"(
+	let count = 0;
+	export function applyUserProperties(changed) {
+	    if (changed.position === 100) thisLayer.getAnimation('position').play();
+	}
+	export function animationEvent(event) { if (event.name === 'cue') ++count; }
+	export function update() { return count === 1; }
+    )";
+    std::ofstream (path) << json;
+    const Scene scene (fixture.path, assets);
+    const std::array<Eval::ObjectLayout, 1> objectsLayout { { { 1, Eval::ObjectKind::Image, {}, {}, {} } } };
+    const auto packet = assetLayout (objectsLayout);
+    Callback callback {
+	.layout = Eval::decodeAssetLayout (packet),
+	.scene = scene.handle,
+	.objects = { { 1, { 30, 48, 0 }, { 1, 1, 1 }, 0, false, {} } },
+	.expectedInputs = { { .origin = { 30, 48, 0 }, .scale = { 1, 1, 1 }, .angles = {}, .visible = false,
+			     .layers = {}, .scriptWroteVisible = true } },
+	.failure = {},
+    };
+    expectStatus (install (scene, packet, callback));
+    const auto draw = [&] (float time, std::optional<float> clock, Pixel expected) {
+	callback.time = time;
+	callback.expectedInputs[0].originTimelineTime = links == 4 ? std::nullopt : clock;
+	if (links == 1 || links == 2) {
+	    callback.expectedInputs[0].scaleTimelineTime = clock;
+	}
+	if (links == 2) {
+	    callback.expectedInputs[0].anglesTimelineTime = clock;
+	}
+	callback.expectedInputs[0].visible = expected == rectangle;
+	callback.objects[0].visible = expected == rectangle;
+	scene.update (time);
+	render (scene, gl, callback);
+	++callback.expectedFrame;
+	require (gl.pixel (30, 48) == expected, "start-paused cue did not follow the script playback clock");
+    };
+    draw (1.0f, std::nullopt, background);
+    expectStatus (lwe_scene_set_property (scene.handle, text ("position"), text ("100")));
+    draw (2.0f, 0.0f, background);
+    draw (2.25f, 0.25f, background);
+    const auto afterCue = withCue || links == 1 || links == 2 ? rectangle : background;
+    draw (2.5f, 0.5f, afterCue);
+    draw (3.0f, 1.0f, afterCue);
+}
+
+void checkCameraZoomTimeline (const fs::path& project, const fs::path& assets, const GlContext& gl) {
+    TemporaryProject fixture (project);
+    const auto path = fixture.path / "scene.json";
+    std::ifstream input (path);
+    auto sceneJson = nlohmann::json::parse (input);
+    input.close ();
+    auto& objects = sceneJson.at ("objects");
+    objects.erase (1);
+    objects.at (0)["name"] = "cue-target";
+    objects.at (0)["origin"] = "30 48 0";
+    objects.at (0)["visible"] = false;
+    objects.push_back (nlohmann::json::parse (R"json({
+	"id": 3727, "name": "Camera", "camera": "default",
+	"origin": {"value": "0 0 0", "animation": {"options": {
+	    "fps": 18, "length": 90, "mode": "single", "parent": {"key":"zoom"},
+	    "events": [{"frame":9,"name":"cue"}]
+	}}},
+	"zoom": {"value": 4.5, "animation": {"options": {
+	    "fps": 18, "length": 90, "mode": "single", "startpaused": true, "name":"zoom",
+	    "children": [{"key":"origin"}]
+	}}}
+    })json"));
+    objects.back ()["visible"] = { { "value", true }, { "script", R"js(
+	let trace = '';
+	export function applyUserProperties(changed) {
+	    if (changed.position === 100) {
+		trace += 'start';
+		thisLayer.getAnimation('zoom').play();
+	    }
+	}
+	export function animationEvent(event) {
+	    if (event.name === 'cue') {
+		trace += 'cue';
+		thisScene.getLayer('cue-target').visible = trace === 'startcue';
+	    }
+	}
+    )js" } };
+    std::ofstream (path) << sceneJson;
+    const Scene scene (fixture.path, assets);
+    const auto drawAt = [&] (float time, Pixel expected) {
+	scene.update (time);
+	expectStatus (lwe_scene_render (scene.handle, &gl.target));
+	require (gl.pixel (30, 48) == expected, "camera origin cue did not follow the zoom clock");
+    };
+    drawAt (1.0f, background);
+    expectStatus (lwe_scene_set_property (scene.handle, text ("position"), text ("100")));
+    drawAt (2.0f, background);
+    drawAt (2.49f, background);
+    drawAt (2.5f, rectangle);
+    drawAt (3.0f, rectangle);
+}
+
+void checkNonDrawingParent (const fs::path& project, const GlContext& gl, bool emptyText) {
+    TemporaryProject fixture (project);
+    const auto model = fixture.path / "models/rectangle.json";
+    std::ifstream input (model);
+    auto passthrough = nlohmann::json::parse (input);
+    input.close ();
+    passthrough["passthrough"] = true;
+    std::ofstream (fixture.path / "models/transform-parent.json") << passthrough;
+
+    const auto sceneFile = fixture.path / "scene.json";
+    std::ifstream sceneInput (sceneFile);
+    auto json = nlohmann::json::parse (sceneInput);
+    sceneInput.close ();
+    json["objects"] = nlohmann::json::array ({
+	{ { "id", 1 }, { "name", "Transform parent" }, { "image", "models/transform-parent.json" },
+	  { "origin", "40 48 0" }, { "size", "24 24" } },
+	{ { "id", 2 }, { "name", "Child image" }, { "image", "models/rectangle.json" },
+	  { "origin", "60 0 0" }, { "size", "24 24" }, { "parent", 1 } }
+    });
+    if (emptyText) {
+	auto& parent = json.at ("objects").at (0);
+	parent.erase ("image");
+	parent["text"] = "";
+    }
+    std::ofstream (sceneFile) << json;
+
+    const Scene scene (fixture.path, fixture.path);
+    const std::array<Eval::ObjectLayout, 2> objects {
+	{ { 1, emptyText ? Eval::ObjectKind::Text : Eval::ObjectKind::Image, {}, {}, {} }, { 2, Eval::ObjectKind::Image, 1, {}, {} } }
+    };
+    const auto packet = assetLayout (objects);
+    Callback callback {
+	.layout = Eval::decodeAssetLayout (packet),
+	.scene = scene.handle,
+	.objects = {
+	    { 1, { 40, 48, 0 }, { 1, 1, 1 }, 0, true, {} },
+	    { 2, { 100, 48, 0 }, { 1, 1, 1 }, 0, true, {} },
+	},
+	.expectedInputs = {
+	    { { 40, 48, 0 }, { 1, 1, 1 }, {}, true, {} },
+	    { { 60, 0, 0 }, { 1, 1, 1 }, {}, true, {} },
+	},
+	.failure = {},
+    };
+    expectStatus (install (scene, packet, callback));
+    scene.update (callback.time);
+    render (scene, gl, callback);
+    require (gl.pixel (40, 48) == background && gl.pixel (100, 48) == rectangle,
+	"non-drawing parent must contribute its transform without drawing pixels");
 }
 
 void checkLegacyStaticPuppet (const fs::path& project, const GlContext& gl) {
@@ -744,11 +1529,32 @@ int main (int argc, char** argv) {
 	const auto assets = root / "tests/rewrite/fixtures";
 	const auto projects = root / "tests/abi/fixtures/evaluation";
 	const GlContext gl;
+	checkEffectThumbnail (assets / "authored-size", projects.parent_path () / "media/cover.ppm", gl);
 	checkImageAndFrames (projects / "scripted-image", assets / "authored-size", gl);
 	checkText (assets / "parented-text", gl);
-	checkTextScriptRevisions (projects / "scripted-text", assets / "authored-size", assets / "parented-text", gl);
+	checkTextScriptWritesBeforeEvaluation (projects / "scripted-text", assets / "authored-size", assets / "parented-text", gl);
+	checkScriptPropertyNotifications (projects / "property-script", assets / "authored-size", gl);
+	checkScriptAudioBuffers (projects / "property-script", assets / "authored-size", gl);
+	checkShaderAudioUniforms (assets / "authored-size", gl);
+	checkTimelineEvent (projects / "timeline-event", assets / "authored-size",
+	    projects.parent_path () / "sound-once/tone.wav", gl);
+	checkRepeatingTimelineEvents (projects / "timeline-event", assets / "authored-size", gl);
+	checkStartsPausedTimeline (projects / "timeline-event", assets / "authored-size", gl, true);
+	checkStartsPausedTimeline (projects / "timeline-event", assets / "authored-size", gl, false);
+	checkStartsPausedTimeline (projects / "timeline-event", assets / "authored-size", gl, false, 1);
+	checkStartsPausedTimeline (projects / "timeline-event", assets / "authored-size", gl, false, 2);
+	checkStartsPausedTimeline (projects / "timeline-event", assets / "authored-size", gl, false, 3);
+	checkStartsPausedTimeline (projects / "timeline-event", assets / "authored-size", gl, false, 4);
+	checkCameraZoomTimeline (projects / "timeline-event", assets / "authored-size", gl);
+	checkEvaluatedCameraProjection (assets / "authored-size", gl);
+	checkEvaluatedCameraProjection (assets / "authored-size", gl, 1e-30f);
+	checkSelectedCameraViewOverride (assets / "authored-size", gl);
 	checkPuppet (assets / "puppet-effects", gl);
+	checkEffectVisibility (assets / "puppet-effects", gl);
+	checkEvaluatedAlpha (assets / "authored-size", gl);
 	checkLegacyStaticPuppet (assets / "puppet-effects", gl);
+	checkNonDrawingParent (assets / "authored-size", gl, false);
+	checkNonDrawingParent (assets / "authored-size", gl, true);
 	require (glGetError () == GL_NO_ERROR, "OpenGL error after evaluation tests");
 	std::cout << "external evaluation snapshots, frame recovery, and Image/Text/puppet pixels verified\n";
 	return EXIT_SUCCESS;

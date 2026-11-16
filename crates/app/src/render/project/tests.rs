@@ -33,7 +33,7 @@ impl Fixture {
     }
 
     fn submit(&self, service: &mut ProjectPreparer) -> io::Result<ProjectTicket> {
-        service.submit(self.0.clone(), self.0.clone(), 3)
+        service.submit(self.0.clone(), self.0.clone(), 3, vec![])
     }
 }
 impl Drop for Fixture {
@@ -54,14 +54,32 @@ fn wait_for<T>(mut poll: impl FnMut() -> Option<T>) -> T {
 }
 
 #[test]
-fn video_type_is_rejected_explicitly() {
+fn video_project_requires_the_declared_media_file() {
     let fixture = Fixture::new("video", "test.mp4");
     let mut service = ProjectPreparer::new(Budget::default());
     let mut ticket = fixture.submit(&mut service).unwrap();
     let error = wait_for(|| ticket.poll()).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
-    assert!(error.to_string().contains("Video"));
+    assert_eq!(error.kind(), io::ErrorKind::NotFound);
+    assert!(error.to_string().contains("test.mp4"));
     assert!(ticket.poll().is_none());
+}
+
+#[test]
+fn video_project_holds_the_encoded_media_budget_until_drop() {
+    let fixture = Fixture::new("video", "movie.mp4");
+    let bytes = vec![1; 2 * MAX_DOCUMENT_BYTES as usize];
+    fs::write(fixture.0.join("movie.mp4"), &bytes).unwrap();
+    let budget = Budget::new(PARSE_RESERVATION).unwrap();
+    let mut service = ProjectPreparer::new(budget.clone());
+    let mut ticket = fixture.submit(&mut service).unwrap();
+    let project = wait_for(|| ticket.poll()).unwrap();
+    let LoadedKind::Video(asset) = project.kind else {
+        panic!("expected Video project");
+    };
+    assert_eq!(asset.encoded_bytes(), bytes.len());
+    assert_eq!(budget.used(), bytes.len());
+    drop(asset);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -73,6 +91,62 @@ fn submitted_scene_requires_the_declared_scene_document() {
     let error = wait_for(|| ticket.poll()).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
     assert!(error.to_string().contains("declared.json"));
+}
+
+fn raw_property(name: &str, value: &str) -> RawProperty {
+    RawProperty {
+        name: wallpaperengine_protocol::PropertyName::new(name).unwrap(),
+        value: value.into(),
+    }
+}
+
+#[test]
+fn scene_preparation_forwards_known_raw_properties_to_the_native_plan() {
+    let fixture = Fixture::scene();
+    fs::write(
+        fixture.0.join("project.json"),
+        r#"{"type":"scene","title":"fixture","file":"scene.json","general":{"properties":{
+            "position":{"type":"slider","value":30,"min":0,"max":160}
+        }}}"#,
+    )
+    .unwrap();
+    let override_position = raw_property("position", "+1.25e2");
+    let mut service = ProjectPreparer::new(Budget::default());
+    let mut ticket = service
+        .submit(
+            fixture.0.clone(),
+            fixture.0.clone(),
+            3,
+            vec![
+                raw_property("missing", "anything"),
+                override_position.clone(),
+            ],
+        )
+        .unwrap();
+    let project = wait_for(|| ticket.poll()).unwrap();
+    let LoadedKind::Scene { properties, .. } = project.kind else {
+        panic!("expected Scene project");
+    };
+    assert_eq!(properties, [override_position]);
+}
+
+#[test]
+fn web_and_video_preparation_reject_raw_property_overrides() {
+    for kind in ["web", "video"] {
+        let fixture = Fixture::new(kind, "unused");
+        let mut service = ProjectPreparer::new(Budget::default());
+        let mut ticket = service
+            .submit(
+                fixture.0.clone(),
+                fixture.0.clone(),
+                3,
+                vec![raw_property("position", "100")],
+            )
+            .unwrap();
+        let error = wait_for(|| ticket.poll()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{kind}");
+        assert!(error.to_string().contains("only supported for Scene"));
+    }
 }
 
 #[test]
@@ -95,10 +169,10 @@ fn scene_callback_retains_its_budget_and_evaluates_after_worker_and_sources_exit
     let budget = Budget::default();
     let mut service = ProjectPreparer::new(budget.clone());
     let mut ticket = service
-        .submit(fixture.0.clone(), common.0.clone(), 73)
+        .submit(fixture.0.clone(), common.0.clone(), 73, vec![])
         .unwrap();
     let result = wait_for(|| ticket.poll()).unwrap();
-    let LoadedKind::Scene(evaluation) = result.kind else {
+    let LoadedKind::Scene { evaluation, .. } = result.kind else {
         panic!("expected Scene evaluation");
     };
     drop(ticket);
@@ -107,7 +181,7 @@ fn scene_callback_retains_its_budget_and_evaluates_after_worker_and_sources_exit
     drop(fixture);
 
     let before_runtime = budget.used();
-    let (layout, runtime) = evaluation.into_runtime();
+    let (layout, runtime, _) = evaluation.into_runtime();
     let held = budget.used();
     assert!(held > 0 && held < super::super::scene_evaluation::PREPARATION_RESERVATION);
     assert!(
@@ -138,6 +212,9 @@ fn scene_callback_retains_its_budget_and_evaluates_after_worker_and_sources_exit
         revision: 3,
     };
     let local = |x, visible| FrameObjectInput {
+        origin_timeline_time: None,
+        script_wrote_origin: false,
+        object_tracks: Default::default(),
         local: LocalObjectSnapshot {
             origin: [x, 0.0, 0.0].into(),
             scale: [1.0; 3].into(),
@@ -173,7 +250,7 @@ fn scene_callback_retains_its_budget_and_evaluates_after_worker_and_sources_exit
 }
 
 #[test]
-fn scene_worker_hands_imported_puppet_to_native_after_mdl_removal() {
+fn scene_worker_hands_project_and_puppet_to_native_after_source_removal() {
     use wallpaperengine_scene::{Config, Generation, Preparation, Request};
 
     fn copy_tree(source: &Path, target: &Path) {
@@ -193,16 +270,36 @@ fn scene_worker_hands_imported_puppet_to_native_after_mdl_removal() {
     let source =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/rewrite/fixtures/puppet-effects");
     copy_tree(&source, &fixture.0);
+    let scene_path = fixture.0.join("scene.json");
+    let mut scene: serde_json::Value =
+        serde_json::from_slice(&fs::read(&scene_path).unwrap()).unwrap();
+    scene["objects"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "id": 3, "name": "external", "particle": "parent.json"
+        }));
+    fs::write(&scene_path, scene.to_string()).unwrap();
+    fs::write(fixture.0.join("parent.json"), r#"{"material":"materials/mirror.json","children":[{"type":"unknown"},{"type":"eventspawn","particle":"child.json"}]}"#).unwrap();
+    fs::write(
+        fixture.0.join("child.json"),
+        r#"{"material":"materials/mirror.json"}"#,
+    )
+    .unwrap();
     let budget = Budget::default();
     let mut projects = ProjectPreparer::new(budget.clone());
     let mut ticket = fixture.submit(&mut projects).unwrap();
     let project = wait_for(|| ticket.poll()).unwrap();
-    let LoadedKind::Scene(mut evaluation) = project.kind else {
+    let LoadedKind::Scene { mut evaluation, .. } = project.kind else {
         panic!("expected prepared Scene");
     };
     drop(ticket);
     assert!(projects.shutdown());
+    fs::remove_file(fixture.0.join("project.json")).unwrap();
+    fs::remove_file(fixture.0.join("scene.json")).unwrap();
     fs::remove_file(fixture.0.join("models/card.mdl")).unwrap();
+    fs::remove_file(fixture.0.join("parent.json")).unwrap();
+    fs::remove_file(fixture.0.join("child.json")).unwrap();
     let preparation = Preparation::new(
         Config {
             unused_cache_bytes: 0,
@@ -239,6 +336,15 @@ fn scene_worker_hands_imported_puppet_to_native_after_mdl_removal() {
             .iter()
             .any(|shader| shader.pass_id == "object/2/puppet")
     );
+    for pass in ["object/3/particle", "object/3/child/1/particle"] {
+        assert!(
+            prepared
+                .shaders()
+                .iter()
+                .any(|shader| shader.pass_id == pass),
+            "{pass}"
+        );
+    }
     drop(prepared);
     drop(preparation);
     drop(evaluation);
@@ -262,7 +368,7 @@ fn scene_preparation_releases_reservation_on_failure_or_cancellation() {
     let root = fixture.0.clone();
     let ticket = service
         .submit_job(move |budget, cancel| {
-            let classified = classify(root.clone(), budget, cancel)?;
+            let classified = classify(root.clone(), vec![], budget, cancel)?;
             classified_send.send(()).unwrap();
             resume_recv.recv_timeout(Duration::from_secs(3)).unwrap();
             let error = classified.prepare(&root, 1, budget, cancel).unwrap_err();
@@ -295,16 +401,13 @@ fn web_uses_the_declared_nested_entry_and_preserves_literal_url_characters() {
     let budget = Budget::new(PARSE_RESERVATION).unwrap();
     let mut service = ProjectPreparer::new(budget.clone());
     let root = fixture.0.clone();
-    let mut ticket = service
-        .submit_job(move |budget, cancel| {
-            classify_with_host(root, budget, cancel, Some("/trusted/web-host"))?.prepare(
-                Path::new("/unused/common-assets"),
-                3,
-                budget,
-                cancel,
-            )
-        })
-        .unwrap();
+    let mut ticket =
+        service
+            .submit_job(move |budget, cancel| {
+                classify_with_host(root, vec![], budget, cancel, Some("/trusted/web-host"))?
+                    .prepare(Path::new("/unused/common-assets"), 3, budget, cancel)
+            })
+            .unwrap();
     let result = wait_for(|| ticket.poll()).unwrap();
     assert_eq!(result.root, fixture.0.canonicalize().unwrap());
     let LoadedKind::Web { entry, host } = result.kind else {
@@ -322,16 +425,17 @@ fn web_needs_the_absolute_build_time_host_without_affecting_scene() {
     fs::write(web.0.join("page.html"), "entry").unwrap();
     let cancel = AtomicBool::new(false);
     let budget = Budget::default();
-    let error = classify_with_host(web.0.clone(), &budget, &cancel, None).unwrap_err();
+    let error = classify_with_host(web.0.clone(), vec![], &budget, &cancel, None).unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
     assert!(error.to_string().contains("LWE_WEB_HOST"));
-    assert!(classify_with_host(web.0.clone(), &budget, &cancel, Some("web-host")).is_err(),);
-    assert_eq!(
-        classify_with_host(scene.0.clone(), &budget, &cancel, None)
-            .unwrap()
-            .kind,
-        ClassifiedKind::Scene(AssetName::new("scene.json").unwrap()),
-    );
+    assert!(classify_with_host(web.0.clone(), vec![], &budget, &cancel, Some("web-host")).is_err(),);
+    let classified = classify_with_host(scene.0.clone(), vec![], &budget, &cancel, None).unwrap();
+    assert!(matches!(
+        classified.kind,
+        ClassifiedKind::Scene { name, properties, metadata, .. }
+            if name.as_bytes() == b"scene.json"
+                && properties.is_empty() && metadata.file == "scene.json"
+    ));
 }
 
 #[test]
@@ -355,6 +459,7 @@ fn escaping_symlinks_and_noncanonical_entries_are_rejected() {
         assert!(
             classify_with_host(
                 fixture.0.clone(),
+                vec![],
                 &budget,
                 &cancel,
                 Some("/trusted/web-host")
@@ -366,7 +471,7 @@ fn escaping_symlinks_and_noncanonical_entries_are_rejected() {
     let fixture = Fixture::new("scene", "scene.json");
     fs::remove_file(fixture.0.join("project.json")).unwrap();
     symlink(other.0.join("project.json"), fixture.0.join("project.json")).unwrap();
-    assert!(classify(fixture.0.clone(), &budget, &cancel).is_err());
+    assert!(classify(fixture.0.clone(), vec![], &budget, &cancel).is_err());
     assert_eq!(budget.used(), 0);
 }
 
@@ -380,7 +485,7 @@ fn canonical_root_must_be_representable_in_the_native_path_contract() {
     let alias = fixture.0.join("utf8-alias");
     symlink(target, &alias).unwrap();
     let mut service = ProjectPreparer::new(Budget::default());
-    let mut ticket = service.submit(alias, fixture.0.clone(), 3).unwrap();
+    let mut ticket = service.submit(alias, fixture.0.clone(), 3, vec![]).unwrap();
     assert_eq!(
         wait_for(|| ticket.poll()).unwrap_err().kind(),
         io::ErrorKind::InvalidInput,
@@ -395,7 +500,7 @@ fn metadata_bounds_apply_to_source_bytes_and_token_count() {
     let metadata = fixture.0.join("project.json");
     let file = fs::OpenOptions::new().write(true).open(&metadata).unwrap();
     file.set_len(MAX_DOCUMENT_BYTES + 1).unwrap();
-    let error = classify(fixture.0.clone(), &budget, &cancel).unwrap_err();
+    let error = classify(fixture.0.clone(), vec![], &budget, &cancel).unwrap_err();
     assert!(error.to_string().contains("LimitExceeded"));
     let json = serde_json::json!({
         "type": "scene",
@@ -404,7 +509,7 @@ fn metadata_bounds_apply_to_source_bytes_and_token_count() {
         "padding": vec![0; LIMITS.max_entries as usize + 1],
     });
     fs::write(metadata, json.to_string()).unwrap();
-    let error = classify(fixture.0.clone(), &budget, &cancel).unwrap_err();
+    let error = classify(fixture.0.clone(), vec![], &budget, &cancel).unwrap_err();
     assert!(error.to_string().contains("LimitExceeded"));
     assert_eq!(budget.used(), 0);
 }
@@ -415,13 +520,15 @@ fn metadata_reserves_from_the_existing_cpu_budget() {
     let budget = Budget::new(PARSE_RESERVATION).unwrap();
     let unrelated = budget.reserve(1).unwrap();
     let cancel = AtomicBool::new(false);
-    let error = classify(fixture.0.clone(), &budget, &cancel).unwrap_err();
+    let error = classify(fixture.0.clone(), vec![], &budget, &cancel).unwrap_err();
     assert!(error.to_string().contains("CPU budget"));
     assert_eq!(budget.used(), 1);
     drop(unrelated);
     assert!(matches!(
-        classify(fixture.0.clone(), &budget, &cancel).unwrap().kind,
-        ClassifiedKind::Scene(_),
+        classify(fixture.0.clone(), vec![], &budget, &cancel)
+            .unwrap()
+            .kind,
+        ClassifiedKind::Scene { .. },
     ));
     assert_eq!(budget.used(), 0);
 }
@@ -482,7 +589,7 @@ fn cancellation_waits_for_workers_and_preserves_the_two_job_bound() {
     let mut ticket = fixture.submit(&mut service).unwrap();
     assert!(matches!(
         wait_for(|| ticket.poll()).unwrap().kind,
-        LoadedKind::Scene(_)
+        LoadedKind::Scene { .. }
     ));
 }
 
@@ -506,7 +613,7 @@ fn worker_panic_is_unverified_even_when_its_reservation_is_released() {
     let mut ticket = fixture.submit(&mut service).unwrap();
     assert!(matches!(
         wait_for(|| ticket.poll()).unwrap().kind,
-        LoadedKind::Scene(_)
+        LoadedKind::Scene { .. }
     ));
     assert!(!service.shutdown());
     assert!(!service.shutdown());

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "RenderSettings.h"
+#include "WallpaperEngine/Data/Assets/Types.h"
 
 namespace WallpaperEngine {
 namespace Assets {
@@ -34,6 +35,9 @@ namespace Render {
 	void setPause (bool newState) const;
 	void setFrame (const RenderFrame& frame);
 	void setAssetLocators (std::vector<const Assets::AssetLocator*> assetLocators);
+	void setImportedTextures (
+	    std::map<std::string, Data::Assets::TextureUniquePtr> textures, const Assets::AssetLocator& locator
+	);
 	[[nodiscard]] const RenderSettings& getSettings () const;
 	[[nodiscard]] const RenderFrame& getFrame () const;
 	[[nodiscard]] const std::vector<const Assets::AssetLocator*>& getAssetLocators () const;

@@ -1,5 +1,9 @@
 use super::{CheckedReader, ErrorKind, ParseError, ReadBudget, checked_range};
-use std::io::{Read, Seek};
+use std::{
+    fs::File,
+    io::{Read, Seek},
+    sync::Arc,
+};
 
 /// A canonical, root-relative Linux asset name. Raw non-UTF-8 names are preserved.
 /// Empty, dot and parent components are rejected rather than silently normalized.
@@ -73,6 +77,14 @@ impl PackageIndex {
     }
     pub fn find(&self, name: &[u8]) -> Option<&PackageEntry> {
         self.entries.iter().find(|entry| entry.name == name)
+    }
+    pub(super) fn retained_bytes(&self) -> usize {
+        self.entries.capacity() * std::mem::size_of::<PackageEntry>()
+            + self
+                .entries
+                .iter()
+                .map(|entry| entry.name.capacity())
+                .sum::<usize>()
     }
     /// Parse the table only. Entry payloads are never read or expanded here.
     pub fn parse<R: Read + Seek>(
@@ -174,9 +186,10 @@ fn table_bytes<R: Read + Seek>(
 
 /// Keeps a validated index paired with its source. No API permits substituting
 /// another source after parsing. Caller-owned streams must remain byte-stable.
+#[derive(Debug)]
 pub struct PackageAssets<R> {
     source: R,
-    index: PackageIndex,
+    index: Arc<PackageIndex>,
     limits: InputLimits,
 }
 impl<R: Read + Seek> PackageAssets<R> {
@@ -188,7 +201,7 @@ impl<R: Read + Seek> PackageAssets<R> {
         let index = PackageIndex::parse(&mut source, limits, budget)?;
         Ok(Self {
             source,
-            index,
+            index: Arc::new(index),
             limits,
         })
     }
@@ -202,12 +215,11 @@ impl<R: Read + Seek> PackageAssets<R> {
     ) -> Result<Vec<u8>, ParseError> {
         self.read_bounded(name, u64::MAX, budget)
     }
-    pub(super) fn read_bounded(
-        &mut self,
+    pub(super) fn open_entry<'a, 'b>(
+        &'a mut self,
         name: &(impl AsRef<[u8]> + ?Sized),
-        max_bytes: u64,
-        budget: &mut ReadBudget<'_>,
-    ) -> Result<Vec<u8>, ParseError> {
+        budget: &'a mut ReadBudget<'b>,
+    ) -> Result<CheckedReader<'a, 'b, &'a mut R>, ParseError> {
         budget.checkpoint(0)?;
         let name = name.as_ref();
         if name.len() as u64 > u64::from(self.limits.max_string_bytes) {
@@ -217,8 +229,33 @@ impl<R: Read + Seek> PackageAssets<R> {
             .index
             .find(name)
             .ok_or_else(|| ParseError::new(0, ErrorKind::NotFound))?;
-        let mut reader = CheckedReader::new(&mut self.source, budget)?;
-        reader.seek(entry.offset)?;
-        reader.bytes(entry.length, self.limits.max_asset_bytes.min(max_bytes))
+        CheckedReader::from_range(
+            &mut self.source,
+            entry.offset..entry.offset + entry.length,
+            budget,
+        )
+    }
+
+    pub(super) fn read_bounded(
+        &mut self,
+        name: &(impl AsRef<[u8]> + ?Sized),
+        max_bytes: u64,
+        budget: &mut ReadBudget<'_>,
+    ) -> Result<Vec<u8>, ParseError> {
+        let max_bytes = self.limits.max_asset_bytes.min(max_bytes);
+        let mut reader = self.open_entry(name, budget)?;
+        reader.bytes(reader.length(), max_bytes)
+    }
+}
+
+impl PackageAssets<File> {
+    // The recipient uses positional reads, so this duplicate may share the
+    // same open file description without disturbing the parser's cursor.
+    pub(super) fn share(&self) -> Result<(File, Arc<PackageIndex>), ParseError> {
+        let file = self
+            .source
+            .try_clone()
+            .map_err(|error| ParseError::io(0, error))?;
+        Ok((file, self.index.clone()))
     }
 }

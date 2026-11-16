@@ -29,7 +29,7 @@ def extract(source, start, end):
 def generate():
     image = extract(
         (DATA / "Parsers/ObjectParser.cpp").read_text(),
-        "ImageUniquePtr\nObjectParser::parseImage",
+        "namespace {\nstd::vector<ImageEffectUniquePtr> importImageEffects",
         "\nParticleUniquePtr ObjectParser::parseParticle",
     )
     texture_map = extract(

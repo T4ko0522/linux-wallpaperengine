@@ -164,6 +164,8 @@ struct AudioStream::Playback {
 	    } catch (...) {
 		// End playback if decoding or buffering fails on the worker.
 	    }
+	    const std::lock_guard lock (mutex);
+	    decoded = true;
 	});
     }
 
@@ -247,6 +249,7 @@ struct AudioStream::Playback {
     std::mutex mutex;
     std::condition_variable_any space;
     std::deque<std::vector<uint8_t>> pcm;
+    bool decoded = false;
     size_t queued = 0;
     size_t offset = 0;
     std::jthread worker;
@@ -266,6 +269,11 @@ AudioStream::AudioStream (AudioContext& audio, Data::Utils::ReadStreamSharedPtr 
 AudioStream::~AudioStream () {
     // The device lock waits for an in-flight callback before playback state can be released.
     this->m_audio.getDriver ().removeStream (*this);
+}
+
+bool AudioStream::finished () const {
+    const std::lock_guard lock (m_playback->mutex);
+    return m_playback->decoded && m_playback->pcm.empty ();
 }
 
 void AudioStream::mix (uint8_t* destination, const int length, const int volume) noexcept {

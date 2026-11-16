@@ -1,11 +1,14 @@
-//! One CPU evaluation of caller-resolved frame inputs. No property or script scheduling.
+//! One CPU evaluation of frame inputs, including authored transform timelines.
+use super::camera_path::{CameraPathTrack, CameraPaths, CameraPose};
 use super::{
     AssetLayout, HierarchyError, HierarchyLimits, LocalObjectSnapshot, ObjectLayout,
-    PreparedPuppet, PuppetError, PuppetLayer, PuppetLayout, PuppetLimits, ResolvedObjectSnapshot,
-    SceneHierarchy, TransportError,
+    PreparedPuppet, PreparedTimeline, PuppetError, PuppetLayer, PuppetLayout, PuppetLimits,
+    ResolvedObjectSnapshot, SceneHierarchy, TimelineError, TransportError,
 };
-use crate::input::{AssetDocument, Mdl, ObjectAssetLinks, SceneAssetGraph};
-use glam::Vec3;
+use crate::input::{
+    AssetDocument, Mdl, ObjectAssetLinks, ReadBudget, SceneAssetGraph, SettingValue, UserSetting,
+};
+use glam::{DVec3, Quat, Vec3};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -38,6 +41,8 @@ pub struct FrameEvaluationLimits {
     pub max_layers: usize,
     /// Total raw MDL bytes hashed across the unique puppet assets.
     pub max_mdl_hash_bytes: usize,
+    /// Total retained timeline keys and camera path descriptors.
+    pub max_timeline_keys: usize,
 }
 /// Resolved dynamic channels, in the Image's authored animation-layer order.
 /// The additive flag remains authored and is taken from the scene input.
@@ -47,11 +52,50 @@ pub struct AnimationLayerSnapshot {
     pub rate: f32,
     pub blend: f32,
     pub visible: bool,
+    pub clip_time: Option<f32>,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct FrameObjectInput<'a> {
     pub local: LocalObjectSnapshot,
     pub layers: &'a [AnimationLayerSnapshot],
+    pub origin_timeline_time: Option<f32>,
+    pub script_wrote_origin: bool,
+    pub object_tracks: ObjectTrackInput,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ObjectTrackInput {
+    pub scale_time: Option<f32>,
+    pub angles_time: Option<f32>,
+    pub script_wrote_scale: bool,
+    pub script_wrote_angles: bool,
+    pub visibility_time: Option<f32>,
+    pub script_wrote_visible: bool,
+    pub alpha: f32,
+    pub alpha_time: Option<f32>,
+    pub script_wrote_alpha: bool,
+    pub zoom: f32,
+    pub zoom_time: Option<f32>,
+    pub script_wrote_zoom: bool,
+}
+
+impl Default for ObjectTrackInput {
+    fn default() -> Self {
+        Self {
+            scale_time: None,
+            angles_time: None,
+            script_wrote_scale: false,
+            script_wrote_angles: false,
+            visibility_time: None,
+            script_wrote_visible: false,
+            alpha: 1.0,
+            alpha_time: None,
+            script_wrote_alpha: false,
+            zoom: 1.0,
+            zoom_time: None,
+            script_wrote_zoom: false,
+        }
+    }
 }
 #[derive(Debug, Clone, Copy)]
 pub struct FrameSnapshot<'a> {
@@ -83,6 +127,10 @@ pub enum FrameEvaluationError {
         slot: usize,
         layer: usize,
     },
+    Timeline {
+        slot: usize,
+        cause: TimelineError,
+    },
     Hierarchy(HierarchyError),
     Transport(TransportError),
     Puppet {
@@ -98,6 +146,7 @@ impl std::fmt::Display for FrameEvaluationError {
 impl std::error::Error for FrameEvaluationError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Timeline { cause, .. } => Some(cause),
             Self::Hierarchy(e) => Some(e),
             Self::Transport(e) => Some(e),
             Self::Puppet { cause, .. } => Some(cause),
@@ -111,6 +160,7 @@ pub struct FrameObjectOutput {
     id: i32,
     transform: ResolvedObjectSnapshot,
     puppet_positions: Option<Vec<Vec3>>,
+    alpha: f32,
 }
 impl FrameObjectOutput {
     pub(super) fn from_parts(
@@ -118,12 +168,14 @@ impl FrameObjectOutput {
         id: i32,
         transform: ResolvedObjectSnapshot,
         puppet_positions: Option<Vec<Vec3>>,
+        alpha: f32,
     ) -> Self {
         Self {
             slot,
             id,
             transform,
             puppet_positions,
+            alpha,
         }
     }
     pub fn slot(&self) -> usize {
@@ -138,23 +190,38 @@ impl FrameObjectOutput {
     pub fn puppet_positions(&self) -> Option<&[Vec3]> {
         self.puppet_positions.as_deref()
     }
+    pub fn alpha(&self) -> f32 {
+        self.alpha
+    }
 }
 #[derive(Debug)]
 pub struct EvaluatedFrame {
     key: FrameKey,
     layout_digest: [u8; 32],
     objects: Vec<FrameObjectOutput>,
+    camera_zoom: f32,
+    camera_origin: Vec3,
+    camera_orientation: Quat,
+    camera_selected: bool,
 }
 impl EvaluatedFrame {
     pub(super) fn from_parts(
         key: FrameKey,
         layout_digest: [u8; 32],
         objects: Vec<FrameObjectOutput>,
+        camera_zoom: f32,
+        camera_origin: Vec3,
+        camera_orientation: Quat,
+        camera_selected: bool,
     ) -> Self {
         Self {
             key,
             layout_digest,
             objects,
+            camera_zoom,
+            camera_origin,
+            camera_orientation,
+            camera_selected,
         }
     }
     pub(super) fn layout_digest(&self) -> [u8; 32] {
@@ -166,15 +233,48 @@ impl EvaluatedFrame {
     pub fn objects(&self) -> &[FrameObjectOutput] {
         &self.objects
     }
+    pub fn camera_zoom(&self) -> f32 {
+        self.camera_zoom
+    }
+    pub fn camera_origin(&self) -> Vec3 {
+        self.camera_origin
+    }
+    pub fn camera_orientation(&self) -> Quat {
+        self.camera_orientation
+    }
+    pub fn camera_selected(&self) -> bool {
+        self.camera_selected
+    }
 }
-/// Compiled topology, with borrowed or shared ownership of immutable puppet inputs.
-/// Results are returned only when the whole frame succeeds. This type neither
-/// publishes results nor enforces frame ordering; the future adapter owns that.
+struct TransformTimeline {
+    timeline: PreparedTimeline,
+    authored: Vec3,
+}
+
+#[derive(Default)]
+struct ObjectTimelines {
+    transforms: [Option<Box<TransformTimeline>>; 3],
+    visibility: Option<Box<(bool, PreparedTimeline)>>,
+    alpha: Option<Box<(f32, PreparedTimeline)>>,
+    camera: Option<CameraZoom>,
+}
+
+struct CameraZoom {
+    authored: f32,
+    timeline: Option<Box<PreparedTimeline>>,
+}
+
+/// Compiled topology and per-session camera path playback.
+/// The caller supplies frames in playback order and reuses the frame tag for
+/// revisions, which sample the same path time.
 pub struct SceneFrameEvaluator<'a> {
     assets: AssetLayout,
     hierarchy: SceneHierarchy,
     puppet_slots: Vec<Option<usize>>,
     puppets: Vec<PreparedPuppet<'a>>,
+    object_timelines: Vec<ObjectTimelines>,
+    effect_visibility: BTreeMap<(i32, u32), (bool, PreparedTimeline)>,
+    camera_paths: Option<CameraPaths>,
 }
 
 impl SceneFrameEvaluator<'static> {
@@ -217,6 +317,11 @@ impl<'a> SceneFrameEvaluator<'a> {
         let mut layout = reserved(graph.objects().len())?;
         let mut puppet_slots = reserved(graph.objects().len())?;
         let mut puppets = reserved(graph.objects().len())?;
+        let mut object_timelines = reserved(graph.objects().len())?;
+        let mut effect_visibility = BTreeMap::new();
+        let mut camera_paths = Vec::new();
+        let mut remaining_keys = limits.max_timeline_keys;
+        let timeline_budget = ReadBudget::new(0, cancel);
         let mut cache = BTreeMap::new();
         let mut pose_vertices = 0usize;
         let mut layer_count = 0usize;
@@ -229,6 +334,133 @@ impl<'a> SceneFrameEvaluator<'a> {
             .enumerate()
         {
             checkpoint(cancel)?;
+            let common = &object.common;
+            let (scale, angles, visible) = if let Some(image) = object.image() {
+                (&image.scale, Some(&image.angles), &image.visible)
+            } else if let Some(text) = object.text() {
+                (&text.scale, None, &text.visible)
+            } else if let Some(particle) = object.particle() {
+                (&particle.scale, Some(&particle.angles), &particle.visible)
+            } else {
+                (&common.scale, Some(&common.angles), &common.visible)
+            };
+            let mut tracks = ObjectTimelines::default();
+            let alpha = object
+                .image()
+                .map(|image| &image.alpha)
+                .or_else(|| object.text().map(|text| &text.alpha));
+            let settings = [
+                ("origin", Some(&common.origin)),
+                ("scale", Some(scale)),
+                ("angles", angles),
+                ("visible", Some(visible)),
+                ("alpha", alpha),
+                ("zoom", object.camera_zoom()),
+            ];
+            let linked = |key: &str, setting: &UserSetting| {
+                super::timeline::linked_start_paused(key, setting, settings.len(), |parent| {
+                    settings
+                        .iter()
+                        .find(|(name, _)| *name == parent)
+                        .and_then(|(_, setting)| *setting)
+                })
+            };
+            if let Some(setting) = alpha {
+                let authored = match setting.value {
+                    SettingValue::Int(value) => Some(value as f32),
+                    SettingValue::Float(value) => Some(value),
+                    _ => None,
+                };
+                if let Some(authored) = authored {
+                    tracks.alpha = compile_track(
+                        setting,
+                        1,
+                        &mut remaining_keys,
+                        &timeline_budget,
+                        linked("alpha", setting),
+                    )
+                    .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
+                    .map(|timeline| Box::new((authored, timeline)));
+                }
+            }
+            if let Some(setting) = object.camera_zoom() {
+                let authored = match setting.value {
+                    SettingValue::Int(value) => value as f32,
+                    SettingValue::Float(value) => value,
+                    _ => 1.0,
+                };
+                let timeline = compile_track(
+                    setting,
+                    1,
+                    &mut remaining_keys,
+                    &timeline_budget,
+                    linked("zoom", setting),
+                )
+                .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
+                .map(Box::new);
+                tracks.camera = Some(CameraZoom { authored, timeline });
+                if let Some(document) = links
+                    .camera_paths()
+                    .filter(|document| !document.input.is_empty())
+                    && let Some(path) = CameraPathTrack::compile(
+                        slot,
+                        &document.input,
+                        &mut remaining_keys,
+                        &timeline_budget,
+                    )
+                    .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
+                {
+                    camera_paths
+                        .try_reserve(1)
+                        .map_err(|_| FrameEvaluationError::Allocation)?;
+                    camera_paths.push(path);
+                }
+            }
+            for (track, (key, setting)) in tracks.transforms.iter_mut().zip(settings) {
+                if let Some(setting) = setting {
+                    *track = compile_transform_track(
+                        setting,
+                        &mut remaining_keys,
+                        &timeline_budget,
+                        linked(key, setting),
+                    )
+                    .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?;
+                }
+            }
+            if let SettingValue::Bool(authored) = visible.value {
+                tracks.visibility = compile_track(
+                    visible,
+                    1,
+                    &mut remaining_keys,
+                    &timeline_budget,
+                    linked("visible", visible),
+                )
+                .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
+                .map(|timeline| Box::new((authored, timeline)));
+            }
+            object_timelines.push(tracks);
+            if let Some(image) = object.image() {
+                for (index, effect) in image.effects.iter().enumerate() {
+                    checkpoint(cancel)?;
+                    let SettingValue::Bool(authored) = effect.visible.value else {
+                        continue;
+                    };
+                    let Some(timeline) = compile_track(
+                        &effect.visible,
+                        1,
+                        &mut remaining_keys,
+                        &timeline_budget,
+                        None,
+                    )
+                    .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
+                    else {
+                        continue;
+                    };
+                    let index =
+                        u32::try_from(index).map_err(|_| FrameEvaluationError::LimitExceeded)?;
+                    effect_visibility.insert((common.id, index), (authored, timeline));
+                }
+            }
             let layers = object
                 .image()
                 .map(|image| image.animation_layers.as_slice())
@@ -302,10 +534,86 @@ impl<'a> SceneFrameEvaluator<'a> {
             hierarchy,
             puppet_slots,
             puppets,
+            object_timelines,
+            effect_visibility,
+            camera_paths: (!camera_paths.is_empty()).then(|| CameraPaths::new(camera_paths)),
         })
     }
     pub fn assets(&self) -> &AssetLayout {
         &self.assets
+    }
+
+    pub fn has_effect_visibility_timelines(&self) -> bool {
+        !self.effect_visibility.is_empty()
+    }
+
+    pub(super) fn has_effect_visibility_timeline(&self, image_id: i32, effect_index: u32) -> bool {
+        self.effect_visibility
+            .contains_key(&(image_id, effect_index))
+    }
+
+    /// Sample an effect at its resolved playback time, by its authored slot.
+    /// The host suppresses sampling after explicit script writes.
+    pub fn sample_effect_visibility(
+        &self,
+        image_id: i32,
+        effect_index: u32,
+        elapsed: f32,
+        current: bool,
+    ) -> Result<Option<bool>, TimelineError> {
+        let Some((authored, timeline)) = self.effect_visibility.get(&(image_id, effect_index))
+        else {
+            return Ok(None);
+        };
+        if *authored != current {
+            return Ok(None);
+        }
+        Ok(timeline.sample_frame_clock(elapsed)?[0].map(|value| value >= 0.5))
+    }
+    pub fn puppet_pose_payload_bytes(&self) -> usize {
+        self.puppets
+            .iter()
+            .map(PreparedPuppet::pose_payload_bytes)
+            .sum()
+    }
+    /// Heap payload for compiled timeline keys and the allocated timelines.
+    pub fn timeline_payload_bytes(&self) -> usize {
+        self.camera_paths
+            .as_ref()
+            .map_or(0, CameraPaths::retained_bytes)
+            + self.object_timelines.capacity() * std::mem::size_of::<ObjectTimelines>()
+            + self
+                .object_timelines
+                .iter()
+                .map(|tracks| {
+                    let transforms = tracks
+                        .transforms
+                        .iter()
+                        .flatten()
+                        .map(|timeline| {
+                            std::mem::size_of::<TransformTimeline>()
+                                + timeline.timeline.retained_bytes()
+                        })
+                        .sum::<usize>();
+                    transforms
+                        + tracks.visibility.as_ref().map_or(0, |timeline| {
+                            std::mem::size_of::<(bool, PreparedTimeline)>()
+                                + timeline.1.retained_bytes()
+                        })
+                        + tracks.alpha.as_ref().map_or(0, |timeline| {
+                            std::mem::size_of::<(f32, PreparedTimeline)>()
+                                + timeline.1.retained_bytes()
+                        })
+                })
+                .sum::<usize>()
+            + self
+                .effect_visibility
+                .values()
+                .map(|(_, timeline)| {
+                    std::mem::size_of::<((i32, u32), (bool, PreparedTimeline))>()
+                        + timeline.retained_bytes()
+                })
+                .sum::<usize>()
     }
     pub(super) fn puppet_source(&self, slot: usize) -> Option<&Mdl> {
         self.puppet_slots
@@ -353,13 +661,54 @@ impl<'a> SceneFrameEvaluator<'a> {
                     return Err(FrameEvaluationError::NonFiniteLayer { slot, layer });
                 }
             }
-            locals.push(object.local);
+            let mut local = object.local;
+            let input = object.object_tracks;
+            let tracks = &self.object_timelines[slot];
+            for ((track, value), (clock, written)) in tracks
+                .transforms
+                .iter()
+                .zip([&mut local.origin, &mut local.scale, &mut local.angles])
+                .zip([
+                    (object.origin_timeline_time, object.script_wrote_origin),
+                    (input.scale_time, input.script_wrote_scale),
+                    (input.angles_time, input.script_wrote_angles),
+                ])
+            {
+                let Some(timeline) = track.as_ref().filter(|_| !written) else {
+                    continue;
+                };
+                let Some(channels) = sample_track(&timeline.timeline, clock, snapshot.time)
+                    .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
+                else {
+                    continue;
+                };
+                for (index, channel) in channels.into_iter().take(3).enumerate() {
+                    // Native may have applied a write from another script in this frame.
+                    if let Some(sample) =
+                        channel.filter(|_| value[index] == timeline.authored[index])
+                    {
+                        value[index] = sample as f32;
+                    }
+                }
+            }
+            if let Some(track) = &tracks.visibility
+                && !input.script_wrote_visible
+                && local.visible == track.0
+                && let Some(channels) = sample_track(&track.1, input.visibility_time, snapshot.time)
+                    .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
+                && let Some(visible) = channels[0]
+            {
+                local.visible = visible >= 0.5;
+            }
+            locals.push(local);
         }
         let transforms = self
             .hierarchy
             .evaluate(&locals, cancel)
             .map_err(FrameEvaluationError::Hierarchy)?;
         let mut objects = reserved(layout.len())?;
+        let mut camera_zoom = 1.0;
+        let mut camera_slot = None;
         for (slot, (((layout, puppet), input), transform)) in layout
             .iter()
             .zip(&self.puppet_slots)
@@ -368,6 +717,39 @@ impl<'a> SceneFrameEvaluator<'a> {
             .enumerate()
         {
             checkpoint(cancel)?;
+            let track_input = input.object_tracks;
+            if let Some(camera) = &self.object_timelines[slot].camera
+                && transform.visible
+            {
+                camera_slot = Some(slot);
+                let mut zoom = track_input.zoom;
+                if let Some(track) = &camera.timeline
+                    && !track_input.script_wrote_zoom
+                    && zoom == camera.authored
+                    && let Some(channels) =
+                        sample_track(track, track_input.zoom_time, snapshot.time)
+                            .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
+                    && let Some(value) = channels[0]
+                {
+                    zoom = value as f32;
+                }
+                camera_zoom = if zoom.is_finite() && zoom > 0.0 {
+                    zoom
+                } else {
+                    1.0
+                };
+            }
+            let mut alpha = track_input.alpha;
+            if let Some(track) = &self.object_timelines[slot].alpha
+                && !track_input.script_wrote_alpha
+                && alpha == track.0
+                && let Some(channels) =
+                    sample_track(&track.1, track_input.alpha_time, snapshot.time)
+                        .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
+                && let Some(value) = channels[0]
+            {
+                alpha = value as f32;
+            }
             let puppet_positions = if let Some(index) = *puppet {
                 let mut layers = reserved(input.layers.len())?;
                 for (value, &additive) in input.layers.iter().zip(layout.layer_additive()) {
@@ -382,7 +764,12 @@ impl<'a> SceneFrameEvaluator<'a> {
                 }
                 Some(
                     self.puppets[index]
-                        .evaluate(&layers, snapshot.time, cancel)
+                        .evaluate_with_clip_times(
+                            &layers,
+                            input.layers.iter().map(|layer| layer.clip_time),
+                            snapshot.time,
+                            cancel,
+                        )
                         .map_err(|cause| FrameEvaluationError::Puppet { slot, cause })?,
                 )
             } else {
@@ -393,15 +780,87 @@ impl<'a> SceneFrameEvaluator<'a> {
                 id: layout.id,
                 transform,
                 puppet_positions,
+                alpha,
             });
         }
+        let (origin, up, back) = if let Some(slot) = camera_slot {
+            self.hierarchy
+                .camera_axes(slot, &locals)
+                .map_err(FrameEvaluationError::Hierarchy)?
+        } else {
+            (Vec3::ZERO, DVec3::Y, DVec3::Z)
+        };
         checkpoint(cancel)?;
+        let mut camera = CameraPose {
+            origin,
+            up,
+            back,
+            zoom: camera_zoom,
+        };
+        if let Some(paths) = &self.camera_paths {
+            camera = paths.sample(snapshot.key, snapshot.time, &objects, camera_slot, camera);
+        }
         Ok(EvaluatedFrame::from_parts(
             snapshot.key,
             self.assets.digest(),
             objects,
+            camera.zoom,
+            camera.origin,
+            camera.orientation(),
+            camera_slot.is_some(),
         ))
     }
+}
+
+fn compile_transform_track(
+    setting: &UserSetting,
+    remaining_keys: &mut usize,
+    budget: &ReadBudget<'_>,
+    linked: Option<bool>,
+) -> Result<Option<Box<TransformTimeline>>, TimelineError> {
+    let SettingValue::Vec3(authored) = setting.value else {
+        return Ok(None);
+    };
+    Ok(compile_track(setting, 3, remaining_keys, budget, linked)?
+        .map(|timeline| Box::new(TransformTimeline { timeline, authored })))
+}
+
+fn compile_track(
+    setting: &UserSetting,
+    channels: usize,
+    remaining_keys: &mut usize,
+    budget: &ReadBudget<'_>,
+    linked: Option<bool>,
+) -> Result<Option<PreparedTimeline>, TimelineError> {
+    if !setting.timeline_raw().is_some_and(|raw| {
+        ["c0", "c1", "c2", "c3"][channels..]
+            .iter()
+            .all(|key| raw.get(key).is_none_or(serde_json::Value::is_null))
+    }) {
+        return Ok(None);
+    }
+    let timeline =
+        match PreparedTimeline::compile_with_link(setting, *remaining_keys, budget, linked) {
+            Err(TimelineError::InvalidInput) => return Ok(None),
+            result => result?,
+        };
+    Ok(timeline
+        .filter(PreparedTimeline::values_fit_f32)
+        .map(|timeline| {
+            *remaining_keys -= timeline.key_count();
+            timeline
+        }))
+}
+
+fn sample_track(
+    timeline: &PreparedTimeline,
+    clock: Option<f32>,
+    frame_time: f32,
+) -> Result<Option<[Option<f64>; 4]>, TimelineError> {
+    clock
+        .or_else(|| (!timeline.starts_paused()).then_some(frame_time))
+        .map(|time| timeline.sample_frame_clock(time))
+        .transpose()
 }
 fn checkpoint(cancel: &AtomicBool) -> Result<(), FrameEvaluationError> {
     if cancel.load(Ordering::Relaxed) {

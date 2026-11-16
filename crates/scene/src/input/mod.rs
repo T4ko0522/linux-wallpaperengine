@@ -6,6 +6,7 @@ pub use package::{AssetName, InputLimits, PackageAssets, PackageEntry, PackageIn
 mod assets;
 pub use assets::DirectoryAssets;
 mod source;
+pub(crate) use source::ScenePackages;
 pub use source::{AssetOrigin, AssetSource, LoadedAsset, SceneAssetSources};
 mod project;
 pub use project::{ProjectKind, ProjectMetadata, RawProject};
@@ -14,10 +15,15 @@ pub use property::{ComboOption, ComboValue, PropertyDefinition, PropertyKind, Ra
 mod tex;
 pub use tex::{
     RawTex, Tex, TexAnimation, TexAnimationVersion, TexContainer, TexEmbeddedFormat, TexFrame,
-    TexLimits, TexMipmap, TexSpritesheet, TextureFormat,
+    TexLimits, TexMipmap, TexSpriteSample, TexSpritesheet, TextureFormat,
 };
 mod tex_metadata;
+mod texture_resolve;
 pub use tex_metadata::{RawTexMetadata, TexMetadata, TexSpritesheetSequence};
+pub(crate) use texture_resolve::load_shader_default_textures;
+pub use texture_resolve::{
+    ParticleSheet, PreparedImageTextures, ResolvedTexture, TextureResolveLimits,
+};
 mod mdl;
 pub use mdl::{
     Mdl, MdlAuxiliaryElement, MdlAuxiliaryTrack, MdlBone, MdlBoneDirection, MdlClip, MdlClipMarker,
@@ -41,6 +47,10 @@ pub use scene_settings::{
     CameraSettings, GeneralSettings, RawSceneSettings, SceneProjection, SceneSettings,
     SettingReference, SettingValue, UserSetting,
 };
+mod timeline;
+pub use timeline::{Timeline, TimelineEvent, TimelineHandle, TimelineKey, TimelineOptions};
+mod camera_path;
+pub use camera_path::{CameraPath, CameraPathMode};
 
 mod object;
 
@@ -71,6 +81,8 @@ pub use particle_definition::{
 
 mod scene;
 pub use scene::{RawScene, SceneInput};
+mod object_order;
+pub use object_order::{ObjectOrderError, SceneObjectOrder};
 mod resolve;
 pub use resolve::{
     AssetDocument, ObjectAssetLinks, ResolveLimits, ResolveLocation, ResolvedEffect, ResolvedModel,

@@ -135,6 +135,7 @@ fn all_mutation_operations_require_a_scope_and_validate_shape() {
         format!(r#"{{"op":"open_preview","wallpaper":{wallpaper},"size":{{"width":640,"height":360}},"muted":true}}"#),
         r#"{"op":"close_preview","session_id":"preview"}"#.into(),
         r#"{"op":"set_properties","targets":{"kind":"all"},"properties":[{"name":"speed","value":{"kind":"number","value":1.5}}]}"#.into(),
+        r#"{"op":"set_property","targets":{"kind":"outputs","outputs":["DP-1"]},"property":{"name":"speed","value":"1.5"}}"#.into(),
     ];
     for op in operations {
         let body = request(&op);

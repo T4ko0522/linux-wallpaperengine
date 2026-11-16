@@ -13,3 +13,6 @@ serde.workspace = true
 sha2 = "0.10.9"
 lz4_flex = { version = "=0.11.6", default-features = false, features = ["std", "safe-decode", "safe-encode", "checked-decode"] }
 glam = { version = "=0.30.9", default-features = false, features = ["std"] }
+
+[build-dependencies]
+cc = "=1.11.1"

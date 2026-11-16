@@ -19,6 +19,7 @@ class AudioStream {
 public:
     AudioStream (AudioContext& audio, Data::Utils::ReadStreamSharedPtr buffer, bool repeat);
     ~AudioStream ();
+    [[nodiscard]] bool finished () const;
 
     AudioStream (const AudioStream&) = delete;
     AudioStream& operator= (const AudioStream&) = delete;

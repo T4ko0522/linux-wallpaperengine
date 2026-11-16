@@ -206,6 +206,9 @@ private:
     std::map<int, std::shared_ptr<const CFBO>> m_fbos = {};
     std::vector<std::unique_ptr<AttribEntry>> m_attribs = {};
     std::map<std::string, std::unique_ptr<UniformEntry>> m_uniforms = {};
+    std::string m_timelinePass;
+    std::map<std::string, std::string> m_timelineUniforms;
+    std::map<std::string, uint32_t> m_timelineCursors;
     std::map<std::string, std::unique_ptr<ReferenceUniformEntry>> m_referenceUniforms = {};
     std::vector<UniformDefault> m_uniformDefaults;
     BlendingMode m_blendingmode = BlendingMode_Normal;

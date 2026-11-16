@@ -18,6 +18,7 @@ pkgs.stdenv.mkDerivation {
       ../src/External/glslang-WallpaperEngine
       ../src/External/SPIRV-Cross-WallpaperEngine
       ../src/External/quickjs
+      ../src/External/kissfft
       ../src/External/json/include
       ../src/External/MimeTypes
       ../src/External/stb
@@ -37,10 +38,12 @@ pkgs.stdenv.mkDerivation {
     mpv-unwrapped
     wayland
     freetype
+    fontconfig
     zlib
     lz4
     glm
     gmp
+    pulseaudio
   ];
   cmakeFlags = [
     "-GNinja"

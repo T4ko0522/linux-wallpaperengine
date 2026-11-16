@@ -183,6 +183,7 @@ impl Default for Document {
 
 /// All cooperating processes must use the same private directory. The lock inode
 /// is permanent: never unlink it, including on shutdown. flock releases on crash.
+#[derive(Clone)]
 pub struct SettingsStore {
     directory: PathBuf,
     owner: Arc<()>,

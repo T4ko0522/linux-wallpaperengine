@@ -13,5 +13,6 @@ using namespace WallpaperEngine::Data::Model;
 class UserSettingParser {
 public:
     static UserSettingUniquePtr parse (const json& data, const Properties& properties, bool expectColor = false);
+    static void orderTimelineEvents (TimelineEvents& track);
 };
 } // namespace WallpaperEngine::Data::Parsers

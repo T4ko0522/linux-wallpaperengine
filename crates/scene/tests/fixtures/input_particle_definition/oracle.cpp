@@ -3,6 +3,10 @@
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
 #include "WallpaperEngine/Data/Parsers/MaterialParser.h"
 #include "WallpaperEngine/Data/Parsers/ObjectParser.h"
+#include "WallpaperEngine/Render/Evaluation/FrameExchange.h"
+#include "WallpaperEngine/Data/Utils/ScopeGuard.h"
+
+#include <algorithm>
 
 #include <glm/gtc/constants.hpp>
 #include <iostream>
@@ -11,12 +15,19 @@
 using namespace WallpaperEngine::Data::Model;
 using namespace WallpaperEngine::Data::Parsers;
 
+namespace WallpaperEngine::Render::Evaluation {
+ImportedParticleBehaviors decodeParticleBehaviors (std::string_view, const Data::Model::Properties&) {
+    throw std::runtime_error ("typed behaviors are outside the authored Particle oracle");
+}
+}
+
 #include "oracle-parser.inc"
 
 namespace {
 // Expose the private parser to the harness via explicit instantiation.
 struct ParticleParserAccess {
-    using Signature = ParticleUniquePtr (*) (const JSON&, const Project&, ObjectData);
+    using Signature
+	= ParticleUniquePtr (*) (const JSON&, const Project&, ObjectData, std::vector<std::string>&, size_t&, ImportedParticleSettings*);
     friend Signature particleParser (ParticleParserAccess);
 };
 template <ParticleParserAccess::Signature parse> struct ExposeParticleParser {
@@ -106,14 +117,15 @@ JSON renderer (const ParticleRenderer& value) {
 JSON controlPoint (const ParticleControlPoint& value) {
     return {
         { "id", value.id }, { "flags", value.flags }, { "offset", vector (value.offset) },
-        { "lock_to_pointer", value.lockToPointer },
+        { "lock_to_pointer", value.lockToPointer }, { "parent_control_point", value.parentControlPoint },
     };
 }
 
 JSON child (const ParticleChild& value) {
     return {
         { "kind", value.type }, { "name", value.name }, { "max_count", value.maxCount },
-        { "control_point_start_index", value.controlPointStartIndex }, { "probability", value.probability },
+        { "control_point_start_index", value.controlPointStartIndex }, { "set_control_points", value.setControlPoints },
+	{ "probability", value.probability },
         { "angles", vector (value.angles) }, { "origin", vector (value.origin) }, { "scale", vector (value.scale) },
         { "particle_reference", value.particleFile },
     };
@@ -174,7 +186,10 @@ JSON operation (const ParticleOperatorBase& input) {
         FIELD ("axis", axis), FIELD ("offset", offset), FIELD ("distance_inner", distanceInner),
         FIELD ("distance_outer", distanceOuter), FIELD ("speed_inner", speedInner), FIELD ("speed_outer", speedOuter),
         FIELD ("center_force", centerForce), FIELD ("ring_radius", ringRadius), FIELD ("ring_width", ringWidth),
-        FIELD ("ring_pull_distance", ringPullDistance), FIELD ("ring_pull_force", ringPullForce), AUDIO_PROCESSING_FIELDS)
+        FIELD ("ring_pull_distance", ringPullDistance), FIELD ("ring_pull_force", ringPullForce), AUDIO_PROCESSING_FIELDS,
+	FIELD ("audio_processing_exponent", audioProcessingExponent),
+	FIELD ("audio_processing_frequency_start", audioProcessingFrequencyStart),
+	FIELD ("audio_processing_frequency_end", audioProcessingFrequencyEnd))
     CASE (ControlPointAttractOperator, "controlpointattract",
         FIELD ("control_point", controlPoint), FIELD ("origin", origin), FIELD ("scale", scale),
         FIELD ("threshold", threshold))
@@ -237,7 +252,15 @@ int main () {
     project.assetLocator = std::make_shared<WallpaperEngine::Assets::AssetLocator> (nullptr);
     ParticleUniquePtr particle;
     try {
-        particle = particleParser (ParticleParserAccess {}) (JSON { { "particle", input } }, project, ObjectData {});
+        std::vector<std::string> ancestors;
+        size_t staticChildren = 0;
+        ObjectData base {
+            .groupScale = WallpaperEngine::Data::Builders::UserSettingBuilder::fromValue (glm::vec3 (1.0f)),
+            .groupAngles = WallpaperEngine::Data::Builders::UserSettingBuilder::fromValue (glm::vec3 (0.0f)),
+        };
+        particle = particleParser (ParticleParserAccess {}) (
+            JSON { { "particle", input } }, project, std::move (base), ancestors, staticChildren, nullptr
+        );
     } catch (const std::exception& error) {
         std::cerr << error.what () << '\n';
         std::cout << R"("rejected")";

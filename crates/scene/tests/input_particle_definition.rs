@@ -62,6 +62,28 @@ fn unsigned_fractional_values_truncate_before_range_check() {
 }
 
 #[test]
+fn child_count_defaults_to_ten_and_preserves_explicit_values() {
+    let definition = parse(json!({
+        "children": [
+            {"name":"missing.json", "type":"eventspawn"},
+            {"name":"zero.json", "type":"eventdeath", "maxcount":0},
+            {"name":"twenty.json", "type":"eventfollow", "maxcount":20},
+            {"name":"static.json", "type":"static"}
+        ]
+    }))
+    .unwrap();
+    assert_eq!(definition.max_count, 100);
+    assert_eq!(
+        definition
+            .children
+            .iter()
+            .map(|c| c.max_count)
+            .collect::<Vec<_>>(),
+        [10, 0, 20, 10]
+    );
+}
+
+#[test]
 fn rejects_invalid_values_in_known_structural_fields() {
     for input in [
         json!({"emitter":[{"origin":"1junk 2 3"}]}),
@@ -282,6 +304,9 @@ fn operator_json(value: &ParticleOperator) -> Value {
             "ring_pull_force":setting_json(&value.ring_pull_force),
             "audio_processing_mode":setting_json(&value.audio_processing_mode),
             "audio_processing_bounds":setting_json(&value.audio_processing_bounds),
+            "audio_processing_exponent":setting_json(&value.audio_processing_exponent),
+            "audio_processing_frequency_start":setting_json(&value.audio_processing_frequency_start),
+            "audio_processing_frequency_end":setting_json(&value.audio_processing_frequency_end),
         }),
         ParticleOperator::ControlPointAttract {
             control_point,
@@ -400,6 +425,7 @@ fn control_point_json(value: &ParticleControlPoint) -> Value {
         "flags": value.flags,
         "offset": value.offset.to_array(),
         "lock_to_pointer": value.lock_to_pointer,
+        "parent_control_point": value.parent_control_point,
     })
 }
 
@@ -409,6 +435,7 @@ fn child_json(value: &ParticleChild) -> Value {
         "name": value.name,
         "max_count": value.max_count,
         "control_point_start_index": value.control_point_start_index,
+        "set_control_points": value.set_control_points,
         "probability": value.probability,
         "angles": value.angles.to_array(),
         "origin": value.origin.to_array(),
@@ -651,5 +678,48 @@ fn angular_velocity_default_preserves_positive_zero_axes() {
     assert_eq!(
         min.to_array().map(f32::to_bits),
         [0, 0, (-5.0_f32).to_bits()]
+    );
+}
+
+#[test]
+fn preserves_native_parent_control_point_and_child_path_fields() {
+    let definition = parse(json!({
+        "controlpoint":[{"id":1,"flags":4,"parentcontrolpoint":6}],
+        "children":[{"name":"particles/presets/dripping_water_droplets.json","flags":1,"controlpointstartindex":3}]
+    }))
+    .unwrap();
+    assert_eq!(definition.control_points[0].parent_control_point, 6);
+    assert!(definition.children[0].set_control_points);
+    assert_eq!(definition.children[0].control_point_start_index, 3);
+    assert_eq!(
+        definition.children[0].particle_reference.as_deref(),
+        Some("particles/presets/dripping_water_droplets.json")
+    );
+}
+
+#[test]
+fn preserves_authored_vortex_audio_response_settings() {
+    let definition = parse(json!({"operator":[{
+        "name":"vortex",
+        "audioprocessingmode":3,
+        "audioprocessingexponent":0.5,
+        "audioprocessingfrequencystart":2,
+        "audioprocessingfrequencyend":5
+    }]}))
+    .unwrap();
+    let ParticleOperator::Vortex(vortex) = &definition.operators[0] else {
+        panic!("expected vortex");
+    };
+    assert_eq!(
+        vortex.audio_processing_exponent.value,
+        SettingValue::Float(0.5)
+    );
+    assert_eq!(
+        vortex.audio_processing_frequency_start.value,
+        SettingValue::Int(2)
+    );
+    assert_eq!(
+        vortex.audio_processing_frequency_end.value,
+        SettingValue::Int(5)
     );
 }

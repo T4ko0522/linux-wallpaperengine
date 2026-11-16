@@ -31,6 +31,7 @@ pub struct ObjectMetadata {
 pub struct SoundPayload {
     pub sounds: Vec<String>,
     pub playbackmode: Option<String>,
+    pub start_silent: bool,
 }
 /// Common metadata and the selected Image, Sound, Particle or Text input.
 /// Particle inline definitions are validated alongside the object. Other kinds
@@ -43,6 +44,8 @@ pub struct ObjectInput {
     sound: Option<SoundPayload>,
     particle: Option<super::ParticlePayload>,
     text: Option<super::TextPayload>,
+    camera_zoom: Option<UserSetting>,
+    camera_path: Option<String>,
 }
 impl ObjectInput {
     pub fn image(&self) -> Option<&super::ImagePayload> {
@@ -59,6 +62,12 @@ impl ObjectInput {
     }
     pub fn sound(&self) -> Option<&SoundPayload> {
         self.sound.as_ref()
+    }
+    pub fn camera_zoom(&self) -> Option<&UserSetting> {
+        self.camera_zoom.as_ref()
+    }
+    pub(crate) fn camera_path(&self) -> Option<&str> {
+        self.camera_path.as_deref()
     }
 }
 /// Bounded JSON including unknown and unsupported payload fields.
@@ -163,6 +172,11 @@ impl RawObject {
                     })
                     .collect::<Result<_, _>>()?,
                 playbackmode: optional(&mut m, "playbackmode").map(string).transpose()?,
+                start_silent: match optional(&mut m, "startsilent") {
+                    None => false,
+                    Some(Value::Bool(value)) => value,
+                    _ => return Err(invalid()),
+                },
             })
         } else {
             None
@@ -177,6 +191,19 @@ impl RawObject {
         } else {
             None
         };
+        let camera_zoom =
+            if kind == ObjectKind::Base && m.get("camera").is_some_and(Value::is_string) {
+                Some(setting(budget, &mut m, "zoom", SettingValue::Float(1.0))?)
+            } else {
+                None
+            };
+        let camera_path = camera_zoom
+            .as_ref()
+            .and_then(|_| m.remove("path"))
+            .and_then(|value| match value {
+                Value::String(path) if !path.is_empty() => Some(path),
+                _ => None,
+            });
         budget.checkpoint(0)?;
         Ok(ObjectInput {
             common,
@@ -185,6 +212,8 @@ impl RawObject {
             sound,
             particle,
             text,
+            camera_zoom,
+            camera_path,
         })
     }
 }

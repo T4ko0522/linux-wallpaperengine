@@ -7,6 +7,7 @@
 #include <string>
 
 #include "TextureProvider.h"
+#include "WallpaperEngine/Assets/AssetLocator.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Render/Helpers/ContextAware.h"
 #include "WallpaperEngine/Render/RenderContext.h"
@@ -34,6 +35,9 @@ public:
      * @return
      */
     std::shared_ptr<const TextureProvider> resolve (const std::string& filename);
+    void setImported (
+	std::map<std::string, Data::Assets::TextureUniquePtr> textures, const Assets::AssetLocator& locator
+    );
 
     /**
      * Registers a texture in the cache
@@ -44,6 +48,11 @@ public:
     void store (const std::string& name, std::shared_ptr<const TextureProvider> texture);
 
 private:
+    std::shared_ptr<const TextureProvider> upload (
+	const std::string& filename, Data::Assets::TextureUniquePtr parsed, const Assets::AssetLocator& locator
+    );
+    std::map<std::string, Data::Assets::TextureUniquePtr> m_imported;
+    std::optional<Assets::AssetLocator> m_importedLocator;
     /** The previous album thumbnail texture */
     std::shared_ptr<const AlbumTexture> m_previousThumbnail = nullptr;
     /** The current album thumbnail texture */

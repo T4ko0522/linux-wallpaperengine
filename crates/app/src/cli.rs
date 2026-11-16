@@ -91,6 +91,7 @@ pub enum Operation {
     Desktop,
     Screenshot(Screenshot),
     ListProperties,
+    SetProperty,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Selection {
@@ -255,6 +256,8 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
     let mut volume_set = false;
     let mut silent_set = false;
     let mut positional = false;
+    let mut property_count = 0;
+    let mut only_property_target_options = true;
     let mut options = true;
     let mut index = 0;
     let mut seen = BTreeSet::new();
@@ -286,6 +289,10 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
         let (key, inline) = raw
             .split_once('=')
             .map_or((raw.as_str(), None), |(k, v)| (k, Some(v)));
+        only_property_target_options &= matches!(
+            key,
+            "-r" | "--screen-root" | "--screen-span" | "--set-property" | "--property"
+        );
         let canonical = match key {
             "-h" => "--help",
             "-f" => "--fps",
@@ -528,6 +535,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
                     return Err(invalid("property name must not be empty"));
                 }
                 cli.playback.properties.insert(name.into(), value.into());
+                property_count += 1;
             }
             "--render-debug" => {
                 let v = value()?;
@@ -570,6 +578,20 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
         return Err(invalid(
             "list-properties cannot combine with window, screenshot or desktop targets; screenshot cannot combine with desktop targets; use --screenshot <ms> --screenshot-output <path> for a standalone capture",
         ));
+    }
+    if cli.default.wallpaper.is_none() && !cli.targets.is_empty() && property_count != 0 {
+        if cli.targets.len() != 1 || property_count != 1 {
+            return Err(invalid(
+                "live property changes require one output or span and one property",
+            ));
+        }
+        if !only_property_target_options {
+            return Err(invalid(
+                "live property changes accept only the target and property",
+            ));
+        }
+        cli.operation = Operation::SetProperty;
+        return Ok(Command::Run(Box::new(cli)));
     }
     cli.operation = if let (Some(elapsed_ms), Some(output)) = (screenshot_ms, screenshot_output) {
         if !matches!(
@@ -615,6 +637,35 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
         }
     }
     Ok(Command::Run(Box::new(cli)))
+}
+
+pub fn live_property_operation(
+    options: &CliOptions,
+) -> Result<wallpaperengine_protocol::Operation, Box<dyn std::error::Error>> {
+    use wallpaperengine_protocol as p;
+    let [target] = options.targets.as_slice() else {
+        return Err(invalid("expected one live property target").into());
+    };
+    let mut properties = options.playback.properties.iter();
+    let Some((name, value)) = properties.next() else {
+        return Err(invalid("expected one live property").into());
+    };
+    if options.operation != Operation::SetProperty || properties.next().is_some() {
+        return Err(invalid("expected one live property").into());
+    }
+    Ok(p::Operation::SetProperty {
+        targets: p::Targets::Outputs {
+            outputs: target
+                .screens
+                .iter()
+                .map(p::OutputId::new)
+                .collect::<Result<_, _>>()?,
+        },
+        property: p::RawProperty {
+            name: p::PropertyName::new(name)?,
+            value: value.clone(),
+        },
+    })
 }
 
 /// Resolve CLI paths in the caller's cwd before crossing the daemon boundary.
@@ -687,32 +738,41 @@ pub fn property_query(
     })
 }
 
-/// Map one explicit desktop output without changing legacy option defaults.
-/// Capability rejection belongs to the daemon, before ledger admission.
+/// Map a desktop command that selects exactly one independent output or span.
 pub fn desktop_operation(
     options: &CliOptions,
     cwd: &std::path::Path,
     discovery: Option<&crate::discovery::SteamDiscovery>,
 ) -> Result<wallpaperengine_protocol::Operation, Box<dyn std::error::Error>> {
+    if options.targets.len() != 1 {
+        return Err(invalid("expected one desktop selection").into());
+    }
+    desktop_operations(options, cwd, discovery)?
+        .pop()
+        .ok_or_else(|| invalid("expected one desktop selection").into())
+}
+
+/// Resolve all desktop selections in argument order before opening an IPC connection.
+/// A span is one request. Independent outputs may select different wallpapers.
+pub fn desktop_operations(
+    options: &CliOptions,
+    cwd: &std::path::Path,
+    discovery: Option<&crate::discovery::SteamDiscovery>,
+) -> Result<Vec<wallpaperengine_protocol::Operation>, Box<dyn std::error::Error>> {
     use wallpaperengine_protocol as p;
-    if options.operation != Operation::Desktop
-        || options.targets.len() != 1
-        || options.targets[0].screens.len() != 1
-    {
+    if options.operation != Operation::Desktop || options.targets.is_empty() {
         return Err(
-            invalid("unsupported_operation: one explicit --screen-root is required").into(),
+            invalid("unsupported_operation: --screen-root or --screen-span is required").into(),
         );
     }
-    let target = &options.targets[0];
-    if options.default.playlist.is_some() || target.selection.playlist.is_some() {
+    if options.default.playlist.is_some()
+        || options
+            .targets
+            .iter()
+            .any(|target| target.selection.playlist.is_some())
+    {
         return Err(invalid("unsupported_operation: desktop playlists are not connected").into());
     }
-    let selected = target
-        .selection
-        .wallpaper
-        .as_ref()
-        .or(options.default.wallpaper.as_ref())
-        .ok_or_else(|| invalid("missing wallpaper"))?;
     let absolute = |path: &std::path::Path| -> Result<p::FilePath, InputError> {
         if !cwd.is_absolute() {
             return Err(invalid("caller directory must be absolute"));
@@ -725,18 +785,6 @@ pub fn desktop_operation(
         p::FilePath::new(path.to_str().ok_or_else(|| invalid("path must be UTF-8"))?)
             .map_err(|e| invalid(e.to_string()))
     };
-    let path = match selected {
-        Wallpaper::Path(path) => path.clone(),
-        Wallpaper::WorkshopId(id) => discovery
-            .ok_or_else(|| invalid("HOME is required for Steam discovery"))?
-            .workshop_directory(id)?,
-        Wallpaper::PlaylistFirst(_) => {
-            return Err(invalid("unsupported_operation: playlists are not connected").into());
-        }
-    };
-    let mut wallpaper = p::Wallpaper::new(p::WallpaperSource::Path {
-        path: absolute(&path)?,
-    });
     let assets = match options.assets_dir.as_deref() {
         Some(path) => absolute(path)?,
         None => absolute(
@@ -745,8 +793,7 @@ pub fn desktop_operation(
                 .assets_directory(None),
         )?,
     };
-    wallpaper.assets_override = Some(assets);
-    wallpaper.raw_properties = options
+    let properties: Vec<_> = options
         .playback
         .properties
         .iter()
@@ -757,21 +804,8 @@ pub fn desktop_operation(
             })
         })
         .collect::<Result<_, p::Error>>()?;
-    wallpaper.presentation = p::PresentationOptions {
-        scaling: match target.selection.scaling {
-            Scaling::Default => p::Scaling::Default,
-            Scaling::Stretch => p::Scaling::Stretch,
-            Scaling::Fit => p::Scaling::Fit,
-            Scaling::Fill => p::Scaling::Fill,
-        },
-        clamp: match target.selection.clamp {
-            Clamp::Clamp => p::Clamp::Clamp,
-            Clamp::Border => p::Clamp::Border,
-            Clamp::Repeat => p::Clamp::Repeat,
-        },
-    };
     let b = &options.playback;
-    wallpaper.playback = p::PlaybackOptions {
+    let playback = p::PlaybackOptions {
         fps: p::FrameRate::new(b.fps)?,
         volume: p::Volume::new(b.volume)?,
         layer: match b.layer {
@@ -808,11 +842,71 @@ pub fn desktop_operation(
             })
             .collect(),
     };
-    wallpaper.validate()?;
-    Ok(p::Operation::Select {
-        target: p::SelectionTarget::Independent {
-            outputs: vec![p::OutputId::new(target.screens[0].clone())?],
-        },
-        wallpaper,
-    })
+
+    let mut outputs_seen = BTreeSet::new();
+    options
+        .targets
+        .iter()
+        .map(|target| {
+            let outputs = target
+                .screens
+                .iter()
+                .map(|name| {
+                    let output = p::OutputId::new(name.clone())?;
+                    if !outputs_seen.insert(name) {
+                        return Err(
+                            invalid(format!("screen specified more than once: {name}")).into()
+                        );
+                    }
+                    Ok(output)
+                })
+                .collect::<Result<Vec<_>, Box<dyn std::error::Error>>>()?;
+            let destination = match outputs.len() {
+                0 => return Err(invalid("desktop selection requires an output").into()),
+                1 => p::SelectionTarget::Independent { outputs },
+                _ => p::SelectionTarget::Span { outputs },
+            };
+            let selected = target
+                .selection
+                .wallpaper
+                .as_ref()
+                .or(options.default.wallpaper.as_ref())
+                .ok_or_else(|| invalid("missing wallpaper"))?;
+            let path = match selected {
+                Wallpaper::Path(path) => path.clone(),
+                Wallpaper::WorkshopId(id) => discovery
+                    .ok_or_else(|| invalid("HOME is required for Steam discovery"))?
+                    .workshop_directory(id)?,
+                Wallpaper::PlaylistFirst(_) => {
+                    return Err(
+                        invalid("unsupported_operation: playlists are not connected").into(),
+                    );
+                }
+            };
+            let mut wallpaper = p::Wallpaper::new(p::WallpaperSource::Path {
+                path: absolute(&path)?,
+            });
+            wallpaper.assets_override = Some(assets.clone());
+            wallpaper.raw_properties = properties.clone();
+            wallpaper.playback = playback.clone();
+            wallpaper.presentation = p::PresentationOptions {
+                scaling: match target.selection.scaling {
+                    Scaling::Default => p::Scaling::Default,
+                    Scaling::Stretch => p::Scaling::Stretch,
+                    Scaling::Fit => p::Scaling::Fit,
+                    Scaling::Fill => p::Scaling::Fill,
+                },
+                clamp: match target.selection.clamp {
+                    Clamp::Clamp => p::Clamp::Clamp,
+                    Clamp::Border => p::Clamp::Border,
+                    Clamp::Repeat => p::Clamp::Repeat,
+                },
+            };
+            wallpaper.validate()?;
+            Ok(p::Operation::Select {
+                target: destination,
+                wallpaper,
+            })
+        })
+        .collect()
 }

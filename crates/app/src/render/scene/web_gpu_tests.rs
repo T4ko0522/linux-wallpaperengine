@@ -152,6 +152,18 @@ fn web_gpu_preserves_orientation_and_premultiplied_alpha() -> Result<()> {
             Ok(())
         })?;
     drop(frame);
+    fn draw(
+        host: &mut SceneHost,
+        key: OutputKey,
+        frame: &SceneFrame,
+        gpu: &Budget,
+    ) -> Result<FrameReport> {
+        let size = host.snapshot(key).unwrap().size.unwrap();
+        let frames = std::slice::from_ref(frame);
+        let report = host.render_sessions(key, frames, size, gpu)?;
+        host.composite(key, frames, [0., 0., 1., 1.], false)?;
+        Ok(report)
+    }
     let mut frame = SceneFrame {
         session,
         generation: 1,
@@ -163,13 +175,14 @@ fn web_gpu_preserves_orientation_and_premultiplied_alpha() -> Result<()> {
         },
         preserve_resize: true,
         wall: super::super::scene_clock::WallClockSnapshot::new(0, 0.0)?,
+        bands: Default::default(),
     };
     for (opacity, upper, lower) in [
         (1.0, [128, 0, 0, 255], [0, 0, 255, 255]),
         (0.5, [64, 0, 0, 255], [0, 0, 128, 255]),
     ] {
         frame.mix.opacity = opacity;
-        let report = host.render_sessions(key, std::slice::from_ref(&frame), &gpu, false)?;
+        let report = draw(&mut host, key, &frame, &gpu)?;
         assert!(report.failed.is_empty());
         assert_eq!(report.current_size, [session]);
         assert_color(pixel_at(&mut host, key, 32, 48)?, upper);
@@ -211,7 +224,7 @@ fn web_gpu_preserves_orientation_and_premultiplied_alpha() -> Result<()> {
     );
     assert_eq!(gpu.used(), first_charge);
     frame.mix.opacity = 1.0;
-    let report = host.render_sessions(key, std::slice::from_ref(&frame), &gpu, false)?;
+    let report = draw(&mut host, key, &frame, &gpu)?;
     assert!(report.failed.is_empty());
     assert!(report.current_size.is_empty());
     assert_color(pixel_at(&mut host, key, 40, 48)?, [128, 0, 0, 255]);
@@ -227,12 +240,12 @@ fn web_gpu_preserves_orientation_and_premultiplied_alpha() -> Result<()> {
         first_charge + next.extent().byte_len() - Extent::new(64, 64)?.byte_len()
     );
     drop(next);
-    let report = host.render_sessions(key, std::slice::from_ref(&frame), &gpu, false)?;
+    let report = draw(&mut host, key, &frame, &gpu)?;
     assert_eq!(report.current_size, [session]);
     assert_color(pixel_at(&mut host, key, 40, 48)?, [128, 0, 0, 255]);
     assert_color(pixel_at(&mut host, key, 40, 16)?, [0, 0, 255, 255]);
 
-    host.stop_session(key, session)?;
+    host.stop_session(session)?;
     host.close(key);
     host.release_retired()?;
     web.request_stop()?;

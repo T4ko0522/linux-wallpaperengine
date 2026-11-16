@@ -33,12 +33,14 @@ def generate():
     extracted = extract(parser, "ObjectUniquePtr ObjectParser::parse (", "\nTextUniquePtr ObjectParser::parseText")
     # Use the real Object/Sound types from ObjectParser.h. Only the parser's
     # dependency on Project and the visual dispatch targets are substituted.
-    body = replace_one(extracted, "const Project& project", "std::string_view& kind")
+    body = replace_one(extracted, "const Project& project, const ImportedImageModel* model, ObjectData* common,\n    std::vector<ImportedImageEffect>* importedEffects", "std::string_view& kind")
+    body = replace_one(body, "if (common) {\n\tbasedata = std::move (*common);\n    } else try {", "try {")
     body = replace_one(body, '    const auto imageIt', '    const Properties properties;\n    const auto imageIt')
     body = body.replace("project.properties", "properties")
+    body = replace_one(body, '    if (importedEffects && !importedEffects->empty ()) {\n\tthrow std::runtime_error ("imported Image effects reference a non-Image");\n    }\n', "")
     for native, kind in (
-        ("parseImage (it, project, std::move (basedata), *imageIt)", "image"),
-        ("parseParticle (it, project, std::move (basedata))", "particle"),
+        ("parseImage (it, project, std::move (basedata), *imageIt, model, importedEffects)", "image"),
+        ("parseParticle (it, project, std::move (basedata), ancestors, childDefinitions)", "particle"),
         ("parseText (it, project, std::move (basedata))", "text"),
     ):
         body = replace_one(

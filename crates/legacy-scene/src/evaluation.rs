@@ -5,6 +5,229 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
+pub type EvaluateParticle = fn(raw::ParticleEvaluationInput) -> raw::ParticleEvaluationOutput;
+pub type AdvanceParticles = fn(raw::ParticleStepInput, &mut [raw::ParticleStepRow]) -> bool;
+pub type EvaluateOscillation =
+    fn(raw::ParticleOscillation, &mut [raw::ParticleOscillationRow]) -> bool;
+pub type EvaluateCurve = fn(raw::ParticleCurve, &mut [raw::ParticleCurveRow]) -> bool;
+pub type EvaluateEvents = fn(bool, &mut [raw::ParticleEventRow], &mut dyn FnMut() -> f32);
+pub type EvaluateFollow = fn(&[raw::ParticleFollowSource], &mut [raw::ParticleFollowRow]);
+pub type EvaluateInitializer = fn(raw::ParticleInitializerInput) -> Option<[f32; 3]>;
+pub(crate) type EvaluateUniform<'a> =
+    dyn Fn(i32, &str, &str, f32) -> Result<Option<[f32; 4]>, Error> + 'a;
+
+pub(crate) unsafe extern "C" fn evaluate_uniform(
+    userdata: *mut c_void,
+    object: i32,
+    pass: raw::StringSlice,
+    name: raw::StringSlice,
+    time: f32,
+    output: *mut f32,
+    present: *mut u8,
+) -> i32 {
+    if userdata.is_null()
+        || output.is_null()
+        || present.is_null()
+        || pass.data.is_null()
+        || name.data.is_null()
+    {
+        return raw::INVALID_ARGUMENT;
+    }
+    let pass = unsafe { std::slice::from_raw_parts(pass.data.cast(), pass.size) };
+    let name = unsafe { std::slice::from_raw_parts(name.data.cast(), name.size) };
+    let (Ok(pass), Ok(name)) = (std::str::from_utf8(pass), std::str::from_utf8(name)) else {
+        return raw::INVALID_ARGUMENT;
+    };
+    let evaluate = unsafe { &*userdata.cast::<Box<EvaluateUniform<'_>>>() };
+    match catch_unwind(AssertUnwindSafe(|| evaluate(object, pass, name, time))) {
+        Ok(Ok(values)) => {
+            unsafe {
+                *present = u8::from(values.is_some());
+                if let Some(values) = values {
+                    output.cast::<[f32; 4]>().write(values);
+                }
+            }
+            raw::OK
+        }
+        _ => raw::FAILED,
+    }
+}
+
+pub struct ParticleEvaluator {
+    pub evaluate: EvaluateParticle,
+    pub step: AdvanceParticles,
+    pub curve: EvaluateCurve,
+    pub oscillate: EvaluateOscillation,
+    pub events: EvaluateEvents,
+    pub follow: EvaluateFollow,
+    pub initialize: EvaluateInitializer,
+}
+
+pub(crate) unsafe extern "C" fn evaluate_initializer(
+    userdata: *mut c_void,
+    input: *const raw::ParticleInitializerInput,
+    value: *mut [f32; 3],
+) -> i32 {
+    if userdata.is_null() || input.is_null() || value.is_null() {
+        return raw::INVALID_ARGUMENT;
+    }
+    match catch_unwind(|| unsafe { ((*userdata.cast::<ParticleEvaluator>()).initialize)(*input) }) {
+        Ok(Some(result)) => {
+            unsafe { *value = result };
+            raw::OK
+        }
+        Ok(None) => raw::INVALID_ARGUMENT,
+        Err(_) => raw::FAILED,
+    }
+}
+
+pub(crate) unsafe extern "C" fn evaluate_particle(
+    userdata: *mut c_void,
+    input: *const raw::ParticleEvaluationInput,
+    output: *mut raw::ParticleEvaluationOutput,
+) -> i32 {
+    if userdata.is_null() || input.is_null() || output.is_null() {
+        return raw::INVALID_ARGUMENT;
+    }
+    // Native only uses these buffers synchronously while the session owns the Rc.
+    match catch_unwind(|| unsafe { ((*userdata.cast::<ParticleEvaluator>()).evaluate)(*input) }) {
+        Ok(result) => {
+            unsafe { output.write(result) };
+            raw::OK
+        }
+        Err(_) => raw::FAILED,
+    }
+}
+
+pub(crate) unsafe extern "C" fn advance_particles(
+    userdata: *mut c_void,
+    input: *const raw::ParticleStepInput,
+    rows: *mut raw::ParticleStepRow,
+    count: u32,
+) -> i32 {
+    if userdata.is_null()
+        || input.is_null()
+        || rows.is_null()
+        || count as usize > isize::MAX as usize / std::mem::size_of::<raw::ParticleStepRow>()
+    {
+        return raw::INVALID_ARGUMENT;
+    }
+    match catch_unwind(|| unsafe {
+        let rows = std::slice::from_raw_parts_mut(rows, count as usize);
+        ((*userdata.cast::<ParticleEvaluator>()).step)(*input, rows)
+    }) {
+        Ok(true) => raw::OK,
+        Ok(false) => raw::INVALID_ARGUMENT,
+        Err(_) => raw::FAILED,
+    }
+}
+
+pub(crate) unsafe extern "C" fn evaluate_curve(
+    userdata: *mut c_void,
+    input: *const raw::ParticleCurve,
+    rows: *mut raw::ParticleCurveRow,
+    count: u32,
+) -> i32 {
+    if userdata.is_null()
+        || input.is_null()
+        || rows.is_null()
+        || count as usize > isize::MAX as usize / std::mem::size_of::<raw::ParticleCurveRow>()
+    {
+        return raw::INVALID_ARGUMENT;
+    }
+    match catch_unwind(|| unsafe {
+        let rows = std::slice::from_raw_parts_mut(rows, count as usize);
+        ((*userdata.cast::<ParticleEvaluator>()).curve)(*input, rows)
+    }) {
+        Ok(true) => raw::OK,
+        Ok(false) => raw::INVALID_ARGUMENT,
+        Err(_) => raw::FAILED,
+    }
+}
+
+pub(crate) unsafe extern "C" fn evaluate_oscillation(
+    userdata: *mut c_void,
+    input: *const raw::ParticleOscillation,
+    rows: *mut raw::ParticleOscillationRow,
+    count: u32,
+) -> i32 {
+    if userdata.is_null()
+        || input.is_null()
+        || rows.is_null()
+        || count as usize > isize::MAX as usize / std::mem::size_of::<raw::ParticleOscillationRow>()
+    {
+        return raw::INVALID_ARGUMENT;
+    }
+    match catch_unwind(|| unsafe {
+        let rows = std::slice::from_raw_parts_mut(rows, count as usize);
+        ((*userdata.cast::<ParticleEvaluator>()).oscillate)(*input, rows)
+    }) {
+        Ok(true) => raw::OK,
+        Ok(false) => raw::INVALID_ARGUMENT,
+        Err(_) => raw::FAILED,
+    }
+}
+
+pub(crate) unsafe extern "C" fn child_events(
+    userdata: *mut c_void,
+    death: u32,
+    rows: *mut raw::ParticleEventRow,
+    count: u32,
+    draw: Option<raw::ParticleDrawRandom>,
+    random_context: *mut c_void,
+) -> i32 {
+    let Some(draw) = draw else {
+        return raw::INVALID_ARGUMENT;
+    };
+    if userdata.is_null()
+        || random_context.is_null()
+        || rows.is_null()
+        || death > 1
+        || count as usize > isize::MAX as usize / std::mem::size_of::<raw::ParticleEventRow>()
+    {
+        return raw::INVALID_ARGUMENT;
+    }
+    match catch_unwind(|| unsafe {
+        let rows = std::slice::from_raw_parts_mut(rows, count as usize);
+        ((*userdata.cast::<ParticleEvaluator>()).events)(death != 0, rows, &mut || {
+            draw(random_context)
+        });
+    }) {
+        Ok(()) => raw::OK,
+        Err(_) => raw::FAILED,
+    }
+}
+
+pub(crate) unsafe extern "C" fn child_follow(
+    userdata: *mut c_void,
+    sources: *const raw::ParticleFollowSource,
+    source_count: u32,
+    rows: *mut raw::ParticleFollowRow,
+    count: u32,
+) -> i32 {
+    if userdata.is_null()
+        || rows.is_null()
+        || (source_count != 0 && sources.is_null())
+        || source_count as usize
+            > isize::MAX as usize / std::mem::size_of::<raw::ParticleFollowSource>()
+        || count as usize > isize::MAX as usize / std::mem::size_of::<raw::ParticleFollowRow>()
+    {
+        return raw::INVALID_ARGUMENT;
+    }
+    match catch_unwind(|| unsafe {
+        let sources = if source_count == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(sources, source_count as usize)
+        };
+        let rows = std::slice::from_raw_parts_mut(rows, count as usize);
+        ((*userdata.cast::<ParticleEvaluator>()).follow)(sources, rows);
+    }) {
+        Ok(()) => raw::OK,
+        Err(_) => raw::FAILED,
+    }
+}
+
 type Evaluator<'a> = dyn FnMut(&[u8], &mut [u8]) -> Result<usize, Error> + 'a;
 pub(crate) struct EvaluationCallback<'a> {
     evaluator: RefCell<Box<Evaluator<'a>>>,

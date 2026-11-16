@@ -7,6 +7,7 @@ use std::{fs::File, path::Path};
 /// that open directory, including when its original pathname is replaced.
 /// Requires the host's trusted kernel procfs at /proc to reopen validated FDs.
 /// Files may change in place: reads are bounded, but are not content snapshots.
+#[derive(Debug)]
 pub struct DirectoryAssets {
     root: File,
     limits: InputLimits,
@@ -19,7 +20,12 @@ impl DirectoryAssets {
         }
         Ok(Self { root, limits })
     }
-    fn open_asset(&self, name: &AssetName, budget: &ReadBudget<'_>) -> Result<File, ParseError> {
+    /// Open a regular file beneath the pinned root for a caller-budgeted read.
+    pub fn open_asset(
+        &self,
+        name: &AssetName,
+        budget: &ReadBudget<'_>,
+    ) -> Result<File, ParseError> {
         regular_file(self.pin_asset(name, budget)?, budget)
     }
     fn pin_asset(&self, name: &AssetName, budget: &ReadBudget<'_>) -> Result<File, ParseError> {
@@ -77,6 +83,7 @@ impl DirectoryAssets {
     }
 }
 
+#[derive(Debug)]
 pub(super) enum OverlayMount {
     Directory(DirectoryAssets),
     Package(PackageAssets<File>),
@@ -125,6 +132,21 @@ impl OverlayMount {
             return PackageAssets::new(file, limits, budget).map(Self::Package);
         }
         Err(ParseError::new(0, ErrorKind::NotRegularFile))
+    }
+
+    pub(super) fn inspect<T>(
+        &mut self,
+        name: &AssetName,
+        budget: &mut ReadBudget<'_>,
+        read: impl FnOnce(&mut CheckedReader<'_, '_, &mut File>) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        match self {
+            Self::Directory(directory) => {
+                let mut file = directory.open_asset(name, budget).map_err(lookup_error)?;
+                read(&mut CheckedReader::new(&mut file, budget)?)
+            }
+            Self::Package(package) => read(&mut package.open_entry(name, budget)?),
+        }
     }
 
     pub(super) fn read(

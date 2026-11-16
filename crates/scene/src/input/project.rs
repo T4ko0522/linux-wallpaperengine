@@ -126,22 +126,25 @@ pub(crate) fn parse_json(
         let n = (len - reader.position()).min(scratch.len() as u64) as usize;
         reader.read_exact(&mut scratch[..n])?;
     }
-    decode_json(bytes, limits, budget)
+    decode_json(bytes, limits, budget).map(|(value, _)| value)
 }
 
-// The caller already charged the source bytes through the asset reader.
+// The caller already charged the source bytes through the asset reader. Return
+// the lexical payload estimate so aggregate callers can enforce the same bound.
 pub(super) fn decode_json(
     bytes: &[u8],
     limits: InputLimits,
     budget: &ReadBudget<'_>,
-) -> Result<Value, ParseError> {
+) -> Result<(Value, u64), ParseError> {
     budget.checkpoint(0)?;
     let len = bytes.len() as u64;
-    if len > limits.max_asset_bytes || len > limits.max_table_bytes {
+    if len > limits.max_asset_bytes || len > limits.max_table_bytes || len > limits.max_index_bytes
+    {
         return Err(ParseError::new(0, ErrorKind::LimitExceeded));
     }
     let mut i = 0;
     let mut tokens = 0u64;
+    let mut payload = len;
     let mut depth = 0u32;
     while i < bytes.len() {
         if i % 4096 == 0 {
@@ -210,12 +213,10 @@ pub(super) fn decode_json(
             }
         }
         tokens += 1;
-        if tokens > u64::from(limits.max_entries)
-            || tokens
-                .checked_mul(128)
-                .and_then(|n| n.checked_add(len))
-                .is_none_or(|n| n > limits.max_index_bytes)
-        {
+        payload = payload
+            .checked_add(128)
+            .ok_or_else(|| ParseError::new(start as u64, ErrorKind::LimitExceeded))?;
+        if tokens > u64::from(limits.max_entries) || payload > limits.max_index_bytes {
             return Err(ParseError::new(start as u64, ErrorKind::LimitExceeded));
         }
     }
@@ -224,5 +225,5 @@ pub(super) fn decode_json(
     // feature is required: its default significand path can change combo keys.
     let value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     budget.checkpoint(len)?;
-    Ok(value)
+    Ok((value, payload))
 }

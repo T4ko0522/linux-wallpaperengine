@@ -14,4 +14,5 @@ mod scene_evaluation;
 
 mod presentation_trace;
 mod project;
+mod video_session;
 mod web_session;

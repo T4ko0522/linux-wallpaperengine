@@ -344,7 +344,7 @@ int main (int argc, char** argv) {
 		assets = root + "/tests/rewrite/fixtures/authored-size";
     lwe_scene_options options {};
     options.struct_size = sizeof (options);
-    options.abi_version = 1;
+    options.abi_version = LWE_SCENE_ABI_VERSION;
     options.generation = 42;
     options.project_directory = text (project);
     options.assets_directory = text (assets);

@@ -1,11 +1,36 @@
 //! Resolve scene metadata and puppet meshes without evaluating animation or preparing rendering.
 use super::{
-    AssetName, AssetOrigin, EffectMetadata, ErrorKind, InputLimits, LoadedAsset, MaterialMetadata,
-    Mdl, MdlLimits, ModelMetadata, ParseError, RawEffect, RawMaterial, RawMdl, RawModel, RawScene,
-    ReadBudget, SceneAssetSources, SceneInput,
+    AssetName, AssetOrigin, AssetSource, CameraPath, EffectMetadata, ErrorKind, InputLimits,
+    LoadedAsset, MaterialMetadata, Mdl, MdlLimits, ModelMetadata, ParseError, RawEffect,
+    RawMaterial, RawMdl, RawModel, RawScene, ReadBudget, SceneAssetSources, SceneInput,
+    SettingValue,
 };
 use super::{ParticleDefinition, ParticleSource, RawParticleDefinition};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, atomic::AtomicBool},
+};
+
+const BLOOM_MODEL: &str = "models/wpenginelinux.json";
+const BLOOM_MATERIAL: &str = "materials/wpenginelinux.json";
+const BLOOM_EFFECT: &str = "effects/wpenginelinux/bloomeffect.json";
+const COMPOSITE_TINT_MATERIAL: &str = "materials/effects/tint.json";
+const COLOR_BLEND_MATERIAL: &str = "materials/util/effectpassthrough.json";
+
+fn builtin_document(name: &[u8]) -> Option<&'static [u8]> {
+    Some(match std::str::from_utf8(name).ok()? {
+        BLOOM_MODEL => {
+            include_bytes!("../../../../src/WallpaperEngine/Assets/resources/bloom_model.json")
+        }
+        BLOOM_MATERIAL => {
+            include_bytes!("../../../../src/WallpaperEngine/Assets/resources/bloom_material.json")
+        }
+        BLOOM_EFFECT => {
+            include_bytes!("../../../../src/WallpaperEngine/Assets/resources/bloom_effect.json")
+        }
+        _ => return None,
+    })
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct ResolveLimits {
@@ -13,8 +38,8 @@ pub struct ResolveLimits {
     /// Per-document puppet input, decode work and output bounds.
     pub mdl: MdlLimits,
     /// Cumulative conservative JSON payload estimates across unique typed documents.
-    /// Each charge is the lesser of the per-document cap and 129 bytes per source
-    /// byte (at most one estimated 128-byte token per source byte plus the source).
+    /// Each charge is the source length plus 128 bytes per lexical token,
+    /// the same estimate used for the per-document bound.
     pub max_json_bytes: u64,
     /// Cumulative decoded allocation requests across unique puppet documents.
     pub max_mdl_output_bytes: u64,
@@ -26,7 +51,28 @@ pub struct ResolveLimits {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveLocation {
+    ParticleChild {
+        object: usize,
+        definition: Option<AssetName>,
+        child: usize,
+    },
     Scene,
+    CameraPath {
+        object: usize,
+    },
+    GeneratedBloom,
+    GeneratedImageMaterial {
+        object: usize,
+    },
+    ImageTexture {
+        object: usize,
+    },
+    ParticleTexture {
+        object: usize,
+    },
+    ParticleTextureSidecar {
+        object: usize,
+    },
     ParticleDefinition {
         object: usize,
     },
@@ -79,6 +125,7 @@ pub struct AssetDocument<T> {
     pub origin: AssetOrigin,
     pub input: T,
 }
+type CameraPathDocument = Arc<AssetDocument<Vec<CameraPath>>>;
 #[derive(Debug)]
 pub struct ResolvedModel {
     document: AssetDocument<ModelMetadata>,
@@ -113,6 +160,9 @@ impl ResolvedEffect {
 pub struct ResolvedParticle {
     document: AssetDocument<ParticleDefinition>,
     material: Option<Arc<AssetDocument<MaterialMetadata>>>,
+    children: Vec<Option<Arc<ResolvedParticle>>>,
+    depth: usize,
+    descendants: usize,
 }
 impl ResolvedParticle {
     pub fn document(&self) -> &AssetDocument<ParticleDefinition> {
@@ -120,6 +170,10 @@ impl ResolvedParticle {
     }
     pub fn material(&self) -> Option<&Arc<AssetDocument<MaterialMetadata>>> {
         self.material.as_ref()
+    }
+    /// Slots preserve the authored descriptor order.
+    pub fn children(&self) -> &[Option<Arc<ResolvedParticle>>] {
+        &self.children
     }
 }
 #[derive(Debug)]
@@ -130,19 +184,41 @@ pub enum ObjectAssetLinks {
     },
     ParticleInline {
         material: Option<Arc<AssetDocument<MaterialMetadata>>>,
+        children: Vec<Option<Arc<ResolvedParticle>>>,
     },
     ParticleExternal {
         definition: Arc<ResolvedParticle>,
     },
+    CameraPath(CameraPathDocument),
     None,
 }
-/// Resolved scene documents and puppet inputs. Textures, shaders, child references
-/// and object relationships remain unbound. All sharing is local to this load.
+
+impl ObjectAssetLinks {
+    pub fn camera_paths(&self) -> Option<&Arc<AssetDocument<Vec<CameraPath>>>> {
+        match self {
+            Self::CameraPath(document) => Some(document),
+            _ => None,
+        }
+    }
+
+    pub fn particle_children(&self) -> &[Option<Arc<ResolvedParticle>>] {
+        match self {
+            Self::ParticleInline { children, .. } => children,
+            Self::ParticleExternal { definition } => definition.children(),
+            _ => &[],
+        }
+    }
+}
+
+/// Resolved scene documents and puppet inputs. Object order and Particle textures
+/// can be resolved from these documents. Sharing is local to each load.
 #[derive(Debug)]
 pub struct SceneAssetGraph {
     origin: AssetOrigin,
     input: SceneInput,
     objects: Vec<ObjectAssetLinks>,
+    generated_bloom: Option<(Arc<ResolvedModel>, Arc<ResolvedEffect>)>,
+    generated_image_materials: Vec<Arc<AssetDocument<MaterialMetadata>>>,
 }
 impl SceneAssetGraph {
     pub fn origin(&self) -> &AssetOrigin {
@@ -154,8 +230,33 @@ impl SceneAssetGraph {
     pub fn objects(&self) -> &[ObjectAssetLinks] {
         &self.objects
     }
+    pub(crate) fn generated_bloom(&self) -> Option<(&ResolvedModel, &ResolvedEffect)> {
+        self.generated_bloom
+            .as_ref()
+            .map(|(model, effect)| (model.as_ref(), effect.as_ref()))
+    }
+    pub(crate) fn generated_materials(
+        &self,
+    ) -> impl Iterator<Item = &AssetDocument<MaterialMetadata>> {
+        let bloom = self
+            .generated_bloom()
+            .into_iter()
+            .flat_map(|(model, effect)| {
+                std::iter::once(model.material()).chain(effect.pass_materials().iter().flatten())
+            });
+        self.generated_image_materials
+            .iter()
+            .chain(bloom)
+            .map(Arc::as_ref)
+    }
+    pub fn object_order(
+        &self,
+        cancel: &AtomicBool,
+    ) -> Result<super::SceneObjectOrder, super::ObjectOrderError> {
+        super::SceneObjectOrder::compile(&self.input, cancel)
+    }
 }
-/// Load and validate the scene and its model, effect, and particle JSON dependencies.
+/// Load and validate the scene and its model, effect, particle and camera path dependencies.
 /// References are relative to the asset roots, not the referring document's directory.
 /// Missing particle definitions or materials fail verification; native rendering may
 /// instead continue with defaults. Instance overrides remain in `SceneInput` and are
@@ -179,14 +280,45 @@ pub fn load_scene_assets(
         puppets: BTreeMap::new(),
         effects: BTreeMap::new(),
         particles: BTreeMap::new(),
+        camera_paths: BTreeMap::new(),
     };
     let root = loader.document(name, ResolveLocation::Scene, |bytes, l, b| {
-        RawScene::decode_read(bytes, l, b)?.validate(b)
+        let (raw, payload) = RawScene::decode_read(bytes, l, b)?;
+        Ok((raw.validate(b)?, payload))
     })?;
     let mut objects = Vec::new();
+    let mut generated_image_paths = BTreeMap::new();
     for (index, object) in root.input.objects.iter().enumerate() {
         loader.checkpoint(&root.origin.name, ResolveLocation::Scene)?;
         objects.push(if let Some(image) = object.image() {
+            if image
+                .effects
+                .iter()
+                .flat_map(|effect| &effect.passes)
+                .any(|pass| {
+                    pass.combos.get("COMPOSITE") == Some(&2)
+                        && pass.constants.contains_key("compositecolor")
+                })
+            {
+                generated_image_paths
+                    .entry(COMPOSITE_TINT_MATERIAL)
+                    .or_insert(index);
+            }
+            let blend = &image.color_blend_mode;
+            let positive_blend = match blend.value {
+                SettingValue::Bool(value) => value,
+                SettingValue::Int(value) => value > 0,
+                SettingValue::Float(value) => value >= 1.0,
+                SettingValue::Vec2(value) => value.x >= 1.0,
+                SettingValue::Vec3(value) => value.x >= 1.0,
+                SettingValue::Vec4(value) => value.x >= 1.0,
+                _ => false,
+            };
+            if positive_blend || blend.reference.is_some() || blend.script.is_some() {
+                generated_image_paths
+                    .entry(COLOR_BLEND_MATERIAL)
+                    .or_insert(index);
+            }
             ObjectAssetLinks::Image {
                 model: loader.model(
                     &image.model_reference,
@@ -223,20 +355,68 @@ pub fn load_scene_assets(
                             )
                         })
                         .transpose()?,
+                    children: loader
+                        .particle_children(definition, index, None, &mut Vec::new(), 1)?
+                        .children,
                 },
                 ParticleSource::Reference(path) => ObjectAssetLinks::ParticleExternal {
-                    definition: loader.particle(path, index)?,
+                    definition: loader.particle(
+                        path,
+                        index,
+                        ResolveLocation::ParticleDefinition { object: index },
+                        &mut Vec::new(),
+                        0,
+                    )?,
                 },
             }
+        } else if let Some(path) = object.camera_path() {
+            loader
+                .camera_paths(path, ResolveLocation::CameraPath { object: index })?
+                .map_or(ObjectAssetLinks::None, ObjectAssetLinks::CameraPath)
         } else {
             ObjectAssetLinks::None
         });
     }
     loader.checkpoint(&root.origin.name, ResolveLocation::Scene)?;
+    let bloom = &root.input.settings.general.bloom;
+    let enabled = match bloom.value {
+        SettingValue::Bool(value) => value,
+        SettingValue::Int(value) => value != 0,
+        SettingValue::Float(value) => value.trunc() != 0.0,
+        SettingValue::Vec2(value) => value.x != 0.0,
+        SettingValue::Vec3(value) => value.x != 0.0,
+        SettingValue::Vec4(value) => value.x != 0.0,
+        _ => false,
+    };
+    let generated_bloom = if enabled || bloom.reference.is_some() {
+        match loader.bloom() {
+            // The selected property value is applied when building the native
+            // plan. A missing or invalid optional dependency must not fail a
+            // plan that leaves Bloom disabled.
+            Err(error) if bloom.reference.is_some() && error.cause.kind != ErrorKind::Cancelled => {
+                None
+            }
+            result => Some(result?),
+        }
+    } else {
+        None
+    };
+    let mut generated_image_materials = Vec::new();
+    for (path, object) in generated_image_paths {
+        match loader.material(path, ResolveLocation::GeneratedImageMaterial { object }) {
+            Ok(material) => generated_image_materials.push(material),
+            // Planning selects these passes after applying the property snapshot.
+            // A failed candidate is diagnosed by native planning if selected.
+            Err(error) if error.cause.kind != ErrorKind::Cancelled => {}
+            Err(error) => return Err(error),
+        }
+    }
     Ok(SceneAssetGraph {
         origin: root.origin,
         input: root.input,
         objects,
+        generated_bloom,
+        generated_image_materials,
     })
 }
 struct Loader<'a, 'cancel> {
@@ -250,9 +430,20 @@ struct Loader<'a, 'cancel> {
     models: BTreeMap<Vec<u8>, Arc<ResolvedModel>>,
     effects: BTreeMap<Vec<u8>, Arc<ResolvedEffect>>,
     particles: BTreeMap<Vec<u8>, Arc<ResolvedParticle>>,
+    camera_paths: BTreeMap<Vec<u8>, Option<CameraPathDocument>>,
     materials: BTreeMap<Vec<u8>, Arc<AssetDocument<MaterialMetadata>>>,
     puppets: BTreeMap<Vec<u8>, Arc<AssetDocument<Mdl>>>,
 }
+// Bounds match the supported native static Particle tree.
+const MAX_PARTICLE_DEPTH: usize = 16;
+const MAX_PARTICLE_DESCENDANTS: usize = 256;
+
+struct ParticleChildren {
+    children: Vec<Option<Arc<ResolvedParticle>>>,
+    depth: usize,
+    descendants: usize,
+}
+
 impl Loader<'_, '_> {
     fn error(
         location: ResolveLocation,
@@ -297,7 +488,7 @@ impl Loader<'_, '_> {
         &mut self,
         name: AssetName,
         location: ResolveLocation,
-        decode: impl FnOnce(&[u8], InputLimits, &ReadBudget<'_>) -> Result<T, ParseError>,
+        decode: impl FnOnce(&[u8], InputLimits, &ReadBudget<'_>) -> Result<(T, u64), ParseError>,
     ) -> Result<AssetDocument<T>, SceneResolveError> {
         let max_bytes = self
             .limits
@@ -305,18 +496,14 @@ impl Loader<'_, '_> {
             .max_asset_bytes
             .min(self.limits.input.max_table_bytes);
         let loaded = self.read_document(&name, &location, max_bytes)?;
-        let payload = (loaded.bytes.len() as u64)
-            .saturating_mul(129)
-            .min(self.limits.input.max_index_bytes);
-        self.json_bytes = self.json_bytes.checked_sub(payload).ok_or_else(|| {
-            Self::error(
-                location.clone(),
-                name.as_bytes().to_vec(),
-                ParseError::new(0, ErrorKind::LimitExceeded),
-            )
-        })?;
-        let input = decode(&loaded.bytes, self.limits.input, self.budget)
+        // The JSON scanner checks both budgets before allocating the decoded tree.
+        let limits = InputLimits {
+            max_index_bytes: self.limits.input.max_index_bytes.min(self.json_bytes),
+            ..self.limits.input
+        };
+        let (input, payload) = decode(&loaded.bytes, limits, self.budget)
             .map_err(|e| Self::error(location, name.as_bytes().to_vec(), e))?;
+        self.json_bytes -= payload;
         Ok(AssetDocument {
             origin: loaded.origin,
             input,
@@ -339,9 +526,57 @@ impl Loader<'_, '_> {
             ));
         }
         self.documents += 1;
+        if let Some(bytes) = builtin_document(name.as_bytes()) {
+            let error = |cause| Self::error(location.clone(), name.as_bytes().to_vec(), cause);
+            if bytes.len() as u64 > max_bytes {
+                return Err(error(ParseError::new(0, ErrorKind::LimitExceeded)));
+            }
+            self.budget.charge(bytes.len() as u64, 0).map_err(error)?;
+            return Ok(LoadedAsset {
+                bytes: bytes.to_vec(),
+                origin: AssetOrigin {
+                    source: AssetSource::Builtin,
+                    name: name.clone(),
+                },
+            });
+        }
         self.sources
             .read_bounded(name, max_bytes, self.budget)
             .map_err(|e| Self::error(location.clone(), name.as_bytes().to_vec(), e))
+    }
+    fn bloom(&mut self) -> Result<(Arc<ResolvedModel>, Arc<ResolvedEffect>), SceneResolveError> {
+        let model = self.model(BLOOM_MODEL, ResolveLocation::GeneratedBloom)?;
+        let effect = self.effect(BLOOM_EFFECT, ResolveLocation::GeneratedBloom)?;
+        Ok((model, effect))
+    }
+    fn camera_paths(
+        &mut self,
+        reference: &str,
+        location: ResolveLocation,
+    ) -> Result<Option<CameraPathDocument>, SceneResolveError> {
+        let name = self.request(reference, location.clone())?;
+        if let Some(document) = self.camera_paths.get(name.as_bytes()) {
+            return Ok(document.clone());
+        }
+        let document = match self.document(
+            name.clone(),
+            location,
+            super::camera_path::decode_camera_paths,
+        ) {
+            Ok(document) => Some(Arc::new(document)),
+            Err(error)
+                if matches!(
+                    error.cause.kind,
+                    ErrorKind::NotFound | ErrorKind::InvalidHeader
+                ) =>
+            {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        self.camera_paths
+            .insert(name.as_bytes().to_vec(), document.clone());
+        Ok(document)
     }
     fn model(
         &mut self,
@@ -353,7 +588,8 @@ impl Loader<'_, '_> {
             return Ok(Arc::clone(model));
         }
         let document = self.document(name.clone(), location, |bytes, l, b| {
-            RawModel::decode_read(bytes, l, b)?.validate()
+            let (raw, payload) = RawModel::decode_read(bytes, l, b)?;
+            Ok((raw.validate()?, payload))
         })?;
         let material = self.material(
             &document.input.material,
@@ -412,14 +648,38 @@ impl Loader<'_, '_> {
         &mut self,
         reference: &str,
         object: usize,
+        location: ResolveLocation,
+        ancestors: &mut Vec<AssetName>,
+        ancestors_count: usize,
     ) -> Result<Arc<ResolvedParticle>, SceneResolveError> {
-        let location = ResolveLocation::ParticleDefinition { object };
         let name = self.request(reference, location.clone())?;
+        if ancestors_count >= MAX_PARTICLE_DEPTH {
+            return Err(Self::error(
+                location,
+                name.as_bytes().to_vec(),
+                ParseError::new(0, ErrorKind::LimitExceeded),
+            ));
+        }
+        if ancestors.contains(&name) {
+            return Err(Self::error(
+                location,
+                name.as_bytes().to_vec(),
+                ParseError::new(0, ErrorKind::InvalidHeader),
+            ));
+        }
         if let Some(particle) = self.particles.get(name.as_bytes()) {
+            if ancestors_count + particle.depth > MAX_PARTICLE_DEPTH {
+                return Err(Self::error(
+                    location,
+                    name.as_bytes().to_vec(),
+                    ParseError::new(0, ErrorKind::LimitExceeded),
+                ));
+            }
             return Ok(Arc::clone(particle));
         }
         let document = self.document(name.clone(), location, |bytes, l, b| {
-            RawParticleDefinition::decode_read(bytes, l, b)?.validate(b)
+            let (raw, payload) = RawParticleDefinition::decode_read(bytes, l, b)?;
+            Ok((raw.validate(b)?, payload))
         })?;
         let material = document
             .input
@@ -435,10 +695,92 @@ impl Loader<'_, '_> {
                 )
             })
             .transpose()?;
-        let particle = Arc::new(ResolvedParticle { document, material });
+        ancestors.push(name.clone());
+        let children = self.particle_children(
+            &document.input,
+            object,
+            Some(&name),
+            ancestors,
+            ancestors_count + 1,
+        );
+        ancestors.pop();
+        let ParticleChildren {
+            children,
+            depth,
+            descendants,
+        } = children?;
+        let particle = Arc::new(ResolvedParticle {
+            document,
+            material,
+            children,
+            depth,
+            descendants,
+        });
         self.particles
             .insert(name.as_bytes().to_vec(), Arc::clone(&particle));
         Ok(particle)
+    }
+
+    fn particle_children(
+        &mut self,
+        definition: &ParticleDefinition,
+        object: usize,
+        name: Option<&AssetName>,
+        ancestors: &mut Vec<AssetName>,
+        ancestors_count: usize,
+    ) -> Result<ParticleChildren, SceneResolveError> {
+        let mut depth = 1;
+        let mut descendants = 0;
+        let mut children = Vec::new();
+        for (child, descriptor) in definition.children.iter().enumerate() {
+            let location = ResolveLocation::ParticleChild {
+                object,
+                definition: name.cloned(),
+                child,
+            };
+            let reference = descriptor.particle_reference.as_deref().unwrap_or_default();
+            self.budget.checkpoint(0).map_err(|cause| {
+                Self::error(location.clone(), reference.as_bytes().to_vec(), cause)
+            })?;
+            if !matches!(
+                descriptor.kind.as_str(),
+                "static" | "eventspawn" | "eventfollow" | "eventdeath"
+            ) || reference.is_empty()
+            {
+                children.push(None);
+                continue;
+            }
+            let particle = match self.particle(
+                reference,
+                object,
+                location.clone(),
+                ancestors,
+                ancestors_count,
+            ) {
+                Ok(particle) => Some(particle),
+                Err(error)
+                    if error.location == location && error.cause.kind == ErrorKind::NotFound =>
+                {
+                    None
+                }
+                Err(error) => return Err(error),
+            };
+            descendants += 1 + particle.as_ref().map_or(0, |particle| particle.descendants);
+            if descendants > MAX_PARTICLE_DESCENDANTS {
+                return Err(Self::error(
+                    location,
+                    reference.as_bytes().to_vec(),
+                    ParseError::new(0, ErrorKind::LimitExceeded),
+                ));
+            }
+            depth = depth.max(particle.as_ref().map_or(2, |particle| particle.depth + 1));
+            children.push(particle);
+        }
+        Ok(ParticleChildren {
+            children,
+            depth,
+            descendants,
+        })
     }
     fn effect(
         &mut self,
@@ -450,7 +792,8 @@ impl Loader<'_, '_> {
             return Ok(Arc::clone(effect));
         }
         let document = self.document(name.clone(), location, |bytes, l, b| {
-            RawEffect::decode_read(bytes, l, b)?.validate(b)
+            let (raw, payload) = RawEffect::decode_read(bytes, l, b)?;
+            Ok((raw.validate(b)?, payload))
         })?;
         let mut pass_materials = Vec::new();
         for (pass, input) in document.input.passes.iter().enumerate() {
@@ -485,7 +828,8 @@ impl Loader<'_, '_> {
             return Ok(Arc::clone(material));
         }
         let material = Arc::new(self.document(name.clone(), location, |bytes, l, b| {
-            RawMaterial::decode_read(bytes, l, b)?.validate(b)
+            let (raw, payload) = RawMaterial::decode_read(bytes, l, b)?;
+            Ok((raw.validate(b)?, payload))
         })?);
         self.materials
             .insert(name.as_bytes().to_vec(), Arc::clone(&material));

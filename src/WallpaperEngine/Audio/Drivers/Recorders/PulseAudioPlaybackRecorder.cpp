@@ -15,6 +15,8 @@ namespace {
     using namespace std::chrono_literals;
 
     constexpr size_t waveBufferSize = 1024;
+    constexpr uint8_t channels = 2;
+    constexpr size_t captureBufferSize = waveBufferSize * channels;
     constexpr auto connectTimeout = 2s;
     constexpr auto retryInterval = 1s;
     constexpr int maxEventsPerUpdate = 32;
@@ -151,7 +153,7 @@ struct PulseAudioPlaybackRecorder::Capture {
 	    frameReady = false;
 	}
 
-	const pa_sample_spec spec { PA_SAMPLE_U8, 44100, 1 };
+	const pa_sample_spec spec { PA_SAMPLE_U8, 44100, channels };
 	stream.reset (pa_stream_new (context.get (), "output monitor", &spec, nullptr));
 	if (!stream) {
 	    return false;
@@ -178,12 +180,12 @@ struct PulseAudioPlaybackRecorder::Capture {
 	if (buffer) {
 	    auto* data = static_cast<const uint8_t*> (buffer);
 	    while (size > 0) {
-		const size_t count = std::min (size, waveBufferSize - capture.writePosition);
+		const size_t count = std::min (size, captureBufferSize - capture.writePosition);
 		std::memcpy (capture.pending.data () + capture.writePosition, data, count);
 		capture.writePosition += count;
 		data += count;
 		size -= count;
-		if (capture.writePosition == waveBufferSize) {
+		if (capture.writePosition == captureBufferSize) {
 		    capture.audio.swap (capture.pending);
 		    capture.frameReady = true;
 		    capture.writePosition = 0;
@@ -207,8 +209,8 @@ struct PulseAudioPlaybackRecorder::Capture {
     bool monitorChanged = true;
     std::string monitorName;
 
-    std::array<uint8_t, waveBufferSize> audio {};
-    std::array<uint8_t, waveBufferSize> pending {};
+    std::array<uint8_t, captureBufferSize> audio {};
+    std::array<uint8_t, captureBufferSize> pending {};
     size_t writePosition = 0;
     bool frameReady = false;
 };
@@ -223,22 +225,19 @@ void PulseAudioPlaybackRecorder::update () {
     this->m_capture->update ();
 
     if (!this->isCapturing ()) {
-	std::ranges::fill (this->m_FFTdestination64, 0.0f);
-	std::ranges::fill (this->m_FFTdestination32, 0.0f);
-	std::ranges::fill (this->m_FFTdestination16, 0.0f);
+	m_destinations = {};
     }
-    // interpolate current values to the destination
-    for (int i = 0; i < 64; i++) {
-	this->audio64[i] = moveTowards (this->audio64[i], this->m_FFTdestination64[i], 0.3f);
-	if (i >= 32) {
-	    continue;
-	}
-	this->audio32[i] = moveTowards (this->audio32[i], this->m_FFTdestination32[i], 0.3f);
-	if (i >= 16) {
-	    continue;
-	}
-	this->audio16[i] = moveTowards (this->audio16[i], this->m_FFTdestination16[i], 0.3f);
-    }
+    const auto smooth = [] (Spectrum current, const Spectrum& target) {
+	const auto step = [] (float value, float destination) { return moveTowards (value, destination, 0.3f); };
+	std::ranges::transform (current.audio16, target.audio16, current.audio16.begin (), step);
+	std::ranges::transform (current.audio32, target.audio32, current.audio32.begin (), step);
+	std::ranges::transform (current.audio64, target.audio64, current.audio64.begin (), step);
+	return current;
+    };
+    this->setBands (
+	smooth (this->spectrum (AudioChannel::Left), m_destinations[0]),
+	smooth (this->spectrum (AudioChannel::Right), m_destinations[1])
+    );
 
     if (!this->m_capture->frameReady) {
 	return;
@@ -246,33 +245,28 @@ void PulseAudioPlaybackRecorder::update () {
 
     this->m_capture->frameReady = false;
 
-    // convert audio data to deltas so the fft library can properly handle it
+    // Analyze each channel before averaging. Downmixing PCM can cancel
+    // opposite-phase channels even when both contain a strong spectrum.
     std::array<float, waveBufferSize> samples;
-    for (size_t i = 0; i < waveBufferSize; ++i) {
-	samples[i] = (this->m_capture->audio[i] - 128) / 128.0f;
-    }
     std::array<kiss_fft_cpx, waveBufferSize / 2 + 1> frequencies;
-    kiss_fftr (this->m_capture->fft.get (), samples.data (), frequencies.data ());
-
-    // now reduce to the different bands
-    // use just one for loop to produce all 3
-    for (int band = 0; band < 64; band++) {
-	int index = band * 2;
-	float f1 = frequencies[index].r;
-	float f2 = frequencies[index].i;
-	f2 = f1 * f1 + f2 * f2; // magnitude
-	f1 = 0.0f;
-
-	if (f2 > 0.0f) {
-	    f1 = 0.35f * log10 (f2);
+    for (size_t channel = 0; channel < channels; ++channel) {
+	for (size_t i = 0; i < waveBufferSize; ++i) {
+	    samples[i] = (this->m_capture->audio[i * channels + channel] - 128) / 128.0f;
 	}
-
-	this->m_FFTdestination64[band]
-	    = fmin (1.0f, f1 * static_cast<float> (2.0f - pow (M_E, (1.0f - band / 63.0f) * 1.0f - 0.5f)));
-	this->m_FFTdestination32[band >> 1]
-	    = fmin (1.0f, f1 * static_cast<float> (2.0f - pow (M_E, (1.0f - band / 31.0f) * 1.0f - 0.5f)));
-	this->m_FFTdestination16[band >> 2]
-	    = fmin (1.0f, f1 * static_cast<float> (2.0f - pow (M_E, (1.0f - band / 15.0f) * 1.0f - 0.5f)));
+	kiss_fftr (this->m_capture->fft.get (), samples.data (), frequencies.data ());
+	auto& destination = m_destinations[channel];
+	for (int band = 0; band < 64; ++band) {
+	    const auto frequency = frequencies[band * 2];
+	    const float power = frequency.r * frequency.r + frequency.i * frequency.i;
+	    const float level = power > 0.0f ? 0.35f * log10 (power) : 0.0f;
+	    const auto weighted = [band, level] (float scale) {
+		const float weight = static_cast<float> (2.0f - pow (M_E, (1.0f - band / scale) - 0.5f));
+		return std::fmin (1.0f, level * weight);
+	    };
+	    destination.audio64[band] = weighted (63.0f);
+	    destination.audio32[band >> 1] = weighted (31.0f);
+	    destination.audio16[band >> 2] = weighted (15.0f);
+	}
     }
 }
 

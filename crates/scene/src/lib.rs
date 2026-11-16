@@ -5,6 +5,7 @@ mod budget;
 mod cache;
 mod disk;
 pub mod evaluation;
+pub mod image_plan;
 pub mod input;
 mod native;
 mod scheduler;

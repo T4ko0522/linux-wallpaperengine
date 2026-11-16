@@ -1,10 +1,14 @@
 //! Ordered metadata lookup across the caller's scene mounts.
 use super::assets::OverlayMount;
-use super::{AssetName, ErrorKind, InputLimits, ParseError, ReadBudget};
-use std::path::Path;
+use super::{
+    AssetName, CheckedReader, ErrorKind, InputLimits, PackageEntry, PackageIndex, ParseError,
+    ReadBudget,
+};
+use std::{fs::File, path::Path, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetSource {
+    Builtin,
     Project,
     ScenePackage,
     GifScenePackage,
@@ -27,11 +31,76 @@ pub struct LoadedAsset {
 
 /// Project, scene.pkg, gifscene.pkg, common assets, then the optional caller mount.
 /// All paths are selected explicitly by the caller. This has no virtual assets.
+#[derive(Debug)]
 pub struct SceneAssetSources {
     mounts: Vec<(AssetSource, OverlayMount)>,
 }
 
+/// Package files and their validated indexes, pinned for the native plan and Scene.
+#[derive(Debug, Default)]
+pub(crate) struct ScenePackages {
+    mounts: [Option<(File, Arc<PackageIndex>)>; 4],
+}
+
+impl ScenePackages {
+    pub(crate) fn mount_mask(&self) -> u32 {
+        self.mounts
+            .iter()
+            .enumerate()
+            .fold(0, |mask, (index, mount)| {
+                mask | (u32::from(mount.is_some()) << index)
+            })
+    }
+
+    pub(crate) fn lookup(&self, mount: u32, name: &[u8]) -> Option<(&File, &PackageEntry)> {
+        let (file, index) = self.mounts.get(mount as usize)?.as_ref()?;
+        Some((file, index.find(name)?))
+    }
+
+    pub(crate) fn retained_bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self
+                .mounts
+                .iter()
+                .flatten()
+                .map(|(_, index)| index.retained_bytes())
+                .sum::<usize>()
+    }
+}
+
 impl SceneAssetSources {
+    pub(crate) fn preparation_bytes(&self) -> usize {
+        self.mounts.capacity() * std::mem::size_of::<(AssetSource, OverlayMount)>()
+            + self
+                .mounts
+                .iter()
+                .find_map(|(origin, mount)| match (origin, mount) {
+                    (AssetSource::Caller, OverlayMount::Package(package)) => {
+                        Some(package.index().retained_bytes())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_default()
+    }
+
+    pub(crate) fn share_packages(&self) -> Result<ScenePackages, ParseError> {
+        let mut packages = ScenePackages::default();
+        for (source, mount) in &self.mounts {
+            let OverlayMount::Package(package) = mount else {
+                continue;
+            };
+            let index = match source {
+                AssetSource::Project => 0,
+                AssetSource::ScenePackage => 1,
+                AssetSource::GifScenePackage => 2,
+                AssetSource::Common => 3,
+                AssetSource::Caller | AssetSource::Builtin => continue,
+            };
+            packages.mounts[index] = Some(package.share()?);
+        }
+        Ok(packages)
+    }
+
     /// Opens the required project/common roots and pins the available layers.
     /// Missing optional mounts and structurally malformed optional packages are
     /// skipped. Read limits, cancellation, and other I/O failures propagate.
@@ -90,9 +159,31 @@ impl SceneAssetSources {
         max_bytes: u64,
         budget: &mut ReadBudget<'_>,
     ) -> Result<LoadedAsset, ParseError> {
-        budget.checkpoint(0)?;
+        self.read_overlay(name, |mount| mount.read(name, max_bytes, budget))
+    }
+
+    pub(super) fn inspect<T>(
+        &mut self,
+        name: &AssetName,
+        budget: &mut ReadBudget<'_>,
+        read: impl Fn(&mut CheckedReader<'_, '_, &mut File>) -> Result<T, ParseError>,
+    ) -> Result<T, ParseError> {
+        for (_, mount) in &mut self.mounts {
+            match mount.inspect(name, budget, &read) {
+                Err(error) if error.kind == ErrorKind::NotFound => {}
+                result => return result,
+            }
+        }
+        Err(ParseError::new(0, ErrorKind::NotFound))
+    }
+
+    fn read_overlay(
+        &mut self,
+        name: &AssetName,
+        mut read: impl FnMut(&mut OverlayMount) -> Result<Vec<u8>, ParseError>,
+    ) -> Result<LoadedAsset, ParseError> {
         for (source, mount) in &mut self.mounts {
-            match mount.read(name, max_bytes, budget) {
+            match read(mount) {
                 Ok(bytes) => {
                     return Ok(LoadedAsset {
                         bytes,

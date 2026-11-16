@@ -128,6 +128,7 @@ public:
      * @return The current script source associated with this dynamic value
      */
     [[nodiscard]] const std::optional<std::string>& getScriptSource () const;
+    [[nodiscard]] bool wasWrittenByScript () const { return m_writtenByScript; }
     /**
      * @return The script properties associated with this dynamic value (if any)
      */
@@ -141,7 +142,8 @@ private:
     /**
      * Notifies any listeners that the value has changed
      */
-    void propagate (UpdateSource source) const;
+    void propagate (UpdateSource source);
+    bool m_writtenByScript = false;
 
     std::shared_ptr<bool> m_aliveFlag = std::make_shared<bool> (true);
     std::list<std::function<void (const DynamicValue&, UpdateSource)>> m_listeners = {};

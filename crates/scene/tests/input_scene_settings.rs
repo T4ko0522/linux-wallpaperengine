@@ -27,6 +27,7 @@ fn required_camera_and_scene_defaults() {
     assert!(s.projection.is_auto);
     assert_eq!((s.projection.width, s.projection.height), (0, 0));
     assert_eq!(s.camera.fov.value, SettingValue::Float(50.0));
+    assert!(s.camera.fov.timeline(&budget()).unwrap().is_none());
     assert_eq!(
         s.general.clearcolor.value,
         SettingValue::Vec3(glam::Vec3::ONE)
@@ -103,20 +104,168 @@ fn references_original_values_and_inactive_script_properties_survive_without_bin
     let s = raw.validate(&budget()).unwrap().general.bloom;
     assert_eq!(s.value, SettingValue::Null);
     assert_eq!(s.original_value, Some(serde_json::Value::Null));
-    let reference = s.reference.unwrap();
+    let reference = s.reference.as_ref().unwrap();
     assert_eq!(reference.name, "missing");
     assert_eq!(reference.condition.as_deref(), Some("enabled"));
     let nested = &s.script_properties["nested"];
     assert_eq!(nested.value, SettingValue::String("HH:mm".into()));
     assert_eq!(nested.reference.as_ref().unwrap().name, "format");
-    assert_eq!(s.script_properties_raw, None);
+    assert_eq!(s.script_properties_raw(), None);
     v["general"]["bloom"] =
         serde_json::json!({"value":true,"scriptproperties":{"inactive":{"noValue":1}}});
     let s = crate::raw(&v).validate(&budget()).unwrap().general.bloom;
     assert!(s.script_properties.is_empty());
     assert_eq!(
-        s.script_properties_raw,
-        Some(v["general"]["bloom"]["scriptproperties"].clone())
+        s.script_properties_raw(),
+        Some(&v["general"]["bloom"]["scriptproperties"])
+    );
+}
+
+#[test]
+fn wrapped_object_as_script_property_value_preserves_binding_and_native_null_default() {
+    let mut scene = scene();
+    let fallback = serde_json::json!({"user":"min","value":0.5});
+    scene["general"]["bloom"] = serde_json::json!({
+        "value":true,"script":"export function update(value) { return value; }",
+        "scriptproperties":{"minScale":{"user":"appdockscale","value":fallback}}
+    });
+    let settings = raw(&scene).validate(&budget()).unwrap();
+    let property = &settings.general.bloom.script_properties["minScale"];
+    assert_eq!(property.reference.as_ref().unwrap().name, "appdockscale");
+    assert_eq!(property.value, SettingValue::Null);
+    assert_eq!(property.original_value.as_ref(), Some(&fallback));
+}
+
+#[test]
+fn preserves_timeline_keys_options_and_events_beside_the_static_value() {
+    use serde_json::json;
+
+    let mut v = scene();
+    // Adapted from Workshop 3212731906, scene.json objects[54].alpha.
+    let animation = json!({
+        "c0": [
+            {"frame":0,"value":0,"back":{"enabled":true,"x":-0.66666669,"y":0},
+             "front":{"enabled":true,"magic":true,"x":1,"y":0}},
+            {"frame":30,"value":0.55881947,"back":{"enabled":true,"x":-0.91666669,"y":-0.056945127},
+             "front":{"enabled":true,"x":1,"y":0.047454271}}
+        ],
+        "options":{"fps":30,"length":120,"mode":"single","startpaused":true,"wraploop":null,
+                   "name":"LogoShake","events":[{"frame":0,"name":"文本框",
+                       "payload":{"signal":42,"labels":["start","tone"]}}]},
+        "previewvalue":0.55881947
+    });
+    v["general"]["bloomstrength"] = json!({"value":0.25,"animation":animation});
+
+    let setting = raw(&v).validate(&budget()).unwrap().general.bloomstrength;
+    assert_eq!(setting.value, SettingValue::Float(0.25));
+    assert_eq!(setting.original_value, Some(json!(0.25)));
+    assert_eq!(setting.timeline_raw(), Some(&animation));
+    let timeline = setting.timeline(&budget()).unwrap().unwrap();
+    let track = timeline.channels[0].as_ref().unwrap();
+    assert_eq!(track.len(), 2);
+    assert_eq!((track[1].frame, track[1].value), (30, 0.55881947));
+    assert_eq!(track[1].back.unwrap().x, -0.91666669);
+    assert_eq!(track[1].back.unwrap().y, -0.056945127);
+    assert_eq!(track[0].front.unwrap().magic, Some(true));
+    assert!(track[0].front.unwrap().enabled);
+    assert_eq!((timeline.options.fps, timeline.options.length), (30, 120));
+    assert_eq!(timeline.options.mode, "single");
+    assert_eq!(timeline.options.start_paused, Some(true));
+    assert_eq!(timeline.options.wrap_loop, None);
+    assert_eq!(timeline.options.name, Some("LogoShake"));
+    assert_eq!(timeline.options.events[0].frame, 0);
+    assert_eq!(timeline.options.events[0].name, "文本框");
+    assert_eq!(
+        timeline.options.events[0].payload,
+        &animation["options"]["events"][0]
+    );
+}
+
+#[test]
+fn keeps_a_linked_timeline_without_local_keys() {
+    use serde_json::json;
+
+    let mut v = scene();
+    // Adapted from the speed shader setting in Workshop 3250881746.
+    let animation = json!({
+        "options":{"fps":60,"length":600,"mode":"loop","parent":{"key":"strength"},"wraploop":true},
+        "previewvalue":5.8899999
+    });
+    v["general"]["bloomstrength"] = json!({"value":1,"animation":animation});
+
+    let setting = raw(&v).validate(&budget()).unwrap().general.bloomstrength;
+    let timeline = setting.timeline(&budget()).unwrap().unwrap();
+    assert!(timeline.channels.iter().all(Option::is_none));
+    assert_eq!(timeline.options.wrap_loop, Some(true));
+    assert_eq!(
+        setting.timeline_raw().unwrap()["options"]["parent"],
+        json!({"key":"strength"})
+    );
+}
+
+#[test]
+fn retains_component_order_and_keys_beyond_authored_length() {
+    use serde_json::json;
+
+    let mut v = scene();
+    // Workshop 3554161528 contains a key at frame 118 with length 90.
+    v["camera"]["fov"] = json!({
+        "value":50,
+        "animation":{
+            "c0":[{"frame":0,"value":1},{"frame":118,"value":2}],
+            "c1":[{"frame":0,"value":-1}],
+            "options":{"fps":30,"length":90,"mode":"mirror"}
+        }
+    });
+
+    let setting = raw(&v).validate(&budget()).unwrap().camera.fov;
+    let timeline = setting.timeline(&budget()).unwrap().unwrap();
+    let [c0, c1, c2, c3] = timeline.channels;
+    let c0 = c0.unwrap();
+    assert_eq!(c0.iter().map(|key| key.frame).collect::<Vec<_>>(), [0, 118]);
+    assert_eq!(c1.unwrap()[0].value, -1.0);
+    assert!(c2.is_none() && c3.is_none());
+    assert_eq!(timeline.options.length, 90);
+}
+
+#[test]
+fn unsupported_timeline_data_does_not_prevent_reading_the_setting() {
+    use serde_json::json;
+    use wallpaperengine_scene::input::ErrorKind;
+
+    for animation in [
+        json!(null),
+        json!({"c0":[{"frame":0.5,"value":1}],"options":{"fps":30,"length":120,"mode":"single"}}),
+        json!({"c0":[],"options":{"fps":30,"length":120,"mode":"single","events":[{"frame":0}]}}),
+    ] {
+        let mut v = scene();
+        v["general"]["bloomstrength"] = json!({"value":1,"animation":animation});
+        let setting = raw(&v).validate(&budget()).unwrap().general.bloomstrength;
+        assert_eq!(setting.value, SettingValue::Int(1));
+        assert_eq!(setting.timeline_raw(), Some(&animation));
+        assert_eq!(
+            setting.timeline(&budget()).unwrap_err().kind,
+            ErrorKind::InvalidHeader
+        );
+    }
+}
+
+#[test]
+fn timeline_decode_checks_cancellation_before_reading_keys() {
+    use serde_json::json;
+    use wallpaperengine_scene::input::ErrorKind;
+
+    let mut v = scene();
+    v["general"]["bloomstrength"] = json!({
+        "value":1,
+        "animation":{"c0":[],"options":{"fps":30,"length":120,"mode":"single"}}
+    });
+    let setting = raw(&v).validate(&budget()).unwrap().general.bloomstrength;
+    let cancel = AtomicBool::new(true);
+    let budget = ReadBudget::new(0, &cancel);
+    assert_eq!(
+        setting.timeline(&budget).unwrap_err().kind,
+        ErrorKind::Cancelled
     );
 }
 #[test]
@@ -323,7 +472,7 @@ fn nested_active_properties_keep_each_payload_once_without_raw_ancestor_copies()
     let s = raw(&v).validate(&budget()).unwrap();
     let mut node = &s.general.bloom;
     for _ in 0..25 {
-        assert!(node.script_properties_raw.is_none());
+        assert!(node.script_properties_raw().is_none());
         assert_eq!(node.original_value, Some(serde_json::json!(0)));
         node = &node.script_properties["child"];
     }

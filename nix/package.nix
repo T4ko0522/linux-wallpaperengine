@@ -23,10 +23,13 @@ in
     patches = (old.patches or [ ]) ++ patches;
 
     nativeBuildInputs = old.nativeBuildInputs ++ [ pkgs.ninja ];
-    buildInputs = old.buildInputs ++ [
-      pkgs.dbus
-      pkgs.freetype
-    ];
+    buildInputs =
+      old.buildInputs
+      ++ [
+        pkgs.dbus
+        pkgs.freetype
+      ]
+      ++ lib.optional (!frozen) pkgs.fontconfig;
 
     cmakeFlags = [
       "-DCEF_ROOT=${cef}"

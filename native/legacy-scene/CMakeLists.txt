@@ -7,11 +7,23 @@ find_package(SDL2 REQUIRED)
 find_package(LZ4 REQUIRED)
 find_package(FFMPEG REQUIRED)
 find_package(Freetype REQUIRED)
+find_package(Fontconfig REQUIRED)
+find_package(PulseAudio REQUIRED)
 # Required by MP4/video TEX assets inside a Scene, not by Video wallpaper sessions.
 if(NOT MPV_FOUND)
     find_package(MPV REQUIRED)
 endif()
 find_package(glm REQUIRED)
+
+if(NOT TARGET kissfft)
+    set(CMAKE_POLICY_DEFAULT_CMP0077 NEW)
+    set(KISSFFT_TEST OFF)
+    set(KISSFFT_TOOLS OFF)
+    set(KISSFFT_STATIC ON)
+    set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+    add_subdirectory(${PROJECT_SOURCE_DIR}/src/External/kissfft ${PROJECT_BINARY_DIR}/kissfft EXCLUDE_FROM_ALL)
+    unset(CMAKE_POLICY_DEFAULT_CMP0077)
+endif()
 
 if(NOT TARGET glslang)
     set(ENABLE_OPT OFF)
@@ -33,11 +45,14 @@ configure_file(
     "${WPENGINE_GENERATED_DIR}/WallpaperEngine/Scripting/Builtins.generated.h" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${WPENGINE_BUILTINS_JS}")
 
+include("${PROJECT_SOURCE_DIR}/CMakeModules/EmbedBloomAssets.cmake")
+
 include(shader-toolchain.cmake)
 include(sources.cmake)
 list(TRANSFORM LEGACY_SCENE_SOURCES PREPEND "${PROJECT_SOURCE_DIR}/")
 add_library(legacy-scene SHARED ${LEGACY_SCENE_SOURCES}
-    ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/ABI/Scene.cpp)
+    ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/ABI/Scene.cpp
+    ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp)
 set_target_properties(legacy-scene PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/lib")
 # Catch references to the CLI/Web/Video even when no executable is being linked.
@@ -58,6 +73,7 @@ target_include_directories(legacy-scene PUBLIC
     ${PROJECT_SOURCE_DIR}/src/External/SPIRV-Cross-WallpaperEngine
     ${PROJECT_SOURCE_DIR}/src/External/MimeTypes
     ${PROJECT_SOURCE_DIR}/src/External/stb
+    ${PULSEAUDIO_INCLUDE_DIR}
     ${LZ4_INCLUDE_DIR})
 if(GLEW_USE_STATIC_LIBS)
     set(SCENE_GLEW_TARGET GLEW::glew_s)
@@ -67,8 +83,8 @@ endif()
 target_link_libraries(legacy-scene PUBLIC
     glm::glm Threads::Threads ${OPENGL_LIBRARIES} ${SCENE_GLEW_TARGET}
     ${SDL2_LIBRARIES} ${FFMPEG_LIBRARIES} qjs
-    PRIVATE ${MPV_LIBRARY} ${ZLIB_LIBRARIES} ${LZ4_LIBRARY} Freetype::Freetype
-    glslang spirv-cross-core spirv-cross-glsl)
+    PRIVATE ${MPV_LIBRARY} ${ZLIB_LIBRARIES} ${LZ4_LIBRARY} Freetype::Freetype Fontconfig::Fontconfig
+    glslang spirv-cross-core spirv-cross-glsl ${PULSEAUDIO_LIBRARY} kissfft)
 install(TARGETS legacy-scene LIBRARY DESTINATION lib)
 if(WALLPAPER_SCENE_ONLY)
     install(FILES ${PROJECT_SOURCE_DIR}/include/wallpaperengine/scene.h DESTINATION include/wallpaperengine)

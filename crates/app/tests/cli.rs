@@ -24,6 +24,42 @@ fn screenshot_uses_elapsed_milliseconds_and_separate_output() {
     );
     assert!(!options.playback.audio_enabled);
 }
+
+#[test]
+fn screenshot_request_uses_caller_paths_and_window_dimensions() {
+    use std::path::Path;
+    use wallpaperengine_protocol as p;
+
+    let options = run(&[
+        "./wallpaper",
+        "--assets-dir",
+        "assets",
+        "--window",
+        "10x20x160x96",
+        "--screenshot",
+        "750",
+        "--screenshot-output",
+        "shots/frame.png",
+    ]);
+    let p::Operation::Screenshot {
+        wallpaper,
+        at_ms,
+        output_path,
+        size,
+    } = screenshot_operation(&options, Path::new("/caller"), None).unwrap()
+    else {
+        panic!("expected screenshot request");
+    };
+    let p::WallpaperSource::Path { path } = wallpaper.source else {
+        panic!("expected local wallpaper path");
+    };
+    assert_eq!(path.as_str(), "/caller/./wallpaper");
+    assert_eq!(wallpaper.assets_override.unwrap().as_str(), "/caller/assets");
+    assert!(!wallpaper.playback.audio_enabled);
+    assert_eq!(at_ms.get(), 750);
+    assert_eq!(output_path.as_str(), "/caller/shots/frame.png");
+    assert_eq!((size.width.get(), size.height.get()), (160, 96));
+}
 #[test]
 fn targets_inherit_defaults_and_following_options_modify_only_latest_target() {
     let options = run(&[
@@ -428,4 +464,96 @@ fn desktop_mapping_preserves_options_and_resolves_caller_paths() {
     assert!(wallpaper.playback.automute && wallpaper.playback.mouse_enabled);
     assert_eq!(wallpaper.raw_properties[0].value, "0.5 0 1");
     assert!(wallpaper.properties.is_empty());
+}
+
+#[test]
+fn desktop_mapping_resolves_independent_wallpapers_and_a_shared_span() {
+    use wallpaperengine_protocol as p;
+    let options = run(&[
+        "--assets-dir",
+        "./assets",
+        "--scaling",
+        "stretch",
+        "--screen-root",
+        "DP-1",
+        "--bg",
+        "./scene",
+        "--screen-root",
+        "DP-2",
+        "--bg",
+        "./video",
+        "--screen-root",
+        "HDMI-A-1",
+        "--bg",
+        "./web",
+    ]);
+    let cwd = std::path::Path::new("/caller");
+    let operations = desktop_operations(&options, cwd, None).unwrap();
+    assert_eq!(operations.len(), 3);
+    for (operation, (output, path)) in operations.iter().zip([
+        ("DP-1", "/caller/./scene"),
+        ("DP-2", "/caller/./video"),
+        ("HDMI-A-1", "/caller/./web"),
+    ]) {
+        let p::Operation::Select { target, wallpaper } = operation else {
+            panic!("select expected")
+        };
+        assert_eq!(
+            target,
+            &p::SelectionTarget::Independent {
+                outputs: vec![p::OutputId::new(output).unwrap()],
+            }
+        );
+        assert_eq!(
+            wallpaper.source,
+            p::WallpaperSource::Path {
+                path: p::FilePath::new(path).unwrap()
+            },
+        );
+        assert_eq!(wallpaper.presentation.scaling, p::Scaling::Stretch);
+    }
+
+    let options = run(&[
+        "--assets-dir",
+        "./assets",
+        "--screen-span",
+        "DP-1,DP-2,HDMI-A-1",
+        "--bg",
+        "./video",
+    ]);
+    let operations = desktop_operations(&options, cwd, None).unwrap();
+    let [p::Operation::Select { target, wallpaper }] = operations.as_slice() else {
+        panic!("one span selection expected")
+    };
+    assert_eq!(
+        target,
+        &p::SelectionTarget::Span {
+            outputs: ["DP-1", "DP-2", "HDMI-A-1"]
+                .map(|name| p::OutputId::new(name).unwrap())
+                .into(),
+        }
+    );
+    assert_eq!(
+        wallpaper.source,
+        p::WallpaperSource::Path {
+            path: p::FilePath::new("/caller/./video").unwrap()
+        },
+    );
+}
+
+#[test]
+fn desktop_mapping_validates_later_targets_before_returning_any_selection() {
+    let options = run(&[
+        "--assets-dir",
+        "./assets",
+        "--screen-root",
+        "DP-1",
+        "--bg",
+        "./scene",
+        "--screen-root",
+        "DP-2\0",
+        "--bg",
+        "./video",
+    ]);
+    assert!(desktop_operations(&options, std::path::Path::new("/caller"), None).is_err());
 }

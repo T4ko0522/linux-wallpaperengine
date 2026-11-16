@@ -426,10 +426,11 @@
       "objects": [
         {
           "id": 1,
-          "name": "Rotated parent",
+          "name": "Rotated nonuniformly scaled parent",
           "solid": true,
           "origin": "110 36 0",
-          "angles": "0 0 1.5707963267948966"
+          "angles": "0 0 1.5707963267948966",
+          "scale": "2 1.5 1"
         },
         {
           "id": 2,
@@ -438,7 +439,7 @@
           "font": "materials/fonts/fixture.ttf",
           "pointsize": 16,
           "parent": 1,
-          "origin": "10 0 0"
+          "origin": "10 2 0"
         },
         {
           "id": 3,

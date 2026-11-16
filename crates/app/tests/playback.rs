@@ -209,7 +209,7 @@ fn unsupported_select_is_rejected_before_settings_reservation() {
 }
 
 #[test]
-fn stop_does_not_pin_first_select_and_normal_open_failure_is_released() {
+fn independent_outputs_admit_separate_requests_and_release_failed_loads() {
     let temp = support::TempDir::new();
     std::fs::set_permissions(&temp.0, std::fs::Permissions::from_mode(0o700)).unwrap();
     let dir = temp.0.join("settings");
@@ -298,8 +298,9 @@ fn stop_does_not_pin_first_select_and_normal_open_failure_is_released() {
         }
     ));
     let state = status(&mut server, &mut client);
-    assert_eq!(state.outputs[0].output_id, b);
-    assert!(!state.outputs[0].connected);
+    assert_eq!(state.outputs.len(), 2);
+    assert!(state.outputs.iter().any(|output| output.output_id == b));
+    assert!(state.outputs.iter().all(|output| !output.connected));
     assert!(state.sessions.is_empty());
     client
         .send(
@@ -316,11 +317,12 @@ fn stop_does_not_pin_first_select_and_normal_open_failure_is_released() {
     ticks(&mut server);
     assert!(matches!(
         client.receive().unwrap(),
-        Message::Rejected {
-            error: ProtocolError {
-                code: ErrorCode::UnsupportedOperation,
-                ..
-            },
+        Message::Accepted { .. }
+    ));
+    assert!(matches!(
+        complete(&mut server, &mut client, &probe),
+        TerminalOutcome::Failed {
+            effect: FailureEffect::Unchanged,
             ..
         }
     ));

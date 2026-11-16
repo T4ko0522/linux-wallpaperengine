@@ -95,6 +95,15 @@ impl Reservation {
         self.bytes
     }
 
+    /// Transfer part of the existing charge to a separately owned allocation.
+    pub fn split_off(&mut self, bytes: usize) -> Result<Self, BudgetError> {
+        self.bytes = self.bytes.checked_sub(bytes).ok_or(BudgetError::Capacity)?;
+        Ok(Self {
+            budget: self.budget.clone(),
+            bytes,
+        })
+    }
+
     /// Resize an allocation's reservation. Shrinking remains possible when
     /// a lower limit has put existing allocations over budget.
     pub fn resize(&mut self, bytes: usize) -> Result<(), BudgetError> {

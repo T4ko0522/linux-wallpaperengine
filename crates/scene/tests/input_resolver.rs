@@ -53,6 +53,99 @@ fn scene(objects: serde_json::Value) -> serde_json::Value {
 }
 
 #[test]
+fn resolves_shared_authored_camera_paths() {
+    let f = Fixture::new();
+    let path = "camera/move.json";
+    let bytes = f.put(
+        "scene.json",
+        scene(json!([
+            {"id":1,"camera":"default","path":path},
+            {"id":2,"camera":"default","path":path},
+            {"id":3,"path":path},
+        ])),
+    ) + f.put(
+        path,
+        json!({"paths": [
+            {"options":{"fps":0,"length":24}},
+            {
+                "options":{"fps":23.5,"length":47,"mode":"mirror","random":true,"startpaused":true,"wraploop":true},
+                "center":{"c0":false,"c1":[{"frame":0,"value":8}]},
+                "eye":{"c2":[{"frame":0,"value":15}]},
+                "up":{"c1":[{"frame":0,"value":1}]},
+                "zoom":[{"frame":0,"value":"invalid"},{"frame":47,"value":2}],
+                "fov":[{"frame":47,"value":55}]
+            }
+        ]}),
+    );
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(bytes as u64, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &f.0.join("project"),
+        &f.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let first = graph.objects()[0].camera_paths().unwrap();
+    let second = graph.objects()[1].camera_paths().unwrap();
+    assert!(Arc::ptr_eq(first, second));
+    assert!(graph.objects()[2].camera_paths().is_none());
+    assert_eq!(first.origin.name.as_bytes(), path.as_bytes());
+    assert_eq!(first.input.len(), 1);
+    let path = &first.input[0];
+    assert_eq!((path.fps, path.length), (23.5, 47));
+    assert_eq!(
+        path.mode,
+        wallpaperengine_scene::input::CameraPathMode::Mirror
+    );
+    assert!(path.random && path.start_paused && path.wrap_loop);
+    assert!(path.center[0].is_none());
+    assert_eq!(path.center[1].as_ref().unwrap()[0].value, 8.0);
+    assert_eq!(path.eye[2].as_ref().unwrap()[0].value, 15.0);
+    assert_eq!(path.up[1].as_ref().unwrap()[0].value, 1.0);
+    assert_eq!((path.zoom[0].frame, path.zoom[0].value), (47, 2.0));
+    assert_eq!(path.fov[0].value, 55.0);
+    assert_eq!(budget.remaining(), 0);
+}
+
+#[test]
+fn keeps_camera_layers_when_their_path_document_cannot_be_decoded() {
+    let f = Fixture::new();
+    f.put(
+        "scene.json",
+        scene(json!([{"id":1,"camera":"default","path":"broken.json","zoom":2}])),
+    );
+    fs::write(f.0.join("project/broken.json"), b"{ invalid json").unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(1 << 20, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &f.0.join("project"),
+        &f.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut budget,
+    )
+    .unwrap();
+    assert!(graph.objects()[0].camera_paths().is_none());
+    assert!(graph.input().objects[0].camera_zoom().is_some());
+}
+
+#[test]
 fn aggregate_payload_limits_charge_unique_documents_and_mdl_decoding() {
     let f = Fixture::new();
     f.put(
@@ -102,6 +195,59 @@ fn aggregate_payload_limits_charge_unique_documents_and_mdl_decoding() {
     assert_eq!(error.location, ResolveLocation::Scene);
     assert_eq!(error.cause.kind, ErrorKind::LimitExceeded);
 }
+#[test]
+fn aggregate_json_budget_charges_source_bytes_and_lexical_tokens_once_per_document() {
+    let f = Fixture::new();
+    let particle = "particles/p.json";
+    let scene_bytes = f.put(
+        "scene.json",
+        scene(json!([{"particle":particle},{"particle":particle}])),
+    ) as u64;
+    let particle_bytes = f.put(particle, json!({"extension":"x".repeat(4096)})) as u64;
+    let source_bytes = scene_bytes + particle_bytes;
+    // Scene: six object/array starts, eight keys and five scalar values.
+    // Particle: one root, one key and one string regardless of its contents.
+    let scene_payload = scene_bytes + 19 * 128;
+    let particle_payload = particle_bytes + 3 * 128;
+    let cancel = AtomicBool::new(false);
+    let mut reads = ReadBudget::new(0, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &f.0.join("project"),
+        &f.0.join("common"),
+        None,
+        limits(),
+        &mut reads,
+    )
+    .unwrap();
+    let name = AssetName::new("scene.json").unwrap();
+
+    let mut reads = ReadBudget::new(source_bytes, &cancel);
+    let exact = ResolveLimits {
+        max_json_bytes: scene_payload + particle_payload,
+        ..resolver_limits()
+    };
+    load_scene_assets(&mut sources, name.clone(), exact, &mut reads).unwrap();
+    assert_eq!(reads.remaining(), 0);
+
+    let mut reads = ReadBudget::new(source_bytes, &cancel);
+    let error = load_scene_assets(
+        &mut sources,
+        name,
+        ResolveLimits {
+            max_json_bytes: exact.max_json_bytes - 1,
+            ..exact
+        },
+        &mut reads,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.location,
+        ResolveLocation::ParticleDefinition { object: 0 }
+    );
+    assert_eq!(error.reference, particle.as_bytes());
+    assert_eq!(error.cause.kind, ErrorKind::LimitExceeded);
+}
+
 #[test]
 fn loads_scene_model_and_root_relative_material_with_one_read_charge() {
     let f = Fixture::new();
@@ -384,7 +530,7 @@ fn graph_json(graph: &SceneAssetGraph) -> Value {
                     "effects": effects,
                 }), Value::Null)
             }
-            ObjectAssetLinks::ParticleInline { material } => {
+            ObjectAssetLinks::ParticleInline { material, .. } => {
                 let ParticleSource::Inline(definition) = &object.particle().unwrap().source else {
                     panic!("expected inline particle input");
                 };
@@ -399,7 +545,7 @@ fn graph_json(graph: &SceneAssetGraph) -> Value {
                 "max_count": definition.document().input.max_count,
                 "material": definition.material().map(|document| material_json(document)),
             })),
-            ObjectAssetLinks::None => (Value::Null, Value::Null),
+            ObjectAssetLinks::CameraPath(_) | ObjectAssetLinks::None => (Value::Null, Value::Null),
         };
         json!({
             "kind": kind,
@@ -530,7 +676,7 @@ fn caches_typed_documents_without_applying_instance_texture_candidates() {
         ])),
     ) + f.put("m.json", json!({"material":"a.json"}))
         + f.put("e.json", json!({"passes":[{"material":"a.json"}, {"command":"copy","source":"a","target":"b"}]}))
-        + f.put("p.json", json!({"material":"a.json","children":[{"particle":"p.json"},{"particle":"not-read.json"}]}))
+        + f.put("p.json", json!({"material":"a.json","children":[{"type":"event","particle":"p.json"},{"type":"event","particle":"not-read.json"}]}))
         + f.put("a.json", json!({"passes":[
             {"shader":"one","textures":["base"],"usertextures":["base-user"]},
             {"shader":"two","textures":["second"]}
@@ -1226,4 +1372,1000 @@ fn invalid_puppet_assets_have_explicit_strict_rust_errors() {
             case["name"]
         );
     }
+}
+
+#[test]
+fn resolves_creation_and_render_slots_in_authored_dependency_order() {
+    let fixture = Fixture::new();
+    fixture.put(
+        "scene.json",
+        scene(json!([
+            {"id": 10, "dependencies": [10, 999, 30, 30], "parent": 40},
+            {"id": 20},
+            {"id": 30, "dependencies": [50]},
+            {"id": 40},
+            {"id": 50},
+        ])),
+    );
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(262144, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let order = graph.object_order(&cancel).unwrap();
+    assert_eq!(order.creation(), &[4, 2, 3, 0, 1]);
+    assert_eq!(order.render(), &[4, 2, 0, 1, 3]);
+}
+
+#[test]
+fn orders_parent_construction_and_child_drawing_independently() {
+    use wallpaperengine_scene::input::ObjectOrderError;
+
+    let fixture = Fixture::new();
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(262144, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    fixture.put(
+        "scene.json",
+        scene(json!([
+            {"id": 10, "dependencies": [20]},
+            {"id": 20, "parent": 30},
+            {"id": 30, "dependencies": [10]},
+        ])),
+    );
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let order = graph.object_order(&cancel).unwrap();
+    assert_eq!(order.creation(), &[2, 1, 0]);
+    assert_eq!(order.render(), &[1, 0, 2]);
+    assert_eq!(order.dependencies(), &[vec![1], vec![], vec![0]]);
+
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(
+        graph.object_order(&cancel).unwrap_err(),
+        ObjectOrderError::Cancelled
+    );
+}
+
+#[test]
+fn rejects_cycles_within_a_single_object_order() {
+    use wallpaperengine_scene::input::ObjectOrderError;
+
+    for objects in [
+        json!([{"id": 10, "parent": 20}, {"id": 20, "parent": 10}]),
+        json!([{"id": 10, "dependencies": [20]}, {"id": 20, "dependencies": [10]}]),
+    ] {
+        let fixture = Fixture::new();
+        fixture.put("scene.json", scene(objects));
+        let cancel = AtomicBool::new(false);
+        let mut budget = ReadBudget::new(262144, &cancel);
+        let mut sources = SceneAssetSources::open(
+            &fixture.0.join("project"),
+            &fixture.0.join("common"),
+            None,
+            limits(),
+            &mut budget,
+        )
+        .unwrap();
+        let graph = load_scene_assets(
+            &mut sources,
+            AssetName::new("scene.json").unwrap(),
+            resolver_limits(),
+            &mut budget,
+        )
+        .unwrap();
+        assert_eq!(
+            graph.object_order(&cancel).unwrap_err(),
+            ObjectOrderError::Cycle { id: 10 }
+        );
+    }
+}
+
+#[test]
+fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
+    use wallpaperengine_scene::input::{TexLimits, TextureFormat};
+
+    let fixture = Fixture::new();
+    fixture.put(
+        "scene.json",
+        scene(json!([
+            {"id": 1, "image": "models/raw.json", "instance":{"textures":["absent", "extra"]}},
+            {"id": 2, "image": "models/raw.json", "effects":[{
+                "id": 1, "file": "effects/tint.json",
+                "passes": [{"id": 1, "textures": ["override"]}]
+            }]},
+            {"id": 3, "image": "models/png.json"},
+        ])),
+    );
+    for name in ["raw", "png"] {
+        fixture.put(
+            &format!("models/{name}.json"),
+            json!({"material":format!("materials/{name}.json")}),
+        );
+        fixture.put(
+            &format!("materials/{name}.json"),
+            json!({"passes":[{"shader":"passthrough","textures":[name]}]}),
+        );
+    }
+    fixture.put(
+        "materials/raw.json",
+        json!({"passes":[{"shader":"passthrough","textures":["raw"],"usertextures":["absent_optional"]}]}),
+    );
+    fixture.put(
+        "effects/tint.json",
+        json!({"passes": [{"material": "materials/tint.json"}]}),
+    );
+    fixture.put(
+        "materials/tint.json",
+        json!({"passes": [{"shader": "passthrough", "textures": ["extra"]}]}),
+    );
+    let raw = include_bytes!("fixtures/input_tex/b1-raw.tex");
+    fs::write(fixture.0.join("project/materials/raw.tex"), raw).unwrap();
+    fs::write(fixture.0.join("project/materials/extra.tex"), raw).unwrap();
+    fs::write(fixture.0.join("project/materials/override.tex"), raw).unwrap();
+    fs::write(
+        fixture.0.join("project/materials/png.tex"),
+        include_bytes!("fixtures/input_tex/b3-png.tex"),
+    )
+    .unwrap();
+    fs::create_dir(fixture.0.join("common/materials")).unwrap();
+    fs::write(
+        fixture.0.join("common/materials/raw.tex"),
+        b"unused common TEX",
+    )
+    .unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(1 << 20, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let native_limits = TexLimits {
+        max_expanded_bytes: 96,
+        ..TexLimits::default()
+    };
+    let textures = graph
+        .load_image_textures(&mut sources, native_limits, 16, usize::MAX, &mut budget)
+        .unwrap()
+        .textures;
+    assert_eq!(textures.len(), 4);
+    assert_eq!(
+        textures["extra"].images[0][0].data,
+        textures["raw"].images[0][0].data
+    );
+    let mip = &textures["png"].images[0][0];
+    assert_eq!(mip.decoded_size, Some([2, 2]));
+    assert_eq!(&mip.data[..8], &[21, 21, 21, 255, 224, 224, 224, 255]);
+    let tex = &textures["raw"];
+    assert_eq!(tex.format, TextureFormat::R8);
+    assert_eq!(
+        tex.images[0][0].data,
+        (0..8).cycle().take(32).collect::<Vec<u8>>()
+    );
+    let error = graph
+        .load_image_textures(
+            &mut sources,
+            TexLimits {
+                max_expanded_bytes: 31,
+                ..native_limits
+            },
+            16,
+            usize::MAX,
+            &mut budget,
+        )
+        .unwrap_err();
+    assert_eq!(error.location, ResolveLocation::ImageTexture { object: 0 });
+    assert_eq!(error.cause.kind, ErrorKind::LimitExceeded);
+    let textures = graph
+        .load_image_textures(&mut sources, native_limits, 15, usize::MAX, &mut budget)
+        .unwrap();
+    assert_eq!(
+        textures.native_upload_formats.get("png"),
+        Some(&TextureFormat::Unknown)
+    );
+    let textures = textures.textures;
+    assert_eq!(
+        textures.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["extra", "override", "raw"]
+    );
+    // Exactly enough space for both primaries. The optional maps may still be
+    // used by native upload when they do not fit in the preparation packet.
+    let textures = graph
+        .load_image_textures(&mut sources, native_limits, 16, 158, &mut budget)
+        .unwrap()
+        .textures;
+    assert_eq!(
+        textures.keys().map(String::as_str).collect::<Vec<_>>(),
+        ["png", "raw"]
+    );
+}
+
+#[test]
+fn stages_the_encoded_video_tex_payload_without_decoding_it_as_pixels() {
+    use wallpaperengine_scene::input::{TexEmbeddedFormat, TexLimits};
+
+    let fixture = Fixture::new();
+    fixture.put(
+        "scene.json",
+        scene(json!([{"id": 1, "image": "models/video.json"}])),
+    );
+    fixture.put(
+        "models/video.json",
+        json!({"material":"materials/video.json"}),
+    );
+    fixture.put(
+        "materials/video.json",
+        json!({"passes":[{"shader":"passthrough","textures":["video"]}]}),
+    );
+    let mut video = include_bytes!("fixtures/input_tex/b4-mp4.tex").to_vec();
+    const MIP_COUNT: usize = 67;
+    assert_eq!(&video[MIP_COUNT..MIP_COUNT + 4], &1u32.to_le_bytes());
+    video[MIP_COUNT..MIP_COUNT + 4].copy_from_slice(&2u32.to_le_bytes());
+    let first_image_end = video.len();
+    video.extend_from_within(MIP_COUNT + 4..);
+    const IMAGE_COUNT: usize = 55;
+    assert_eq!(&video[IMAGE_COUNT..IMAGE_COUNT + 4], &1u32.to_le_bytes());
+    video[IMAGE_COUNT..IMAGE_COUNT + 4].copy_from_slice(&2u32.to_le_bytes());
+    video.extend(1u32.to_le_bytes());
+    video.extend_from_within(MIP_COUNT + 4..first_image_end);
+    fs::write(fixture.0.join("project/materials/video.tex"), video).unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(1 << 20, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let textures = graph
+        .load_image_textures(
+            &mut sources,
+            TexLimits {
+                max_expanded_bytes: 16,
+                ..TexLimits::default()
+            },
+            0,
+            usize::MAX,
+            &mut budget,
+        )
+        .unwrap()
+        .textures;
+    let video = &textures["video"];
+    assert_eq!(video.embedded_format, TexEmbeddedFormat::Mp4);
+    assert_eq!(video.images.len(), 1);
+    assert_eq!(video.images[0].len(), 1);
+    assert_eq!(&video.images[0][0].data, b"\0\0\0\x10ftypmp42\0\0\0\0");
+    assert_eq!(video.images[0][0].decoded_size, None);
+    for (limits, wire_bytes) in [
+        (
+            TexLimits {
+                max_expanded_bytes: 15,
+                ..TexLimits::default()
+            },
+            usize::MAX,
+        ),
+        (TexLimits::default(), 17),
+    ] {
+        let textures = graph
+            .load_image_textures(&mut sources, limits, 0, wire_bytes, &mut budget)
+            .unwrap();
+        assert_eq!(
+            textures.native_upload_formats.get("video"),
+            Some(&video.format)
+        );
+        let textures = textures.textures;
+        assert!(
+            textures.is_empty(),
+            "video outside the staging budget stays file-backed"
+        );
+    }
+}
+
+#[test]
+fn stages_particle_pass_textures_from_root_and_child_materials() {
+    use wallpaperengine_scene::input::TexLimits;
+
+    let fixture = Fixture::new();
+    fixture.put(
+        "scene.json",
+        scene(json!([{"id": 1, "particle": {
+            "material": "materials/root.json",
+            "children": [{"type": "eventspawn", "name": "child.json"}]
+        }}])),
+    );
+    fixture.put("child.json", json!({"material": "materials/child.json"}));
+    for name in ["root", "child"] {
+        fixture.put(
+            &format!("materials/{name}.json"),
+            json!({"passes": [
+                {"shader": "particle",
+                 "textures": ["shared", format!("{name}-extra")],
+                 "usertextures": [format!("{name}-user"), "missing"]},
+                {"shader": "unused", "textures": ["unused"]}
+            ]}),
+        );
+    }
+    for name in [
+        "shared",
+        "root-extra",
+        "root-user",
+        "child-extra",
+        "child-user",
+        "unused",
+    ] {
+        fs::write(
+            fixture.0.join(format!("project/materials/{name}.tex")),
+            include_bytes!("fixtures/input_tex/s1.tex"),
+        )
+        .unwrap();
+    }
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(1 << 20, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let textures = graph
+        .load_image_textures(
+            &mut sources,
+            TexLimits::default(),
+            0,
+            usize::MAX,
+            &mut budget,
+        )
+        .unwrap()
+        .textures;
+    assert_eq!(
+        textures.keys().map(String::as_str).collect::<Vec<_>>(),
+        [
+            "child-extra",
+            "child-user",
+            "root-extra",
+            "root-user",
+            "shared"
+        ]
+    );
+}
+
+#[test]
+fn compiled_texs_supplies_the_entire_particle_sheet_before_sidecar_sequence_zero() {
+    use wallpaperengine_scene::input::{TexLimits, TexSpritesheet, TextureResolveLimits};
+
+    let fixture = Fixture::new();
+    fixture.put(
+        "scene.json",
+        scene(json!([{"id": 1, "particle": {"material": "materials/p.json"}}])),
+    );
+    fixture.put(
+        "materials/p.json",
+        json!({"passes":[{"shader":"particle","textures":["sheet"]}]}),
+    );
+    let tex = include_bytes!("fixtures/input_tex/original-compiler-two-sequences.tex");
+    fs::write(fixture.0.join("project/materials/sheet.tex"), tex).unwrap();
+    fixture.put(
+        "materials/sheet.tex-json",
+        json!({"spritesheetsequences":[
+            {"frames":1,"width":8,"height":8,"duration":1},
+            {"frames":2,"width":8,"height":8,"duration":4}
+        ]}),
+    );
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(262144, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let expected = TexSpritesheet {
+        cols: 2,
+        rows: 2,
+        frames: 3,
+        duration: 5.0,
+    };
+    let sheets = graph
+        .load_particle_sheets(&mut sources, limits(), &mut budget)
+        .unwrap();
+    assert_eq!(sheets[0].grid, expected);
+    let sidecar = fs::File::create(fixture.0.join("project/materials/sheet.tex-json")).unwrap();
+    sidecar.set_len(limits().max_table_bytes + 1).unwrap();
+    let sheets = graph
+        .load_particle_sheets(&mut sources, limits(), &mut budget)
+        .unwrap();
+    assert_eq!(sheets[0].grid, expected);
+    let textures = graph
+        .load_image_textures(
+            &mut sources,
+            TexLimits::default(),
+            0,
+            usize::MAX,
+            &mut budget,
+        )
+        .unwrap()
+        .textures;
+    let sheets = graph
+        .resolve_particle_sheets(&mut sources, limits(), &textures, &mut budget)
+        .unwrap();
+    assert_eq!(sheets[0].grid, expected);
+    drop(sidecar);
+    fs::remove_file(fixture.0.join("project/materials/sheet.tex-json")).unwrap();
+    let textures = graph
+        .load_particle_textures(
+            &mut sources,
+            TextureResolveLimits {
+                input: limits(),
+                tex: TexLimits::default(),
+                max_decoded_bytes: 4096,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    assert_eq!(textures[0].as_ref().unwrap().spritesheet(), Some(&expected));
+}
+
+#[test]
+fn resolves_the_first_particle_material_texture_and_uses_its_overlay_sidecar() {
+    use wallpaperengine_scene::input::{AssetSource, TexLimits, TextureResolveLimits};
+
+    let fixture = Fixture::new();
+    let material_path = "materials/p.json";
+    fixture.put(
+        "scene.json",
+        scene(json!([
+            {"id": 1, "particle": {"material": material_path}},
+            {"id": 2, "particle": "particles/p.json"},
+        ])),
+    );
+    fixture.put("particles/p.json", json!({"material": material_path}));
+    fixture.put(
+        material_path,
+        json!({"passes":[{"shader":"particle","textures":[null,null,"sheet",null,null,"unused"]}]}),
+    );
+    fs::create_dir_all(fixture.0.join("common/materials")).unwrap();
+    let tex =
+        include_bytes!("../../../tests/rewrite/fixtures/authored-size/materials/rectangle.tex");
+    fs::write(fixture.0.join("common/materials/sheet.tex"), tex).unwrap();
+    fixture.put(
+        "materials/sheet.tex-json",
+        json!({"spritesheetsequences":[
+            {"frames":2,"width":4,"height":4,"duration":1},
+            {"frames":1,"width":8,"height":4,"duration":2}
+        ]}),
+    );
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(262144, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let before_headers = budget.remaining();
+    let sheets = graph
+        .load_particle_sheets(&mut sources, limits(), &mut budget)
+        .unwrap();
+    assert_eq!(sheets.len(), 2);
+    assert_eq!(sheets[0].grid, sheets[1].grid);
+    let sheet = sheets[0].grid;
+    assert_eq!((sheet.cols, sheet.rows, sheet.frames), (2, 1, 2));
+    let sidecar_size = fs::metadata(fixture.0.join("project/materials/sheet.tex-json"))
+        .unwrap()
+        .len();
+    assert_eq!(before_headers - budget.remaining(), sidecar_size + 42);
+    fs::remove_file(fixture.0.join("project/materials/sheet.tex-json")).unwrap();
+    let static_sheets = graph
+        .load_particle_sheets(&mut sources, limits(), &mut budget)
+        .unwrap();
+    assert_eq!(
+        static_sheets.len(),
+        2,
+        "the upload receives a validated no-grid result"
+    );
+    assert!(
+        static_sheets
+            .iter()
+            .all(|row| row.grid == Default::default())
+    );
+    fixture.put(
+        "materials/sheet.tex-json",
+        json!({"spritesheetsequences":[{"frames":2,"width":4,"height":4,"duration":1}]}),
+    );
+    let textures = graph
+        .load_particle_textures(
+            &mut sources,
+            TextureResolveLimits {
+                input: limits(),
+                tex: TexLimits::default(),
+                max_decoded_bytes: 128,
+            },
+            &mut budget,
+        )
+        .unwrap();
+    let sheet = textures[0].as_ref().unwrap();
+    assert!(Arc::ptr_eq(sheet, textures[1].as_ref().unwrap()));
+    assert_eq!(sheet.texture().origin.source, AssetSource::Common);
+    assert_eq!(sheet.sidecar().unwrap().origin.source, AssetSource::Project);
+    assert_eq!(sheet.texture().input.width, 8);
+    assert_eq!(sheet.texture().input.height, 4);
+    let grid = sheet.spritesheet().unwrap();
+    assert_eq!((grid.cols, grid.rows, grid.frames), (2, 1, 2));
+    let sample = grid.sample_loop(0.125, 2.0).unwrap();
+    assert_eq!((sample.frame, sample.next_frame, sample.blend), (0, 1, 0.5));
+    let last = grid.sample_loop(0.375, 2.0).unwrap();
+    assert_eq!((last.frame, last.next_frame, last.blend), (1, 1, 0.5));
+
+    // Prefix reads are bounded to the selected package entry, even when the
+    // next entry contains enough bytes to make the read appear valid.
+    write_package(
+        &fixture.0.join("project/scene.pkg"),
+        &[
+            ("materials/sheet.tex".into(), tex[..41].into()),
+            ("materials/adjacent.tex".into(), tex.to_vec()),
+        ],
+    );
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let error = graph
+        .load_particle_sheets(&mut sources, limits(), &mut budget)
+        .unwrap_err();
+    assert_eq!(
+        error.location,
+        ResolveLocation::ParticleTexture { object: 0 }
+    );
+    assert_eq!(error.cause.kind, ErrorKind::OutOfBounds);
+}
+
+#[test]
+fn resolves_nested_particle_assets_for_static_and_event_children() {
+    let fixture = Fixture::new();
+    fixture.put(
+        "scene.json",
+        scene(json!([
+            {"id": 1, "particle": "particles/root.json"},
+            {"id": 2, "particle": {"children": [{"particle": "particles/child.json"}]}},
+        ])),
+    );
+    fixture.put(
+        "particles/root.json",
+        json!({"children": [
+            {"particle": "particles/child.json"},
+            {"type": "event", "particle": "particles/dynamic.json"},
+            {"particle": "particles/child.json"},
+            {"particle": "particles/absent-static.json"},
+            {"type": "eventspawn", "particle": "particles/child.json"},
+            {"type": "eventfollow", "particle": "particles/child.json"},
+            {"type": "eventdeath", "particle": "particles/child.json"}
+        ]}),
+    );
+    fixture.put(
+        "particles/child.json",
+        json!({"material": "materials/particle.json","children": [{"particle": "particles/leaf.json"}]}),
+    );
+    fixture.put(
+        "particles/leaf.json",
+        json!({"material": "materials/particle.json"}),
+    );
+    fixture.put(
+        "materials/particle.json",
+        json!({"passes":[{"shader":"particle","textures":["sheet"]}]}),
+    );
+    fs::write(
+        fixture.0.join("project/materials/sheet.tex"),
+        include_bytes!("fixtures/input_tex/s1.tex"),
+    )
+    .unwrap();
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(262144, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let name = AssetName::new("scene.json").unwrap();
+    let graph =
+        load_scene_assets(&mut sources, name.clone(), resolver_limits(), &mut budget).unwrap();
+    let ObjectAssetLinks::ParticleExternal { definition: root } = &graph.objects()[0] else {
+        panic!("expected external root");
+    };
+    let child = root.children()[0].as_ref().unwrap();
+    assert!(root.children()[1].is_none());
+    assert!(root.children()[3].is_none());
+    assert!(Arc::ptr_eq(child, root.children()[2].as_ref().unwrap()));
+    for resolved in &root.children()[4..] {
+        assert!(Arc::ptr_eq(child, resolved.as_ref().unwrap()));
+    }
+    assert!(Arc::ptr_eq(
+        child,
+        graph.objects()[1].particle_children()[0].as_ref().unwrap()
+    ));
+    assert_eq!(
+        child.material().unwrap().origin.name.as_bytes(),
+        b"materials/particle.json"
+    );
+    assert_eq!(
+        child.children()[0]
+            .as_ref()
+            .unwrap()
+            .document()
+            .origin
+            .name
+            .as_bytes(),
+        b"particles/leaf.json"
+    );
+    let sheets = graph
+        .load_particle_sheets(&mut sources, limits(), &mut budget)
+        .unwrap();
+    let paths: Vec<_> = sheets
+        .iter()
+        .map(|row| (row.slot, row.children.as_slice()))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            (0, &[0][..]),
+            (0, &[0, 0]),
+            (0, &[2]),
+            (0, &[2, 0]),
+            (0, &[4]),
+            (0, &[4, 0]),
+            (0, &[5]),
+            (0, &[5, 0]),
+            (0, &[6]),
+            (0, &[6, 0]),
+            (1, &[0]),
+            (1, &[0, 0]),
+        ]
+    );
+    assert!(sheets.iter().all(|row| row.grid == sheets[0].grid));
+
+    fixture.put(
+        "particles/leaf.json",
+        json!({"children": [{"particle": "particles/root.json"}]}),
+    );
+    let error = load_scene_assets(&mut sources, name, resolver_limits(), &mut budget).unwrap_err();
+    assert_eq!(error.cause.kind, ErrorKind::InvalidHeader);
+    assert_eq!(error.reference, b"particles/root.json");
+    assert!(matches!(
+        error.location,
+        ResolveLocation::ParticleChild {
+            object: 0,
+            child: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn static_particle_reuse_cannot_bypass_expanded_count_or_depth_limits() {
+    let fixture = Fixture::new();
+    let root = "scene.json";
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(262144, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    for level in 0..16 {
+        let definition = if level == 15 {
+            json!({})
+        } else {
+            json!({"children": [{"particle": format!("p{}.json", level + 1)}]})
+        };
+        fixture.put(&format!("p{level}.json"), definition);
+    }
+    fixture.put(
+        root,
+        scene(json!([
+            {"id": 1, "particle": "p0.json"},
+            {"id": 2, "particle": {"children": [{"particle": "p0.json"}]}}
+        ])),
+    );
+    let name = AssetName::new(root).unwrap();
+    let error =
+        load_scene_assets(&mut sources, name.clone(), resolver_limits(), &mut budget).unwrap_err();
+    assert_eq!(error.cause.kind, ErrorKind::LimitExceeded);
+    assert_eq!(
+        error.location,
+        ResolveLocation::ParticleChild {
+            object: 1,
+            definition: None,
+            child: 0
+        }
+    );
+
+    fixture.put(
+        "p1.json",
+        json!({"children": vec![json!({"particle": "p15.json"}); 128]}),
+    );
+    fixture.put(
+        root,
+        scene(json!([{"id": 1, "particle": {"children": [
+            {"particle": "p1.json"}, {"particle": "p1.json"}
+        ]}}])),
+    );
+    let error = load_scene_assets(
+        &mut sources,
+        name,
+        ResolveLimits {
+            max_references: 512,
+            ..resolver_limits()
+        },
+        &mut budget,
+    )
+    .unwrap_err();
+    assert_eq!(error.cause.kind, ErrorKind::LimitExceeded);
+    assert_eq!(
+        error.location,
+        ResolveLocation::ParticleChild {
+            object: 0,
+            definition: None,
+            child: 1
+        }
+    );
+}
+
+#[test]
+fn reads_embedded_particle_animation_from_the_winning_package_without_loading_pixels() {
+    use wallpaperengine_scene::input::TexLimits;
+
+    let fixture = Fixture::new();
+    fixture.put(
+        "scene.json",
+        scene(json!([
+            {"id": 1, "particle": {"material":"materials/p.json"}},
+            {"id": 2, "particle": {"material":"materials/p.json"}},
+        ])),
+    );
+    fixture.put(
+        "materials/p.json",
+        json!({"passes":[{"shader":"particle","textures":["sheet"]}]}),
+    );
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(262144, &cancel);
+    for (tex, expected) in [
+        (
+            &include_bytes!("fixtures/input_tex/s1.tex")[..],
+            (2, 2, 2, 0.375),
+        ),
+        (
+            &include_bytes!("fixtures/input_tex/s2.tex")[..],
+            (2, 2, 2, 0.625),
+        ),
+        // Two separately uploaded images are not an atlas.
+        (
+            &include_bytes!("fixtures/input_tex/s3.tex")[..],
+            (0, 0, 0, 0.0),
+        ),
+    ] {
+        write_package(
+            &fixture.0.join("project/scene.pkg"),
+            &[("materials/sheet.tex".into(), tex.to_vec())],
+        );
+        let mut sources = SceneAssetSources::open(
+            &fixture.0.join("project"),
+            &fixture.0.join("common"),
+            None,
+            limits(),
+            &mut budget,
+        )
+        .unwrap();
+        let graph = load_scene_assets(
+            &mut sources,
+            AssetName::new("scene.json").unwrap(),
+            resolver_limits(),
+            &mut budget,
+        )
+        .unwrap();
+        // The frame table and headers, without the two image payloads.
+        let mut metadata = ReadBudget::new(tex.len() as u64 - 64, &cancel);
+        let sheets = graph
+            .load_particle_sheets(&mut sources, limits(), &mut metadata)
+            .unwrap();
+        assert_eq!(metadata.remaining(), 0);
+        assert_eq!(sheets[0].grid, sheets[1].grid);
+        let sheet = sheets[0].grid;
+        assert_eq!(
+            (sheet.cols, sheet.rows, sheet.frames, sheet.duration),
+            expected
+        );
+        let textures = graph
+            .load_image_textures(
+                &mut sources,
+                TexLimits::default(),
+                0,
+                usize::MAX,
+                &mut budget,
+            )
+            .unwrap()
+            .textures;
+        assert!(textures.contains_key("sheet"));
+        let mut no_payload = ReadBudget::new(0, &cancel);
+        let reused = graph
+            .resolve_particle_sheets(&mut sources, limits(), &textures, &mut no_payload)
+            .unwrap();
+        assert_eq!(reused.len(), 2);
+        assert!(reused.iter().all(|entry| entry.grid == sheet));
+        assert!(
+            reused
+                .iter()
+                .all(|entry| entry.format == Some(textures["sheet"].format))
+        );
+    }
+
+    let tex = include_bytes!("fixtures/input_tex/s1.tex");
+    write_package(
+        &fixture.0.join("project/scene.pkg"),
+        &[("materials/sheet.tex".into(), tex.to_vec())],
+    );
+    let sidecar = fixture.0.join("project/materials/sheet.tex-json");
+    fs::create_dir_all(&sidecar).unwrap();
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let sheets = graph
+        .load_particle_sheets(&mut sources, limits(), &mut budget)
+        .unwrap();
+    assert_eq!(sheets.len(), 2);
+    assert!(sheets.iter().all(|sheet| sheet.grid.frames == 2));
+
+    fs::remove_dir(&sidecar).unwrap();
+    let oversized = fs::File::create(&sidecar).unwrap();
+    oversized.set_len(limits().max_table_bytes + 1).unwrap();
+    let sheets = graph
+        .load_particle_sheets(&mut sources, limits(), &mut budget)
+        .unwrap();
+    assert!(sheets.iter().all(|sheet| sheet.grid.frames == 2));
+
+    let static_tex = include_bytes!("fixtures/input_tex/b1-raw.tex");
+    write_package(
+        &fixture.0.join("project/scene.pkg"),
+        &[("materials/sheet.tex".into(), static_tex.to_vec())],
+    );
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let error = graph
+        .load_particle_sheets(&mut sources, limits(), &mut budget)
+        .unwrap_err();
+    assert_eq!(
+        error.location,
+        ResolveLocation::ParticleTextureSidecar { object: 0 }
+    );
+    assert_eq!(error.cause.kind, ErrorKind::LimitExceeded);
+    fs::remove_file(sidecar).unwrap();
+
+    write_package(
+        &fixture.0.join("project/scene.pkg"),
+        &[
+            ("materials/sheet.tex".into(), tex[..tex.len() - 1].to_vec()),
+            ("materials/adjacent.tex".into(), tex.to_vec()),
+        ],
+    );
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let error = graph
+        .load_particle_sheets(&mut sources, limits(), &mut budget)
+        .unwrap_err();
+    assert_eq!(
+        error.location,
+        ResolveLocation::ParticleTexture { object: 0 }
+    );
+    assert_eq!(error.cause.kind, ErrorKind::OutOfBounds);
 }

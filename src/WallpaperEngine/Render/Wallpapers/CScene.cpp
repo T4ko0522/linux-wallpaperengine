@@ -12,11 +12,10 @@
 #include "WallpaperEngine/Logging/Log.h"
 
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
-#include "WallpaperEngine/Data/Parsers/ObjectParser.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
+#include "WallpaperEngine/Scripting/ScriptableObject.h"
 
 #include <algorithm>
-#include <bit>
 #include <ranges>
 #include <stdexcept>
 #include <utility>
@@ -24,7 +23,6 @@
 using namespace WallpaperEngine;
 using namespace WallpaperEngine::Render;
 using namespace WallpaperEngine::Data::Model;
-using namespace WallpaperEngine::Data::Parsers;
 using WallpaperEngine::Data::Utils::ScopeGuard;
 using namespace WallpaperEngine::Render::Wallpapers;
 
@@ -52,7 +50,9 @@ bool matchesKind (Evaluation::ObjectKind authored, Evaluation::ObjectKind native
     return authored == native || (native == Kind::Base && (authored == Kind::Light || authored == Kind::Shape));
 }
 
-Evaluation::InputObject snapshotObject (const Object& object) {
+Evaluation::InputObject snapshotObject (
+    const Object& object, const Scripting::ScriptEngine& script, const Objects::CImage* renderedImage
+) {
     Evaluation::InputObject input {
 	.origin = object.origin->value->getVec3 (),
 	.scale = object.groupScale->value->getVec3 (),
@@ -60,45 +60,77 @@ Evaluation::InputObject snapshotObject (const Object& object) {
 	.visible = object.groupVisible->value->getBool (),
 	.layers = {},
     };
+    const auto pausedClock = [&script] (const UserSetting& setting) {
+	return setting.timelineEvents && (setting.timelineEvents->startPaused || !setting.timelineEvents->parentKey.empty ())
+	    ? script.timelineElapsed (*setting.timelineEvents) : std::nullopt;
+    };
+    const auto* scale = object.groupScale.get ();
+    const auto* angles = object.groupAngles.get ();
+    const auto* visible = object.groupVisible.get ();
+    const UserSetting* alpha = nullptr;
+    input.originTimelineTime = pausedClock (*object.origin);
+    input.scriptWroteOrigin = object.origin->value->wasWrittenByScript ();
     if (object.is<Image> ()) {
 	const auto* image = object.as<Image> ();
+	scale = image->scale.get ();
+	angles = image->angles.get ();
+	visible = image->visible.get ();
+	alpha = image->alpha.get ();
 	input.scale = image->scale->value->getVec3 ();
 	input.angles = image->angles->value->getVec3 ();
 	input.visible = image->visible->value->getBool ();
 	input.layers.reserve (image->animationLayers.size ());
 	for (const auto& layer : image->animationLayers) {
+	    const auto clipId = static_cast<uint32_t> (layer->animation->value->getInt ());
 	    input.layers.push_back (
 		{
-		    .animationId = static_cast<uint32_t> (layer->animation->value->getInt ()),
+		    .animationId = clipId,
 		    .rate = layer->rate->value->getFloat (),
 		    .blend = layer->blend->value->getFloat (),
 		    .visible = layer->visible->value->getBool (),
+		    .clipTime = renderedImage ? renderedImage->puppetClipTime (input.layers.size (), clipId) : std::nullopt,
 		}
 	    );
 	}
     } else if (object.is<Text> ()) {
 	const auto* text = object.as<Text> ();
+	scale = text->scale.get ();
+	angles = nullptr;
+	visible = text->visible.get ();
+	alpha = text->alpha.get ();
 	input.scale = text->scale->value->getVec3 ();
 	input.angles = glm::vec3 (0.0f);
 	input.visible = text->visible->value->getBool ();
+    } else if (object.is<Particle> ()) {
+	const auto* particle = object.as<Particle> ();
+	scale = particle->scale.get ();
+	angles = particle->angles.get ();
+	visible = particle->visible.get ();
+	input.scale = scale->value->getVec3 ();
+	input.angles = angles->value->getVec3 ();
+	input.visible = visible->value->getBool ();
+    }
+    input.scaleTimelineTime = pausedClock (*scale);
+    input.scriptWroteScale = scale->value->wasWrittenByScript ();
+    input.visibilityTimelineTime = pausedClock (*visible);
+    input.scriptWroteVisible = visible->value->wasWrittenByScript ();
+    if (alpha) {
+	input.alpha = alpha->value->getFloat ();
+	input.alphaTimelineTime = pausedClock (*alpha);
+	input.scriptWroteAlpha = alpha->value->wasWrittenByScript ();
+    }
+    if (const auto* zoom = object.cameraZoom.get ()) {
+	input.zoom = zoom->value->getFloat ();
+	input.zoomTimelineTime = pausedClock (*zoom);
+	input.scriptWroteZoom = zoom->value->wasWrittenByScript ();
+    }
+    if (angles) {
+	input.anglesTimelineTime = pausedClock (*angles);
+	input.scriptWroteAngles = angles->value->wasWrittenByScript ();
     }
     return input;
 }
 
-bool sameInput (std::span<const Evaluation::InputObject> previous, std::span<const Evaluation::InputObject> next) {
-    const auto sameFloat = [] (float a, float b) { return std::bit_cast<uint32_t> (a) == std::bit_cast<uint32_t> (b); };
-    const auto sameVec = [&] (const glm::vec3& a, const glm::vec3& b) {
-	return sameFloat (a.x, b.x) && sameFloat (a.y, b.y) && sameFloat (a.z, b.z);
-    };
-    return std::ranges::equal (previous, next, [&] (const auto& a, const auto& b) {
-	return a.visible == b.visible && sameVec (a.origin, b.origin) && sameVec (a.scale, b.scale)
-	    && sameVec (a.angles, b.angles)
-	    && std::ranges::equal (a.layers, b.layers, [&] (const auto& a, const auto& b) {
-		   return a.animationId == b.animationId && a.visible == b.visible && sameFloat (a.rate, b.rate)
-		       && sameFloat (a.blend, b.blend);
-	       });
-    });
-}
 } // namespace
 
 CScene::CScene (
@@ -173,14 +205,16 @@ CScene::CScene (
     this->alias ("_alias_lightCookie", "_rt_shadowAtlas");
 
     ScopeGuard rollback ([this] { this->clearObjects (); });
-    // create all objects based off their dependencies
-    for (const auto& object : scene->objects) {
-	this->createObject (*object);
-    }
-
-    // copy over objects by render order
-    for (const auto& object : scene->objects) {
-	this->addObjectToRenderOrder (*object);
+    const auto* order = m_programs ? m_programs->plan ().objectOrder () : nullptr;
+    if (order) {
+	this->buildImportedObjects (*order);
+    } else {
+	for (const auto& object : scene->objects) {
+	    this->createObject (*object);
+	}
+	for (const auto& object : scene->objects) {
+	    this->addObjectToRenderOrder (*object);
+	}
     }
 
     // create extra framebuffers for the bloom effect
@@ -232,6 +266,71 @@ void CScene::clearObjects () {
     auto objects = std::move (this->m_objects);
 }
 
+void CScene::buildImportedObjects (const Evaluation::ImportedObjectOrder& order) {
+    const auto& authored = getScene ().objects;
+    const bool separateOrder = !order.render.empty ();
+    std::vector<CObject*> created (authored.size ());
+    for (const auto slot : order.creation) {
+	auto object = dispatchObjectType (*authored[slot], separateOrder);
+	if (object && (separateOrder || setupObject (*object))) {
+	    created[slot] = object.get ();
+	    m_objects.emplace (object->getId (), std::move (object));
+	}
+    }
+    if (separateOrder) {
+	// Images resolve their primary textures and register FBOs in dependency
+	// order, once every parent transform is available.
+	for (const auto slot : order.render) {
+	    auto* object = created[slot];
+	    if (object && object->is<Objects::CImage> ()) {
+		object->as<Objects::CImage> ()->prepareResources ();
+	    }
+	}
+	for (const auto slot : order.creation) {
+	    auto* object = created[slot];
+	    if (object && !setupObject (*object)) {
+		created[slot] = nullptr;
+		m_objects.erase (object->getId ());
+	    }
+	}
+	if (std::ranges::all_of (created, [] (const auto* object) { return object != nullptr; })) {
+	    for (const auto slot : order.render) {
+		m_objectsByRenderOrder.push_back (created[slot]);
+	    }
+	    return;
+	}
+    }
+
+    // Skip unconstructed layers and their outgoing dependencies just as the
+    // legacy walk does when a Particle is disabled or lacks a material.
+    struct Cursor {
+	uint32_t slot;
+	size_t next;
+    };
+    std::vector<Cursor> stack;
+    stack.reserve (created.size ());
+    std::vector<bool> visited (created.size ());
+    const auto visit = [&] (uint32_t slot) {
+	if (created[slot] && !visited[slot]) {
+	    visited[slot] = true;
+	    stack.push_back ({ slot, 0 });
+	}
+    };
+    for (uint32_t slot = 0; slot < created.size (); ++slot) {
+	visit (slot);
+	while (!stack.empty ()) {
+	    auto& cursor = stack.back ();
+	    const auto& edges = order.dependencies[cursor.slot];
+	    if (cursor.next < edges.size ()) {
+		visit (edges[cursor.next++]);
+	    } else {
+		m_objectsByRenderOrder.push_back (created[cursor.slot]);
+		stack.pop_back ();
+	    }
+	}
+    }
+}
+
 Render::CObject* CScene::createObject (const Object& object) {
     if (const auto current = this->m_objects.find (object.id); current != this->m_objects.end ()) {
 	return current->second.get ();
@@ -273,6 +372,9 @@ Render::CObject* CScene::createObject (const Object& object) {
     }
 
     auto renderObject = this->dispatchObjectType (object);
+    if (renderObject && !setupObject (*renderObject)) {
+	return nullptr;
+    }
     auto* result = renderObject.get ();
     if (result != nullptr) {
 	this->m_objects.emplace (result->getId (), std::move (renderObject));
@@ -280,12 +382,12 @@ Render::CObject* CScene::createObject (const Object& object) {
     return result;
 }
 
-std::unique_ptr<Render::CObject> CScene::dispatchObjectType (const Object& object) {
+std::unique_ptr<Render::CObject> CScene::dispatchObjectType (const Object& object, bool deferResources) {
     std::unique_ptr<Render::CObject> renderObject;
 
     if (object.is<Image> ()) {
 	auto plan = m_programs ? std::make_optional (m_programs->plan ().takeImage (object.id)) : std::nullopt;
-	renderObject = std::make_unique<Objects::CImage> (*this, *object.as<Image> (), std::move (plan));
+	renderObject = std::make_unique<Objects::CImage> (*this, *object.as<Image> (), std::move (plan), deferResources);
     } else if (object.is<Sound> ()) {
 	renderObject = std::make_unique<Objects::CSound> (*this, *object.as<Sound> ());
     } else if (object.is<Text> ()) {
@@ -305,21 +407,24 @@ std::unique_ptr<Render::CObject> CScene::dispatchObjectType (const Object& objec
 
 	renderObject = std::make_unique<Objects::CParticle> (*this, particleData);
     } else {
-	sLog.error ("Unknown object type, creating placeholder, empty object: ", object.id);
-	renderObject = std::make_unique<CObject> (*this, object);
+	renderObject = std::make_unique<Scripting::ScriptableObject> (*this, object);
     }
 
+    return renderObject;
+}
+
+bool CScene::setupObject (Render::CObject& object) {
     try {
-	renderObject->setup ();
+	object.setup ();
     } catch (const std::exception& e) {
 	if (m_programs || this->getContext ().getSettings ().failOnObjectSetupError) {
 	    throw;
 	}
-	sLog.error ("Failed to setup object ", object.id, ": ", e.what ());
-	return nullptr;
+	sLog.error ("Failed to setup object ", object.getId (), ": ", e.what ());
+	return false;
     }
 
-    return renderObject;
+    return true;
 }
 
 void CScene::addObjectToRenderOrder (const Object& object) {
@@ -358,6 +463,16 @@ void CScene::addObjectToRenderOrder (const Object& object) {
 }
 
 ScriptEngine& CScene::getScriptEngine () const { return *this->m_scriptEngine; }
+
+std::vector<Evaluation::CrossedPuppetEvent> CScene::collectPuppetEvents () {
+    std::vector<Evaluation::CrossedPuppetEvent> events;
+    for (const auto& object : m_objectsByRenderOrder) {
+	if (object->is<Objects::CImage> ()) {
+	    object->as<Objects::CImage> ()->collectPuppetEvents (events, 4096);
+	}
+    }
+    return events;
+}
 Camera& CScene::getCamera () const { return *this->m_camera; }
 
 void CScene::setEvaluator (Evaluation::AssetLayout layout, EvaluateFrame evaluate) {
@@ -384,8 +499,8 @@ void CScene::setEvaluator (Evaluation::AssetLayout layout, EvaluateFrame evaluat
 	const auto* consumer = this->getObject (object.id);
 	if (object.is<Image> ()) {
 	    if (!consumer || &consumer->getObject () != &object || !consumer->is<Objects::CImage> ()
-		|| !consumer->as<Objects::CImage> ()->isInitialized ()) {
-		throw std::runtime_error ("external evaluator requires an initialized Image consumer");
+		|| !consumer->as<Objects::CImage> ()->acceptsEvaluation ()) {
+		throw std::runtime_error ("external evaluator requires a prepared Image consumer");
 	    }
 	    const auto* image = object.as<Image> ();
 	    if (!std::ranges::equal (
@@ -411,15 +526,23 @@ void CScene::setEvaluator (Evaluation::AssetLayout layout, EvaluateFrame evaluat
 	    }
 	} else if (object.is<Text> ()) {
 	    if (!consumer || &consumer->getObject () != &object || !consumer->is<Objects::CText> ()
-		|| !consumer->as<Objects::CText> ()->isValid ()) {
-		throw std::runtime_error ("external evaluator requires an initialized Text consumer");
+		|| !consumer->as<Objects::CText> ()->acceptsEvaluation ()) {
+		throw std::runtime_error ("external evaluator requires a prepared Text consumer");
 	    }
 	}
 	slots.emplace (&object, slot);
     }
     m_evaluator.emplace (
-	Evaluator { std::move (layout), std::move (evaluate), std::move (slots), outputBytes, {}, 0, {}, {} }
+	Evaluator { std::move (layout), std::move (evaluate), std::move (slots), outputBytes, {}, {} }
     );
+}
+
+void CScene::setParticleEvaluator (ParticleEvaluator evaluator) {
+    if (m_renderAttempted || m_particleEvaluator || !evaluator.evaluate || !evaluator.step
+	|| !evaluator.events || !evaluator.follow) {
+	throw std::runtime_error ("external Particle evaluator must be installed once before rendering");
+    }
+    m_particleEvaluator = std::move (evaluator);
 }
 
 const Evaluation::FrameObject* CScene::evaluatedObject (const Object& object) const {
@@ -432,47 +555,28 @@ const Evaluation::FrameObject* CScene::evaluatedObject (const Object& object) co
 	return nullptr;
     }
     const auto frame = this->getContext ().getFrame ().number;
-    const Evaluation::FrameKey key { evaluator.layout.identity (), frame, evaluator.revision };
+    const Evaluation::FrameKey key { evaluator.layout.identity (), frame, 0 };
     if (!evaluator.frame || evaluator.frame->key != key) {
 	throw std::runtime_error ("external evaluator frame unavailable for authored object");
     }
     return &evaluator.frame->objects[found->second];
 }
 
-void CScene::refreshEvaluation () {
-    if (m_evaluator) {
-	this->evaluateFrame (this->getContext ().getFrame ().number, true);
-    }
-}
-
-void CScene::evaluateFrame (uint64_t frame, bool refresh) {
+void CScene::evaluateFrame (uint64_t frame) {
     auto& evaluator = *m_evaluator;
     std::vector<Evaluation::InputObject> objects;
     objects.reserve (evaluator.layout.objects ().size ());
     for (const auto& object : this->getScene ().objects) {
-	objects.push_back (snapshotObject (*object));
+	const auto native = m_objects.find (object->id);
+	const auto* image = native != m_objects.end () && native->second->is<Objects::CImage> ()
+	    ? native->second->as<Objects::CImage> () : nullptr;
+	objects.push_back (snapshotObject (*object, this->getScriptEngine (), image));
     }
-    if (refresh) {
-	const Evaluation::FrameKey current { evaluator.layout.identity (), frame, evaluator.revision };
-	if (!evaluator.frame || evaluator.frame->key != current) {
-	    throw std::runtime_error ("external evaluator cannot refresh an unavailable frame");
-	}
-	if (sameInput (evaluator.input, objects)) {
-	    return;
-	}
-	// Each rendered Text can cause one refresh. The initial snapshot is
-	// revision zero, so the object count also bounds total revisions.
-	if (evaluator.revision >= evaluator.layout.objects ().size ()) {
-	    throw std::runtime_error ("external evaluator frame revision limit exceeded");
-	}
-	++evaluator.revision;
-	evaluator.frame.reset ();
-    }
-    const Evaluation::FrameKey key { evaluator.layout.identity (), frame, evaluator.revision };
+    const Evaluation::FrameKey key { evaluator.layout.identity (), frame, 0 };
     const auto input = Evaluation::encodeInputSnapshot (evaluator.layout, key, this->getTime (), objects);
     const auto output = evaluator.evaluate (input, evaluator.outputBytes);
     auto result = Evaluation::decodeFrame (output, evaluator.layout, key);
-    evaluator.input = std::move (objects);
+    m_camera->setLayerProjection (result.cameraZoom, result.cameraOrigin, result.cameraOrientation, result.cameraSelected);
     evaluator.frame = std::move (result);
 }
 
@@ -484,13 +588,10 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
 	    throw std::runtime_error ("external evaluator frame already attempted");
 	}
 	m_evaluator->attempted = frame;
-	m_evaluator->revision = 0;
-	m_evaluator->input.clear ();
 	m_evaluator->frame.reset ();
     }
     ScopeGuard discardFailedEvaluation ([this] {
 	if (m_evaluator) {
-	    m_evaluator->input.clear ();
 	    m_evaluator->frame.reset ();
 	}
     });
@@ -514,7 +615,9 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
     // run a tick in the javascript logic
     this->getScriptEngine ().tick ();
     if (m_evaluator) {
-	this->evaluateFrame (frame, false);
+	this->evaluateFrame (frame);
+    } else {
+	m_camera->setLayerProjection (1.0f);
     }
 
     // update main textures for images

@@ -31,7 +31,7 @@
   {"name": "sound-once object 0", "input": {"id": 1, "name": "Looping PCM", "sound": ["tone.wav"], "playbackmode": "once"}, "source": ["tests/abi/fixtures/sound-once/scene.json", 0]},
   {"name": "broken-sound object 0", "input": {"id": 1, "name": "Looping PCM", "sound": ["tone.wav"], "playbackmode": "loop"}, "source": ["tests/abi/fixtures/broken-sound/scene.json", 0]},
   {"name": "broken-sound object 1", "input": {"id": 2, "name": "Invalid sound after acquired stream", "sound": ["invalid.wav"]}, "source": ["tests/abi/fixtures/broken-sound/scene.json", 1]},
-  {"name": "parented-text object 0", "input": {"id": 1, "name": "Rotated parent", "solid": true, "origin": "110 36 0", "angles": "0 0 1.5707963267948966"}, "source": ["tests/rewrite/fixtures/parented-text/scene.json", 0]},
-  {"name": "parented-text object 1", "input": {"id": 2, "name": "Offset F glyph", "text": "F", "font": "materials/fonts/fixture.ttf", "pointsize": 16, "parent": 1, "origin": "10 0 0"}, "source": ["tests/rewrite/fixtures/parented-text/scene.json", 1]},
+  {"name": "parented-text object 0", "input": {"id": 1, "name": "Rotated nonuniformly scaled parent", "solid": true, "origin": "110 36 0", "angles": "0 0 1.5707963267948966", "scale": "2 1.5 1"}, "source": ["tests/rewrite/fixtures/parented-text/scene.json", 0]},
+  {"name": "parented-text object 1", "input": {"id": 2, "name": "Offset F glyph", "text": "F", "font": "materials/fonts/fixture.ttf", "pointsize": 16, "parent": 1, "origin": "10 2 0"}, "source": ["tests/rewrite/fixtures/parented-text/scene.json", 1]},
   {"name": "parented-text object 2", "input": {"id": 3, "name": "Scaled upright F glyph", "text": "F", "font": "materials/fonts/fixture.ttf", "pointsize": 16, "origin": "34 66 0", "scale": "1.5 2 1"}, "source": ["tests/rewrite/fixtures/parented-text/scene.json", 2]}
 ]

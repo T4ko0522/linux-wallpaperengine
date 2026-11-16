@@ -66,6 +66,9 @@ impl<'a> ReadBudget<'a> {
     pub fn remaining(&self) -> u64 {
         self.remaining
     }
+    pub(super) fn for_loaded_bytes(&self, bytes: u64) -> ReadBudget<'a> {
+        ReadBudget::new(bytes, self.cancel)
+    }
     pub fn checkpoint(&self, offset: u64) -> Result<(), ParseError> {
         if self.cancel.load(Ordering::Relaxed) {
             return Err(ParseError::new(offset, ErrorKind::Cancelled));
@@ -79,7 +82,7 @@ impl<'a> ReadBudget<'a> {
         }
         Ok(())
     }
-    fn charge(&mut self, bytes: u64, offset: u64) -> Result<(), ParseError> {
+    pub(super) fn charge(&mut self, bytes: u64, offset: u64) -> Result<(), ParseError> {
         self.check(bytes, offset)?;
         self.remaining -= bytes;
         Ok(())
@@ -92,6 +95,7 @@ pub struct CheckedReader<'a, 'b, R> {
     source: R,
     offset: u64,
     length: u64,
+    base: u64,
     budget: &'a mut ReadBudget<'b>,
 }
 impl<'a, 'b, R: Read + Seek> CheckedReader<'a, 'b, R> {
@@ -100,13 +104,22 @@ impl<'a, 'b, R: Read + Seek> CheckedReader<'a, 'b, R> {
         let length = source
             .seek(SeekFrom::End(0))
             .map_err(|e| ParseError::io(0, e))?;
+        Self::from_range(source, 0..length, budget)
+    }
+    pub(super) fn from_range(
+        mut source: R,
+        range: Range<u64>,
+        budget: &'a mut ReadBudget<'b>,
+    ) -> Result<Self, ParseError> {
+        budget.checkpoint(0)?;
         source
-            .seek(SeekFrom::Start(0))
+            .seek(SeekFrom::Start(range.start))
             .map_err(|e| ParseError::io(0, e))?;
         Ok(Self {
             source,
             offset: 0,
-            length,
+            length: range.end - range.start,
+            base: range.start,
             budget,
         })
     }
@@ -127,7 +140,7 @@ impl<'a, 'b, R: Read + Seek> CheckedReader<'a, 'b, R> {
         self.checkpoint()?;
         checked_range(offset, 0, self.length)?;
         self.source
-            .seek(SeekFrom::Start(offset))
+            .seek(SeekFrom::Start(self.base + offset))
             .map_err(|e| ParseError::io(self.offset, e))?;
         self.offset = offset;
         Ok(())

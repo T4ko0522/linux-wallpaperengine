@@ -3,6 +3,7 @@
 #include <cstdint>
 
 #include "ProjectParser.h"
+#include "ModelParser.h"
 #include "WallpaperEngine/Logging/Log.h"
 
 #include "WallpaperParser.h"
@@ -15,7 +16,35 @@ using namespace WallpaperEngine::Data::Parsers;
 
 static std::atomic<std::uint64_t> nextBackgroundId { 1 };
 
-ProjectUniquePtr ProjectParser::parse (const JSON& data, AssetLocatorUniquePtr container) {
+ProjectUniquePtr ProjectParser::import (
+    ImportedProject metadata, AssetLocatorUniquePtr container, std::optional<std::span<const ImportedImageModel>> models,
+    ImportedMaterials materials, ImportedEffects effects, ImportedSceneSettings* settings,
+    std::optional<ImportedParticleDefinitions> particles
+) {
+    auto id = "-" + std::to_string (nextBackgroundId.fetch_add (1, std::memory_order_relaxed));
+    if (metadata.workshopId) {
+	id = std::move (*metadata.workshopId);
+    }
+    auto result = std::make_unique<Project> (Project {
+	.title = std::move (metadata.title),
+	.type = Project::Type_Scene,
+	.workshopId = std::move (id),
+	.supportsAudioProcessing = metadata.supportsAudioProcessing,
+	.properties = std::move (metadata.properties),
+	.assetLocator = std::move (container),
+	.importedMaterials = std::move (materials),
+	.importedEffects = std::move (effects),
+	.importedParticles = std::move (particles),
+    });
+    result->wallpaper = settings ? WallpaperParser::importScene (metadata.file, *result, models, *settings)
+	: WallpaperParser::parse (metadata.file, *result, models);
+    return result;
+}
+
+ProjectUniquePtr ProjectParser::parse (
+    const JSON& data, AssetLocatorUniquePtr container, std::optional<std::span<const ImportedImageModel>> models,
+    ImportedMaterials materials, ImportedEffects effects
+) {
     const auto general = data.optional ("general");
     const auto workshopId = data.optional ("workshopid");
     auto actualWorkshopId = "-" + std::to_string (nextBackgroundId.fetch_add (1, std::memory_order_relaxed));
@@ -41,9 +70,11 @@ ProjectUniquePtr ProjectParser::parse (const JSON& data, AssetLocatorUniquePtr c
 	.supportsAudioProcessing = general.has_value () && general.value ().optional ("supportsaudioprocessing", false),
 	.properties = parseProperties (general),
 	.assetLocator = std::move (container),
+	.importedMaterials = std::move (materials),
+	.importedEffects = std::move (effects),
     });
 
-    result->wallpaper = WallpaperParser::parse (data.require ("file", "Project's main file missing"), *result);
+    result->wallpaper = WallpaperParser::parse (data.require ("file", "Project's main file missing"), *result, models);
 
     return result;
 }

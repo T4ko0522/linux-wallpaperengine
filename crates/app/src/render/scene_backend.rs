@@ -1,29 +1,36 @@
-//! Single-output Scene/Web backend sharing transition, presentation and cleanup.
+//! Wayland assignment rendering, presentation and cleanup on a shared host.
 pub(crate) mod av_trace;
 use super::project::{LoadedKind, ProjectCleanup, ProjectPreparer, ProjectReceipt, ProjectTicket};
 use super::scene_clock::WallClockSnapshot;
 use super::scene_evaluation::PreparedEvaluation;
 use super::web_session::WebSession;
+use super::{VideoCleanup, video::VideoPrograms, video_session};
 use super::{
     compositor,
     scene::{self, SceneCancellation, SceneFrame, SceneHost, SceneShaders, SceneValidation},
 };
 use crate::daemon::{Backend, BackendCommand, BackendEvent};
+use legacy_scene::{AudioBands, AudioMonitor};
 use std::{
     cell::RefCell,
     collections::VecDeque,
-    rc::Rc,
+    rc::{Rc, Weak},
     time::{Duration, Instant},
 };
-use std::{collections::BTreeMap, io::Read, path::PathBuf};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io::Read,
+    path::PathBuf,
+};
 use wallpaperengine_media::{
+    AudioOutput, VideoPreparation, VideoPreparer,
     audio_runtime::AudioClient,
     web::{Extent, PlaybackReceipt, RequestIdentity, SessionConfig, SharedBudget, StopProgress},
 };
 use wallpaperengine_platform::Result;
 use wallpaperengine_platform::{
-    gpu_cache::ProgramRequest,
-    wayland::{Event, OutputKey},
+    gpu_cache::{CacheLimits, ProgramRequest},
+    wayland::{BufferSize, ContextLost, OutputKey},
 };
 use wallpaperengine_protocol::*;
 use wallpaperengine_runtime::session::{Mix, SessionId as NativeId};
@@ -104,6 +111,17 @@ impl SceneMonitor {
 enum Phase<'a> {
     Project(ProjectTicket),
     ProjectCleanup(ProjectReceipt),
+    VideoPreparing(VideoPreparation),
+    VideoUnattached(wallpaperengine_media::StopReceipt),
+    Video {
+        programs: VideoPrograms,
+        cleanup: VideoCleanup,
+        ready: bool,
+    },
+    VideoCleanup {
+        programs: VideoPrograms,
+        cleanup: VideoCleanup,
+    },
     Web(WebSession),
     WebCleanup {
         receipt: PlaybackReceipt,
@@ -125,11 +143,12 @@ struct Slot<'a> {
     wallpaper: Box<Wallpaper>,
     phase: Phase<'a>,
     evaluation: Option<PreparedEvaluation>,
+    audio_monitor: Option<Rc<RefCell<SharedAudioMonitor>>>,
     stopping: bool,
     failed: bool,
     mix: Mix,
     av_last_web_gain: Option<(u32, u8, bool)>,
-    present: bool,
+    present: Option<BTreeSet<OutputKey>>,
     started: Instant,
     last: Instant,
     time: f32,
@@ -137,24 +156,27 @@ struct Slot<'a> {
     cpu_receipt: Option<CleanupReceipt>,
     displayed: bool,
 }
-/// One fixed Wayland output. Construct inside the owning render thread after
+/// One Wayland assignment. Construct inside the owning render thread after
 /// Preparation; all stored continuations borrow that service, avoiding self-reference.
 /// Native attach, SDL, swap and teardown may stall: this adapter does not claim
 /// the Backend trait's nonblocking performance contract is fully satisfied yet.
 pub struct SceneBackend<'a> {
     audio_client: Option<AudioClient>,
     projects: ProjectPreparer,
+    videos: VideoPreparer,
     web_budget: SharedBudget,
     failed_frame: bool,
     service: &'a Preparation,
-    host: SceneHost,
+    host: SharedSceneHost,
     key: Option<OutputKey>,
-    output: OutputId,
+    outputs: Vec<OutputId>,
+    surfaces: BTreeMap<OutputId, OutputKey>,
+    geometry: BTreeMap<OutputId, OutputGeometry>,
+    layout: Option<OutputLayout>,
     smoke: Option<(u32, u32)>,
     catalog: SceneCatalog,
     cpu: Budget,
     gpu: Budget,
-    compositor: Option<ProgramRequest>,
     compositing: bool,
     slots: BTreeMap<NativeId, Slot<'a>>,
     events: VecDeque<BackendEvent>,
@@ -164,11 +186,204 @@ pub struct SceneBackend<'a> {
     transport_failed: bool,
     lost_group_released: bool,
     retry_open: bool,
-    last_present: Option<Instant>,
+    reopen_missing: bool,
+    last_present: BTreeMap<OutputKey, Instant>,
     av_trace: Option<av_trace::AvTrace>,
-    presentation_trace: Option<super::presentation_trace::PresentationTrace>,
     wall_clock: Box<dyn Fn() -> Result<WallClockSnapshot> + 'a>,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct OutputGeometry {
+    position: (i32, i32),
+    size: BufferSize,
+}
+
+struct OutputLayout {
+    canvas: BufferSize,
+    crops: BTreeMap<OutputId, [f32; 4]>,
+}
+
+impl OutputLayout {
+    fn new(geometry: &BTreeMap<OutputId, OutputGeometry>) -> Result<Self> {
+        let rectangles = geometry.iter().map(|(output, geometry)| {
+            let (x, y) = geometry.position;
+            let (w, h) = geometry.size.logical;
+            (
+                output,
+                i64::from(x),
+                i64::from(y),
+                i64::from(x) + i64::from(w),
+                i64::from(y) + i64::from(h),
+            )
+        });
+        let left = rectangles
+            .clone()
+            .map(|(_, x, _, _, _)| x)
+            .min()
+            .ok_or("empty output layout")?;
+        let top = rectangles.clone().map(|(_, _, y, _, _)| y).min().unwrap();
+        let right = rectangles.clone().map(|(_, _, _, x, _)| x).max().unwrap();
+        let bottom = rectangles.clone().map(|(_, _, _, _, y)| y).max().unwrap();
+        let scale = geometry.values().map(|g| g.size.scale).max().unwrap();
+        let canvas = BufferSize::new(
+            (u32::try_from(right - left)?, u32::try_from(bottom - top)?),
+            scale,
+        )?;
+        let (width, height) = (canvas.logical.0 as f32, canvas.logical.1 as f32);
+        let crops = rectangles
+            .map(|(output, x0, y0, x1, y1)| {
+                (
+                    output.clone(),
+                    [
+                        (x0 - left) as f32 / width,
+                        (bottom - y1) as f32 / height,
+                        (x1 - x0) as f32 / width,
+                        (y1 - y0) as f32 / height,
+                    ],
+                )
+            })
+            .collect();
+        Ok(Self { canvas, crops })
+    }
+}
+
+fn open_surface(
+    host: &mut SceneHost,
+    output: &OutputId,
+    smoke: Option<(u32, u32)>,
+) -> Result<OutputKey> {
+    match smoke {
+        Some(size) => host.open_smoke(output.as_str(), size),
+        None => host.open_output(output.as_str()),
+    }
+}
+
+fn open_surfaces(
+    host: &mut SceneHost,
+    outputs: &[OutputId],
+    smoke: Option<(u32, u32)>,
+) -> Result<BTreeMap<OutputId, OutputKey>> {
+    let mut surfaces = BTreeMap::new();
+    for output in outputs {
+        match open_surface(host, output, smoke) {
+            Ok(key) => {
+                surfaces.insert(output.clone(), key);
+            }
+            Err(error) => {
+                for key in surfaces.into_values() {
+                    host.close(key);
+                }
+                host.release_retired()?;
+                return Err(error);
+            }
+        }
+    }
+    Ok(surfaces)
+}
+
+/// One render-thread owner for every assignment on this desktop.
+#[derive(Clone)]
+pub struct SharedSceneHost(Rc<RefCell<SharedSceneState>>);
+
+struct SharedSceneState {
+    host: SceneHost,
+    compositor_generation: Option<u64>,
+    compositor: Option<ProgramRequest>,
+    compositor_ready: bool,
+    web_budget: Option<SharedBudget>,
+    audio_monitor: Weak<RefCell<SharedAudioMonitor>>,
+    presentation_trace: Option<super::presentation_trace::PresentationTrace>,
+}
+
+struct SharedAudioMonitor {
+    source: AudioMonitor,
+    last: Option<Instant>,
+    bands: AudioBands,
+}
+
+impl SharedAudioMonitor {
+    fn sample(&mut self, now: Instant) -> AudioBands {
+        // Independent outputs can render in the same tick. Advance the shared
+        // spectrum once per interval, including during a crossfade.
+        if self
+            .last
+            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(15))
+        {
+            self.last = Some(now);
+            self.bands = self.source.poll().unwrap_or_default();
+        }
+        self.bands
+    }
+}
+
+impl SharedSceneHost {
+    pub fn connect(fps: u32, gpu: Budget, limits: CacheLimits) -> Result<Self> {
+        let mut host = SceneHost::connect(fps)?;
+        host.set_av_trace(av_trace::optional("scene"));
+        host.set_program_gpu_budget(gpu)?;
+        host.configure_program_cache(limits)?;
+        let presentation_trace = super::presentation_trace::PresentationTrace::from_environment()?;
+        let render = std::thread::current();
+        host.set_program_wakeup(std::sync::Arc::new(move || render.unpark()));
+        Ok(Self(Rc::new(RefCell::new(SharedSceneState {
+            host,
+            compositor_generation: None,
+            compositor: None,
+            compositor_ready: false,
+            web_budget: None,
+            audio_monitor: Weak::new(),
+            presentation_trace,
+        }))))
+    }
+
+    fn audio_monitor(&self) -> Result<Rc<RefCell<SharedAudioMonitor>>> {
+        let mut shared = self.0.borrow_mut();
+        if let Some(monitor) = shared.audio_monitor.upgrade() {
+            return Ok(monitor);
+        }
+        let monitor = Rc::new(RefCell::new(SharedAudioMonitor {
+            source: AudioMonitor::new()?,
+            last: None,
+            bands: AudioBands::default(),
+        }));
+        shared.audio_monitor = Rc::downgrade(&monitor);
+        Ok(monitor)
+    }
+
+    fn ensure_compositor(&self, key: OutputKey, cpu: &Budget, gpu: &Budget) -> Result<bool> {
+        let mut shared = self.0.borrow_mut();
+        let SharedSceneState {
+            host,
+            compositor_generation,
+            compositor,
+            compositor_ready,
+            ..
+        } = &mut *shared;
+        if *compositor_generation != host.generation() {
+            *compositor_generation = None;
+            *compositor = None;
+            *compositor_ready = false;
+        }
+        if !*compositor_ready && compositor.is_none() {
+            if compositor_generation.is_none() {
+                host.install_empty(key)?;
+                *compositor_generation = host.generation();
+            }
+            *compositor = Some(host.request_compositor(compositor::artifact(cpu)?)?);
+        }
+        host.poll_program_cache()?;
+        if let Some(result) = compositor.as_ref().and_then(ProgramRequest::poll) {
+            compositor.take();
+            host.install_compositor(
+                key,
+                result.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?,
+                gpu,
+            )?;
+            *compositor_ready = true;
+        }
+        Ok(*compositor_ready)
+    }
+}
+
 impl<'a> SceneBackend<'a> {
     /// Opens only the named output; Some(size) uses an owned small test surface.
     pub fn connect(
@@ -179,34 +394,81 @@ impl<'a> SceneBackend<'a> {
         gpu: Budget,
         smoke: Option<(u32, u32)>,
     ) -> Result<(Self, SceneMonitor)> {
-        let mut host = SceneHost::connect(catalog.fps)?;
-        let presentation_trace = super::presentation_trace::PresentationTrace::from_environment()?;
-        host.set_av_trace(av_trace::optional("scene"));
-        host.set_program_gpu_budget(gpu.clone())?;
-        let key = match smoke {
-            Some(size) => host.open_smoke(output.as_str(), size)?,
-            None => host.open_output(output.as_str())?,
-        };
+        let host = SharedSceneHost::connect(catalog.fps, gpu.clone(), CacheLimits::default())?;
+        Self::connect_outputs(service, catalog, vec![output], cpu, gpu, smoke, host)
+    }
+
+    pub fn connect_span(
+        service: &'a Preparation,
+        catalog: SceneCatalog,
+        outputs: Vec<OutputId>,
+        cpu: Budget,
+        gpu: Budget,
+    ) -> Result<(Self, SceneMonitor)> {
+        if outputs.len() < 2 {
+            return Err("a span requires at least two distinct outputs".into());
+        }
+        let host = SharedSceneHost::connect(catalog.fps, gpu.clone(), CacheLimits::default())?;
+        Self::connect_shared(service, catalog, outputs, cpu, gpu, host)
+    }
+
+    pub fn connect_shared(
+        service: &'a Preparation,
+        catalog: SceneCatalog,
+        outputs: Vec<OutputId>,
+        cpu: Budget,
+        gpu: Budget,
+        host: SharedSceneHost,
+    ) -> Result<(Self, SceneMonitor)> {
+        Self::connect_outputs(service, catalog, outputs, cpu, gpu, None, host)
+    }
+
+    fn connect_outputs(
+        service: &'a Preparation,
+        catalog: SceneCatalog,
+        mut outputs: Vec<OutputId>,
+        cpu: Budget,
+        gpu: Budget,
+        smoke: Option<(u32, u32)>,
+        host: SharedSceneHost,
+    ) -> Result<(Self, SceneMonitor)> {
+        outputs.sort();
+        if outputs.is_empty() || outputs.windows(2).any(|pair| pair[0] == pair[1]) {
+            return Err("duplicate Wayland assignment output".into());
+        }
+        let surfaces = open_surfaces(&mut host.0.borrow_mut().host, &outputs, smoke)?;
+        let key = surfaces.values().next().copied();
         let monitor = SceneMonitor(Rc::new(RefCell::new(Observation::default())));
+        let web_budget = host
+            .0
+            .borrow_mut()
+            .web_budget
+            .get_or_insert_with(|| {
+                SharedBudget::with_cpu_budget(
+                    cpu.clone(),
+                    256 * 1024 * 1024,
+                    std::num::NonZeroUsize::new(16).unwrap(),
+                )
+            })
+            .clone();
         Ok((
             Self {
                 audio_client: None,
                 projects: ProjectPreparer::new(cpu.clone()),
-                web_budget: SharedBudget::with_cpu_budget(
-                    cpu.clone(),
-                    256 * 1024 * 1024,
-                    std::num::NonZeroUsize::new(16).unwrap(),
-                ),
+                videos: VideoPreparer::new(std::num::NonZeroUsize::new(2).unwrap()),
+                web_budget,
                 failed_frame: false,
                 service,
                 host,
-                key: Some(key),
-                output,
+                key,
+                outputs,
+                surfaces,
+                geometry: BTreeMap::new(),
+                layout: None,
                 smoke,
                 catalog,
                 cpu,
                 gpu,
-                compositor: None,
                 compositing: false,
                 slots: BTreeMap::new(),
                 events: VecDeque::new(),
@@ -216,14 +478,19 @@ impl<'a> SceneBackend<'a> {
                 transport_failed: false,
                 lost_group_released: true,
                 retry_open: false,
-                last_present: None,
+                reopen_missing: false,
+                last_present: BTreeMap::new(),
                 av_trace: av_trace::optional("render"),
-                presentation_trace,
                 wall_clock: Box::new(WallClockSnapshot::system),
             },
             monitor,
         ))
     }
+    fn matches_outputs(&self, outputs: &[OutputId]) -> bool {
+        outputs.len() == self.outputs.len()
+            && self.outputs.iter().all(|output| outputs.contains(output))
+    }
+
     fn supports_wallpaper(&self, wallpaper: &Wallpaper) -> bool {
         self.catalog.supports(wallpaper)
             && (!wallpaper.playback.audio_enabled || self.audio_client.is_some())
@@ -236,12 +503,16 @@ impl<'a> SceneBackend<'a> {
         &mut self,
         limits: wallpaperengine_platform::gpu_cache::CacheLimits,
     ) -> Result<()> {
-        self.host.configure_program_cache(limits)
+        self.host
+            .0
+            .borrow_mut()
+            .host
+            .configure_program_cache(limits)
     }
     /// Observe this backend's own live surface without touching another output.
     pub fn has_surface(&self) -> bool {
         self.key
-            .is_some_and(|key| self.host.snapshot(key).is_some())
+            .is_some_and(|key| self.host.0.borrow_mut().host.snapshot(key).is_some())
     }
     /// Inject a validated wall snapshot for deterministic clock/Scene fixtures.
     /// Called once per tick; both sessions and attach share that snapshot.
@@ -263,7 +534,7 @@ impl<'a> SceneBackend<'a> {
         self.failed_frame = true;
         slot.failed = true;
         slot.stopping = true;
-        slot.present = false;
+        slot.present = None;
     }
     fn reject_prepare(&mut self, id: NativeId) {
         self.events.push_back(BackendEvent::Failed { session: id });
@@ -277,7 +548,12 @@ impl<'a> SceneBackend<'a> {
         self.events
             .push_back(BackendEvent::Released { session: id });
     }
-    fn prepare(&mut self, id: NativeId, generation: RequestGeneration, wallpaper: Box<Wallpaper>) {
+    fn prepare(
+        &mut self,
+        id: NativeId,
+        generation: RequestGeneration,
+        mut wallpaper: Box<Wallpaper>,
+    ) {
         if self.slots.contains_key(&id) {
             return;
         }
@@ -286,36 +562,36 @@ impl<'a> SceneBackend<'a> {
             && !self.transport_failed
             && (self.catalog.dynamic || self.retry_open)
         {
-            // Drain retirement notifications from our previous generation before
-            // opening another surface; its AllOutputsLost must not retire the new one.
-            if let Err(error) = self.host.poll_events() {
-                self.diagnostic(error);
-                self.owner_lost();
-                return;
-            }
-            if self
-                .host
-                .output_names()
-                .iter()
-                .filter(|name| name.as_str() == self.output.as_str())
-                .count()
-                != 1
-            {
-                self.reject_prepare(id);
-                return;
-            }
-            let opened = match self.smoke {
-                Some(size) => self.host.open_smoke(self.output.as_str(), size),
-                None => self.host.open_output(self.output.as_str()),
+            let opened = {
+                let mut shared = self.host.0.borrow_mut();
+                let host = &mut shared.host;
+                match host.poll_events() {
+                    Err(error) => Err(error),
+                    Ok(_) => {
+                        let names = host.output_names();
+                        if self
+                            .outputs
+                            .iter()
+                            .all(|output| names.iter().any(|name| name == output.as_str()))
+                        {
+                            open_surfaces(host, &self.outputs, self.smoke).map(Some)
+                        } else {
+                            Ok(None)
+                        }
+                    }
+                }
             };
             match opened {
-                Ok(key) => {
-                    self.key = Some(key);
+                Ok(Some(surfaces)) => {
+                    self.surfaces = surfaces;
+                    self.key = self.surfaces.values().next().copied();
                     self.retry_open = false;
                 }
+                Ok(None) => {
+                    self.reject_prepare(id);
+                    return;
+                }
                 Err(error) => {
-                    // The named output exists, but opening/flushing its surface
-                    // failed. Ownership of a partial surface cannot be acknowledged.
                     self.diagnostic(error);
                     self.owner_lost();
                     return;
@@ -335,6 +611,7 @@ impl<'a> SceneBackend<'a> {
             PathBuf::from(path.as_str()),
             PathBuf::from(assets),
             generation.current(),
+            std::mem::take(&mut wallpaper.raw_properties),
         );
         match submitted {
             Ok(ticket) => {
@@ -346,6 +623,7 @@ impl<'a> SceneBackend<'a> {
                         wallpaper,
                         phase: Phase::Project(ticket),
                         evaluation: None,
+                        audio_monitor: None,
                         stopping: false,
                         failed: false,
                         mix: Mix {
@@ -353,7 +631,7 @@ impl<'a> SceneBackend<'a> {
                             gain: 0.,
                         },
                         av_last_web_gain: None,
-                        present: false,
+                        present: None,
                         started: now,
                         last: now,
                         time: 0.,
@@ -370,6 +648,7 @@ impl<'a> SceneBackend<'a> {
         }
     }
     fn progress(&mut self, id: NativeId, slot: &mut Slot<'a>, wall: WallClockSnapshot) -> bool {
+        let shared = self.host.clone();
         let phase = std::mem::replace(&mut slot.phase, Phase::Cleanup(None));
         slot.phase = match phase {
             Phase::Project(mut ticket) => {
@@ -384,7 +663,28 @@ impl<'a> SceneBackend<'a> {
                         }
                         Some(Ok(project)) => {
                             match project.kind {
-                                LoadedKind::Scene(mut evaluation) => {
+                                LoadedKind::Scene {
+                                    mut evaluation,
+                                    properties,
+                                    supports_audio_processing,
+                                } => {
+                                    if supports_audio_processing
+                                        && slot.wallpaper.playback.audio_processing
+                                    {
+                                        match shared.audio_monitor() {
+                                            Ok(monitor) => slot.audio_monitor = Some(monitor),
+                                            Err(error) => {
+                                                self.failed(id, slot, error);
+                                                return false;
+                                            }
+                                        }
+                                    }
+                                    let properties: Vec<_> = properties
+                                        .iter()
+                                        .map(|property| {
+                                            (property.name.as_str(), property.value.as_str())
+                                        })
+                                        .collect();
                                     let result = self.service.submit_with_meshes(
                                         Request {
                                             project: project
@@ -395,7 +695,7 @@ impl<'a> SceneBackend<'a> {
                                                 .catalog
                                                 .assets(&slot.wallpaper)
                                                 .expect("supported assets"),
-                                            properties: &[],
+                                            properties: &properties,
                                             generation: &slot.generation,
                                         },
                                         evaluation.take_mesh_plan(),
@@ -411,29 +711,53 @@ impl<'a> SceneBackend<'a> {
                                         }
                                     }
                                 }
+                                LoadedKind::Video(asset) => {
+                                    let playback = &slot.wallpaper.playback;
+                                    let audio = if playback.audio_enabled {
+                                        AudioOutput::System
+                                    } else {
+                                        AudioOutput::Null
+                                    };
+                                    let render = std::thread::current();
+                                    match self.videos.start_with_wakeup(
+                                        asset,
+                                        f64::from(playback.volume.get()) / 128.,
+                                        !playback.audio_enabled,
+                                        audio,
+                                        std::sync::Arc::new(move || render.unpark()),
+                                    ) {
+                                        Ok(ticket) => Phase::VideoPreparing(ticket),
+                                        Err(error) => {
+                                            self.failed(id, slot, error);
+                                            Phase::Cleanup(None)
+                                        }
+                                    }
+                                }
                                 LoadedKind::Web { entry, host } => {
                                     let result = (|| -> Result<WebSession> {
-                                        let output = self
-                                            .host
-                                            .snapshot(self.key.ok_or("Web output absent")?)
-                                            .ok_or("Web output absent")?;
-                                        let size = output.size.ok_or("Web output unconfigured")?;
-                                        let extent = Extent::new(
-                                            size.pixels.0 as u32,
-                                            size.pixels.1 as u32,
-                                        )?;
+                                        if slot.wallpaper.playback.audio_processing {
+                                            return Err("Web audio processing is unsupported. Use --no-audio-processing".into());
+                                        }
+                                        let extent = self.web_extent()?;
                                         let mut config =
                                             SessionConfig::new(host, project.root, extent);
-                                        // Reserve the current physical output extent even for a
-                                        // smaller owned smoke surface. No deprecated modes or
-                                        // speculative global maximum are charged.
-                                        for mode in output.info.modes.iter().filter(|m| m.current) {
-                                            if let Ok(mode) = Extent::new(
-                                                mode.dimensions.0 as u32,
-                                                mode.dimensions.1 as u32,
-                                            ) {
-                                                config.slot_capacity =
-                                                    config.slot_capacity.max(mode.byte_len());
+                                        if self.outputs.len() == 1 {
+                                            let shared = self.host.0.borrow();
+                                            let output = shared
+                                                .host
+                                                .snapshot(self.key.ok_or("Web output absent")?)
+                                                .ok_or("Web output absent")?;
+                                            // Reserve the physical extent of a small diagnostic surface.
+                                            for mode in
+                                                output.info.modes.iter().filter(|m| m.current)
+                                            {
+                                                if let Ok(mode) = Extent::new(
+                                                    mode.dimensions.0 as u32,
+                                                    mode.dimensions.1 as u32,
+                                                ) {
+                                                    config.slot_capacity =
+                                                        config.slot_capacity.max(mode.byte_len());
+                                                }
                                             }
                                         }
                                         config.entry = entry;
@@ -475,6 +799,147 @@ impl<'a> SceneBackend<'a> {
                 }
                 ProjectCleanup::Pending => Phase::ProjectCleanup(receipt),
             },
+            Phase::VideoPreparing(mut ticket) if slot.stopping => {
+                match ticket.cancel().and_then(|()| ticket.poll_cancel()) {
+                    Ok(true) => return true,
+                    Ok(false) => (),
+                    Err(error) => {
+                        self.diagnostic(error);
+                        self.owner_lost();
+                    }
+                }
+                Phase::VideoPreparing(ticket)
+            }
+            Phase::VideoPreparing(mut ticket) => match ticket.poll() {
+                Ok(None) => Phase::VideoPreparing(ticket),
+                Err(error) => {
+                    self.failed(id, slot, error);
+                    if ticket.cancel().is_ok() {
+                        Phase::VideoPreparing(ticket)
+                    } else {
+                        Phase::Cleanup(None)
+                    }
+                }
+                Ok(Some(prepared)) => {
+                    let cleanup = VideoCleanup::default();
+                    match VideoPrograms::new(self.cpu.clone(), self.gpu.clone()) {
+                        Ok(programs) => {
+                            let key = self.key.expect("active Video preparation has an output");
+                            match shared.0.borrow_mut().host.attach_video(
+                                key,
+                                id,
+                                prepared,
+                                cleanup.clone(),
+                                programs.clone(),
+                            ) {
+                                Ok(()) => Phase::Video {
+                                    programs,
+                                    cleanup,
+                                    ready: false,
+                                },
+                                Err(error) => {
+                                    self.video_failed(id, slot, error);
+                                    Phase::VideoCleanup { programs, cleanup }
+                                }
+                            }
+                        }
+                        Err(error) => {
+                            self.failed(id, slot, error);
+                            Phase::VideoUnattached(prepared.shutdown())
+                        }
+                    }
+                }
+            },
+            Phase::Video {
+                programs, cleanup, ..
+            } if slot.stopping => {
+                self.stop_video(id);
+                Phase::VideoCleanup { programs, cleanup }
+            }
+            Phase::Video {
+                programs,
+                cleanup,
+                mut ready,
+            } => {
+                let result = (|| -> Result<bool> {
+                    if !ready && slot.started.elapsed() >= Duration::from_secs(30) {
+                        return Err(
+                            "Video did not produce its first frame within 30 seconds".into()
+                        );
+                    }
+                    shared.0.borrow_mut().host.pump_video(&programs)?;
+                    if let Some(error) = programs.error() {
+                        return Err(error.into());
+                    }
+                    let playback = &slot.wallpaper.playback;
+                    shared.0.borrow_mut().host.update_video(
+                        self.key.ok_or("Video output absent")?,
+                        id,
+                        video_session::Playback {
+                            paused: slot.paused,
+                            visible: slot.mix.opacity > 0.,
+                            gain: if playback.audio_enabled {
+                                slot.mix.gain
+                            } else {
+                                0.
+                            },
+                            volume: playback.volume.get(),
+                            muted: !playback.audio_enabled,
+                        },
+                        self.canvas()?,
+                        &self.gpu,
+                    )
+                })();
+                match result {
+                    Ok(frame_ready) => {
+                        if frame_ready && !ready {
+                            ready = true;
+                            self.events.push_back(BackendEvent::Ready { session: id });
+                        }
+                        Phase::Video {
+                            programs,
+                            cleanup,
+                            ready,
+                        }
+                    }
+                    Err(error) => {
+                        self.video_failed(id, slot, error);
+                        if !self.transport_failed {
+                            self.stop_video(id);
+                        }
+                        Phase::VideoCleanup { programs, cleanup }
+                    }
+                }
+            }
+            Phase::VideoCleanup { programs, cleanup } => {
+                let result = (|| -> Result<bool> {
+                    if shared.0.borrow().host.generation().is_some() {
+                        shared.0.borrow_mut().host.pump_video(&programs)?;
+                        shared.0.borrow_mut().host.poll_video_cleanup(id)?;
+                    }
+                    cleanup.poll()
+                })();
+                match result {
+                    Ok(true) => return true,
+                    Ok(false) => (),
+                    Err(error) => {
+                        self.diagnostic(error);
+                        self.owner_lost();
+                    }
+                }
+                Phase::VideoCleanup { programs, cleanup }
+            }
+            Phase::VideoUnattached(mut receipt) => {
+                match receipt.poll() {
+                    Ok(true) => return true,
+                    Ok(false) => (),
+                    Err(error) => {
+                        self.diagnostic(error);
+                        self.owner_lost();
+                    }
+                }
+                Phase::VideoUnattached(receipt)
+            }
             Phase::Web(web) if slot.stopping => Phase::WebCleanup {
                 receipt: web.stop(),
                 gpu_released: false,
@@ -483,32 +948,30 @@ impl<'a> SceneBackend<'a> {
                 let was_ready = web.ready();
                 let result = (|| -> Result<()> {
                     let key = self.key.ok_or("Web output absent")?;
-                    let size = self
-                        .host
-                        .snapshot(key)
-                        .and_then(|o| o.size)
-                        .ok_or("Web output unconfigured")?;
+                    let extent = self.web_extent()?;
                     let volume = slot.wallpaper.playback.volume.get();
                     let gain_result = web.update_gain(volume, slot.mix.gain);
                     if let Some(trace) = &mut self.av_trace {
                         let observation = (slot.mix.gain.to_bits(), volume, web.gain_accepted());
                         if slot.av_last_web_gain != Some(observation) || gain_result.is_err() {
                             slot.av_last_web_gain = Some(observation);
-                            trace.record("web_mailbox", || serde_json::json!({
-                                "session": format_args!("{id:?}").to_string(),
-                                "generation": slot.generation.current(),
-                                "gain": slot.mix.gain, "volume": volume,
-                                "accepted": web.gain_accepted(),
-                                "error": gain_result.as_ref().err().map(ToString::to_string),
-                            }));
+                            trace.record("web_mailbox", || {
+                                serde_json::json!({
+                                    "session": format_args!("{id:?}").to_string(),
+                                    "generation": slot.generation.current(),
+                                    "gain": slot.mix.gain, "volume": volume,
+                                    "accepted": web.gain_accepted(),
+                                    "error": gain_result.as_ref().err().map(ToString::to_string),
+                                })
+                            });
                         }
                     }
                     gain_result?;
                     web.update(
-                        &mut self.host,
+                        &mut shared.0.borrow_mut().host,
                         key,
                         id,
-                        Extent::new(size.pixels.0 as u32, size.pixels.1 as u32)?,
+                        extent,
                         &self.gpu,
                         slot.displayed,
                     )
@@ -534,16 +997,12 @@ impl<'a> SceneBackend<'a> {
                 mut gpu_released,
             } => {
                 if !gpu_released {
-                    if let Some(key) = self.key {
-                        match self.host.stop_session(key, id) {
-                            Ok(()) => gpu_released = true,
-                            Err(error) => {
-                                self.diagnostic(error);
-                                self.owner_lost();
-                            }
+                    match shared.0.borrow_mut().host.stop_session(id) {
+                        Ok(()) => gpu_released = self.lost_group_released,
+                        Err(error) => {
+                            self.diagnostic(error);
+                            self.owner_lost();
                         }
-                    } else {
-                        gpu_released = self.lost_group_released;
                     }
                 }
                 match receipt.poll() {
@@ -602,13 +1061,15 @@ impl<'a> SceneBackend<'a> {
                 match continuation.poll() {
                     None => Phase::Convert(continuation),
                     Some(Ok(ready)) if slot.stopping => Phase::Cleanup(Some(ready.discard())),
-                    Some(Ok(ready)) => match SceneShaders::submit(ready, &mut self.host) {
-                        Ok(shaders) => Phase::Shaders(shaders),
-                        Err(error) => {
-                            self.failed(id, slot, error.error);
-                            Phase::GpuCleanup(error.cleanup)
+                    Some(Ok(ready)) => {
+                        match SceneShaders::submit(ready, &mut shared.0.borrow_mut().host) {
+                            Ok(shaders) => Phase::Shaders(shaders),
+                            Err(error) => {
+                                self.failed(id, slot, error.error);
+                                Phase::GpuCleanup(error.cleanup)
+                            }
                         }
-                    },
+                    }
                     Some(Err(error)) => {
                         if !slot.stopping {
                             self.failed(id, slot, error);
@@ -621,7 +1082,7 @@ impl<'a> SceneBackend<'a> {
                 if slot.stopping {
                     Phase::GpuCleanup(shaders.cancel())
                 } else {
-                    match shaders.poll(&mut self.host) {
+                    match shaders.poll(&mut shared.0.borrow_mut().host) {
                         Ok(false) => Phase::Shaders(shaders),
                         Ok(true) => match shaders.validate() {
                             Ok(validation) => Phase::Validate(validation),
@@ -660,7 +1121,7 @@ impl<'a> SceneBackend<'a> {
                             .as_ref()
                             .filter(|_| options.audio_enabled)
                             .map(|client| super::scene_audio::Bridge::new(client.clone()));
-                        match self.host.attach_session(
+                        match shared.0.borrow_mut().host.attach_session(
                             self.key.unwrap(),
                             id,
                             attachment,
@@ -669,6 +1130,11 @@ impl<'a> SceneBackend<'a> {
                             scene::SceneSessionResources {
                                 audio: audio.as_ref(),
                                 evaluation: slot.evaluation.take().expect("prepared Scene"),
+                                canvas: self
+                                    .layout
+                                    .as_ref()
+                                    .expect("configured Scene canvas")
+                                    .canvas,
                             },
                         ) {
                             Ok(()) => {
@@ -696,15 +1162,11 @@ impl<'a> SceneBackend<'a> {
                     slot.phase = Phase::Live { awaiting_audio };
                     return false;
                 }
-                if let Some(key) = self.key {
-                    if let Err(error) = self.host.stop_session(key, id) {
-                        if error.is::<wallpaperengine_platform::wayland::ContextLost>() {
-                            self.owner_lost();
-                        }
-                        self.diagnostic(error);
-                        slot.phase = Phase::Live { awaiting_audio };
-                        return false;
-                    }
+                if let Err(error) = shared.0.borrow_mut().host.stop_session(id) {
+                    self.diagnostic(error);
+                    self.owner_lost();
+                    slot.phase = Phase::Live { awaiting_audio };
+                    return false;
                 }
                 Phase::Cleanup(None)
             }
@@ -753,6 +1215,24 @@ impl<'a> SceneBackend<'a> {
             }
         }
     }
+    fn video_failed(
+        &mut self,
+        id: NativeId,
+        slot: &mut Slot<'a>,
+        error: Box<dyn std::error::Error + Send + Sync>,
+    ) {
+        if error.is::<wallpaperengine_platform::wayland::ContextLost>() {
+            self.owner_lost();
+        }
+        self.failed(id, slot, error);
+    }
+    fn stop_video(&mut self, id: NativeId) {
+        let result = self.host.0.borrow_mut().host.stop_session(id);
+        if let Err(error) = result {
+            self.diagnostic(error);
+            self.owner_lost();
+        }
+    }
     fn output_diagnostic(&self, change: OutputChange) {
         let mut observation = self.monitor.0.borrow_mut();
         if observation.changes.len() == 16 {
@@ -767,26 +1247,94 @@ impl<'a> SceneBackend<'a> {
         self.transport_failed = true;
         self.want_reopen = false;
     }
+    fn canvas(&self) -> Result<BufferSize> {
+        self.layout
+            .as_ref()
+            .map(|layout| layout.canvas)
+            .ok_or_else(|| "wallpaper canvas unconfigured".into())
+    }
+
+    fn web_extent(&self) -> Result<Extent> {
+        let size = self.canvas()?;
+        Ok(Extent::new(size.pixels.0 as u32, size.pixels.1 as u32)?)
+    }
+
+    fn configure_layout(&mut self) -> Result<bool> {
+        let shared = self.host.0.borrow();
+        let mut changed = false;
+        for (name, key) in &self.surfaces {
+            let Some(output) = shared.host.snapshot(*key) else {
+                continue;
+            };
+            let Some(size) = output.size else {
+                continue;
+            };
+            let position = if self.outputs.len() == 1 {
+                (0, 0)
+            } else {
+                output
+                    .info
+                    .logical_position
+                    .ok_or("span requires Wayland logical output positions")?
+            };
+            let geometry = OutputGeometry { position, size };
+            if self.geometry.get(name) != Some(&geometry) {
+                self.geometry.insert(name.clone(), geometry);
+                changed = true;
+            }
+        }
+        if changed && self.geometry.len() == self.outputs.len() {
+            self.layout = Some(OutputLayout::new(&self.geometry)?);
+        }
+        self.key = self
+            .surfaces
+            .values()
+            .copied()
+            .find(|key| {
+                shared
+                    .host
+                    .snapshot(*key)
+                    .is_some_and(|output| output.size.is_some())
+            })
+            .or_else(|| self.surfaces.values().next().copied());
+        Ok(self.layout.is_some()
+            && self.key.is_some_and(|key| {
+                shared
+                    .host
+                    .snapshot(key)
+                    .is_some_and(|output| output.size.is_some())
+            }))
+    }
+
     fn retire_surface(&mut self) -> Result<()> {
-        self.last_present = None;
-        if let Some(key) = self.key.take() {
-            self.reconnect_configuring = false;
-            self.host.close(key);
-            if let Some(request) = self.compositor.take() {
+        self.last_present.clear();
+        self.key = None;
+        self.reconnect_configuring = false;
+        self.reopen_missing = false;
+        self.layout = None;
+        self.geometry.clear();
+        self.compositing = false;
+        let mut shared = self.host.0.borrow_mut();
+        let host = &mut shared.host;
+        let surfaces = std::mem::take(&mut self.surfaces);
+        self.lost_group_released = false;
+        for key in surfaces.into_values() {
+            host.close(key);
+        }
+        host.release_retired()?;
+        if host.generation().is_none() {
+            if let Some(request) = shared.compositor.take() {
                 request.cancel();
             }
-            self.lost_group_released = false;
-            self.host.release_retired()?;
-            self.lost_group_released = self.host.generation().is_none();
-            if !self.lost_group_released {
-                return Err("retired Scene group remains owned".into());
-            }
-            self.compositing = false;
+            shared.compositor_generation = None;
+            shared.compositor_ready = false;
         }
+        self.lost_group_released = true;
         Ok(())
     }
+
     fn lose_output(&mut self) {
-        if self.key.is_some() {
+        if !self.surfaces.is_empty() {
             self.events.push_back(BackendEvent::OutputsLost);
             for slot in self.slots.values_mut() {
                 slot.stopping = true;
@@ -797,6 +1345,77 @@ impl<'a> SceneBackend<'a> {
             }
             self.output_diagnostic(OutputChange::Lost);
         }
+    }
+
+    fn update_outputs(&mut self, reopen: bool) -> Result<()> {
+        let host = self.host.clone();
+        let mut shared = host.0.borrow_mut();
+        let host = &mut shared.host;
+        let _ = host.poll_events()?;
+        if !self.surfaces.is_empty() {
+            let active = self
+                .surfaces
+                .values()
+                .filter(|&&key| host.snapshot(key).is_some())
+                .count();
+            if active == 0 {
+                drop(shared);
+                self.want_reopen = true;
+                self.lose_output();
+                return Ok(());
+            }
+            if active < self.surfaces.len() {
+                self.surfaces.retain(|_, key| host.snapshot(*key).is_some());
+                self.last_present
+                    .retain(|key, _| self.surfaces.values().any(|value| value == key));
+                for slot in self.slots.values_mut() {
+                    if let Some(presented) = &mut slot.present {
+                        presented.retain(|key| self.surfaces.values().any(|value| value == key));
+                    }
+                }
+                host.release_retired()?;
+                self.reopen_missing = true;
+            }
+        }
+        self.want_reopen |= reopen;
+        if self.want_reopen && self.surfaces.is_empty() && self.slots.is_empty() {
+            let names = host.output_names();
+            let available: Vec<_> = self
+                .outputs
+                .iter()
+                .filter(|output| names.iter().any(|name| name == output.as_str()))
+                .cloned()
+                .collect();
+            // First configuration needs the full span geometry. After retirement,
+            // defer recovery until every member can define the new canvas.
+            if available.len() == self.outputs.len() {
+                self.surfaces = open_surfaces(host, &available, self.smoke)?;
+                self.reconnect_configuring = true;
+                self.want_reopen = false;
+            }
+        }
+        if self.reopen_missing && !self.surfaces.is_empty() {
+            let names = host.output_names();
+            for output in &self.outputs {
+                if !self.surfaces.contains_key(output)
+                    && names.iter().any(|name| name == output.as_str())
+                {
+                    self.surfaces
+                        .insert(output.clone(), open_surface(host, output, self.smoke)?);
+                }
+            }
+            self.reopen_missing = self.surfaces.len() != self.outputs.len();
+        }
+        self.key = self
+            .surfaces
+            .values()
+            .copied()
+            .find(|key| {
+                host.snapshot(*key)
+                    .is_some_and(|output| output.size.is_some())
+            })
+            .or_else(|| self.surfaces.values().next().copied());
+        Ok(())
     }
     fn initialization_failed(&mut self, error: impl std::fmt::Display) {
         self.diagnostic(error);
@@ -832,82 +1451,26 @@ impl<'a> SceneBackend<'a> {
             self.want_reopen = false;
             self.lose_output();
         }
-        let events = if self.transport_failed {
-            vec![]
-        } else {
-            match self.host.poll_events() {
-                Ok(events) => events,
-                Err(error) => {
-                    self.diagnostic(error);
-                    self.want_reopen = false;
-                    self.lose_output();
-                    self.owner_lost();
-                    vec![]
-                }
-            }
-        };
-        if events.iter().any(|e| {
-            matches!(e, Event::AllOutputsLost { .. })
-                || matches!(e, Event::OutputRetired(key) if Some(*key) == self.key)
-        }) && self.key.is_some()
-        {
-            self.want_reopen = true;
-            self.lose_output();
-        }
-        // A quarantined group is not a successful release. Leave retirement
-        // receipts unresolved and let the ordered OwnerLost end this daemon boot.
         if self.transport_failed {
             return Ok(());
         }
-        self.want_reopen |= reopen;
-        if self.want_reopen
-            && !self.transport_failed
-            && self.key.is_none()
-            && self.slots.is_empty()
-            && self
-                .host
-                .output_names()
-                .iter()
-                .any(|name| name == self.output.as_str())
-        {
-            self.key = Some(match self.smoke {
-                Some(size) => self.host.open_smoke(self.output.as_str(), size)?,
-                None => self.host.open_output(self.output.as_str())?,
-            });
-            self.reconnect_configuring = true;
-            self.want_reopen = false;
+        if let Err(error) = self.update_outputs(reopen) {
+            self.diagnostic(error);
+            self.lose_output();
+            self.owner_lost();
+            return Ok(());
         }
         if let (Some(key), Some(size)) = (self.key, resize) {
-            self.host.resize_smoke(key, size)?;
+            self.host.0.borrow_mut().host.resize_smoke(key, size)?;
         }
-        if let Some(key) = self
-            .key
-            .filter(|key| self.host.snapshot(*key).and_then(|o| o.size).is_some())
-        {
+        if self.configure_layout()? {
+            let key = self.key.expect("configured canvas has an output");
             if self.reconnect_configuring && self.slots.is_empty() {
-                // A configured size is only published after the new surface's
-                // configure acknowledgment. Old slots were drained before open.
                 self.reconnect_configuring = false;
                 self.events.push_back(BackendEvent::OutputsReconnected);
                 self.output_diagnostic(OutputChange::Reconnected);
             }
-            if !self.compositing && self.compositor.is_none() {
-                self.host.install_empty(key)?;
-                self.compositor = Some(
-                    self.host
-                        .request_compositor(compositor::artifact(&self.cpu)?)?,
-                );
-            }
-            self.host.poll_program_cache()?;
-            if let Some(result) = self.compositor.as_ref().and_then(ProgramRequest::poll) {
-                self.host.install_compositor(
-                    key,
-                    result.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> { e.into() })?,
-                    &self.gpu,
-                )?;
-                self.compositor.take();
-                self.compositing = true;
-            }
+            self.compositing = self.host.ensure_compositor(key, &self.cpu, &self.gpu)?;
         }
         let mut released = Vec::new();
         {
@@ -938,13 +1501,22 @@ impl<'a> SceneBackend<'a> {
         for session in released {
             self.events.push_back(BackendEvent::Released { session });
         }
-        if let Some(key) = self.key.filter(|_| self.compositing) {
+        let read_pixels = self.monitor.0.borrow().read_pixels;
+        let ready = if self.compositing {
+            self.host.0.borrow().host.ready_outputs()
+        } else {
+            Vec::new()
+        };
+        if let Some(key) = self.key.filter(|_| self.compositing)
+            && (read_pixels || self.surfaces.values().any(|key| ready.contains(key)))
+        {
             let now = Instant::now();
             let frames: Vec<_> = self
                 .slots
                 .iter_mut()
                 .filter(|(_, s)| {
                     (matches!(s.phase, Phase::Live { .. })
+                        || matches!(s.phase, Phase::Video { ready: true, .. })
                         || matches!(&s.phase, Phase::Web(web) if web.ready()))
                         && !s.stopping
                 })
@@ -964,22 +1536,29 @@ impl<'a> SceneBackend<'a> {
                         mix: slot.mix,
                         preserve_resize: slot.displayed,
                         wall,
+                        bands: slot
+                            .audio_monitor
+                            .as_ref()
+                            .map_or_else(AudioBands::default, |monitor| {
+                                monitor.borrow_mut().sample(now)
+                            }),
                     }
                 })
                 .collect();
-            let read_pixels = self.monitor.0.borrow().read_pixels;
+            let canvas = self.canvas()?;
             let report = self
                 .host
-                .render_sessions(key, &frames, &self.gpu, read_pixels)?;
+                .0
+                .borrow_mut()
+                .host
+                .render_sessions(key, &frames, canvas, &self.gpu)?;
             let frame_failed = !report.failed.is_empty();
-            for id in report.failed {
-                if let Some(mut slot) = self.slots.remove(&id) {
-                    self.failed(id, &mut slot, "Scene frame failed");
-                    self.slots.insert(id, slot);
+            for id in &report.failed {
+                if let Some(mut slot) = self.slots.remove(id) {
+                    self.failed(*id, &mut slot, "Scene frame failed");
+                    self.slots.insert(*id, slot);
                 }
             }
-            // An unbuffered product surface must remain invisible while the
-            // first request is preparing or Ready at gain/opacity zero.
             let visible =
                 !self.catalog.dynamic || frames.iter().any(|frame| frame.mix.opacity > 0.);
             let fps = self
@@ -990,55 +1569,130 @@ impl<'a> SceneBackend<'a> {
                 .max()
                 .unwrap_or(self.catalog.fps);
             let submitted_at = Instant::now();
-            let pacing_ready = !self.catalog.product_rates
-                || fps == self.catalog.fps
-                || self.last_present.is_none_or(|last| {
-                    submitted_at.duration_since(last) >= Duration::from_secs_f64(1. / fps as f64)
-                });
-            let can_present = visible && !frame_failed && !self.failed_frame && pacing_ready;
-            let presented = if can_present {
-                if let Some(trace) = &self.presentation_trace {
+            let mut submitted = BTreeSet::new();
+            let mut pixel = None;
+            let mut configured = BTreeSet::new();
+            let shared = self.host.clone();
+            let mut shared = shared.0.borrow_mut();
+            let SharedSceneState {
+                host,
+                presentation_trace,
+                ..
+            } = &mut *shared;
+            let crops = &self.layout.as_ref().expect("configured canvas").crops;
+            let valid_frames: Vec<_> = frames
+                .iter()
+                .filter(|frame| !report.failed.contains(&frame.session))
+                .cloned()
+                .collect();
+            for (name, &surface) in &self.surfaces {
+                if host
+                    .snapshot(surface)
+                    .and_then(|output| output.size)
+                    .is_none()
+                {
+                    continue;
+                }
+                configured.insert(surface);
+                let pacing_ready = !self.catalog.product_rates
+                    || fps == self.catalog.fps
+                    || self.last_present.get(&surface).is_none_or(|last| {
+                        submitted_at.duration_since(*last)
+                            >= Duration::from_secs_f64(1. / fps as f64)
+                    });
+                let can_present = visible
+                    && !frame_failed
+                    && !self.failed_frame
+                    && pacing_ready
+                    && ready.contains(&surface);
+                // Keep diagnostics sampling the render while the frame gate waits.
+                if can_present || read_pixels && surface == key {
+                    let readback = host.composite(
+                        surface,
+                        &valid_frames,
+                        crops[name],
+                        read_pixels && surface == key,
+                    )?;
+                    if surface == key {
+                        pixel = readback;
+                    }
+                }
+                if !can_present {
+                    continue;
+                }
+                let presented = if let Some(trace) = presentation_trace.as_ref() {
                     let before = super::presentation_trace::clock_ns(libc::CLOCK_MONOTONIC);
-                    let submission = self.host.present_with_feedback(key)?;
+                    let submission = host.present_with_feedback(surface)?;
                     let after = super::presentation_trace::clock_ns(libc::CLOCK_MONOTONIC);
                     if let Some(submission) = submission {
                         trace.submitted(submission, before, after);
                         if let Some(trace) = &mut self.av_trace {
-                            trace.record("submitted_mix", || serde_json::json!({
-                                "output": submission.output.generation(),
-                                "sequence": submission.sequence,
-                                "sessions": av_trace::frame_mixes(&frames),
-                            }));
+                            trace.record("submitted_mix", || {
+                                serde_json::json!({
+                                    "output": submission.output.generation(),
+                                    "sequence": submission.sequence,
+                                    "sessions": av_trace::frame_mixes(&frames),
+                                })
+                            });
                         }
                     }
                     submission.is_some()
                 } else {
-                    let presented = self.host.present(key)?;
+                    let presented = host.present(surface)?;
                     if presented && let Some(trace) = &mut self.av_trace {
                         trace.record("swap_mix", || av_trace::frame_mixes(&frames));
                     }
                     presented
+                };
+                if presented {
+                    self.last_present.insert(surface, submitted_at);
+                    submitted.insert(surface);
                 }
-            } else {
-                false
-            };
-            if presented {
-                self.last_present = Some(submitted_at);
             }
-            let gains_accepted = self.slots.values().all(|slot| {
+            if submitted.contains(&key)
+                && self
+                    .slots
+                    .values()
+                    .any(|slot| matches!(slot.phase, Phase::Video { .. }))
+            {
+                host.report_video_presented(key, &frames, &report.current_size)?;
+            }
+            let presented = !submitted.is_empty();
+            let mut gains_accepted = self.slots.values().all(|slot| {
                 slot.stopping || !matches!(&slot.phase, Phase::Web(web) if !web.gain_accepted())
             });
+            if presented && gains_accepted && self.slots.values().any(|slot| slot.present.is_some())
+            {
+                for (id, slot) in &self.slots {
+                    let playback = &slot.wallpaper.playback;
+                    if !slot.stopping
+                        && playback.audio_enabled
+                        && matches!(slot.phase, Phase::Video { .. })
+                    {
+                        gains_accepted &= host.video_gain_accepted(
+                            key,
+                            *id,
+                            playback.volume.get(),
+                            slot.mix.gain,
+                            false,
+                        )?;
+                    }
+                }
+            }
             if presented && gains_accepted {
                 for (id, slot) in &mut self.slots {
-                    if slot.present
-                        && !slot.stopping
+                    if !slot.stopping
                         && report.current_size.contains(id)
                         && !matches!(&slot.phase, Phase::Web(web) if !web.current_frame())
+                        && let Some(submissions) = &mut slot.present
                     {
-                        slot.present = false;
-                        slot.displayed = true;
-                        self.events
-                            .push_back(BackendEvent::Presented { session: *id });
+                        submissions.extend(submitted.iter().copied());
+                        if configured.is_subset(submissions) {
+                            slot.present = None;
+                            slot.displayed = true;
+                            self.events
+                                .push_back(BackendEvent::Presented { session: *id });
+                        }
                     }
                 }
             }
@@ -1048,7 +1702,7 @@ impl<'a> SceneBackend<'a> {
             }
             observation.frames.push_back(FrameSample {
                 at: now,
-                pixel: report.pixel,
+                pixel,
                 mixes: frames.iter().map(|f| (f.session, f.mix)).collect(),
                 presented,
             });
@@ -1058,17 +1712,73 @@ impl<'a> SceneBackend<'a> {
         observation.max_live = observation.max_live.max(observation.live);
         Ok(())
     }
+
+    fn set_property(&mut self, session: NativeId, request: RequestKey, property: &RawProperty) {
+        let result = match self.slots.get(&session) {
+            Some(slot) if !slot.stopping && !slot.failed => match (self.key, &slot.phase) {
+                (Some(key), Phase::Live { .. }) => {
+                    let result = self
+                        .host
+                        .0
+                        .borrow_mut()
+                        .host
+                        .set_session_property(key, session, property);
+                    if result
+                        .as_ref()
+                        .is_err_and(|error| error.is::<ContextLost>())
+                    {
+                        self.owner_lost();
+                        return;
+                    }
+                    result.map_err(|error| {
+                        let code = match error.downcast_ref::<legacy_scene::Error>().map(|e| e.kind)
+                        {
+                            Some(legacy_scene::ErrorKind::InvalidText)
+                            | Some(legacy_scene::ErrorKind::Native(
+                                legacy_scene::raw::INVALID_ARGUMENT,
+                            )) => ErrorCode::InvalidArgument,
+                            Some(legacy_scene::ErrorKind::RepreparationRequired) => {
+                                ErrorCode::UnsupportedOperation
+                            }
+                            _ => ErrorCode::Internal,
+                        };
+                        ProtocolError {
+                            code,
+                            message: error.to_string(),
+                        }
+                    })
+                }
+                (_, Phase::Web(_) | Phase::Video { .. }) => Err(ProtocolError {
+                    code: ErrorCode::UnsupportedOperation,
+                    message: "live property changes require a Scene wallpaper".into(),
+                }),
+                _ => Err(scene_absent()),
+            },
+            _ => Err(scene_absent()),
+        };
+        self.events
+            .push_back(BackendEvent::PropertyUpdated { request, result });
+    }
 }
+
+fn scene_absent() -> ProtocolError {
+    ProtocolError {
+        code: ErrorCode::NotFound,
+        message: "the selected Scene session is no longer available".into(),
+    }
+}
+
 impl Backend for SceneBackend<'_> {
     fn restart_required(&self) -> bool {
         self.transport_failed
     }
     fn supports(&self, operation: &Operation) -> bool {
         match operation {
-            Operation::Select {
-                target: SelectionTarget::Independent { outputs },
-                wallpaper,
-            } => outputs.as_slice() == [self.output.clone()] && self.supports_wallpaper(wallpaper),
+            Operation::Select { target, wallpaper } => {
+                (matches!(target, SelectionTarget::Span { .. }) == (self.outputs.len() > 1))
+                    && self.matches_outputs(target.outputs())
+                    && self.supports_wallpaper(wallpaper)
+            }
             Operation::Stop {
                 targets: Targets::Outputs { outputs },
             }
@@ -1077,7 +1787,11 @@ impl Backend for SceneBackend<'_> {
             }
             | Operation::Retry {
                 targets: Targets::Outputs { outputs },
-            } => outputs.as_slice() == [self.output.clone()],
+            }
+            | Operation::SetProperty {
+                targets: Targets::Outputs { outputs },
+                ..
+            } => self.matches_outputs(outputs),
             Operation::RetrySave { .. } | Operation::Cancel { .. } => true,
             _ => false,
         }
@@ -1092,18 +1806,20 @@ impl Backend for SceneBackend<'_> {
             BackendCommand::Stop { session } => {
                 if let Some(slot) = self.slots.get_mut(&session) {
                     slot.stopping = true;
-                    slot.present = false;
+                    slot.present = None;
                 }
             }
             BackendCommand::Mix { session, mix } => {
                 if let Some(slot) = self.slots.get_mut(&session) {
                     slot.mix = mix;
                     if let Some(trace) = &mut self.av_trace {
-                        trace.record("render_mix", || serde_json::json!({
-                            "session": format_args!("{session:?}").to_string(),
-                            "generation": slot.generation.current(),
-                            "opacity": mix.opacity, "gain": mix.gain,
-                        }));
+                        trace.record("render_mix", || {
+                            serde_json::json!({
+                                "session": format_args!("{session:?}").to_string(),
+                                "generation": slot.generation.current(),
+                                "opacity": mix.opacity, "gain": mix.gain,
+                            })
+                        });
                     }
                 }
             }
@@ -1114,8 +1830,15 @@ impl Backend for SceneBackend<'_> {
             }
             BackendCommand::Present { session } => {
                 if let Some(slot) = self.slots.get_mut(&session) {
-                    slot.present = true;
+                    slot.present = Some(BTreeSet::new());
                 }
+            }
+            BackendCommand::SetProperty {
+                session,
+                request,
+                property,
+            } => {
+                self.set_property(session, request, &property);
             }
         }
     }
@@ -1132,8 +1855,14 @@ impl Backend for SceneBackend<'_> {
                 self.lose_output();
             }
         }
-        if let Some(trace) = &self.presentation_trace {
-            trace.feedback(self.host.take_presentation_feedback());
+        let mut shared = self.host.0.borrow_mut();
+        let SharedSceneState {
+            host,
+            presentation_trace,
+            ..
+        } = &mut *shared;
+        if let Some(trace) = presentation_trace {
+            trace.feedback(host.take_presentation_feedback());
         }
     }
     fn poll(&mut self) -> Option<BackendEvent> {
@@ -1200,10 +1929,8 @@ impl SceneCatalog {
                 return Err("catalog project exceeds 1 MiB".into());
             }
             let metadata: serde_json::Value = serde_json::from_slice(&bytes)?;
-            if !matches!(metadata["type"].as_str(), Some("scene" | "web")) {
-                return Err(
-                    "catalog accepts only Scene/Web projects; Video is not supported".into(),
-                );
+            if !matches!(metadata["type"].as_str(), Some("scene" | "web" | "video")) {
+                return Err("catalog requires a Scene, Video, or Web project".into());
             }
             resolved.insert(
                 project.to_str().ok_or("non UTF-8 project")?.to_owned(),
@@ -1224,7 +1951,6 @@ impl SceneCatalog {
         let p = &wallpaper.playback;
         wallpaper.validate().is_ok()
             && wallpaper.properties.is_empty()
-            && wallpaper.raw_properties.is_empty()
             && wallpaper
                 .assets_override
                 .as_ref()
@@ -1240,7 +1966,6 @@ impl SceneCatalog {
             && !p.fullscreen_pause_only_active
             && p.fullscreen_pause_ignore_app_ids.is_empty()
             && !p.automute
-            && !p.audio_processing
             && !p.mouse_enabled
             && p.parallax_enabled
             && p.particles_enabled
@@ -1257,14 +1982,60 @@ impl Drop for SceneBackend<'_> {
         // workers release native children/audio, just as Preparation teardown
         // retains its CPU workers. Main continues pumping AudioRuntime.
         let mut receipts = Vec::new();
+        let mut video_preparations = Vec::new();
+        let mut video_receipts = Vec::new();
+        let mut unattached = Vec::new();
+        let mut scene_receipts = Vec::new();
+        let mut unverified = false;
+        let shared = self.host.clone();
         for (id, slot) in std::mem::take(&mut self.slots) {
+            unverified |= shared.0.borrow_mut().host.stop_session(id).is_err();
             match slot.phase {
+                Phase::Shaders(shaders) => scene_receipts.push(shaders.cancel()),
+                Phase::GpuCleanup(receipt) => scene_receipts.push(receipt),
                 Phase::Web(web) => receipts.push((id, web.stop())),
                 Phase::WebCleanup { receipt, .. } => receipts.push((id, receipt)),
+                Phase::VideoPreparing(ticket) => video_preparations.push(ticket),
+                Phase::VideoUnattached(receipt) => unattached.push(receipt),
+                Phase::Video {
+                    cleanup, programs, ..
+                }
+                | Phase::VideoCleanup { cleanup, programs } => {
+                    video_receipts.push((id, cleanup, programs));
+                }
                 _ => {}
             }
         }
-        let mut unverified = false;
+        let retired = self.retire_surface().is_ok() && self.lost_group_released;
+        unverified |= !retired;
+        for receipt in scene_receipts {
+            unverified |= !wait_cleanup(|| -> Result<bool> {
+                let mut shared = shared.0.borrow_mut();
+                if shared.host.generation().is_some() {
+                    shared.host.poll_program_cache()?;
+                }
+                Ok(receipt.is_done())
+            });
+        }
+        for mut ticket in video_preparations {
+            unverified |= ticket.cancel().is_err() || !wait_cleanup(|| ticket.poll_cancel());
+        }
+        for mut receipt in unattached {
+            unverified |= !wait_cleanup(|| receipt.poll());
+        }
+        for (id, cleanup, programs) in video_receipts {
+            unverified |= !wait_cleanup(|| -> Result<bool> {
+                if !cleanup.gpu_released() {
+                    let mut shared = shared.0.borrow_mut();
+                    if shared.host.generation().is_none() {
+                        return Err("Video GPU owner lost before reclamation".into());
+                    }
+                    shared.host.pump_video(&programs)?;
+                    shared.host.poll_video_cleanup(id)?;
+                }
+                cleanup.poll()
+            });
+        }
         for (id, receipt) in receipts {
             loop {
                 match receipt.poll() {
@@ -1273,7 +2044,9 @@ impl Drop for SceneBackend<'_> {
                     }
                     StopProgress::Completed => {
                         if let Some(trace) = &mut self.av_trace {
-                            trace.record("web_quiesced_on_drop", || av_trace::web_receipt(id, &receipt));
+                            trace.record("web_quiesced_on_drop", || {
+                                av_trace::web_receipt(id, &receipt)
+                            });
                         }
                         break;
                     }
@@ -1289,5 +2062,55 @@ impl Drop for SceneBackend<'_> {
             !unverified,
             "playback worker ended without verified resource reclamation"
         );
+    }
+}
+
+fn wait_cleanup<E>(mut poll: impl FnMut() -> std::result::Result<bool, E>) -> bool {
+    loop {
+        match poll() {
+            Ok(true) => return true,
+            Ok(false) => std::thread::sleep(Duration::from_millis(2)),
+            Err(_) => return false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn span_canvas_crops_rotated_negative_origin_and_scaled_outputs() {
+        let left = OutputId::new("left").unwrap();
+        let right = OutputId::new("right").unwrap();
+        let vertical = OutputId::new("vertical").unwrap();
+        let layout = OutputLayout::new(&BTreeMap::from([
+            (
+                left.clone(),
+                OutputGeometry {
+                    position: (-100, 0),
+                    size: BufferSize::new((100, 100), 1).unwrap(),
+                },
+            ),
+            (
+                right.clone(),
+                OutputGeometry {
+                    position: (0, 0),
+                    size: BufferSize::new((100, 100), 2).unwrap(),
+                },
+            ),
+            (
+                vertical.clone(),
+                OutputGeometry {
+                    position: (100, -100),
+                    size: BufferSize::new((200, 200), 1).unwrap(),
+                },
+            ),
+        ]))
+        .unwrap();
+        assert_eq!(layout.canvas.pixels, (800, 400));
+        assert_eq!(layout.crops[&left], [0., 0., 0.25, 0.5]);
+        assert_eq!(layout.crops[&right], [0.25, 0., 0.25, 0.5]);
+        assert_eq!(layout.crops[&vertical], [0.5, 0., 0.5, 1.]);
     }
 }

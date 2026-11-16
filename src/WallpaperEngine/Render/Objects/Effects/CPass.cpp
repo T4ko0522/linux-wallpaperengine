@@ -2,6 +2,8 @@
 #include "WallpaperEngine/Render/Planning/BorrowedPrograms.h"
 #include "WallpaperEngine/Render/Planning/ScenePlan.h"
 #include "CPass.h"
+#include <algorithm>
+#include <climits>
 #include <sstream>
 #include <utility>
 
@@ -15,6 +17,7 @@
 #include "WallpaperEngine/Render/CFBO.h"
 #include "WallpaperEngine/Render/Objects/CImage.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
+#include "WallpaperEngine/Scripting/ScriptEngine.h"
 
 #include "WallpaperEngine/Render/Shaders/Variables/ShaderVariable.h"
 #include "WallpaperEngine/Render/Shaders/Variables/ShaderVariableFloat.h"
@@ -56,7 +59,12 @@ CPass::CPass (
     m_pass (pass), m_binds (binds.has_value () ? binds.value ().get () : DEFAULT_BINDS),
     m_override (override.has_value () ? override.value ().get () : DEFAULT_OVERRIDE), m_target (target),
     m_blendingmode (pass.blending), m_vao (GL_NONE) {
+    m_timelinePass = plannedPass;
     this->setupProgram (plannedPass);
+    if (auto* image = dynamic_cast<CImage*> (&renderable); image && !plannedPass.empty ()) {
+	auto& engine = renderable.getScene ().getScriptEngine ();
+	m_timelineCursors = engine.registerShaderTimelines (*image, m_pass.constants, m_override.constants);
+    }
     glGenVertexArrays (1, &m_vao);
 }
 
@@ -364,6 +372,36 @@ void CPass::setupRenderReferenceUniforms () {
 void CPass::setupRenderUniforms () {
     for (const auto& value : this->m_uniforms | std::views::values) {
 	uploadUniform (value->id, value->type, value->count, uniformAddress (value->type, value->value));
+    }
+    const auto& scene = m_renderable.getScene ();
+    if (!scene.evaluateUniform) {
+	return;
+    }
+    for (const auto& [uniformName, constant] : m_timelineUniforms) {
+	const auto uniform = m_uniforms.find (uniformName);
+	if (uniform == m_uniforms.end ()) {
+	    continue;
+	}
+	const auto cursor = m_timelineCursors.find (constant);
+	const auto time = cursor == m_timelineCursors.end () ? std::optional { scene.getTime () }
+	    : scene.getScriptEngine ().timelineElapsed (cursor->second);
+	if (!time) {
+	    continue;
+	}
+	const auto values = scene.evaluateUniform (m_renderable.getId (), m_timelinePass, constant, *time);
+	if (!values) {
+	    continue;
+	}
+	const auto& entry = *uniform->second;
+	if (entry.count != 1) {
+	    continue;
+	}
+	if (entry.type == Integer) {
+	    const auto value = static_cast<int> (std::clamp<double> ((*values)[0], INT_MIN, INT_MAX));
+	    uploadUniform (entry.id, entry.type, 1, &value);
+	} else if (entry.type == Float || entry.type == Vector2 || entry.type == Vector3 || entry.type == Vector4) {
+	    uploadUniform (entry.id, entry.type, 1, values->data ());
+	}
     }
 }
 
@@ -691,8 +729,9 @@ void CPass::setupProgram (std::string_view plannedPass) {
     const auto combos = Planning::passCombos (this->m_pass, texture0 ? texture0->getFormat () : TextureFormat_UNKNOWN);
 
     if (auto* programs = this->m_renderable.getScene ().getBorrowedPrograms ()) {
-	const std::string passId
-	    = "object/" + std::to_string (this->m_renderable.getId ()) + "/" + std::string (plannedPass);
+	const std::string passId = plannedPass.starts_with ("object/")
+	    ? std::string (plannedPass)
+	    : "object/" + std::to_string (this->m_renderable.getId ()) + "/" + std::string (plannedPass);
 	this->m_shader = &programs->plan ().shader (passId);
 	if (this->m_shader->getCombos () != combos) {
 	    throw std::runtime_error ("texture shader inputs changed after planning for " + passId);
@@ -967,12 +1006,15 @@ void CPass::setupUniforms () {
     this->addUniform ("g_EffectTextureProjectionMatrixInverse", glm::mat4 (1.0));
     this->addUniform ("g_TexelSize", glm::vec2 (1.0 / scene.getWidth (), 1.0 / scene.getHeight ()));
     this->addUniform ("g_TexelSizeHalf", glm::vec2 (0.5 / scene.getWidth (), 0.5 / scene.getHeight ()));
-    this->addUniform ("g_AudioSpectrum16Left", recorder.audio16, 16);
-    this->addUniform ("g_AudioSpectrum16Right", recorder.audio16, 16);
-    this->addUniform ("g_AudioSpectrum32Left", recorder.audio32, 32);
-    this->addUniform ("g_AudioSpectrum32Right", recorder.audio32, 32);
-    this->addUniform ("g_AudioSpectrum64Left", recorder.audio64, 64);
-    this->addUniform ("g_AudioSpectrum64Right", recorder.audio64, 64);
+    using Audio::Drivers::Recorders::AudioChannel;
+    const auto& left = recorder.spectrum (AudioChannel::Left);
+    const auto& right = recorder.spectrum (AudioChannel::Right);
+    this->addUniform ("g_AudioSpectrum16Left", left.audio16.data (), 16);
+    this->addUniform ("g_AudioSpectrum16Right", right.audio16.data (), 16);
+    this->addUniform ("g_AudioSpectrum32Left", left.audio32.data (), 32);
+    this->addUniform ("g_AudioSpectrum32Right", right.audio32.data (), 32);
+    this->addUniform ("g_AudioSpectrum64Left", left.audio64.data (), 64);
+    this->addUniform ("g_AudioSpectrum64Right", right.audio64.data (), 64);
 }
 
 void CPass::addAttribute (const std::string& name, GLint type, GLint elements, const GLuint* value) {
@@ -1075,6 +1117,9 @@ void CPass::setupShaderVariables () {
 
 	ShaderVariable* var = vertex == nullptr ? fragment : vertex;
 	this->addUniform (var, value->value.get ());
+	if (!m_timelinePass.empty ()) {
+	    m_timelineUniforms.insert_or_assign (var->getName (), name);
+	}
     }
 
     // apply override constants (highest priority, overrides both defaults and pass constants)
@@ -1087,6 +1132,9 @@ void CPass::setupShaderVariables () {
 
 	ShaderVariable* var = vertex == nullptr ? fragment : vertex;
 	this->addUniform (var, value->value.get ());
+	if (!m_timelinePass.empty ()) {
+	    m_timelineUniforms.insert_or_assign (var->getName (), name);
+	}
     }
 }
 

@@ -68,7 +68,7 @@ private:
      */
     [[nodiscard]] std::string generateLightingV1 () const;
     /**
-     * Adjusts vertex varyings when a workshop shader declares a narrower vertex type than its fragment peer.
+     * Matches linked varying widths while preserving the authored stage's values.
      */
     [[nodiscard]] std::string applyLinkedVaryingCompatibility (std::string source, const ShaderUnit& linked) const;
     /**

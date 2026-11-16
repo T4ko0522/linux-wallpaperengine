@@ -63,7 +63,7 @@ def write_font(path):
 
     builder = FontBuilder(em, isTTF=True)
     builder.setupGlyphOrder([".notdef", "F"])
-    builder.setupCharacterMap({ord("F"): "F"})
+    builder.setupCharacterMap({ord("F"): "F", 0x811A: "F"})
     builder.setupGlyf({".notdef": empty, "F": pen.glyph()})
     builder.setupHorizontalMetrics({".notdef": (em, 0), "F": (em, 0)})
     builder.setupHorizontalHeader(ascent=em, descent=0)

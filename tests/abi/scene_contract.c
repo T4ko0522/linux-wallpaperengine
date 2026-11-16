@@ -19,6 +19,9 @@ int main (void) {
     assert (short_error[0] != 0 && short_error[1] == 0);
     assert (lwe_scene_create (NULL, &scene) == LWE_INVALID_ARGUMENT);
     assert (scene == NULL);
+    options.abi_version = 1;
+    assert (lwe_scene_create (&options, &scene) == LWE_UNSUPPORTED_VERSION);
+    assert (scene == NULL);
     options.abi_version = LWE_SCENE_ABI_VERSION;
     options.struct_size = 1;
     assert (lwe_scene_create (&options, &scene) == LWE_INVALID_ARGUMENT);

@@ -232,12 +232,8 @@ void GLPlayer::init () {
     }
 
     // setup mpv options for playback
-    mpv_set_option_string (this->m_handle, "terminal", "yes");
-#if NDEBUG
-    mpv_set_option_string (this->m_handle, "msg-level", "all=status,statusline=no");
-#else
-    mpv_set_option_string (this->m_handle, "msg-level", "all=v");
-#endif
+    // The host owns SIGINT and SIGTERM; terminal teardown resets both.
+    mpv_set_option_string (this->m_handle, "terminal", "no");
     mpv_set_option_string (this->m_handle, "input-cursor", "no");
     mpv_set_option_string (this->m_handle, "cursor-autohide", "no");
     mpv_set_option_string (this->m_handle, "config", "no");
@@ -245,6 +241,9 @@ void GLPlayer::init () {
     mpv_set_option_string (this->m_handle, "vo", "libmpv");
     mpv_set_option_string (this->m_handle, "profile", "fast");
     mpv_set_option_string (this->m_handle, "untimed", this->m_untimed ? "yes" : "no");
+    if (this->m_stream && this->m_muted) {
+	mpv_set_option_string (this->m_handle, "aid", "no");
+    }
 
     if (mpv_initialize (this->m_handle) < 0) {
 	sLog.exception ("Could not initialize mpv context");

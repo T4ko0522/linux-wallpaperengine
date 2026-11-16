@@ -26,8 +26,9 @@ impl RawScene {
         bytes: &[u8],
         limits: InputLimits,
         budget: &ReadBudget<'_>,
-    ) -> Result<Self, ParseError> {
-        super::project::decode_json(bytes, limits, budget).map(Self)
+    ) -> Result<(Self, u64), ParseError> {
+        let (value, payload) = super::project::decode_json(bytes, limits, budget)?;
+        Ok((Self(value), payload))
     }
     pub fn as_json(&self) -> &Value {
         &self.0
@@ -37,21 +38,19 @@ impl RawScene {
         let mut root = object(self.0)?;
         let settings = super::scene_settings::parse_root(&mut root, budget)?;
         let source = root.remove("objects").ok_or_else(invalid)?;
-        let objects = match source {
+        let source = match source {
             Value::Null => Vec::new(),
-            Value::Array(values) => values
-                .into_iter()
-                .map(|v| RawObject::validate_value(v, budget))
-                .collect::<Result<_, _>>()?,
+            Value::Array(values) => values,
             // nlohmann iterates object values in key order, which serde's Map shares.
-            Value::Object(values) => values
-                .into_values()
-                .map(|v| RawObject::validate_value(v, budget))
-                .collect::<Result<_, _>>()?,
+            Value::Object(values) => values.into_values().collect(),
             // Native iterates scalars once; the shared Rust object validator
             // rejects non-object roots rather than certifying fallback metadata.
-            value => vec![RawObject::validate_value(value, budget)?],
+            value => vec![value],
         };
+        let mut objects = Vec::new();
+        for authored in source {
+            objects.push(RawObject::validate_value(authored, budget)?);
+        }
         budget.checkpoint(0)?;
         Ok(SceneInput { settings, objects })
     }

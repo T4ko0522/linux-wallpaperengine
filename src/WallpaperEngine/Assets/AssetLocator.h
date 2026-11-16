@@ -20,7 +20,7 @@ public:
 private:
     std::string shader (const std::filesystem::path& filename) const;
 
-    ContainerUniquePtr m_filesystem;
+    std::shared_ptr<const Container> m_filesystem;
 };
 
 using AssetLocatorUniquePtr = std::unique_ptr<AssetLocator>;

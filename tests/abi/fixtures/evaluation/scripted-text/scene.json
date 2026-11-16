@@ -13,12 +13,45 @@
   },
   "objects": [
     {
+      "id": 3,
+      "name": "Rectangle before scripted text",
+      "alpha": {
+        "value": 1,
+        "script": "let ticks = 0; export function update() { shared.imageAlphaFrame = ++ticks; }"
+      },
+      "image": "models/rectangle.json",
+      "origin": {
+        "value": "40 80 0",
+        "script": "let ticks = 0; export function update(value) { const beforeWriter = (shared.textFrame ?? 0) === ticks; const afterAlpha = shared.imageAlphaFrame === ++ticks; if (!beforeWriter || !afterAlpha || shared.offset !== 1 || !shared.ready) return {x: 0, y: value.y, z: value.z}; }"
+      },
+      "size": "36 36"
+    },
+    {
       "id": 1,
       "name": "Scripted glyph",
-      "origin": "20 24 0",
+      "origin": {
+        "value": "20 24 0",
+        "animation": {
+          "options": {
+            "fps": 1,
+            "length": 1,
+            "mode": "single",
+            "events": [{"frame": 0, "name": "writer-order"}]
+          }
+        },
+        "script": "let ticks = 0; export function update(value) { if (shared.textAlphaFrame !== ++ticks) return {x: 0, y: value.y, z: value.z}; }"
+      },
+      "visible": {
+        "value": false,
+        "script": "let ticks = 0; export function applyUserProperties(changed) { if (changed.offset === 1 && shared.textInitialProperty) shared.writerPropertyOrder = true; } export function animationEvent(event) { if (event.name === 'writer-order' && shared.textInitialEvent) shared.writerEventOrder = true; } export function update() { if (shared.textFrame !== ++ticks || !shared.writerPropertyOrder || !shared.writerEventOrder) return true; }"
+      },
+      "alpha": {
+        "value": 1,
+        "script": "let ticks = 0; export function applyUserProperties(changed) { if (changed.offset === 1) shared.alphaInitialProperty = true; } export function animationEvent(event) { if (event.name === 'writer-order' && shared.writerPropertyOrder) shared.alphaInitialEvent = true; } export function update() { shared.textAlphaFrame = ++ticks; }"
+      },
       "text": {
         "value": "F",
-        "script": "let ticks = 0; export function update(value) { ++ticks; if (ticks % 2 === 1) shared.imageOrigin.x += 10; return value; }"
+        "script": "let ticks = 0; export function applyUserProperties(changed) { if (changed.offset === 1 && shared.alphaInitialProperty) shared.textInitialProperty = true; } export function animationEvent(event) { if (event.name === 'writer-order' && shared.alphaInitialEvent) shared.textInitialEvent = true; } export function update(value) { shared.textFrame = ++ticks; if (ticks % 2 === 1) { const early = thisScene.getLayer(3); const late = thisScene.getLayer(2); early.origin = {x: early.origin.x + 45, y: early.origin.y, z: early.origin.z}; late.origin = {x: late.origin.x + 10, y: late.origin.y, z: late.origin.z}; } return value; }"
       },
       "font": "materials/fonts/fixture.ttf",
       "pointsize": 16
@@ -29,9 +62,38 @@
       "image": "models/rectangle.json",
       "origin": {
         "value": "80 48 0",
-        "script": "function capture(value) { if (value && typeof value === 'object') shared.imageOrigin = value; return value; } Promise.prototype.update = capture; export { capture as update };"
+        "script": "let ticks = 0; export function update(value) { if (shared.textFrame !== ++ticks) return {x: 0, y: value.y, z: value.z}; }"
       },
       "size": "36 36"
+    },
+    {
+      "id": 4,
+      "name": "Hidden Text with a property hook",
+      "origin": {
+        "value": "20 24 0",
+        "animation": {
+          "options": {
+            "fps": 1,
+            "length": 1,
+            "mode": "single",
+            "name": "ready",
+            "startpaused": true,
+            "events": [
+              {
+                "frame": 0,
+                "name": "ready"
+              }
+            ]
+          }
+        }
+      },
+      "visible": false,
+      "text": {
+        "value": "F",
+        "script": "export function applyUserProperties(changed) { if (changed.hasOwnProperty('offset')) { shared.offset = changed.offset; thisLayer.getAnimation('ready').play(); } } export function animationEvent(event, value) { if (event.name === 'ready' && event.frame === 0 && value === 'F') shared.ready = true; }"
+      },
+      "font": "materials/fonts/fixture.ttf",
+      "pointsize": 16
     }
   ]
 }

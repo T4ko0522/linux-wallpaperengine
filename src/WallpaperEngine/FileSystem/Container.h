@@ -46,6 +46,7 @@ public:
      * @param mountPoint Where in the VFS to mount it
      */
     AdapterSharedPtr mount (const std::filesystem::path& path, const std::filesystem::path& mountPoint);
+    AdapterSharedPtr mountAdapter (AdapterSharedPtr adapter, const std::filesystem::path& mountPoint);
 
     /**
      * @return Access to the virtual file system adapter in this container instance

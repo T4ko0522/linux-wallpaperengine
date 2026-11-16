@@ -94,6 +94,9 @@ pub enum SuccessResult {
     Applied {
         generation: ConfigGeneration,
     },
+    PropertyUpdated {
+        session_id: SessionId,
+    },
     SessionOpened {
         session_id: SessionId,
     },

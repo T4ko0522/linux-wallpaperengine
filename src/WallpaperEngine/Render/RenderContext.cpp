@@ -32,6 +32,12 @@ void RenderContext::setAssetLocators (std::vector<const Assets::AssetLocator*> a
     this->m_assetLocators = std::move (assetLocators);
 }
 
+void RenderContext::setImportedTextures (
+    std::map<std::string, Data::Assets::TextureUniquePtr> textures, const Assets::AssetLocator& locator
+) {
+    this->m_textureCache->setImported (std::move (textures), locator);
+}
+
 const RenderSettings& RenderContext::getSettings () const { return this->m_settings; }
 
 const RenderFrame& RenderContext::getFrame () const { return this->m_frame; }

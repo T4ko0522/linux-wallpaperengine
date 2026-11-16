@@ -160,6 +160,9 @@ pub struct ParticleVortex {
     pub ring_pull_force: UserSetting,
     pub audio_processing_mode: UserSetting,
     pub audio_processing_bounds: UserSetting,
+    pub audio_processing_exponent: UserSetting,
+    pub audio_processing_frequency_start: UserSetting,
+    pub audio_processing_frequency_end: UserSetting,
 }
 
 pub(super) fn parse_initializer(
@@ -299,6 +302,12 @@ pub(super) fn parse_operator(
             audio_processing_mode: data.setting("audioprocessingmode", SettingValue::Int(0))?,
             audio_processing_bounds: data
                 .setting("audioprocessingbounds", SettingValue::Vec2(Vec2::Y))?,
+            audio_processing_exponent: data
+                .setting("audioprocessingexponent", SettingValue::Float(2.0))?,
+            audio_processing_frequency_start: data
+                .setting("audioprocessingfrequencystart", SettingValue::Int(0))?,
+            audio_processing_frequency_end: data
+                .setting("audioprocessingfrequencyend", SettingValue::Int(1))?,
         })),
         "controlpointattract" => ParticleOperator::ControlPointAttract {
             control_point: data.integer("controlpoint", 0)?,

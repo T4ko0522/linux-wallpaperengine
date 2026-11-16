@@ -14,8 +14,8 @@ pkgs.rustPlatform.buildRustPackage {
   version = manifest.package.version;
 
   # Keep every workspace manifest and the local libmpv2 patch available to Cargo,
-  # plus the Scene catalog test fixture, without importing build outputs or the
-  # unrelated C++ source tree.
+  # plus embedded Scene inputs and the catalog fixture, without importing build
+  # outputs or the unrelated C++ source tree.
   src = lib.cleanSourceWith {
     src = root;
     name = "wallpaperengine-rust-source";
@@ -25,6 +25,7 @@ pkgs.rustPlatform.buildRustPackage {
         relative = lib.removePrefix (toString root + "/") (toString path);
         parts = lib.splitString "/" relative;
         sceneFixture = "tests/rewrite/fixtures/authored-size";
+        bloomAssets = "src/WallpaperEngine/Assets/resources";
       in
       (
         builtins.elem (builtins.head parts) [
@@ -34,6 +35,16 @@ pkgs.rustPlatform.buildRustPackage {
           "crates"
         ]
         || builtins.elem relative [
+          "src"
+          "src/External"
+          "src/External/stb"
+          "src/External/stb/stb_image.h"
+          "src/WallpaperEngine"
+          "src/WallpaperEngine/Assets"
+          bloomAssets
+          "${bloomAssets}/bloom_effect.json"
+          "${bloomAssets}/bloom_material.json"
+          "${bloomAssets}/bloom_model.json"
           "tests"
           "tests/rewrite"
           "tests/rewrite/fixtures"

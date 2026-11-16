@@ -4,7 +4,12 @@
 #include "ScriptEngine.h"
 #include "ScriptableObject.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
+#include "WallpaperEngine/Render/Camera.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
+
+#include <cmath>
+#include <limits>
+#include <optional>
 
 using namespace WallpaperEngine::Scripting;
 
@@ -189,6 +194,99 @@ JSValue get_layer (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst
 
 JSValue scene_set_value (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return JS_EXCEPTION; }
 
+namespace {
+JSValue get_camera_transforms (JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    auto& engine = *static_cast<ScriptEngine*> (JS_GetContextOpaque (ctx));
+    const auto transforms = engine.getScene ().getCamera ().getStaticTransforms ();
+    const auto result = JS_NewObject (ctx);
+    if (JS_IsException (result)) {
+	return result;
+    }
+    const auto putVector = [&] (const char* name, const glm::vec3& vector) {
+	WallpaperEngine::Data::Model::DynamicValue value (vector);
+	return JS_SetPropertyStr (ctx, result, name, engine.getAdapters ().vec3->instantiate (value, true));
+    };
+    if (putVector ("eye", transforms.eye) < 0 || putVector ("center", transforms.center) < 0
+	|| putVector ("up", transforms.up) < 0
+	|| JS_SetPropertyStr (ctx, result, "zoom", JS_NewFloat64 (ctx, transforms.zoom)) < 0) {
+	JS_FreeValue (ctx, result);
+	return JS_EXCEPTION;
+    }
+    return result;
+}
+
+bool read_camera_number (JSContext* ctx, JSValueConst object, const char* name, std::optional<float>& destination) {
+    const auto value = JS_GetPropertyStr (ctx, object, name);
+    ScopeGuard release ([=] { JS_FreeValue (ctx, value); });
+    if (JS_IsException (value)) {
+	return false;
+    }
+    if (!JS_IsNumber (value)) {
+	return true;
+    }
+    double number = 0.0;
+    if (JS_ToFloat64 (ctx, &number, value) < 0) {
+	return false;
+    }
+    if (!std::isfinite (number) || std::abs (number) > std::numeric_limits<float>::max ()) {
+	JS_ThrowRangeError (ctx, "camera transform must be finite");
+	return false;
+    }
+    destination = static_cast<float> (number);
+    return true;
+}
+
+bool read_camera_vector (
+    JSContext* ctx, JSValueConst object, const char* name, std::optional<glm::vec3>& destination
+) {
+    const auto vector = JS_GetPropertyStr (ctx, object, name);
+    ScopeGuard release ([=] { JS_FreeValue (ctx, vector); });
+    if (JS_IsException (vector)) {
+	return false;
+    }
+    if (!JS_IsObject (vector)) {
+	return true;
+    }
+    std::optional<float> x, y, z;
+    if (!read_camera_number (ctx, vector, "x", x) || !read_camera_number (ctx, vector, "y", y)
+	|| !read_camera_number (ctx, vector, "z", z)) {
+	return false;
+    }
+    if (x && y && z) {
+	destination.emplace (*x, *y, *z);
+    }
+    return true;
+}
+
+JSValue set_camera_transforms (JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1 || !JS_IsObject (argv[0])) {
+	return JS_UNDEFINED;
+    }
+    std::optional<glm::vec3> eye, center, up;
+    std::optional<float> zoom;
+    const auto source = argv[0];
+    if (!read_camera_vector (ctx, source, "eye", eye)
+	|| !read_camera_vector (ctx, source, "center", center)
+	|| !read_camera_vector (ctx, source, "up", up)
+	|| !read_camera_number (ctx, source, "zoom", zoom)) {
+	return JS_EXCEPTION;
+    }
+    if (!eye && !center && !up && !zoom) {
+	return JS_UNDEFINED;
+    }
+    auto& camera = static_cast<ScriptEngine*> (JS_GetContextOpaque (ctx))->getScene ().getCamera ();
+    auto transforms = camera.getStaticTransforms ();
+    transforms.eye = eye.value_or (transforms.eye);
+    transforms.center = center.value_or (transforms.center);
+    transforms.up = up.value_or (transforms.up);
+    transforms.zoom = zoom.value_or (transforms.zoom);
+    if (!camera.setStaticTransforms (transforms)) {
+	return JS_ThrowRangeError (ctx, "invalid static camera transforms");
+    }
+    return JS_UNDEFINED;
+}
+}
+
 SceneObject::SceneObject (ScriptEngine& engine, Render::Wallpapers::CScene& scene) :
     m_scene (scene), m_engine (engine), m_classId (0) {
     this->m_definition = { .class_name = "IScene" };
@@ -301,6 +399,14 @@ SceneObject::SceneObject (ScriptEngine& engine, Render::Wallpapers::CScene& scen
     JS_DefinePropertyValueStr (
 	this->m_engine.getContext (), this->m_instance, "getLayer",
 	JS_NewCFunction (this->m_engine.getContext (), get_layer, "getLayer", 1), JS_PROP_ENUMERABLE
+    );
+    JS_DefinePropertyValueStr (
+	this->m_engine.getContext (), this->m_instance, "getCameraTransforms",
+	JS_NewCFunction (this->m_engine.getContext (), get_camera_transforms, "getCameraTransforms", 0), JS_PROP_ENUMERABLE
+    );
+    JS_DefinePropertyValueStr (
+	this->m_engine.getContext (), this->m_instance, "setCameraTransforms",
+	JS_NewCFunction (this->m_engine.getContext (), set_camera_transforms, "setCameraTransforms", 1), JS_PROP_ENUMERABLE
     );
     // TODO: ADD REST OF THE METHODS
 }

@@ -12,11 +12,13 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
+use wallpaperengine_media::MemoryAsset;
+use wallpaperengine_protocol::RawProperty;
 use wallpaperengine_scene::{
-    Budget,
+    Budget, Reservation,
     input::{
-        AssetName, DirectoryAssets, ErrorKind, InputLimits, ParseError, ProjectKind, RawProject,
-        ReadBudget,
+        AssetName, DirectoryAssets, ErrorKind, InputLimits, ParseError, ProjectKind,
+        ProjectMetadata, RawProject, ReadBudget,
     },
 };
 
@@ -44,7 +46,12 @@ pub struct LoadedProject {
 
 #[derive(Debug)]
 pub enum LoadedKind {
-    Scene(Box<PreparedEvaluation>),
+    Scene {
+        evaluation: Box<PreparedEvaluation>,
+        properties: Vec<RawProperty>,
+        supports_audio_processing: bool,
+    },
+    Video(MemoryAsset),
     Web {
         /// URL path relative to the host's wallpaper root, with reserved bytes escaped.
         entry: String,
@@ -58,10 +65,19 @@ struct ClassifiedProject {
     kind: ClassifiedKind,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum ClassifiedKind {
-    Scene(AssetName),
-    Web { entry: String, host: PathBuf },
+    Scene {
+        name: AssetName,
+        properties: Vec<RawProperty>,
+        metadata: ProjectMetadata,
+        reservation: Reservation,
+    },
+    Video(AssetName),
+    Web {
+        entry: String,
+        host: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,10 +220,11 @@ impl ProjectPreparer {
         root: PathBuf,
         common: PathBuf,
         generation: u64,
+        properties: Vec<RawProperty>,
     ) -> io::Result<ProjectTicket> {
         validate_root(&root)?;
         self.submit_job(move |budget, cancel| {
-            classify(root, budget, cancel)?.prepare(&common, generation, budget, cancel)
+            classify(root, properties, budget, cancel)?.prepare(&common, generation, budget, cancel)
         })
     }
 
@@ -287,10 +304,39 @@ impl ClassifiedProject {
         cancel: &AtomicBool,
     ) -> io::Result<LoadedProject> {
         let kind = match self.kind {
-            ClassifiedKind::Scene(name) => LoadedKind::Scene(Box::new(PreparedEvaluation::load(
-                &self.root, common, name, generation, budget, cancel,
-            )?)),
+            ClassifiedKind::Scene {
+                name,
+                properties,
+                metadata,
+                reservation,
+            } => {
+                let evaluation = PreparedEvaluation::load(
+                    &self.root, common, name, &metadata, generation, budget, cancel,
+                )?;
+                let supports_audio_processing = metadata.supports_audio_processing;
+                drop(metadata);
+                drop(reservation);
+                LoadedKind::Scene {
+                    evaluation: Box::new(evaluation),
+                    properties,
+                    supports_audio_processing,
+                }
+            }
             ClassifiedKind::Web { entry, host } => LoadedKind::Web { entry, host },
+            ClassifiedKind::Video(name) => {
+                let reads = ReadBudget::new(u64::MAX, cancel);
+                let assets = DirectoryAssets::open(&self.root, LIMITS).map_err(project_error)?;
+                let file = assets.open_asset(&name, &reads).map_err(|error| {
+                    let error = project_error(error);
+                    let name = String::from_utf8_lossy(name.as_bytes());
+                    io::Error::new(error.kind(), format!("Video asset {name:?}: {error}"))
+                })?;
+                let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
+                let asset =
+                    MemoryAsset::read_accounted(file, len, budget).map_err(io::Error::other)?;
+                reads.checkpoint(0).map_err(project_error)?;
+                LoadedKind::Video(asset)
+            }
         };
         Ok(LoadedProject {
             root: self.root,
@@ -316,19 +362,31 @@ fn validate_root(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn classify(root: PathBuf, budget: &Budget, cancel: &AtomicBool) -> io::Result<ClassifiedProject> {
-    classify_with_host(root, budget, cancel, option_env!("LWE_WEB_HOST"))
+fn classify(
+    root: PathBuf,
+    properties: Vec<RawProperty>,
+    budget: &Budget,
+    cancel: &AtomicBool,
+) -> io::Result<ClassifiedProject> {
+    classify_with_host(
+        root,
+        properties,
+        budget,
+        cancel,
+        option_env!("LWE_WEB_HOST"),
+    )
 }
 
 fn classify_with_host(
     root: PathBuf,
+    mut properties: Vec<RawProperty>,
     budget: &Budget,
     cancel: &AtomicBool,
     host: Option<&str>,
 ) -> io::Result<ClassifiedProject> {
     let mut reads = ReadBudget::new(3 * MAX_DOCUMENT_BYTES, cancel);
     reads.checkpoint(0).map_err(project_error)?;
-    let _reservation = budget
+    let reservation = budget
         .reserve(PARSE_RESERVATION)
         .map_err(io::Error::other)?;
     let root = root.canonicalize()?;
@@ -347,8 +405,28 @@ fn classify_with_host(
     let project = RawProject::parse(&bytes, LIMITS, &mut reads)
         .and_then(RawProject::validate)
         .map_err(project_error)?;
+    if project.kind != ProjectKind::Scene && !properties.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "property overrides are only supported for Scene playback",
+        ));
+    }
     let kind = match project.kind {
-        ProjectKind::Scene => ClassifiedKind::Scene(checked_asset_name(project.file)?),
+        ProjectKind::Scene => {
+            let known: std::collections::BTreeSet<_> = project
+                .properties
+                .iter()
+                .map(|property| property.name.as_str())
+                .collect();
+            properties.retain(|property| known.contains(property.name.as_str()));
+            let name = checked_asset_name(project.file.clone())?;
+            ClassifiedKind::Scene {
+                name,
+                properties,
+                metadata: project,
+                reservation,
+            }
+        }
         ProjectKind::Web => {
             let host = trusted_host(host)?;
             let asset_name = checked_asset_name(project.file)?;
@@ -362,12 +440,7 @@ fn classify_with_host(
             );
             ClassifiedKind::Web { entry, host }
         }
-        ProjectKind::Video => {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "Video projects are not supported by this playback backend",
-            ));
-        }
+        ProjectKind::Video => ClassifiedKind::Video(checked_asset_name(project.file)?),
     };
     reads.checkpoint(0).map_err(project_error)?;
     Ok(ClassifiedProject { root, kind })

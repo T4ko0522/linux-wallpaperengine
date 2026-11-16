@@ -147,6 +147,7 @@ fn evaluation_limits() -> FrameEvaluationLimits {
         max_layers: 8,
         // Two Image occurrences share the same source and charge this once.
         max_mdl_hash_bytes: CARD.len(),
+        max_timeline_keys: 1024,
     }
 }
 
@@ -163,6 +164,7 @@ fn example_snapshot() -> FrameSnapshot<'static> {
                 rate: 1.0,
                 blend: 0.5,
                 visible: true,
+                clip_time: Some(-0.125),
             }],
         ),
         object(11., -7., Vec3::new(2., 3., 1.), 0., false, &[]),
@@ -178,6 +180,22 @@ fn example_snapshot() -> FrameSnapshot<'static> {
         layers: &[AnimationLayerSnapshot],
     ) -> FrameObjectInput<'_> {
         FrameObjectInput {
+            origin_timeline_time: None,
+            script_wrote_origin: false,
+            object_tracks: wallpaperengine_scene::evaluation::ObjectTrackInput {
+                scale_time: Some(0.125),
+                angles_time: None,
+                script_wrote_scale: false,
+                script_wrote_angles: true,
+                visibility_time: Some(0.25),
+                script_wrote_visible: true,
+                alpha: 0.5,
+                alpha_time: Some(0.375),
+                script_wrote_alpha: true,
+                zoom: 1.5,
+                zoom_time: Some(0.75),
+                script_wrote_zoom: true,
+            },
             local: LocalObjectSnapshot {
                 origin: Vec3::new(x, y, -0.0),
                 scale,
@@ -223,7 +241,7 @@ fn export_projection(layout: &AssetLayout, frame: &EvaluatedFrame) -> Value {
                 "parent":descriptor.parent, "layer_additive":descriptor.layer_additive(),
                 "mdl_sha256":descriptor.puppet.map(|puppet| hex(&puppet.mdl_sha256)),
                 "origin":transform.origin.to_array(), "scale":transform.scale.to_array(),
-                "angle":transform.angle, "visible":transform.visible,
+                "angle":transform.angle, "visible":transform.visible, "alpha":object.alpha(),
                 "puppet_positions":object.puppet_positions().map(|points| {
                     points.iter().map(|point| point.to_array()).collect::<Vec<_>>()
                 }),
@@ -327,8 +345,8 @@ fn same_roster_ids_do_not_hide_static_or_mdl_content_mismatches() {
     let packet =
         encode_frame(&frame, evaluator.assets(), KEY, transport_limits(), &cancel).unwrap();
     let mut changed = CARD.to_vec();
-    // Retained unused padding alters source identity without changing pose shape.
-    *changed.last_mut().unwrap() ^= 1;
+    // The opaque mesh prefix changes source identity without altering the rig.
+    changed[9] ^= 1;
     for foreign in [
         fixture.graph(None, true, CARD),
         fixture.graph(Some(2), false, CARD),
@@ -466,7 +484,7 @@ fn rejects_noncanonical_headers_lengths_layout_rows_and_output_rows() {
         );
     }
     for (offset, byte, expected) in [
-        (4, 2, TransportError::UnsupportedVersion(2)),
+        (4, 1, TransportError::UnsupportedVersion(1)),
         (
             6,
             1,
@@ -497,12 +515,27 @@ fn rejects_noncanonical_headers_lengths_layout_rows_and_output_rows() {
         decode_frame(&invalid, layout, KEY, limits, &cancel).unwrap_err(),
         TransportError::InvalidObject { slot: 0 }
     );
+    let mut invalid = frame.clone();
+    invalid[128..132].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert_eq!(
+        decode_frame(&invalid, layout, KEY, limits, &cancel).unwrap_err(),
+        TransportError::InvalidObject { slot: 0 }
+    );
     for z in [1.0, f32::NAN] {
         let mut invalid = frame.clone();
-        invalid[136..140].copy_from_slice(&z.to_le_bytes());
+        invalid[140..144].copy_from_slice(&z.to_le_bytes());
         assert_eq!(
             decode_frame(&invalid, layout, KEY, limits, &cancel).unwrap_err(),
             TransportError::InvalidPose { slot: 0, vertex: 0 }
+        );
+    }
+    let start = frame.len() - 20;
+    for w in [0.0f32, f32::NAN, 2.0] {
+        let mut invalid = frame.clone();
+        invalid[start + 12..start + 16].copy_from_slice(&w.to_le_bytes());
+        assert_eq!(
+            decode_frame(&invalid, layout, KEY, limits, &cancel).unwrap_err(),
+            TransportError::InvalidCameraOrientation
         );
     }
 
@@ -555,10 +588,13 @@ fn rejects_bad_resolved_input_values_counts_and_tags() {
         (84, 3, TransportError::WrongLayout), // object count
         (88, 1, TransportError::InvalidObject { slot: 0 }), // slot
         (132, 2, TransportError::InvalidObject { slot: 0 }), // visible
-        (135, 1, TransportError::InvalidObject { slot: 0 }), // reserved
-        (136, 0, TransportError::InvalidObject { slot: 0 }), // layer count
-        (152, 2, TransportError::InvalidLayer { slot: 0, layer: 0 }), // layer visible
-        (155, 1, TransportError::InvalidLayer { slot: 0, layer: 0 }), // reserved
+        (133, 2, TransportError::InvalidObject { slot: 0 }), // timeline presence
+        (134, 2, TransportError::InvalidObject { slot: 0 }), // script write
+        (135, 32, TransportError::InvalidObject { slot: 0 }), // track write flags
+        (152, 0, TransportError::InvalidObject { slot: 0 }), // layer count
+        (184, 2, TransportError::InvalidLayer { slot: 0, layer: 0 }), // layer visible
+        (185, 2, TransportError::InvalidLayer { slot: 0, layer: 0 }), // clip-time presence
+        (187, 1, TransportError::InvalidLayer { slot: 0, layer: 0 }), // reserved
     ] {
         let mut invalid = input.clone();
         invalid[offset] = byte;
@@ -576,16 +612,26 @@ fn rejects_bad_resolved_input_values_counts_and_tags() {
             f32::INFINITY,
             TransportError::InvalidObject { slot: 0 },
         ), // angles
+        (140, -0.5, TransportError::InvalidObject { slot: 0 }), // scale clock
+        (156, f32::NAN, TransportError::InvalidObject { slot: 0 }), // alpha
+        (160, -0.5, TransportError::InvalidObject { slot: 0 }), // alpha clock
+        (164, f32::NAN, TransportError::InvalidObject { slot: 0 }), // zoom
+        (168, -0.5, TransportError::InvalidObject { slot: 0 }), // zoom clock
         (
-            144,
+            176,
             f32::NAN,
             TransportError::InvalidLayer { slot: 0, layer: 0 },
         ), // rate
         (
-            148,
+            180,
             f32::INFINITY,
             TransportError::InvalidLayer { slot: 0, layer: 0 },
         ), // blend
+        (
+            188,
+            f32::INFINITY,
+            TransportError::InvalidLayer { slot: 0, layer: 0 },
+        ), // clip time
     ] {
         let mut invalid = input.clone();
         invalid[offset..offset + 4].copy_from_slice(&value.to_le_bytes());

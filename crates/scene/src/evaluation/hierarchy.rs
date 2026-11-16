@@ -1,5 +1,5 @@
 use crate::input::{ObjectKind, SceneInput};
-use glam::{Vec2, Vec3};
+use glam::{DQuat, DVec3, EulerRot, Vec2, Vec3};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,6 +215,50 @@ impl SceneHierarchy {
         }
         checkpoint(cancel)?;
         Ok(resolved)
+    }
+
+    /// Compose the world translation and the camera's up and back columns.
+    pub(super) fn camera_axes(
+        &self,
+        slot: usize,
+        locals: &[LocalObjectSnapshot],
+    ) -> Result<(Vec3, DVec3, DVec3), HierarchyError> {
+        let mut origin = DVec3::ZERO;
+        let mut up = DVec3::Y;
+        let mut back = DVec3::Z;
+        let mut current = Some(slot);
+        while let Some(index) = current {
+            let node = &self.nodes[index];
+            let local = locals[index];
+            let rotation = if node.kind == ObjectKind::Text {
+                DQuat::IDENTITY
+            } else {
+                let angles = local.angles.as_dvec3();
+                DQuat::from_euler(EulerRot::ZYX, angles.z, angles.y, angles.x)
+            };
+            let scale = local.scale.as_dvec3();
+            origin = local.origin.as_dvec3() + rotation * (scale * origin);
+            let axis = |axis: DVec3| {
+                let axis = rotation * (scale * axis);
+                let largest = axis.abs().max_element();
+                if largest > 0.0 { axis / largest } else { axis }
+            };
+            up = axis(up);
+            back = axis(back);
+            current = node.parent;
+        }
+        let origin = origin.as_vec3();
+        if !origin.is_finite() {
+            return Err(HierarchyError::NonFiniteResolved {
+                slot,
+                id: self.nodes[slot].id,
+            });
+        }
+        Ok((
+            origin,
+            up.try_normalize().unwrap_or(DVec3::Y),
+            back.try_normalize().unwrap_or(DVec3::Z),
+        ))
     }
 }
 

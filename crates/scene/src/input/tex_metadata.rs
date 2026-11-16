@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 
 #[derive(Debug, PartialEq)]
 pub struct TexMetadata {
-    /// Only the first authored sequence is interpreted by the native parser.
+    /// First authored sequence for a loose sheet without compiled frames.
     pub spritesheet_sequence: Option<TexSpritesheetSequence>,
 }
 #[derive(Debug, PartialEq)]
@@ -49,17 +49,27 @@ impl RawTexMetadata {
     ) -> Result<Self, ParseError> {
         parse_json(bytes, limits, budget).map(Self)
     }
+    pub(super) fn decode_read(
+        bytes: &[u8],
+        limits: InputLimits,
+        budget: &ReadBudget<'_>,
+    ) -> Result<Self, ParseError> {
+        super::project::decode_json(bytes, limits, budget).map(|(value, _)| Self(value))
+    }
     pub fn as_json(&self) -> &Value {
         &self.0
     }
-    pub fn validate(self, budget: &ReadBudget<'_>) -> Result<TexMetadata, ParseError> {
+    /// Decode the selected authored sequence. Other entries remain raw JSON.
+    pub fn sequence(
+        &self,
+        index: usize,
+        budget: &ReadBudget<'_>,
+    ) -> Result<Option<TexSpritesheetSequence>, ParseError> {
         budget.checkpoint(0)?;
-        let first = self
-            .0
+        self.0
             .get("spritesheetsequences")
             .and_then(Value::as_array)
-            .and_then(|v| v.first());
-        let spritesheet_sequence = first
+            .and_then(|sequences| sequences.get(index))
             .map(|v| {
                 let data = v.as_object().ok_or_else(invalid)?;
                 Ok(TexSpritesheetSequence {
@@ -69,10 +79,12 @@ impl RawTexMetadata {
                     duration: float(data, "duration", 1.0)?,
                 })
             })
-            .transpose()?;
-        budget.checkpoint(0)?;
+            .transpose()
+    }
+
+    pub fn validate(self, budget: &ReadBudget<'_>) -> Result<TexMetadata, ParseError> {
         Ok(TexMetadata {
-            spritesheet_sequence,
+            spritesheet_sequence: self.sequence(0, budget)?,
         })
     }
 }

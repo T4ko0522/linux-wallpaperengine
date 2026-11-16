@@ -5,6 +5,7 @@
 #include "WallpaperEngine/Data/Parsers/ObjectParser.h"
 #include "WallpaperEngine/Data/Parsers/ShaderConstantParser.h"
 #include "WallpaperEngine/Data/Parsers/TextureParser.h"
+#include "WallpaperEngine/Render/Evaluation/FrameExchange.h"
 
 #include <iostream>
 
@@ -19,7 +20,8 @@ int stubPassCount;
 // Explicit instantiation may name a private member. Expose only parseImage
 // to this runner without changing any production declaration or parser body.
 struct ImageParserAccess {
-    using Signature = ImageUniquePtr (*) (const JSON&, const Project&, ObjectData, const std::string&);
+    using Signature = ImageUniquePtr (*) (const JSON&, const Project&, ObjectData, const std::string&, const ImportedImageModel*,
+        std::vector<ImportedImageEffect>*);
     friend Signature imageParser (ImageParserAccess);
 };
 template <ImageParserAccess::Signature parse> struct ExposeImageParser {
@@ -173,6 +175,10 @@ EffectUniquePtr EffectParser::load (const Project&, const std::string& filename)
     return effect;
 }
 
+ModelUniquePtr ModelParser::import (const ImportedImageModel&, const Project&, const std::string&) {
+    throw std::logic_error ("unexpected imported model in Image metadata oracle");
+}
+
 int main () {
     sLog.addError (&std::cerr);
     JSON request;
@@ -183,7 +189,7 @@ int main () {
     ImageUniquePtr image;
     try {
         image = imageParser (ImageParserAccess {}) (
-            input, project, ObjectData {}, input.at ("image").get<std::string> ()
+            input, project, ObjectData {}, input.at ("image").get<std::string> (), nullptr, nullptr
         );
     } catch (const std::exception& error) {
         std::cerr << error.what () << '\n';

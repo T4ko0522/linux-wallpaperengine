@@ -1,29 +1,46 @@
 #include "SceneAssets.h"
-#include "WallpaperEngine/Data/JSON.h"
+#include "WallpaperEngine/Assets/BloomAssets.generated.h"
+#include "WallpaperEngine/FileSystem/Adapters/Directory.h"
 #include "WallpaperEngine/FileSystem/Adapters/MediaCover.h"
+#include "WallpaperEngine/FileSystem/Adapters/Package.h"
 #include "WallpaperEngine/Logging/Log.h"
 using namespace WallpaperEngine::Assets;
 using namespace WallpaperEngine::FileSystem;
-using JSON = WallpaperEngine::Data::JSON::JSON;
 AssetLocatorUniquePtr WallpaperEngine::Assets::createSceneAssets (
-    const std::filesystem::path& path, const std::filesystem::path& assetsPath, Media::MediaSource& mediaSource
+    const std::filesystem::path& path, const std::filesystem::path& assetsPath, Media::MediaSource& mediaSource,
+    const lwe_scene_package_source* packages
 ) {
     auto container = std::make_unique<Container> ();
 
     container->registerAdapterFactory (std::make_unique<MediaCoverFactory> (mediaSource));
     container->mount ("$mediaThumbnail", "$mediaThumbnail");
-    container->mount (path, "/");
+    const auto mountPackage = [&] (uint32_t mount) {
+	if ((packages->mount_mask & (1u << mount)) == 0) {
+	    return false;
+	}
+	container->mountAdapter (std::make_shared<Adapters::HostPackageAdapter> (*packages, mount), "/");
+	return true;
+    };
+    const auto mountRoot = [&] (const std::filesystem::path& root, uint32_t mount) {
+	if (!packages) {
+	    container->mount (root, "/");
+	} else if (!mountPackage (mount)) {
+	    container->mountAdapter (Adapters::DirectoryFactory {}.create (root), "/");
+	}
+    };
+    mountRoot (path, LWE_SCENE_PACKAGE_PROJECT);
+
+    for (const auto& [filename, mount] : {
+	     std::pair { "scene.pkg", LWE_SCENE_PACKAGE_SCENE },
+	     std::pair { "gifscene.pkg", LWE_SCENE_PACKAGE_GIFSCENE },
+	 }) {
+	try {
+	    mountRoot (path / filename, mount);
+	} catch (std::runtime_error&) { }
+    }
 
     try {
-	container->mount (path / "scene.pkg", "/");
-    } catch (std::runtime_error&) { }
-
-    try {
-	container->mount (path / "gifscene.pkg", "/");
-    } catch (std::runtime_error&) { }
-
-    try {
-	container->mount (assetsPath, "/");
+	mountRoot (assetsPath, LWE_SCENE_PACKAGE_COMMON);
     } catch (std::runtime_error&) {
 	sLog.exception ("Cannot find a valid assets folder, resolved to ", assetsPath);
     }
@@ -35,57 +52,9 @@ AssetLocatorUniquePtr WallpaperEngine::Assets::createSceneAssets (
 
     auto& vfs = container->getVFS ();
 
-    //
-    // Had to get a little creative with the effects to achieve the same bloom effect without any custom code
-    // these virtual files are loaded by an image in the scene that takes current _rt_FullFrameBuffer and
-    // applies the bloom effect to render it out to the screen
-    //
-
-    // add the effect file for screen bloom
-
-    // add some model for the image element even if it's going to waste rendering cycles
-    vfs.add (
-	"effects/wpenginelinux/bloomeffect.json",
-	{ { "name", "camerabloom_wpengine_linux" },
-	  { "group", "wpengine_linux_camera" },
-	  { "dependencies", JSON::array () },
-	  {
-	      "passes",
-	      JSON::array (
-		  { { { "material", "materials/util/downsample_quarter_bloom.json" },
-		      { "target", "_rt_4FrameBuffer" },
-		      { "bind", JSON::array ({ { { "name", "_rt_FullFrameBuffer" }, { "index", 0 } } }) } },
-		    { { "material", "materials/util/downsample_eighth_blur_v.json" },
-		      { "target", "_rt_8FrameBuffer" },
-		      { "bind", JSON::array ({ { { "name", "_rt_4FrameBuffer" }, { "index", 0 } } }) } },
-		    { { "material", "materials/util/blur_h_bloom.json" },
-		      { "target", "_rt_Bloom" },
-		      { "bind", JSON::array ({ { { "name", "_rt_8FrameBuffer" }, { "index", 0 } } }) } },
-		    { { "material", "materials/util/combine.json" },
-		      { "target", "_rt_FullFrameBuffer" },
-		      { "bind",
-			JSON::array (
-			    { { { "name", "_rt_imageLayerComposite_-1_a" }, { "index", 0 } },
-			      { { "name", "_rt_Bloom" }, { "index", 1 } } }
-			) } } }
-	      ),
-	  } }
-    );
-
-    vfs.add ("models/wpenginelinux.json", { { "material", "materials/wpenginelinux.json" } });
-
-    vfs.add (
-	"materials/wpenginelinux.json",
-	{ { "passes",
-	    JSON::array (
-		{ { { "blending", "normal" },
-		    { "cullmode", "nocull" },
-		    { "depthtest", "disabled" },
-		    { "depthwrite", "disabled" },
-		    { "shader", "genericimage2" },
-		    { "textures", JSON::array ({ "_rt_FullFrameBuffer" }) } } }
-	    ) } }
-    );
+    vfs.add ("effects/wpenginelinux/bloomeffect.json", BloomAssets::effect);
+    vfs.add ("models/wpenginelinux.json", BloomAssets::model);
+    vfs.add ("materials/wpenginelinux.json", BloomAssets::material);
 
     vfs.add (
 	"shaders/commands/copy.frag",

@@ -47,8 +47,8 @@ def generate():
 
     body = native
     for call, kind in (
-        ("parseImage (it, project, std::move (basedata), *imageIt)", "image"),
-        ("parseParticle (it, project, std::move (basedata))", "particle"),
+        ("parseImage (it, project, std::move (basedata), *imageIt, model, importedEffects)", "image"),
+        ("parseParticle (it, project, std::move (basedata), ancestors, childDefinitions)", "particle"),
         ("parseText (it, project, std::move (basedata))", "text"),
     ):
         body = replace_one(

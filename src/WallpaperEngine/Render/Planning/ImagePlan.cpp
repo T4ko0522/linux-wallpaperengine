@@ -63,7 +63,7 @@ namespace {
     }
 
     ImagePassGroup planEffect (const ImageEffect& effect, ImagePassPlan& plan, size_t effectIndex) {
-	ImagePassGroup group { .effect = effect.effect.get (), .passes = {} };
+	ImagePassGroup group { .effect = effect.effect.get (), .effectIndex = effectIndex, .passes = {} };
 	auto override = effect.passOverrides.begin ();
 	size_t effectPassIndex = 0;
 	for (const auto& pass : effect.effect->passes) {
@@ -121,6 +121,15 @@ namespace {
     }
 }
 
+bool usesCompositeTint (const ImageEffect& effect) {
+    return std::ranges::any_of (effect.passOverrides, [] (const auto& values) {
+	const auto combo = values->combos.find ("COMPOSITE");
+	const auto color = values->constants.find ("compositecolor");
+	return combo != values->combos.end () && combo->second == 2 && color != values->constants.end ()
+	    && color->second;
+    });
+}
+
 LoadedImagePuppet loadImagePuppet (const Image& image, const Project& project) {
     const auto& filename = image.model->puppet;
     if (!filename) {
@@ -145,9 +154,14 @@ LoadedImagePuppet loadImagePuppet (const Image& image, const Project& project) {
 ImagePassPlan
 planImagePasses (const Image& image, const Project& project, const RenderSettings& settings, bool hasPuppetGeometry) {
     ImagePassPlan plan;
-    if (image.model->passthrough && std::ranges::none_of (image.effects, [] (const auto& effect) {
-	    return effect->visible->value->getBool ();
-	})) {
+    const auto mayBeVisible = [] (const auto& effect) {
+	const auto& visibility = *effect->visible;
+	return visibility.value->getBool ()
+	       || (!usesCompositeTint (*effect)
+		   && (visibility.property || visibility.value->getScriptSource ()
+		       || (visibility.timelineEvents && visibility.timelineEvents->hasVisibilityKeys)));
+    };
+    if (image.model->passthrough && std::ranges::none_of (image.effects, mayBeVisible)) {
 	return plan;
     }
 
@@ -163,7 +177,8 @@ planImagePasses (const Image& image, const Project& project, const RenderSetting
 	size_t effectIndex = 0;
 	for (const auto& effect : image.effects) {
 	    const auto index = effectIndex++;
-	    if (effectEnabled (*effect, settings)) {
+	    if (mayBeVisible (effect)
+		&& std::ranges::find (settings.debug.skipEffects, effect->id) == settings.debug.skipEffects.end ()) {
 		plan.groups.push_back (planEffect (*effect, plan, index));
 	    }
 	}

@@ -31,11 +31,20 @@ fn common_defaults_and_coupled_identity_fallback() {
 #[test]
 fn sound_is_typed_without_opening_assets_or_normalizing_playbackmode() {
     let o = parse(
-        serde_json::json!({"sound":["missing.ogg","../sound.wav"],"playbackmode":"future-mode"}),
+        serde_json::json!({"sound":["missing.ogg","../sound.wav"],"playbackmode":"future-mode","startsilent":true}),
     );
     assert_eq!(o.kind(), ObjectKind::Sound);
     let s = o.sound().unwrap();
     assert_eq!(s.sounds, vec!["missing.ogg", "../sound.wav"]);
+    assert!(s.start_silent);
+    for value in [serde_json::Value::Null, false.into()] {
+        assert!(
+            !parse(serde_json::json!({"sound":[],"startsilent":value}))
+                .sound()
+                .unwrap()
+                .start_silent
+        );
+    }
     assert_eq!(s.playbackmode.as_deref(), Some("future-mode"));
     assert!(
         parse(serde_json::json!({"sound":[]}))
@@ -116,6 +125,7 @@ fn invalid_values_and_integer_overflow_are_rejected_safely() {
         json!({"dependencies":[null]}),
         json!({"sound":[1]}),
         json!({"sound":[],"playbackmode":true}),
+        json!({"sound":[],"startsilent":1}),
         json!({"origin":{"script":"x"}}),
         json!({"visible":[]}),
         json!({"scale":"inf"}),

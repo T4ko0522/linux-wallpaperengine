@@ -67,6 +67,109 @@ fn rust_layout_matches_the_c_header() {
     );
     let _: unsafe extern "C" fn(*mut raw::Scene, *const raw::EvaluatorOptions) -> i32 =
         raw::lwe_scene_set_evaluator_v1;
+    let _: unsafe extern "C" fn(*mut raw::Scene, u64, raw::TimelineEventSelector) -> i32 =
+        raw::lwe_scene_set_timeline_event_selector_v1;
+    layout!(TimelineEventCursor, "lwe_scene_timeline_event_cursor", {
+        cycle: f64, next: usize,
+    });
+    layout!(TimelineEventRange, "lwe_scene_timeline_event_range", {
+        cycle: f64, first: usize, count: usize,
+    });
+    layout!(ParticleEvaluationInput, "lwe_scene_particle_input", {
+        carry: f64, rate: f64, delta_time: f32, available: u32, audio_mode: i32, first_band: i32,
+        last_band: i32, lower_bound: f32, upper_bound: f32, exponent: f32, bands: [f32; 16],
+    });
+    layout!(ParticleEvaluationOutput, "lwe_scene_particle_output", {
+        carry: f64, response: f32, emit_count: u32,
+    });
+    layout!(ParticleForceField, "lwe_scene_particle_force", {
+        center: [f32; 3],
+        axis: [f32; 3],
+        mask: [f32; 3],
+        flags: u32,
+        response: f32,
+        strength: f32,
+        threshold: f32,
+        distance_inner: f32,
+        distance_outer: f32,
+        speed_inner: f32,
+        speed_outer: f32,
+        center_force: f32,
+        ring_radius: f32,
+        ring_width: f32,
+        ring_pull_distance: f32,
+        ring_pull_force: f32,
+        noise_scale: f32,
+        noise_offset: f32,
+        noise_phase_delta: f32,
+        noise_speed_delta: f32,
+    });
+    layout!(ParticleStepInput, "lwe_scene_particle_step", {
+        operation: u32, delta_time: f32, gravity: [f32; 3], drag: f32, speed: f32, force: raw::ParticleForceField,
+    });
+    layout!(ParticleStepRow, "lwe_scene_particle_row", {
+        position: [f32; 3], velocity: [f32; 3], age: f32, lifetime: f32, alive: u32, expired: u32,
+        turbulence_sample: f32,
+    });
+    layout!(ParticleCurve, "lwe_scene_particle_curve", {
+        kind: u32, start_time: f32, end_time: f32, start: [f32; 3], end: [f32; 3],
+    });
+    layout!(ParticleCurveRow, "lwe_scene_particle_curve_row", {
+        age: f32, lifetime: f32, initial: [f32; 3], value: [f32; 3],
+    });
+    layout!(ParticleOscillation, "lwe_scene_particle_oscillation", {
+        kind: u32, scale_min: f32, scale_max: f32, delta_time: f32, mask: [f32; 3], speed: f32,
+    });
+    layout!(ParticleOscillationRow, "lwe_scene_particle_oscillation_row", {
+        age: f32, frequency: [f32; 3], phase: [f32; 3], amplitude: [f32; 3], value: [f32; 3],
+    });
+    layout!(ParticleEventRow, "lwe_scene_particle_event_row", {
+        active: u64, capacity: u64, probability: f32, death: u32, follow: u32, action: u32,
+    });
+    layout!(ParticleFollowSource, "lwe_scene_particle_follow_source", {
+        id: u64, position: [f32; 3], alive: u32,
+    });
+    layout!(ParticleFollowRow, "lwe_scene_particle_follow_row", {
+        id: u64, position: [f32; 3], attached: u32,
+    });
+    layout!(ParticleInitializerInput, "lwe_scene_particle_initializer", {
+        kind: u32,
+        sample: [f32; 3],
+        min: [f32; 3],
+        max: [f32; 3],
+        multiplier: [f32; 3],
+        position: [f32; 3],
+        forward: [f32; 3],
+        right: [f32; 3],
+        exponent: f32,
+        phase: f32,
+        time_offset: f32,
+        scale: f32,
+        angle: f32,
+        flags: u32,
+        sequence_index: u32,
+        sequence_count: u32,
+    });
+    layout!(ParticleEvaluatorOptions, "lwe_scene_particle_evaluator_v1", {
+        struct_size: u32, abi_version: u32, generation: u64,
+        evaluate: Option<raw::ParticleEvaluationCallback>, step: Option<raw::ParticleStepCallback>,
+        curve: Option<raw::ParticleCurveCallback>,
+        oscillate: Option<raw::ParticleOscillationCallback>,
+        events: Option<raw::ParticleEventsCallback>, follow: Option<raw::ParticleFollowCallback>, initialize: Option<raw::ParticleInitializerCallback>,
+        userdata: *mut std::ffi::c_void,
+    });
+    actual.insert(
+        "LWE_SCENE_PARTICLE_EVALUATOR_VERSION value".to_owned(),
+        raw::PARTICLE_EVALUATOR_VERSION as usize,
+    );
+    let _: unsafe extern "C" fn(*mut raw::Scene, *const raw::ParticleEvaluatorOptions) -> i32 =
+        raw::lwe_scene_set_particle_evaluator_v1;
+    layout!(AudioSpectrum, "lwe_scene_audio_spectrum", {
+        audio16: [f32; 16], audio32: [f32; 32], audio64: [f32; 64],
+    });
+    layout!(AudioBands, "lwe_scene_audio_bands", {
+        left: raw::AudioSpectrum, right: raw::AudioSpectrum,
+    });
     layout!(AudioSpec, "lwe_scene_audio_spec", {
         struct_size: u32, format: u32, sample_rate: u32, channels: u32, frames: u32,
     });
@@ -124,9 +227,7 @@ fn rust_layout_matches_the_c_header() {
     artwork_url: raw::StringSlice,
     duration: f64,
     position: f64,
-    audio16: [f32; 16],
-    audio32: [f32; 32],
-    audio64: [f32; 64],
+    bands: raw::AudioBands,
     });
     layout!(Target, "lwe_scene_target", {
     struct_size: u32,
@@ -241,6 +342,8 @@ fn rust_function_signatures_match_the_c_oracle() {
         *mut *mut raw::Plan,
     ) -> i32 = raw::lwe_scene_plan_create_with_meshes_v1;
     let _: unsafe extern "C" fn(*const raw::Plan, *mut u32) -> i32 = raw::lwe_scene_plan_count;
+    let _: unsafe extern "C" fn(*mut raw::Plan, *const u8, usize) -> i32 =
+        raw::lwe_scene_plan_add_textures_v1;
     let _: unsafe extern "C" fn(*const raw::Plan, u32, *mut c_char, usize, *mut usize) -> i32 =
         raw::lwe_scene_plan_copy_variant;
     let _: unsafe extern "C" fn(*mut *mut raw::Plan) -> i32 = raw::lwe_scene_plan_destroy;

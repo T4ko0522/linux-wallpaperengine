@@ -3,12 +3,13 @@ use crate::{
     budget::Reservation,
     cache::Cache,
     disk::{DiskCache, DiskLoadError, validate_conversion},
-    native::{self, NativePlan},
+    input::SceneAssetSources,
+    native::{self, NativePlan, PreparedPackages},
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, VecDeque},
-    path::PathBuf,
+    collections::{BTreeSet, HashMap, VecDeque},
+    path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -91,6 +92,14 @@ pub struct MeshPlanInput {
     packet: Vec<u8>,
     packet_storage: Reservation,
     native_storage: Reservation,
+    sources: Option<PlanSources>,
+}
+
+#[derive(Debug)]
+struct PlanSources {
+    assets: SceneAssetSources,
+    packages: PreparedPackages,
+    storage: Reservation,
 }
 impl MeshPlanInput {
     pub fn encode(
@@ -107,7 +116,31 @@ impl MeshPlanInput {
             packet,
             packet_storage,
             native_storage,
+            sources: None,
         })
+    }
+
+    /// Reuse the asset mounts from validation for native package lookup and
+    /// for the later shader-default TEX pass.
+    pub fn with_asset_sources(
+        mut self,
+        sources: SceneAssetSources,
+        preparation: &mut Reservation,
+    ) -> Result<Self, Error> {
+        let packages = sources
+            .share_packages()
+            .map_err(|error| Error::Native(error.to_string()))?;
+        let package_storage = preparation.split_off(packages.retained_bytes())?;
+        let storage = preparation.split_off(sources.preparation_bytes())?;
+        self.sources = Some(PlanSources {
+            assets: sources,
+            packages: PreparedPackages {
+                packages,
+                storage: package_storage,
+            },
+            storage,
+        });
+        Ok(self)
     }
 }
 struct Input {
@@ -441,6 +474,10 @@ impl Preparation {
         if let Some(meshes) = &meshes {
             if !meshes.packet_storage.belongs_to(&self.core.budget)
                 || !meshes.native_storage.belongs_to(&self.core.budget)
+                || meshes.sources.as_ref().is_some_and(|sources| {
+                    !sources.storage.belongs_to(&self.core.budget)
+                        || !sources.packages.storage.belongs_to(&self.core.budget)
+                })
             {
                 return Err(Error::InvalidConfig);
             }
@@ -478,6 +515,16 @@ impl Preparation {
             .ok_or(Error::QueueFull)?;
         let queue_bytes = bytes
             .checked_add(meshes.as_ref().map_or(0, |m| m.packet.len()))
+            .and_then(|b| {
+                b.checked_add(
+                    meshes
+                        .as_ref()
+                        .and_then(|m| m.sources.as_ref())
+                        .map_or(0, |sources| {
+                            sources.storage.bytes() + sources.packages.storage.bytes()
+                        }),
+                )
+            })
             .ok_or(Error::QueueFull)?;
         let mut state = self.core.state.try_lock().map_err(|_| Error::Busy)?;
         if state.stopping {
@@ -1325,19 +1372,36 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
     if let Some(error) = job.slot.obsolete() {
         return Err(error);
     }
-    let meshes = job.input.meshes.take();
+    let mut meshes = job.input.meshes.take();
+    let mut asset_storage = None;
+    let mut asset_sources = None;
+    let input = meshes.as_mut().map(|meshes| {
+        let packages = meshes.sources.take().map(
+            |PlanSources {
+                 assets,
+                 packages,
+                 storage,
+             }| {
+                asset_storage = Some(storage);
+                asset_sources = Some(assets);
+                packages
+            },
+        );
+        (meshes.packet.as_slice(), packages)
+    });
     let mut plan = NativePlan::create(
         &job.input.project,
         &job.input.assets,
         &job.input.properties,
         job.slot.expected,
         &core.budget,
-        meshes.as_ref().map(|m| m.packet.as_slice()),
+        input,
     )?;
     if let Some(MeshPlanInput {
         packet,
         packet_storage,
         native_storage,
+        sources: _,
     }) = meshes
     {
         plan.retain_mesh_storage(native_storage);
@@ -1352,6 +1416,8 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
             .ok_or(Error::InvalidMetadata)?,
     )?;
     let mut shaders = Vec::with_capacity(count);
+    let mut default_textures = BTreeSet::new();
+    let mut default_names = core.budget.reserve(0)?;
     for index in 0..count as u32 {
         if core
             .state
@@ -1371,11 +1437,19 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
             variant_id: &'a str,
             #[serde(borrow)]
             pass_id: &'a str,
+            #[serde(default)]
+            default_texture_files: Vec<String>,
         }
         let metadata: VariantIds<'_> =
             serde_json::from_str(&variant).map_err(|_| Error::InvalidMetadata)?;
         let variant_id = metadata.variant_id;
         let pass_id = metadata.pass_id;
+        for name in metadata.default_texture_files {
+            if !default_textures.contains(&name) {
+                default_names.resize(default_names.bytes() + name.len() + 128)?;
+                default_textures.insert(name);
+            }
+        }
         let key = content_key(&compiler, variant_id);
         // Serializes lookup + fill: all waiters share one conversion, including
         // requests with different plans but the same content variant.
@@ -1467,6 +1541,17 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
             _metadata: metadata_bytes,
         });
     }
+    if !default_textures.is_empty() {
+        prepare_default_textures(
+            core,
+            job,
+            &mut plan,
+            &default_textures,
+            asset_sources.take(),
+        )?;
+    }
+    drop(asset_sources);
+    drop(asset_storage);
     if let Some(error) = job.slot.obsolete() {
         return Err(error);
     }
@@ -1495,6 +1580,100 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
     });
     Ok(PreparedScene { data, plan: token })
 }
+fn prepare_default_textures(
+    core: &Core,
+    job: &Job,
+    plan: &mut NativePlan,
+    names: &BTreeSet<String>,
+    sources: Option<SceneAssetSources>,
+) -> Result<(), Error> {
+    use crate::{
+        evaluation::{encode_texture_packet, measure_textures},
+        input::{
+            InputLimits, ReadBudget, SceneAssetSources, TexLimits, load_shader_default_textures,
+        },
+    };
+
+    const MIB: usize = 1 << 20;
+    const READ_BYTES: usize = 24 * MIB;
+    const RAW_BYTES: usize = 16 * MIB;
+    const EMBEDDED_BYTES: usize = 8 * MIB;
+    const INDEX_BYTES: usize = 16 * MIB;
+    let index_work = if sources.is_some() {
+        0
+    } else {
+        3 * INDEX_BYTES
+    };
+    let Ok(_working) = core
+        .budget
+        .reserve(READ_BYTES + RAW_BYTES + EMBEDDED_BYTES + index_work)
+    else {
+        return Ok(());
+    };
+    if let Some(error) = job.slot.obsolete() {
+        return Err(error);
+    }
+    let cancel = &job.slot.cancel;
+    let limits = InputLimits {
+        max_entries: 128 * 1024,
+        max_string_bytes: MIB as u32,
+        max_table_bytes: 8 * MIB as u64,
+        max_index_bytes: INDEX_BYTES as u64,
+        max_asset_bytes: u64::MAX,
+    };
+    let mut read = ReadBudget::new(READ_BYTES as u64, cancel);
+    let mut sources = match sources {
+        Some(sources) => sources,
+        None => {
+            let caller = std::env::current_dir().ok();
+            match SceneAssetSources::open(
+                Path::new(&job.input.project),
+                Path::new(&job.input.assets),
+                caller.as_deref(),
+                limits,
+                &mut read,
+            ) {
+                Ok(sources) => sources,
+                Err(_) => return job.slot.obsolete().map_or(Ok(()), Err),
+            }
+        }
+    };
+    let textures = load_shader_default_textures(
+        &mut sources,
+        names,
+        TexLimits {
+            max_stored_bytes: READ_BYTES as u64,
+            max_expanded_bytes: RAW_BYTES as u64,
+            ..TexLimits::default()
+        },
+        EMBEDDED_BYTES as u64,
+        READ_BYTES,
+        &mut read,
+    );
+    if let Some(error) = job.slot.obsolete() {
+        return Err(error);
+    }
+    let textures = textures.map_err(|error| Error::Native(error.to_string()))?;
+    if textures.is_empty() {
+        return Ok(());
+    }
+    let packet_error = |error: crate::evaluation::MeshPacketError| {
+        job.slot
+            .obsolete()
+            .unwrap_or_else(|| Error::Native(error.to_string()))
+    };
+    let (table_bytes, native_bytes) = measure_textures(&textures, cancel).map_err(packet_error)?;
+    let Ok(_packet_storage) = core.budget.reserve(table_bytes + 32) else {
+        return Ok(());
+    };
+    let Ok(native_storage) = core.budget.reserve(native_bytes) else {
+        return Ok(());
+    };
+    let packet = encode_texture_packet(&textures, job.slot.expected, table_bytes, cancel)
+        .map_err(packet_error)?;
+    plan.add_textures(&packet, native_storage)
+}
+
 /// Versioned, length-delimited identity. The native variant already digests
 /// expanded sources, COMBO/constants/layout and GLSL output conditions.
 pub fn content_key(compiler: &str, variant: &str) -> String {
@@ -1564,6 +1743,7 @@ mod tests {
             packet: vec![0; bytes],
             packet_storage: budget.reserve(bytes).unwrap(),
             native_storage: budget.reserve(500).unwrap(),
+            sources: None,
         };
         let too_large = service.submit_with_meshes(request(&generation), mesh_input(129));
         assert!(matches!(too_large, Err(Error::QueueFull)));
@@ -1616,6 +1796,7 @@ mod tests {
                     packet_storage: budget.reserve(packet.len()).unwrap(),
                     native_storage: budget.reserve(500).unwrap(),
                     packet,
+                    sources: None,
                 };
                 service.submit_with_meshes(request, meshes).unwrap()
             } else {

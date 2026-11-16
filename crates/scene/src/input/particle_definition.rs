@@ -42,7 +42,7 @@ pub struct ParticleEmitter {
     pub delay: f32,
     pub duration: f32,
     pub audio_processing_bounds: Vec2,
-    pub audio_processing_exponent: i32,
+    pub audio_processing_exponent: f32,
     pub audio_processing_frequency_start: i32,
     pub audio_processing_frequency_end: i32,
     pub audio_processing_mode: i32,
@@ -73,6 +73,7 @@ pub struct ParticleControlPoint {
     pub flags: u32,
     pub offset: Vec3,
     pub lock_to_pointer: bool,
+    pub parent_control_point: i32,
 }
 
 #[derive(Debug, PartialEq)]
@@ -81,6 +82,7 @@ pub struct ParticleChild {
     pub name: String,
     pub max_count: i32,
     pub control_point_start_index: i32,
+    pub set_control_points: bool,
     pub probability: f32,
     pub angles: Vec3,
     pub origin: Vec3,
@@ -200,7 +202,7 @@ fn parse_emitter(data: Fields<'_>) -> Result<ParticleEmitter, ParseError> {
         delay: data.float("delay", 0.0)?,
         duration: data.float("duration", 0.0)?,
         audio_processing_bounds,
-        audio_processing_exponent: data.integer("audioprocessingexponent", 2)?,
+        audio_processing_exponent: data.float("audioprocessingexponent", 2.0)?,
         audio_processing_frequency_start: data.integer("audioprocessingfrequencystart", 0)?,
         audio_processing_frequency_end: data.integer("audioprocessingfrequencyend", 1)?,
         audio_processing_mode: data.integer("audioprocessingmode", 0)?,
@@ -251,20 +253,28 @@ fn parse_control_point(data: Fields<'_>) -> Result<ParticleControlPoint, ParseEr
         flags: data.unsigned("flags", 0)?,
         offset,
         lock_to_pointer: data.boolean("locktopointer", false)?,
+        parent_control_point: data.integer("parentcontrolpoint", 0)?,
     })
 }
 
 fn parse_child(data: Fields<'_>) -> Result<ParticleChild, ParseError> {
+    let name = data.string_or("name", "");
+    let particle_reference = match data.string("particle") {
+        Some(path) if !path.is_empty() => Some(path.to_owned()),
+        _ if name.ends_with(".json") => Some(name.clone()),
+        path => path.map(str::to_owned),
+    };
     Ok(ParticleChild {
         kind: data.string_or("type", "static"),
-        name: data.string_or("name", ""),
-        max_count: data.integer("maxcount", 20)?,
+        name,
+        max_count: data.integer("maxcount", 10)?,
         control_point_start_index: data.integer("controlpointstartindex", 0)?,
+        set_control_points: data.unsigned("flags", 0)? & 1 != 0,
         probability: data.float("probability", 1.0)?,
         angles: data.vec3("angles", Vec3::ZERO)?,
         origin: data.vec3("origin", Vec3::ZERO)?,
         scale: data.vec3("scale", Vec3::ONE)?,
-        particle_reference: data.string("particle").map(str::to_owned),
+        particle_reference,
     })
 }
 

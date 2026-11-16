@@ -8,7 +8,7 @@
 //! The `layout` integration test checks every field against the C header.
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 1;
+pub const ABI_VERSION: u32 = 2;
 pub const OK: i32 = 0;
 pub const INVALID_ARGUMENT: i32 = 1;
 pub const UNSUPPORTED_VERSION: i32 = 2;
@@ -23,10 +23,98 @@ pub struct Scene {
 }
 
 #[repr(C)]
+pub struct RawAudioMonitor {
+    _opaque: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct AudioSpectrum {
+    pub audio16: [f32; 16],
+    pub audio32: [f32; 32],
+    pub audio64: [f32; 64],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AudioBands {
+    pub left: AudioSpectrum,
+    pub right: AudioSpectrum,
+}
+
+unsafe extern "C" {
+    pub fn lwe_scene_audio_monitor_create(out: *mut *mut RawAudioMonitor) -> i32;
+    pub fn lwe_scene_audio_monitor_poll_stereo(
+        monitor: *mut RawAudioMonitor,
+        out: *mut AudioBands,
+    ) -> i32;
+    pub fn lwe_scene_audio_monitor_destroy(monitor: *mut RawAudioMonitor);
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct StringSlice {
     pub data: *const c_char,
     pub size: usize,
+}
+
+pub type UniformCallback =
+    unsafe extern "C" fn(*mut c_void, i32, StringSlice, StringSlice, f32, *mut f32, *mut u8) -> i32;
+pub type EffectVisibilityCallback =
+    unsafe extern "C" fn(*mut c_void, i32, u32, f32, u32, *mut u32, *mut u32) -> i32;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TimelineEventCursor {
+    pub cycle: f64,
+    pub next: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TimelineEventRange {
+    pub cycle: f64,
+    pub first: usize,
+    pub count: usize,
+}
+
+pub type TimelineEventSelector = unsafe extern "C" fn(
+    u32,
+    u32,
+    u32,
+    f32,
+    *const u64,
+    usize,
+    *mut TimelineEventCursor,
+    *mut TimelineEventRange,
+    usize,
+    *mut usize,
+) -> i32;
+
+unsafe extern "C" {
+    pub fn lwe_scene_set_timeline_event_selector_v1(
+        scene: *mut Scene,
+        generation: u64,
+        select_events: TimelineEventSelector,
+    ) -> i32;
+    pub fn lwe_scene_set_uniform_evaluator_v1(
+        scene: *mut Scene,
+        generation: u64,
+        evaluate: UniformCallback,
+        userdata: *mut c_void,
+    ) -> i32;
+    pub fn lwe_scene_set_effect_visibility_evaluator_v1(
+        scene: *mut Scene,
+        generation: u64,
+        evaluate: EffectVisibilityCallback,
+        userdata: *mut c_void,
+    ) -> i32;
+    pub fn lwe_scene_set_particle_animation_evaluator_v1(
+        scene: *mut Scene,
+        generation: u64,
+        evaluate: ParticleAnimationCallback,
+        userdata: *mut c_void,
+    ) -> i32;
 }
 
 pub type GetProcAddress = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_void;
@@ -68,9 +156,7 @@ pub struct Update {
     pub artwork_url: StringSlice,
     pub duration: f64,
     pub position: f64,
-    pub audio16: [f32; 16],
-    pub audio32: [f32; 32],
-    pub audio64: [f32; 64],
+    pub bands: AudioBands,
 }
 
 #[repr(C)]
@@ -80,7 +166,7 @@ pub struct Target {
     pub flip_y: u32,
 }
 
-pub const EVALUATOR_VERSION: u32 = 1;
+pub const EVALUATOR_VERSION: u32 = 6;
 pub type EvaluateCallback =
     unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut u8, usize, *mut usize) -> i32;
 #[repr(C)]
@@ -93,9 +179,280 @@ pub struct EvaluatorOptions {
     pub evaluate: Option<EvaluateCallback>,
     pub userdata: *mut c_void,
 }
+
+pub const PARTICLE_EVALUATOR_VERSION: u32 = 9;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ParticleEvaluationInput {
+    pub carry: f64,
+    pub rate: f64,
+    pub delta_time: f32,
+    pub available: u32,
+    pub audio_mode: i32,
+    pub first_band: i32,
+    pub last_band: i32,
+    pub lower_bound: f32,
+    pub upper_bound: f32,
+    pub exponent: f32,
+    pub bands: [f32; 16],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ParticleEvaluationOutput {
+    pub carry: f64,
+    pub response: f32,
+    pub emit_count: u32,
+}
+
+pub type ParticleEvaluationCallback = unsafe extern "C" fn(
+    *mut c_void,
+    *const ParticleEvaluationInput,
+    *mut ParticleEvaluationOutput,
+) -> i32;
+
+pub const PARTICLE_AGE: u32 = 1;
+pub const PARTICLE_MOVE: u32 = 2;
+pub const PARTICLE_ROTATE: u32 = 3;
+pub const PARTICLE_ATTRACT: u32 = 4;
+pub const PARTICLE_VORTEX: u32 = 5;
+pub const PARTICLE_TURBULENCE: u32 = 6;
+
+pub const PARTICLE_INIT_PRODUCT: u32 = 1;
+pub const PARTICLE_INIT_VELOCITY: u32 = 2;
+pub const PARTICLE_INIT_SIZE: u32 = 3;
+pub const PARTICLE_INIT_ANGULAR: u32 = 4;
+pub const PARTICLE_INIT_SEQUENCE: u32 = 5;
+pub const PARTICLE_INIT_TURBULENT: u32 = 6;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ParticleInitializerInput {
+    pub kind: u32,
+    pub sample: [f32; 3],
+    pub min: [f32; 3],
+    pub max: [f32; 3],
+    pub multiplier: [f32; 3],
+    pub position: [f32; 3],
+    pub forward: [f32; 3],
+    pub right: [f32; 3],
+    pub exponent: f32,
+    pub phase: f32,
+    pub time_offset: f32,
+    pub scale: f32,
+    pub angle: f32,
+    pub flags: u32,
+    pub sequence_index: u32,
+    pub sequence_count: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ParticleForceField {
+    pub center: [f32; 3],
+    pub axis: [f32; 3],
+    pub mask: [f32; 3],
+    pub flags: u32,
+    pub response: f32,
+    pub strength: f32,
+    pub threshold: f32,
+    pub distance_inner: f32,
+    pub distance_outer: f32,
+    pub speed_inner: f32,
+    pub speed_outer: f32,
+    pub center_force: f32,
+    pub ring_radius: f32,
+    pub ring_width: f32,
+    pub ring_pull_distance: f32,
+    pub ring_pull_force: f32,
+    pub noise_scale: f32,
+    pub noise_offset: f32,
+    pub noise_phase_delta: f32,
+    pub noise_speed_delta: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ParticleStepInput {
+    pub operation: u32,
+    pub delta_time: f32,
+    pub gravity: [f32; 3],
+    pub drag: f32,
+    pub speed: f32,
+    pub force: ParticleForceField,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ParticleStepRow {
+    pub position: [f32; 3],
+    pub velocity: [f32; 3],
+    pub age: f32,
+    pub lifetime: f32,
+    pub alive: u32,
+    pub expired: u32,
+    pub turbulence_sample: f32,
+}
+
+pub type ParticleStepCallback =
+    unsafe extern "C" fn(*mut c_void, *const ParticleStepInput, *mut ParticleStepRow, u32) -> i32;
+
+pub const PARTICLE_CURVE_LINEAR: u32 = 1;
+pub const PARTICLE_CURVE_FADE: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ParticleCurve {
+    pub kind: u32,
+    pub start_time: f32,
+    pub end_time: f32,
+    pub start: [f32; 3],
+    pub end: [f32; 3],
+}
+
+pub const PARTICLE_ANIMATION_SEQUENCE: u32 = 1;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ParticleAnimation {
+    pub frames: u32,
+    pub mode: u32,
+    pub speed: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ParticleAnimationRow {
+    pub age: f32,
+    pub lifetime: f32,
+    pub frame: f32,
+}
+
+pub type ParticleAnimationCallback = unsafe extern "C" fn(
+    *mut c_void,
+    *const ParticleAnimation,
+    *mut ParticleAnimationRow,
+    u32,
+) -> i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ParticleCurveRow {
+    pub age: f32,
+    pub lifetime: f32,
+    pub initial: [f32; 3],
+    pub value: [f32; 3],
+}
+
+pub type ParticleCurveCallback =
+    unsafe extern "C" fn(*mut c_void, *const ParticleCurve, *mut ParticleCurveRow, u32) -> i32;
+
+pub const PARTICLE_OSCILLATE_SCALAR: u32 = 1;
+pub const PARTICLE_OSCILLATE_POSITION: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ParticleOscillation {
+    pub kind: u32,
+    pub scale_min: f32,
+    pub scale_max: f32,
+    pub delta_time: f32,
+    pub mask: [f32; 3],
+    pub speed: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ParticleOscillationRow {
+    pub age: f32,
+    pub frequency: [f32; 3],
+    pub phase: [f32; 3],
+    pub amplitude: [f32; 3],
+    pub value: [f32; 3],
+}
+
+pub type ParticleOscillationCallback = unsafe extern "C" fn(
+    *mut c_void,
+    *const ParticleOscillation,
+    *mut ParticleOscillationRow,
+    u32,
+) -> i32;
+
+pub const PARTICLE_CHILD_SKIP: u32 = 0;
+pub const PARTICLE_CHILD_SPAWN: u32 = 1;
+pub const PARTICLE_CHILD_FOLLOW: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ParticleEventRow {
+    pub active: u64,
+    pub capacity: u64,
+    pub probability: f32,
+    pub death: u32,
+    pub follow: u32,
+    pub action: u32,
+}
+
+pub type ParticleDrawRandom = unsafe extern "C" fn(*mut c_void) -> f32;
+pub type ParticleEventsCallback = unsafe extern "C" fn(
+    *mut c_void,
+    u32,
+    *mut ParticleEventRow,
+    u32,
+    Option<ParticleDrawRandom>,
+    *mut c_void,
+) -> i32;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ParticleFollowSource {
+    pub id: u64,
+    pub position: [f32; 3],
+    pub alive: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct ParticleFollowRow {
+    pub id: u64,
+    pub position: [f32; 3],
+    pub attached: u32,
+}
+
+pub type ParticleFollowCallback = unsafe extern "C" fn(
+    *mut c_void,
+    *const ParticleFollowSource,
+    u32,
+    *mut ParticleFollowRow,
+    u32,
+) -> i32;
+
+pub type ParticleInitializerCallback =
+    unsafe extern "C" fn(*mut c_void, *const ParticleInitializerInput, *mut [f32; 3]) -> i32;
+
+#[repr(C)]
+pub struct ParticleEvaluatorOptions {
+    pub struct_size: u32,
+    pub abi_version: u32,
+    pub generation: u64,
+    pub evaluate: Option<ParticleEvaluationCallback>,
+    pub step: Option<ParticleStepCallback>,
+    pub curve: Option<ParticleCurveCallback>,
+    pub oscillate: Option<ParticleOscillationCallback>,
+    pub events: Option<ParticleEventsCallback>,
+    pub follow: Option<ParticleFollowCallback>,
+    pub initialize: Option<ParticleInitializerCallback>,
+    pub userdata: *mut c_void,
+}
+
 unsafe extern "C" {
     pub fn lwe_scene_set_evaluator_v1(scene: *mut Scene, evaluator: *const EvaluatorOptions)
     -> i32;
+    pub fn lwe_scene_set_particle_evaluator_v1(
+        scene: *mut Scene,
+        evaluator: *const ParticleEvaluatorOptions,
+    ) -> i32;
 }
 
 unsafe extern "C" {
@@ -148,6 +505,30 @@ pub struct PlanOptions {
     pub properties: *const PlanProperty,
     pub property_count: u32,
 }
+pub const PACKAGE_PROJECT: u32 = 0;
+pub const PACKAGE_SCENE: u32 = 1;
+pub const PACKAGE_GIFSCENE: u32 = 2;
+pub const PACKAGE_COMMON: u32 = 3;
+pub const PACKAGE_FOUND: i32 = 0;
+pub const PACKAGE_MISSING: i32 = 1;
+pub const PACKAGE_LOOKUP_FAILED: i32 = 2;
+
+#[repr(C)]
+pub struct PackageEntry {
+    pub fd: i32,
+    pub reserved: u32,
+    pub offset: u64,
+    pub length: u64,
+}
+pub type PackageLookup =
+    unsafe extern "C" fn(*mut c_void, u32, StringSlice, *mut PackageEntry) -> i32;
+#[repr(C)]
+pub struct PackageSource {
+    pub struct_size: u32,
+    pub mount_mask: u32,
+    pub lookup: Option<PackageLookup>,
+    pub userdata: *mut c_void,
+}
 #[repr(C)]
 pub struct CompletedProgram {
     pub struct_size: u32,
@@ -175,7 +556,19 @@ unsafe extern "C" {
         packet_size: usize,
         out: *mut *mut Plan,
     ) -> i32;
+    pub fn lwe_scene_plan_create_with_packages_v1(
+        options: *const PlanOptions,
+        packet: *const u8,
+        packet_size: usize,
+        packages: *const PackageSource,
+        out: *mut *mut Plan,
+    ) -> i32;
     pub fn lwe_scene_plan_count(plan: *const Plan, count: *mut u32) -> i32;
+    pub fn lwe_scene_plan_add_textures_v1(
+        plan: *mut Plan,
+        packet: *const u8,
+        packet_size: usize,
+    ) -> i32;
     pub fn lwe_scene_plan_copy_variant(
         plan: *const Plan,
         index: u32,

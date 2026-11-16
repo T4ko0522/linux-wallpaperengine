@@ -1,0 +1,123 @@
+use crate::{Error, raw};
+use std::{
+    cell::RefCell,
+    ffi::c_void,
+    panic::{AssertUnwindSafe, catch_unwind},
+};
+
+pub(crate) type EffectVisibilityEvaluator =
+    RefCell<Box<dyn FnMut(i32, u32, f32, bool) -> Result<Option<bool>, Error>>>;
+pub(crate) type ParticleAnimationEvaluator =
+    fn(raw::ParticleAnimation, &mut [raw::ParticleAnimationRow]) -> bool;
+
+pub(crate) unsafe extern "C" fn evaluate_particle_animation(
+    userdata: *mut c_void,
+    input: *const raw::ParticleAnimation,
+    rows: *mut raw::ParticleAnimationRow,
+    count: u32,
+) -> i32 {
+    if userdata.is_null() || input.is_null() || (rows.is_null() && count != 0) {
+        return raw::INVALID_ARGUMENT;
+    }
+    // The render owner retains the callback and lends the rows for this call only.
+    let evaluate = unsafe { *userdata.cast::<ParticleAnimationEvaluator>() };
+    let input = unsafe { *input };
+    let rows = if count == 0 {
+        &mut []
+    } else {
+        unsafe { std::slice::from_raw_parts_mut(rows, count as usize) }
+    };
+    match catch_unwind(AssertUnwindSafe(|| evaluate(input, rows))) {
+        Ok(true) => raw::OK,
+        Ok(false) => raw::FAILED,
+        Err(payload) => {
+            std::mem::forget(payload);
+            raw::FAILED
+        }
+    }
+}
+
+pub(crate) unsafe extern "C" fn evaluate_effect_visibility(
+    userdata: *mut c_void,
+    image_id: i32,
+    effect_index: u32,
+    time: f32,
+    current: u32,
+    value: *mut u32,
+    present: *mut u32,
+) -> i32 {
+    if userdata.is_null() || value.is_null() || present.is_null() || current > 1 {
+        return raw::INVALID_ARGUMENT;
+    }
+    // The renderer invokes the callback synchronously with a retained Rc.
+    let evaluator = unsafe { &*userdata.cast::<EffectVisibilityEvaluator>() };
+    let Ok(mut evaluate) = evaluator.try_borrow_mut() else {
+        return raw::FAILED;
+    };
+    match catch_unwind(AssertUnwindSafe(|| {
+        evaluate(image_id, effect_index, time, current == 1)
+    })) {
+        Ok(Ok(visibility)) => {
+            unsafe {
+                present.write(u32::from(visibility.is_some()));
+                if let Some(visibility) = visibility {
+                    value.write(u32::from(visibility));
+                }
+            }
+            raw::OK
+        }
+        Ok(Err(_)) => raw::FAILED,
+        Err(payload) => {
+            // A panic payload may panic in Drop.
+            std::mem::forget(payload);
+            raw::FAILED
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn invoke(evaluator: &EffectVisibilityEvaluator, current: u32) -> (i32, u32, u32) {
+        let userdata = std::ptr::from_ref(evaluator).cast_mut().cast();
+        let (mut value, mut present) = (1, u32::MAX);
+        let status = unsafe {
+            evaluate_effect_visibility(userdata, 17, 2, 0.5, current, &mut value, &mut present)
+        };
+        (status, value, present)
+    }
+
+    #[test]
+    fn returns_the_sampled_visibility_and_passes_the_current_value() {
+        let evaluator: EffectVisibilityEvaluator =
+            RefCell::new(Box::new(|image, index, time, current| {
+                assert_eq!((image, index, time, current), (17, 2, 0.5, true));
+                Ok(Some(false))
+            }));
+        assert_eq!(invoke(&evaluator, 1), (raw::OK, 0, 1));
+    }
+
+    #[test]
+    fn leaves_the_visibility_value_untouched_when_no_sample_is_present() {
+        let evaluator: EffectVisibilityEvaluator = RefCell::new(Box::new(|_, _, _, current| {
+            assert!(!current);
+            Ok(None)
+        }));
+        assert_eq!(invoke(&evaluator, 0), (raw::OK, 1, 0));
+    }
+
+    #[test]
+    fn rejects_an_invalid_current_value_without_calling_the_evaluator() {
+        let evaluator: EffectVisibilityEvaluator =
+            RefCell::new(Box::new(|_, _, _, _| panic!("unexpected callback")));
+        assert_eq!(invoke(&evaluator, 2), (raw::INVALID_ARGUMENT, 1, u32::MAX));
+    }
+
+    #[test]
+    fn maps_a_panic_to_callback_failure() {
+        let evaluator: EffectVisibilityEvaluator =
+            RefCell::new(Box::new(|_, _, _, _| panic!("fixture panic")));
+        assert_eq!(invoke(&evaluator, 1), (raw::FAILED, 1, u32::MAX));
+    }
+}

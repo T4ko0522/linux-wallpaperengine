@@ -222,21 +222,51 @@ fn owned_scenes_use_worker_cache_and_release_on_last_close() -> Result<()> {
     std::fs::write(texture_path, texture)?;
     wait_install_cleanup(&failure);
     drop(failure);
-    // Admission can fail after a previous pass was enqueued; preserve its ack.
+    // A Scene with multiple passes can finish even when only one waiter fits.
     host.configure_program_cache(wallpaperengine_platform::gpu_cache::CacheLimits {
         requests: 1,
         ..Default::default()
     })?;
-    let failure = SceneShaders::submit(cpu(&service, &fixture, &generation, &budget)?, &mut host)
-        .err()
-        .unwrap();
+    let mut bounded =
+        SceneShaders::submit(cpu(&service, &fixture, &generation, &budget)?, &mut host)
+            .expect("queue saturation must defer remaining passes");
+    assert_eq!(host.program_cache_stats().retained_requests, 1);
     let until = Instant::now() + Duration::from_secs(5);
-    while !failure.cleanup.is_done() {
+    loop {
+        let done = bounded.poll(&mut host)?;
+        assert!(host.program_cache_stats().retained_requests <= 1);
+        if done {
+            break;
+        }
         assert!(Instant::now() < until);
         host.poll_program_cache()?;
         std::thread::sleep(Duration::from_millis(1));
     }
-    drop(failure);
+    let mut validation = bounded.validate().unwrap();
+    let completed = loop {
+        if let Some(result) = validation.poll() {
+            break result?;
+        }
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    drop(validation);
+    let cancelled = completed.cancel();
+    while !cancelled.is_done() {
+        assert!(Instant::now() < until);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let pending = SceneShaders::submit(cpu(&service, &fixture, &generation, &budget)?, &mut host)
+        .expect("queue saturation must defer remaining passes");
+    assert_eq!(host.program_cache_stats().retained_requests, 1);
+    let cancelled = pending.cancel();
+    let until = Instant::now() + Duration::from_secs(5);
+    while !cancelled.is_done() {
+        assert!(Instant::now() < until);
+        host.poll_program_cache()?;
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(host.program_cache_stats().retained_requests, 0);
     host.configure_program_cache(Default::default())?;
     host.install(key, vec![first, second], &options)?;
     let started = Instant::now();
@@ -395,7 +425,7 @@ fn owned_scenes_use_worker_cache_and_release_on_last_close() -> Result<()> {
     assert_eq!(budget.used(), 0);
     assert_eq!(gpu_budget.used(), 0);
     println!(
-        "PASS rendered_frames={frames} presents={presents} compile_jobs={jobs} cache_hit=1 cancelled_waiter_reaped=1 foreign_and_stale_rejected=1 failed_attach_reaped=1 partial_admission_reaped=1 resized={resized} partial_close={partial} native_compile_link_wait=0 foreign_current_host_drop=1 last_surface_released=1 old_group_rejected=1 reopened_compiles=2 budget=0"
+        "PASS rendered_frames={frames} presents={presents} compile_jobs={jobs} cache_hit=1 cancelled_waiter_reaped=1 foreign_and_stale_rejected=1 failed_attach_reaped=1 bounded_admission_and_cancellation=1 resized={resized} partial_close={partial} native_compile_link_wait=0 foreign_current_host_drop=1 last_surface_released=1 old_group_rejected=1 reopened_compiles=2 budget=0"
     );
     Ok(())
 }

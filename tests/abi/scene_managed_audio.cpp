@@ -318,7 +318,7 @@ struct Session {
 	options.program_set = set;
 	auto& o = options.scene;
 	o.struct_size = sizeof o;
-	o.abi_version = 1;
+	o.abi_version = LWE_SCENE_ABI_VERSION;
 	o.generation = 42;
 	o.width = 160;
 	o.height = 96;

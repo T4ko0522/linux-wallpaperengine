@@ -22,6 +22,7 @@ struct ImagePass {
 struct ImagePassGroup {
     // Effects have a local FBO namespace. Base and generated final passes use the scene namespace.
     const Data::Model::Effect* effect = nullptr;
+    std::optional<size_t> effectIndex;
     std::vector<ImagePass> passes;
 };
 
@@ -39,6 +40,7 @@ struct LoadedImagePuppet {
     Data::Model::PuppetModel mesh;
     std::optional<Evaluation::Sha256Digest> sourceDigest;
     bool imported = false;
+    std::vector<Evaluation::PuppetEventTrack> eventTracks;
 };
 
 struct ImagePlan {
@@ -47,6 +49,7 @@ struct ImagePlan {
 };
 
 [[nodiscard]] LoadedImagePuppet loadImagePuppet (const Data::Model::Image& image, const Data::Model::Project& project);
+[[nodiscard]] bool usesCompositeTint (const Data::Model::ImageEffect& effect);
 [[nodiscard]] ImagePassPlan planImagePasses (
     const Data::Model::Image& image, const Data::Model::Project& project, const RenderSettings& settings,
     bool hasPuppetGeometry

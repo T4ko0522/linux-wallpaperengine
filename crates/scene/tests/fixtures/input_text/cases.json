@@ -262,7 +262,7 @@
       "font": "materials/fonts/fixture.ttf",
       "pointsize": 16,
       "parent": 1,
-      "origin": "10 0 0"
+      "origin": "10 2 0"
     },
     "source": [
       "tests/rewrite/fixtures/parented-text/scene.json",

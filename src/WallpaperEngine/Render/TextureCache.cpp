@@ -1,4 +1,3 @@
-#include "Planning/TextureAsset.h"
 #include "TextureCache.h"
 
 #include "AlbumTexture.h"
@@ -59,24 +58,44 @@ TextureCache::TextureCache (RenderContext& context) : Helpers::ContextAware (con
 
 TextureCache::~TextureCache () = default;
 
+void TextureCache::setImported (
+    std::map<std::string, TextureUniquePtr> textures, const Assets::AssetLocator& locator
+) {
+    m_importedLocator = locator;
+    m_imported = std::move (textures);
+}
+
+std::shared_ptr<const TextureProvider> TextureCache::upload (
+    const std::string& filename, TextureUniquePtr parsed, const Assets::AssetLocator& locator
+) {
+    // A loaded texture can outlive changes to the context's active asset locators.
+    auto texture = std::make_shared<CTexture> (
+	getContext (), std::move (parsed), [assets = locator, filename] (Texture& header) {
+	    TextureParser::loadSpritesheet (header, filename, [&assets] (const std::string& name) {
+		return assets.readString (std::filesystem::path ("materials") / name);
+	    });
+	}
+    );
+#if !NDEBUG
+    glObjectLabel (GL_TEXTURE, texture->getTextureID (0), -1, filename.c_str ());
+#endif
+    store (filename, texture);
+    return texture;
+}
+
 std::shared_ptr<const TextureProvider> TextureCache::resolve (const std::string& filename) {
     if (const auto found = this->m_textureCache.find (filename); found != this->m_textureCache.end ()) {
 	return found->second;
+    }
+    if (auto imported = m_imported.extract (filename); imported) {
+	return upload (filename, std::move (imported.mapped ()), *m_importedLocator);
     }
 
     // search for the texture in all the different containers just in case
     for (const auto* locator : this->getContext ().getAssetLocators ()) {
 	try {
-	    auto parsedTexture = Planning::loadTextureAsset (*locator, filename);
-	    auto texture = std::make_shared<CTexture> (this->getContext (), std::move (parsedTexture));
-
-#if !NDEBUG
-	    glObjectLabel (GL_TEXTURE, texture->getTextureID (0), -1, filename.c_str ());
-#endif
-
-	    this->store (filename, texture);
-
-	    return texture;
+	    auto parsedTexture = TextureParser::parse (BinaryReader (locator->texture (filename)), false);
+	    return upload (filename, std::move (parsedTexture), *locator);
 	} catch (AssetLoadException&) {
 	    // ignored, this happens if we're looking at the wrong background
 	}

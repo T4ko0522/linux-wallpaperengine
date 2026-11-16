@@ -49,7 +49,7 @@ use legacy_scene::{Frame, Options, ProgramDescriptor, Text, ValidatedProgramSet}
 use std::sync::Arc;
 use wallpaperengine_platform::{
     Result,
-    gpu_cache::{ProgramArtifact, ProgramLease, ProgramRequest},
+    gpu_cache::{ProgramArtifact, ProgramLease, ProgramQueueFull, ProgramRequest},
     wayland::{
         BufferSize, GpuResources, NativeLifetime, OutputKey, RenderBinding, RenderContext,
         WaylandHost,
@@ -127,7 +127,7 @@ pub fn prepare_scene<'a>(
             .len()
             .checked_mul(
                 std::mem::size_of::<Shader>()
-                    + std::mem::size_of::<ProgramRequest>()
+                    + std::mem::size_of::<Option<ProgramRequest>>()
                     + std::mem::size_of::<Option<ProgramLease>>()
                     + std::mem::size_of::<ProgramLease>()
                     + std::mem::size_of::<wallpaperengine_platform::gpu_cache::ProgramSnapshot>()
@@ -161,7 +161,9 @@ pub fn prepare_scene<'a>(
 pub struct SceneShaders<'a> {
     ready: ReadyPlan<'a, SceneArtifacts>,
     group: u64,
-    requests: Vec<ProgramRequest>,
+    // Entries preserve pass order. Consumed completions release their waiter
+    // while the corresponding program lease stays live.
+    requests: Vec<Option<ProgramRequest>>,
     leases: Vec<Option<ProgramLease>>,
 }
 impl<'a> SceneShaders<'a> {
@@ -169,37 +171,50 @@ impl<'a> SceneShaders<'a> {
         ready: ReadyPlan<'a, SceneArtifacts>,
         host: &mut SceneHost,
     ) -> std::result::Result<Self, ScenePreparationError> {
-        let mut requests = Vec::with_capacity(ready.data().shaders.len());
-        let submitted = (|| -> Result<u64> {
-            ready.check_current()?;
-            let group = host.generation().ok_or("no GPU generation")?;
-            for shader in &ready.data().shaders {
-                requests.push(host.host.request_program(shader.artifact.clone())?);
-            }
-            Ok(group)
-        })();
-        let group = match submitted {
+        let group = match ready
+            .check_current()
+            .map_err(Into::into)
+            .and_then(|()| host.generation().ok_or_else(|| "no GPU generation".into()))
+        {
             Ok(group) => group,
             Err(error) => {
-                for request in &requests {
-                    request.cancel();
-                }
                 return Err(ScenePreparationError {
                     error,
                     cleanup: SceneCancellation {
                         cleanup: ready.discard(),
-                        requests,
+                        requests: Vec::new(),
                     },
                 });
             }
         };
-        let leases = (0..requests.len()).map(|_| None).collect();
-        Ok(Self {
+        let passes = ready.data().shaders.len();
+        let mut shaders = Self {
             ready,
             group,
-            requests,
-            leases,
-        })
+            requests: Vec::with_capacity(passes),
+            leases: (0..passes).map(|_| None).collect(),
+        };
+        if let Err(error) = shaders.admit_pending(host) {
+            return Err(ScenePreparationError {
+                error,
+                cleanup: shaders.cancel(),
+            });
+        }
+        Ok(shaders)
+    }
+
+    fn admit_pending(&mut self, host: &mut SceneHost) -> Result<()> {
+        if host.generation() != Some(self.group) {
+            return Err("GPU generation expired".into());
+        }
+        for shader in &self.ready.data().shaders[self.requests.len()..] {
+            match host.host.request_program(shader.artifact.clone()) {
+                Ok(request) => self.requests.push(Some(request)),
+                Err(error) if error.is::<ProgramQueueFull>() => break,
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(())
     }
     /// Host polling drives compilation and fence completion; never waits for it.
     /// On error, consume this job with cancel() and wait for its receipt before
@@ -207,21 +222,17 @@ impl<'a> SceneShaders<'a> {
     pub fn poll(&mut self, host: &mut SceneHost) -> Result<bool> {
         self.ready.check_current()?;
         host.poll_program_cache()?;
-        for (request, lease) in self.requests.iter().zip(&mut self.leases) {
-            if lease.is_none() {
-                if let Some(result) = request.poll() {
-                    *lease = Some(
-                        result.map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                            e.into()
-                        })?,
-                    );
-                }
+        for (request, lease) in self.requests.iter_mut().zip(&mut self.leases) {
+            if let Some(result) = request.as_ref().and_then(ProgramRequest::poll) {
+                *request = None;
+                *lease = Some(result?);
             }
         }
+        self.admit_pending(host)?;
         Ok(self.leases.iter().all(Option::is_some))
     }
     pub fn cancel(self) -> SceneCancellation {
-        for request in &self.requests {
+        for request in self.requests.iter().flatten() {
             request.cancel();
         }
         SceneCancellation {
@@ -302,11 +313,16 @@ impl std::error::Error for ScenePreparationError {}
 // Cleanup contains render-affine GPU requests; callers retain it on that thread.
 pub struct SceneCancellation {
     cleanup: CleanupReceipt,
-    requests: Vec<ProgramRequest>,
+    requests: Vec<Option<ProgramRequest>>,
 }
 impl SceneCancellation {
     pub fn is_done(&self) -> bool {
-        self.cleanup.is_done() && self.requests.iter().all(ProgramRequest::is_acknowledged)
+        self.cleanup.is_done()
+            && self
+                .requests
+                .iter()
+                .flatten()
+                .all(ProgramRequest::is_acknowledged)
     }
 }
 pub struct SceneValidation<'a> {
@@ -447,11 +463,48 @@ impl OwnedScene {
         evaluation: super::scene_evaluation::PreparedEvaluation,
     ) -> Result<()> {
         let generation = self.generation;
-        let (layout, runtime) = evaluation.into_runtime();
+        let (layout, runtime, uniforms) = evaluation.into_runtime();
+        let runtime = std::rc::Rc::new(runtime);
         self.call(proof, |scene| unsafe {
+            let frames = runtime.clone();
             scene.set_evaluator(generation, &layout, move |input, output| {
-                runtime.evaluate(input, output)
-            })
+                frames.evaluate(input, output)
+            })?;
+            if runtime.has_effect_visibility_timelines() {
+                scene.set_effect_visibility_evaluator(
+                    generation,
+                    move |image, effect, time, current| {
+                        runtime.sample_effect_visibility(image, effect, time, current)
+                    },
+                )?;
+            }
+            if !uniforms.is_empty() {
+                scene.set_uniform_evaluator(generation, move |id, pass, name, time| {
+                    uniforms
+                        .get(&id)
+                        .and_then(|passes| passes.get(pass))
+                        .and_then(|constants| constants.get(name))
+                        .map(|track| track.sample(time))
+                        .transpose()
+                        .map_err(super::scene_evaluation::callback_error)
+                })?;
+            }
+            use wallpaperengine_scene::evaluation as eval;
+            scene.set_timeline_event_selector(generation, eval::select_timeline_events)?;
+            scene
+                .set_particle_animation_evaluator(generation, eval::evaluate_particle_animation)?;
+            scene.set_particle_evaluator(
+                generation,
+                legacy_scene::ParticleEvaluator {
+                    evaluate: eval::evaluate_particle,
+                    step: eval::advance_particles,
+                    curve: eval::evaluate_particle_curve,
+                    oscillate: eval::evaluate_particle_oscillation,
+                    events: eval::evaluate_child_events,
+                    follow: eval::evaluate_child_follow,
+                    initialize: eval::evaluate_particle_initializer,
+                },
+            )
         })
     }
 
@@ -653,10 +706,15 @@ struct SceneCollection {
     scenes: Vec<OwnedScene>,
     slots: std::collections::BTreeMap<wallpaperengine_runtime::session::SessionId, WallpaperSlot>,
     compositor: Option<super::compositor::Compositor>,
+    video_cleanup: std::collections::BTreeMap<
+        wallpaperengine_runtime::session::SessionId,
+        super::VideoCleanup,
+    >,
 }
 enum WallpaperSlot {
     Scene(Box<SceneSlot>),
     Web(super::compositor::Texture),
+    Video(Box<super::video_session::VideoSlot>),
 }
 struct SceneSlot {
     scene: OwnedScene,
@@ -699,21 +757,24 @@ impl SceneSlot {
                 delta_time: frame.delta,
                 daytime: frame.wall.daytime(),
                 unix_time_ms: frame.wall.unix_time_ms(),
+                bands: frame.bands,
                 ..Default::default()
             },
         )?;
+        // Match the legacy Wayland Scene orientation before compositing or cropping.
         unsafe {
             self.scene
-                .render_fbo(proof, self.target.framebuffer(), false)?;
+                .render_fbo(proof, self.target.framebuffer(), true)?;
         }
         Ok(self.target.size() == size)
     }
 }
 impl WallpaperSlot {
-    fn texture(&self) -> &super::compositor::Texture {
+    fn texture(&self) -> Option<&super::compositor::Texture> {
         match self {
-            Self::Scene(slot) => slot.target.texture(),
-            Self::Web(texture) => texture,
+            Self::Scene(slot) => Some(slot.target.texture()),
+            Self::Web(texture) => Some(texture),
+            Self::Video(slot) => slot.texture(),
         }
     }
     fn release(self, proof: &RenderContext<'_>) {
@@ -725,6 +786,7 @@ impl WallpaperSlot {
                 slot.target.release(proof);
             }
             Self::Web(texture) => texture.release(proof),
+            Self::Video(slot) => slot.release(proof),
         }
     }
 }
@@ -742,7 +804,9 @@ pub(super) struct SessionAttachError {
 pub(super) struct SceneSessionResources<'a> {
     pub audio: Option<&'a super::scene_audio::Bridge>,
     pub evaluation: super::scene_evaluation::PreparedEvaluation,
+    pub canvas: BufferSize,
 }
+#[derive(Clone)]
 pub(super) struct SceneFrame {
     pub session: wallpaperengine_runtime::session::SessionId,
     pub generation: u64,
@@ -751,11 +815,11 @@ pub(super) struct SceneFrame {
     pub mix: wallpaperengine_runtime::session::Mix,
     pub preserve_resize: bool,
     pub wall: super::scene_clock::WallClockSnapshot,
+    pub bands: legacy_scene::AudioBands,
 }
 pub(super) struct FrameReport {
     pub failed: Vec<wallpaperengine_runtime::session::SessionId>,
     pub current_size: Vec<wallpaperengine_runtime::session::SessionId>,
-    pub pixel: Option<[u8; 4]>,
 }
 impl SceneCollection {
     fn new(scenes: Vec<OwnedScene>) -> Self {
@@ -763,6 +827,7 @@ impl SceneCollection {
             scenes,
             slots: Default::default(),
             compositor: None,
+            video_cleanup: Default::default(),
         }
     }
 }
@@ -775,6 +840,13 @@ impl GpuResources for SceneCollection {
         }
         for (_, slot) in std::mem::take(&mut self.slots) {
             slot.release(&proof);
+        }
+        for cleanup in self.video_cleanup.values() {
+            assert!(
+                cleanup
+                    .poll_gpu(&proof)
+                    .expect("release retired Video renderers")
+            );
         }
         if let Some(compositor) = self.compositor.take() {
             compositor.release(&proof);
@@ -796,6 +868,7 @@ impl GpuResources for SceneCollection {
             match slot {
                 WallpaperSlot::Scene(_) => fatal_scene(),
                 WallpaperSlot::Web(texture) => texture.abandon(),
+                WallpaperSlot::Video(_) => fatal_scene(),
             }
         }
         if let Some(compositor) = self.compositor {
@@ -845,21 +918,144 @@ impl SceneView<'_> {
     }
 }
 impl SceneHost {
+    pub(super) fn attach_video(
+        &mut self,
+        key: OutputKey,
+        id: wallpaperengine_runtime::session::SessionId,
+        prepared: wallpaperengine_media::PreparedVideo,
+        cleanup: super::VideoCleanup,
+        programs: super::video::VideoPrograms,
+    ) -> Result<()> {
+        let mut pending = Some(prepared);
+        let result = self.host.access_resources(key, |proof, collection| {
+            let collection = collection.ok_or("wallpaper collection absent")?;
+            if collection.slots.contains_key(&id) || collection.video_cleanup.contains_key(&id) {
+                return Err("Video slot already occupied".into());
+            }
+            collection.video_cleanup.insert(id, cleanup.clone());
+            let video = super::OwnedVideo::attach(
+                &proof,
+                pending.take().unwrap(),
+                cleanup.clone(),
+                programs,
+            )?;
+            collection.slots.insert(
+                id,
+                WallpaperSlot::Video(Box::new(super::video_session::VideoSlot::new(video))),
+            );
+            Ok(())
+        });
+        if let Some(prepared) = pending {
+            cleanup.push(prepared.shutdown());
+        }
+        result
+    }
+
+    pub(super) fn pump_video(&mut self, programs: &super::video::VideoPrograms) -> Result<()> {
+        programs.pump(&mut self.host)
+    }
+
+    pub(super) fn update_video(
+        &mut self,
+        key: OutputKey,
+        id: wallpaperengine_runtime::session::SessionId,
+        playback: super::video_session::Playback,
+        size: BufferSize,
+        budget: &Budget,
+    ) -> Result<bool> {
+        self.host.access_resources(key, |proof, collection| {
+            let slot = collection.and_then(|c| c.slots.get_mut(&id));
+            let Some(WallpaperSlot::Video(video)) = slot else {
+                return Err("Video slot absent".into());
+            };
+            video.update(&proof, size, playback, budget)
+        })
+    }
+
+    pub(super) fn poll_video_cleanup(
+        &mut self,
+        id: wallpaperengine_runtime::session::SessionId,
+    ) -> Result<()> {
+        self.host.access_group_resources(|proof, collection| {
+            if let Some(cleanup) = collection.video_cleanup.get(&id)
+                && cleanup.poll_gpu(&proof)?
+            {
+                collection.video_cleanup.remove(&id);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub(super) fn report_video_presented(
+        &mut self,
+        key: OutputKey,
+        frames: &[SceneFrame],
+        current_size: &[wallpaperengine_runtime::session::SessionId],
+    ) -> Result<()> {
+        self.host.access_resources(key, |proof, collection| {
+            let collection = collection.ok_or("wallpaper collection absent")?;
+            for frame in frames.iter().filter(|frame| frame.mix.opacity > 0.) {
+                if let Some(WallpaperSlot::Video(video)) = collection.slots.get_mut(&frame.session)
+                {
+                    video.presented(&proof, current_size.contains(&frame.session))?;
+                }
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn video_gain_accepted(
+        &mut self,
+        key: OutputKey,
+        id: wallpaperengine_runtime::session::SessionId,
+        volume: u8,
+        gain: f32,
+        muted: bool,
+    ) -> Result<bool> {
+        self.host.access_resources(key, |_, collection| {
+            match collection.and_then(|c| c.slots.get(&id)) {
+                Some(WallpaperSlot::Video(video)) => Ok(video.gain_accepted(volume, gain, muted)),
+                _ => Err("Video slot absent".into()),
+            }
+        })
+    }
+
     pub(super) fn set_av_trace(&mut self, trace: Option<super::scene_backend::av_trace::AvTrace>) {
         self.av_trace = trace;
     }
 
-    pub(super) fn stop_session(
+    pub(super) fn set_session_property(
         &mut self,
         key: OutputKey,
         id: wallpaperengine_runtime::session::SessionId,
+        property: &wallpaperengine_protocol::RawProperty,
     ) -> Result<()> {
         self.host.access_resources(key, |proof, collection| {
-            if let Some(slot) = collection.and_then(|c| c.slots.remove(&id)) {
+            let Some(WallpaperSlot::Scene(slot)) =
+                collection.and_then(|collection| collection.slots.get_mut(&id))
+            else {
+                return Err("Scene slot absent".into());
+            };
+            slot.scene.set_property(
+                &proof,
+                Text::new(property.name.as_str())?,
+                Text::new(&property.value)?,
+            )
+        })
+    }
+
+    pub(super) fn stop_session(
+        &mut self,
+        id: wallpaperengine_runtime::session::SessionId,
+    ) -> Result<()> {
+        self.host.access_group_resources(|proof, collection| {
+            if let Some(slot) = collection.slots.remove(&id) {
                 slot.release(&proof);
             }
             Ok(())
-        })
+        })?;
+        Ok(())
     }
     /// Upload a parent-owned frame after the caller has checked its generation.
     /// A resize charges the new texture while preserving the previous image.
@@ -874,7 +1070,6 @@ impl SceneHost {
         use std::collections::btree_map::Entry;
         self.host.access_resources(key, |proof, collection| {
             let collection = collection.ok_or("wallpaper collection absent")?;
-            let full = collection.slots.len() >= 2;
             match collection.slots.entry(id) {
                 Entry::Occupied(mut entry) => {
                     let WallpaperSlot::Web(texture) = entry.get_mut() else {
@@ -900,9 +1095,6 @@ impl SceneHost {
                     }
                 }
                 Entry::Vacant(entry) => {
-                    if full {
-                        return Err("two wallpaper slots are already occupied".into());
-                    }
                     entry.insert(WallpaperSlot::Web(Texture::web(&proof, frame, budget)?));
                 }
             }
@@ -913,18 +1105,16 @@ impl SceneHost {
         &mut self,
         key: OutputKey,
         frames: &[SceneFrame],
+        size: BufferSize,
         budget: &Budget,
-        read_pixel: bool,
     ) -> Result<FrameReport> {
-        use glow::HasContext;
         use wallpaperengine_platform::wayland::ContextLost;
         let av_trace = &mut self.av_trace;
-        self.host.render(key, |proof, collection, size| {
+        self.host.access_resources(key, |proof, collection| {
             let collection = collection.ok_or("wallpaper collection absent")?;
             let mut report = FrameReport {
                 failed: Vec::new(),
                 current_size: Vec::new(),
-                pixel: None,
             };
             // Apply Scene gains before drawing any native Scene. Web gains
             // use the same Mix through the independent playback worker.
@@ -932,13 +1122,15 @@ impl SceneHost {
                 if let Some(WallpaperSlot::Scene(slot)) = collection.slots.get_mut(&frame.session) {
                     let result = slot.scene.set_gain(&proof, frame.mix.gain);
                     if let Some(trace) = av_trace {
-                        trace.record("scene_setter", || serde_json::json!({
-                            "session": format_args!("{:?}", frame.session).to_string(),
-                            "generation": slot.scene.generation,
-                            "gain": frame.mix.gain,
-                            "enabled": slot.scene.audio_enabled,
-                            "accepted": result.is_ok(),
-                        }));
+                        trace.record("scene_setter", || {
+                            serde_json::json!({
+                                "session": format_args!("{:?}", frame.session).to_string(),
+                                "generation": slot.scene.generation,
+                                "gain": frame.mix.gain,
+                                "enabled": slot.scene.audio_enabled,
+                                "accepted": result.is_ok(),
+                            })
+                        });
                     }
                     if result.is_err() {
                         report.failed.push(frame.session);
@@ -955,6 +1147,7 @@ impl SceneHost {
                 let result = match slot {
                     WallpaperSlot::Scene(slot) => slot.render(&proof, size, frame, budget),
                     WallpaperSlot::Web(texture) => Ok(texture.pixels() == size.pixels),
+                    WallpaperSlot::Video(video) => Ok(video.current_size(size)),
                 };
                 match result {
                     Ok(true) => report.current_size.push(frame.session),
@@ -980,21 +1173,34 @@ impl SceneHost {
                     }
                 }
             }
+            Ok(report)
+        })
+    }
+    pub(super) fn composite(
+        &mut self,
+        key: OutputKey,
+        frames: &[SceneFrame],
+        crop: [f32; 4],
+        read_pixel: bool,
+    ) -> Result<Option<[u8; 4]>> {
+        use glow::HasContext;
+        self.host.render(key, |proof, collection, size| {
+            let collection = collection.ok_or("wallpaper collection absent")?;
             let layers: Vec<_> = frames
                 .iter()
-                .filter(|frame| !report.failed.contains(&frame.session))
                 .filter_map(|frame| {
                     collection
                         .slots
                         .get(&frame.session)
-                        .map(|slot| (slot.texture(), frame.mix.opacity))
+                        .and_then(WallpaperSlot::texture)
+                        .map(|texture| (texture, frame.mix.opacity))
                 })
                 .collect();
             collection
                 .compositor
                 .as_mut()
                 .ok_or("compositor not ready")?
-                .draw(&proof, size, &layers)?;
+                .draw(&proof, size, &layers, crop)?;
             if read_pixel {
                 let mut pixel = [0; 4];
                 unsafe {
@@ -1009,9 +1215,9 @@ impl SceneHost {
                         glow::PixelPackData::Slice(Some(&mut pixel)),
                     );
                 }
-                report.pixel = Some(pixel);
+                return Ok(Some(pixel));
             }
-            Ok(report)
+            Ok(None)
         })
     }
     pub(super) fn install_empty(&mut self, key: OutputKey) -> Result<()> {
@@ -1052,11 +1258,12 @@ impl SceneHost {
         let validity = attachment.ready.request_validity();
         let mut pending = Some(attachment);
         let mut cleanup = None;
-        let result = self.host.render(key, |proof, collection, size| {
+        let result = self.host.access_resources(key, |proof, collection| {
             let collection = collection.ok_or("Scene collection absent")?;
-            if collection.slots.len() >= 2 || collection.slots.contains_key(&id) {
-                return Err("two wallpaper slots are already occupied".into());
+            if collection.slots.contains_key(&id) {
+                return Err("wallpaper slot is already occupied".into());
             }
+            let size = resources.canvas;
             let target = super::compositor::Target::new(&proof, size, budget)?;
             let options = Options {
                 width: size.pixels.0 as u32,
@@ -1093,7 +1300,7 @@ impl SceneHost {
                     },
                 )?;
                 unsafe {
-                    scene.render_fbo(&proof, target.framebuffer(), false)?;
+                    scene.render_fbo(&proof, target.framebuffer(), true)?;
                 }
                 validity.check_current()?;
                 Ok(())
@@ -1158,6 +1365,9 @@ impl SceneHost {
     }
     pub fn set_program_gpu_budget(&mut self, budget: Budget) -> Result<()> {
         self.host.set_program_gpu_budget(budget)
+    }
+    pub(super) fn set_program_wakeup(&mut self, wakeup: wallpaperengine_media::VideoWake) {
+        self.host.set_program_wakeup(Some(wakeup));
     }
     pub fn configure_program_cache(
         &mut self,

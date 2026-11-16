@@ -3,6 +3,7 @@
 #include "WallpaperEngine/Data/Model/Puppet.h"
 
 #include <span>
+#include <optional>
 
 namespace WallpaperEngine::Render::Objects {
 struct PuppetLayer {
@@ -11,6 +12,7 @@ struct PuppetLayer {
     float blend;
     bool visible;
     bool additive;
+    std::optional<float> clipTime = std::nullopt;
 };
 
 /** Evaluates layered poses and writes the mesh's centered, y-up render positions. */

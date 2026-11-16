@@ -11,6 +11,33 @@ using namespace WallpaperEngine::Data::Parsers;
 using namespace WallpaperEngine::Data::Model;
 
 EffectUniquePtr EffectParser::load (const Project& project, const std::string& filename) {
+    if (const auto found = project.importedEffects.find (filename); found != project.importedEffects.end ()) {
+	const auto& imported = found->second;
+	auto result = std::make_unique<Effect> (Effect {
+	    .name = imported.name,
+	    .description = imported.description,
+	    .group = imported.group,
+	    .preview = imported.preview,
+	    .dependencies = imported.dependencies,
+	    .passes = {},
+	    .fbos = {},
+	});
+	result->fbos.reserve (imported.fbos.size ());
+	for (const auto& fbo : imported.fbos) {
+	    result->fbos.push_back (std::make_unique<FBO> (fbo));
+	}
+	result->passes.reserve (imported.passes.size ());
+	for (const auto& pass : imported.passes) {
+	    result->passes.push_back (std::make_unique<EffectPass> (EffectPass {
+		.material = pass.material ? MaterialParser::load (project, *pass.material) : std::optional<MaterialUniquePtr> {},
+		.binds = pass.binds,
+		.command = pass.command,
+		.source = pass.source,
+		.target = pass.target,
+	    }));
+	}
+	return result;
+    }
     const auto effectJson = JSON::parse (project.assetLocator->readString (filename));
 
     return parse (effectJson, project);

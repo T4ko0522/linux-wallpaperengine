@@ -97,6 +97,10 @@ public:
 
 class PropertyColor final : public Property {
 public:
+    explicit PropertyColor (PropertyData data, const Color& value) : Property (std::move (data)) {
+	this->Property::update (value, UpdateSource::Initialization);
+    }
+
     explicit PropertyColor (PropertyData data, const std::string& value) : Property (std::move (data)) {
 	this->PropertyColor::update (value, UpdateSource::Initialization);
     }

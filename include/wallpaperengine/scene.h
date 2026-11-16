@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define LWE_SCENE_ABI_VERSION 1u
+#define LWE_SCENE_ABI_VERSION 2u
 
 typedef struct lwe_scene lwe_scene;
 typedef int32_t lwe_status;
@@ -42,6 +42,17 @@ typedef struct lwe_scene_options {
     void* (*get_proc_address) (void* userdata, const char* name);
 } lwe_scene_options;
 
+typedef struct lwe_scene_audio_spectrum {
+    float audio16[16];
+    float audio32[32];
+    float audio64[64];
+} lwe_scene_audio_spectrum;
+
+typedef struct lwe_scene_audio_bands {
+    lwe_scene_audio_spectrum left;
+    lwe_scene_audio_spectrum right;
+} lwe_scene_audio_bands;
+
 typedef struct lwe_scene_update {
     uint32_t struct_size;
     uint64_t generation;
@@ -60,9 +71,7 @@ typedef struct lwe_scene_update {
     lwe_string artwork_url;
     double duration;
     double position;
-    float audio16[16];
-    float audio32[32];
-    float audio64[64];
+    lwe_scene_audio_bands bands;
 } lwe_scene_update;
 
 typedef struct lwe_scene_target {
@@ -71,13 +80,22 @@ typedef struct lwe_scene_target {
     uint32_t flip_y;
 } lwe_scene_target;
 
+typedef struct lwe_scene_audio_monitor lwe_scene_audio_monitor;
+
+/* One owner thread for create, poll, and destroy. No GL context is required.
+ * Poll drives the default PulseAudio sink monitor without waiting for a
+ * connection or samples. An unavailable server is retried on later polls. */
+lwe_status lwe_scene_audio_monitor_create (lwe_scene_audio_monitor** out);
+lwe_status lwe_scene_audio_monitor_poll_stereo (lwe_scene_audio_monitor* monitor, lwe_scene_audio_bands* out);
+void lwe_scene_audio_monitor_destroy (lwe_scene_audio_monitor* monitor);
+
 /* CPU-only stage. No RenderContext, GL current, audio or live Scene is used.
  * Independent plans may be created concurrently. A plan is immutable; read calls
  * may overlap, but attach/destroy must run exclusively after all read/convert/program-set-prepare
  * calls and any other attach/destroy call on that plan finish.
  * Strings are copied. Properties are applied to the parsed snapshot before
  * enumeration. No shader syntax validation happens until roundtrip conversion.
- * Existing synchronous session ABI remains version 1, unchanged. */
+ * Attach uses the current session ABI version in its scene options. */
 #define LWE_SCENE_PLAN_VERSION 1u
 #define LWE_SCENE_PLAN_MAX_INPUT_BYTES (8u * 1024u * 1024u)
 #define LWE_BUFFER_TOO_SMALL 7
@@ -96,18 +114,79 @@ typedef struct lwe_scene_plan_options {
     uint32_t property_count; /* max 4096, each string max 1 MiB; all input strings total <=8 MiB */
 } lwe_scene_plan_options;
 lwe_status lwe_scene_plan_create (const lwe_scene_plan_options* options, lwe_scene_plan** out_plan);
-/* CPU-only preparation with the mandatory LWMP v1 mesh packet. The packet is
- * borrowed for the call. The host must derive each mesh and its source digest
- * from the same verified MDL. Native checks structure and authored references,
- * without opening the MDL. Imported meshes need external frame evaluation
- * before rendering. */
+/* CPU-only preparation with a mandatory LWMP v1 through v22 asset packet. The
+ * packet is borrowed for the call. The host must derive each mesh and its
+ * source digest from the same verified MDL. Native checks structure and
+ * authored references without opening the MDL. Imported meshes need external
+ * frame evaluation before rendering. LWMP v2 also supplies the authored
+ * object roster, construction and dependency slots, and optional Particle
+ * spritesheet grids. The child grids use object slots and authored child
+ * indices, independent of runtime instances. Optional imported Image models
+ * and authored Material passes and Effects supply validated planning metadata.
+ * An imported Scene Project supplies its scene filename, property defaults and types.
+ * Imported Scene object rows carry typed common data and authored fields used by
+ * native object-specific construction, without reopening the Scene document.
+ * External Particle definitions carry typed header data and authored behavior
+ * fields, in a table shared by all instances of each logical file. LWMP v3
+ * sends typed timeline playback and event frames for imported Scene settings.
+ * Each event payload is opaque UTF-8. The host must supply a JSON object
+ * with the same frame number as its event row and a string name. LWMP v4
+ * uses the same typed settings for imported Material constants. LWMP v5
+ * carries the authored Image effects and pass overrides in Scene object rows.
+ * LWMP v6 adds typed Text data, v7 adds typed Image data, and v8 adds typed Sound data.
+ * LWMP v9 adds typed settings for root Particle objects. LWMP v10 carries
+ * typed emitters for inline and external Particle definitions. LWMP v11 adds
+ * Particle renderer settings and control points. LWMP v12 adds typed
+ * Particle initializers and operators. LWMP v13 carries complete typed inline
+ * and external Particle definitions, including child descriptors. LWMP v14
+ * supplies typed external Particle references and omits object JSON. */
 lwe_status lwe_scene_plan_create_with_meshes_v1 (
     const lwe_scene_plan_options* options, const uint8_t* packet, size_t packet_size, lwe_scene_plan** out_plan
+);
+
+#define LWE_SCENE_PACKAGE_PROJECT 0u
+#define LWE_SCENE_PACKAGE_SCENE 1u
+#define LWE_SCENE_PACKAGE_GIFSCENE 2u
+#define LWE_SCENE_PACKAGE_COMMON 3u
+/* Return codes for package lookup callbacks. */
+#define LWE_SCENE_PACKAGE_FOUND 0
+#define LWE_SCENE_PACKAGE_MISSING 1
+#define LWE_SCENE_PACKAGE_LOOKUP_FAILED 2
+typedef struct lwe_scene_package_entry {
+    int32_t fd;
+    uint32_t reserved; /* Must be zero. */
+    uint64_t offset; /* Absolute offset within fd. */
+    uint64_t length;
+} lwe_scene_package_entry;
+typedef lwe_status (*lwe_scene_package_lookup) (
+    void* userdata, uint32_t mount, lwe_string name, lwe_scene_package_entry* out_entry
+);
+typedef struct lwe_scene_package_source {
+    uint32_t struct_size;
+    uint32_t mount_mask; /* One bit per LWE_SCENE_PACKAGE_* mount ID. */
+    lwe_scene_package_lookup lookup;
+    void* userdata;
+} lwe_scene_package_source;
+/* Like the meshes entry point, with PKG lookups from the host. The source
+ * descriptor is copied. Provide a lookup callable on preparation and render
+ * threads, and keep userdata and returned file descriptors alive until the plan
+ * or, after attachment, the scene is destroyed. Native neither closes these
+ * descriptors nor changes their file position. Names are borrowed root-relative
+ * bytes for the callback duration. For FOUND, write one entry backed by a
+ * readable regular file. Absent package bits select directory-only mounts.
+ * The scene.pkg and gifscene.pkg paths are optional. */
+lwe_status lwe_scene_plan_create_with_packages_v1 (
+    const lwe_scene_plan_options* options, const uint8_t* packet, size_t packet_size,
+    const lwe_scene_package_source* packages, lwe_scene_plan** out_plan
 );
 lwe_status lwe_scene_plan_count (const lwe_scene_plan* plan, uint32_t* count);
 /* One UTF-8 JSON object including generation, pass_id, variant_id, shader,
  * vertex, fragment, transform_version, roundtrip_required, output and declared
- * connections. Pass IDs use authored indices, unaffected by visibility changes.
+ * connections. default_texture_files is the sorted list of distinct file names
+ * from sampler defaults in both stages, after native shader preprocessing.
+ * TEX rows already imported into the plan are omitted.
+ * Names omit the materials/ prefix and .tex suffix. Pass IDs use authored
+ * indices, unaffected by visibility changes.
  * variant_id is SHA-256 over length-prefixed source pairs and transform/output
  * conditions, independent of generation and object order. A cache must additionally
  * key the selected compiler/toolchain version.
@@ -122,6 +201,11 @@ lwe_status lwe_scene_plan_count (const lwe_scene_plan* plan, uint32_t* count);
 lwe_status lwe_scene_plan_copy_variant (
     const lwe_scene_plan* plan, uint32_t index, char* buffer, size_t capacity, size_t* required
 );
+/* Before attachment, add TEX rows from a LWMP v2 or v15 packet with only flag 256
+ * and zero object and mesh counts. The generation must match the plan.
+ * The call takes exclusive access and may succeed once. Rows are copied, and duplicate names
+ * already present in the plan reject the entire packet. */
+lwe_status lwe_scene_plan_add_textures_v1 (lwe_scene_plan* plan, const uint8_t* packet, size_t packet_size);
 /* NULL handle is accepted, pointer is nulled; no GL context required. */
 lwe_status lwe_scene_plan_destroy (lwe_scene_plan** plan);
 
@@ -255,11 +339,11 @@ lwe_status lwe_scene_attach_managed_audio_v1 (
  * are live. The host owns context, FBO and presentation.
  * GL state is clobbered; see docs/SCENE_ABI.md for the complete contract. */
 lwe_status lwe_scene_create (const lwe_scene_options* options, lwe_scene** out_scene);
-/* Synchronous, owner-thread CPU evaluation. Input is LWET v1 kind 3;
- * output must be an exact LWET v1 kind 2 packet for that input frame.
+/* Synchronous, owner-thread CPU evaluation. Input is LWET v5 kind 3;
+ * output must be an exact LWET v2 kind 2 packet for that input frame.
  * Buffers belong to native and are valid only during the callback. No callback
  * may retain buffers, throw/unwind, or reenter any API on the same session. */
-#define LWE_SCENE_EVALUATOR_VERSION 1u
+#define LWE_SCENE_EVALUATOR_VERSION 6u
 typedef lwe_status (*lwe_scene_evaluate_callback) (
     void* userdata, const uint8_t* input, size_t input_size, uint8_t* output, size_t output_capacity,
     size_t* output_size
@@ -281,6 +365,283 @@ typedef struct lwe_scene_evaluator_v1 {
  * Callback failure makes that frame non-retryable; a new update may recover.
  * There is no fallback to legacy evaluation after installation. */
 lwe_status lwe_scene_set_evaluator_v1 (lwe_scene* scene, const lwe_scene_evaluator_v1* evaluator);
+
+/* Synchronous numeric uniform evaluation. Set present to zero for a static
+ * binding, or to one and fill the four components of values. */
+typedef lwe_status (*lwe_scene_uniform_callback) (
+    void* userdata, int32_t object_id, lwe_string pass, lwe_string name, float time,
+    float* values, uint8_t* present
+);
+lwe_status lwe_scene_set_uniform_evaluator_v1 (
+    lwe_scene* scene, uint64_t generation, lwe_scene_uniform_callback evaluate, void* userdata
+);
+
+/* Synchronous visibility sampling at time seconds on the started timeline.
+ * effect_index is the authored index within image_id. current is the live
+ * setting before evaluation, either zero or one. Set present to zero to keep
+ * current, or one and fill value with zero or one. Script-written settings
+ * keep their current value without invoking the callback. Install once before
+ * the first render. Do not retain output pointers, unwind, or reenter the
+ * session. Keep the callback and userdata valid until stop/destroy. */
+typedef lwe_status (*lwe_scene_effect_visibility_callback) (
+    void* userdata, int32_t image_id, uint32_t effect_index, float time, uint32_t current,
+    uint32_t* value, uint32_t* present
+);
+lwe_status lwe_scene_set_effect_visibility_evaluator_v1 (
+    lwe_scene* scene, uint64_t generation, lwe_scene_effect_visibility_callback evaluate, void* userdata
+);
+
+typedef struct lwe_scene_timeline_event_cursor {
+    double cycle;
+    size_t next;
+} lwe_scene_timeline_event_cursor;
+typedef struct lwe_scene_timeline_event_range {
+    double cycle;
+    size_t first;
+    size_t count;
+} lwe_scene_timeline_event_range;
+/* Select elapsed events from sorted due frames. Mode is single (0), loop (1),
+ * or mirror (2). Return contiguous ranges in delivery order. The callback is
+ * synchronous and may not retain pointers, unwind, or reenter the session. */
+typedef lwe_status (*lwe_scene_timeline_event_selector) (
+    uint32_t mode, uint32_t fps, uint32_t length, float elapsed,
+    const uint64_t* due_frames, size_t event_count, lwe_scene_timeline_event_cursor* cursor,
+    lwe_scene_timeline_event_range* ranges, size_t capacity, size_t* written
+);
+lwe_status lwe_scene_set_timeline_event_selector_v1 (
+    lwe_scene* scene, uint64_t generation, lwe_scene_timeline_event_selector select_events
+);
+
+/* Synchronous owner-thread Particle evaluation for one emitter or operator.
+ * A caller sets rate to 0 for audio-only evaluation. Mode 0 ignores the bands.
+ * Carry is the previous fractional emission and capacity limits this step.
+ * The callback must fill the output and may not retain pointers, unwind, or
+ * reenter the session. Install once before the first render. The callback and
+ * userdata must remain valid until stop/destroy. */
+#define LWE_SCENE_PARTICLE_EVALUATOR_VERSION 9u
+typedef struct lwe_scene_particle_input {
+    double carry;
+    double rate;
+    float delta_time;
+    uint32_t available;
+    int32_t audio_mode;
+    int32_t first_band;
+    int32_t last_band;
+    float lower_bound;
+    float upper_bound;
+    float exponent;
+    float bands[16];
+} lwe_scene_particle_input;
+typedef struct lwe_scene_particle_output {
+    double carry;
+    float response;
+    uint32_t emit_count;
+} lwe_scene_particle_output;
+typedef lwe_status (*lwe_scene_particle_callback) (
+    void* userdata, const lwe_scene_particle_input* input, lwe_scene_particle_output* output
+);
+/* Age sets age and expired before operators run. Move and Rotate run in authored
+ * order, including a slot on its expiry frame. For Rotate, position and velocity
+ * carry the Euler angles in radians and angular velocity, and gravity carries
+ * angular force in the same axes. The renderer compacts expired slots after
+ * the operators and child events. */
+#define LWE_PARTICLE_AGE 1u
+#define LWE_PARTICLE_MOVE 2u
+#define LWE_PARTICLE_ROTATE 3u
+#define LWE_PARTICLE_ATTRACT 4u
+#define LWE_PARTICLE_VORTEX 5u
+#define LWE_PARTICLE_TURBULENCE 6u
+/* A force field updates linear velocity. The renderer resolves the control
+ * point position and the authored offsets before calling the evaluator. */
+typedef struct lwe_scene_particle_force {
+    float center[3];
+    float axis[3];
+    float mask[3];
+    uint32_t flags;
+    float response;
+    float strength;
+    float threshold;
+    float distance_inner;
+    float distance_outer;
+    float speed_inner;
+    float speed_outer;
+    float center_force;
+    float ring_radius;
+    float ring_width;
+    float ring_pull_distance;
+    float ring_pull_force;
+    float noise_scale;
+    /* Turbulence starts its phase at noise_offset and adds sample * noise_phase_delta.
+     * Its strength starts at strength and adds sample * noise_speed_delta. */
+    float noise_offset;
+    float noise_phase_delta;
+    float noise_speed_delta;
+} lwe_scene_particle_force;
+typedef struct lwe_scene_particle_step {
+    uint32_t operation;
+    float delta_time;
+    float gravity[3];
+    float drag;
+    float speed;
+    lwe_scene_particle_force force;
+} lwe_scene_particle_step;
+typedef struct lwe_scene_particle_row {
+    float position[3];
+    float velocity[3];
+    float age;
+    float lifetime;
+    uint32_t alive;
+    uint32_t expired;
+    float turbulence_sample; /* One sample in [0, 1) per birth. */
+} lwe_scene_particle_row;
+typedef lwe_status (*lwe_scene_particle_step_callback) (
+    void* userdata, const lwe_scene_particle_step* input, lwe_scene_particle_row* rows, uint32_t count
+);
+/* Sample the lifetime curve from each active particle's initial value. Linear
+ * interpolates the three multiplier lanes. Fade uses only the time bounds for
+ * its fade-in and fade-out. Scalar properties use the first lane. */
+#define LWE_PARTICLE_CURVE_LINEAR 1u
+#define LWE_PARTICLE_CURVE_FADE 2u
+typedef struct lwe_scene_particle_curve {
+    uint32_t kind;
+    float start_time;
+    float end_time;
+    float start[3];
+    float end[3];
+} lwe_scene_particle_curve;
+typedef struct lwe_scene_particle_curve_row {
+    float age;
+    float lifetime;
+    float initial[3];
+    float value[3];
+} lwe_scene_particle_curve_row;
+typedef lwe_status (*lwe_scene_particle_curve_callback) (
+    void* userdata, const lwe_scene_particle_curve* input, lwe_scene_particle_curve_row* rows, uint32_t count
+);
+/* The renderer supplies the seeded oscillator state. Scalar uses lane 0 as
+ * the base value and returns the sampled value. Position uses all three
+ * amplitudes and returns the per-frame displacement in each axis. */
+#define LWE_PARTICLE_OSCILLATE_SCALAR 1u
+#define LWE_PARTICLE_OSCILLATE_POSITION 2u
+typedef struct lwe_scene_particle_oscillation {
+    uint32_t kind;
+    float scale_min;
+    float scale_max;
+    float delta_time;
+    float mask[3];
+    float speed;
+} lwe_scene_particle_oscillation;
+typedef struct lwe_scene_particle_oscillation_row {
+    float age;
+    float frequency[3];
+    float phase[3];
+    float amplitude[3];
+    float value[3];
+} lwe_scene_particle_oscillation_row;
+typedef lwe_status (*lwe_scene_particle_oscillation_callback) (
+    void* userdata, const lwe_scene_particle_oscillation* input, lwe_scene_particle_oscillation_row* rows, uint32_t count
+);
+#define LWE_PARTICLE_CHILD_SKIP 0u
+#define LWE_PARTICLE_CHILD_SPAWN 1u
+#define LWE_PARTICLE_CHILD_FOLLOW 2u
+typedef struct lwe_scene_particle_event_row {
+    uint64_t active;
+    uint64_t capacity;
+    float probability;
+    uint32_t death;
+    uint32_t follow;
+    uint32_t action;
+} lwe_scene_particle_event_row;
+typedef float (*lwe_scene_particle_draw_random) (void* random_context);
+/* Process authored descriptors in order for one birth/death. Births use each
+ * row's capacity. Deaths share capacity and draw once per visited death row. */
+typedef lwe_status (*lwe_scene_particle_events_callback) (
+    void* userdata, uint32_t death, lwe_scene_particle_event_row* rows, uint32_t count,
+    lwe_scene_particle_draw_random draw, void* random_context
+);
+typedef struct lwe_scene_particle_follow_source {
+    uint64_t id;
+    float position[3];
+    uint32_t alive;
+} lwe_scene_particle_follow_source;
+typedef struct lwe_scene_particle_follow_row {
+    uint64_t id;
+    float position[3];
+    uint32_t attached;
+} lwe_scene_particle_follow_row;
+/* Sources are sorted by ID and keep their post-operator position through
+ * expiry. Keep the previous position when a followed ID is absent. */
+typedef lwe_status (*lwe_scene_particle_follow_callback) (
+    void* userdata, const lwe_scene_particle_follow_source* sources, uint32_t source_count,
+    lwe_scene_particle_follow_row* rows, uint32_t count
+);
+/* The renderer supplies samples in authored order from its existing RNG.
+ * Return the initialized attribute or the velocity contribution in value. */
+#define LWE_PARTICLE_INIT_PRODUCT 1u
+#define LWE_PARTICLE_INIT_VELOCITY 2u
+#define LWE_PARTICLE_INIT_SIZE 3u
+#define LWE_PARTICLE_INIT_ANGULAR 4u
+#define LWE_PARTICLE_INIT_SEQUENCE 5u
+#define LWE_PARTICLE_INIT_TURBULENT 6u
+typedef struct lwe_scene_particle_initializer {
+    uint32_t kind;
+    float sample[3];
+    float min[3];
+    float max[3];
+    float multiplier[3];
+    float position[3];
+    float forward[3];
+    float right[3];
+    float exponent;
+    float phase;
+    float time_offset;
+    float scale;
+    float angle;
+    uint32_t flags;
+    uint32_t sequence_index;
+    uint32_t sequence_count;
+} lwe_scene_particle_initializer;
+typedef lwe_status (*lwe_scene_particle_initializer_callback) (
+    void* userdata, const lwe_scene_particle_initializer* input, float (*value)[3]
+);
+typedef struct lwe_scene_particle_evaluator_v1 {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    uint64_t generation;
+    lwe_scene_particle_callback evaluate;
+    lwe_scene_particle_step_callback step;
+    lwe_scene_particle_curve_callback curve;
+    lwe_scene_particle_oscillation_callback oscillate;
+    lwe_scene_particle_events_callback events;
+    lwe_scene_particle_follow_callback follow;
+    lwe_scene_particle_initializer_callback initialize;
+    void* userdata;
+} lwe_scene_particle_evaluator_v1;
+lwe_status lwe_scene_set_particle_evaluator_v1 (lwe_scene* scene, const lwe_scene_particle_evaluator_v1* evaluator);
+
+/* Sample sprite-sheet frame coordinates (including the blend fraction) from
+ * particle age and lifetime. Each active row is passed before expiry
+ * compaction, so age can reach or exceed lifetime. Set frame in [0, frames)
+ * for every row. Install once before the first render. The callback and
+ * userdata must remain valid until stop/destroy. Do not retain pointers,
+ * unwind, or reenter the scene from the callback. */
+#define LWE_PARTICLE_ANIMATION_SEQUENCE 1u
+typedef struct lwe_scene_particle_animation {
+    uint32_t frames;
+    uint32_t mode;
+    float speed;
+} lwe_scene_particle_animation;
+typedef struct lwe_scene_particle_animation_row {
+    float age;
+    float lifetime;
+    float frame;
+} lwe_scene_particle_animation_row;
+typedef lwe_status (*lwe_scene_particle_animation_callback) (
+    void* userdata, const lwe_scene_particle_animation* input, lwe_scene_particle_animation_row* rows, uint32_t count
+);
+lwe_status lwe_scene_set_particle_animation_evaluator_v1 (
+    lwe_scene* scene, uint64_t generation, lwe_scene_particle_animation_callback evaluate, void* userdata
+);
 
 lwe_status lwe_scene_update_frame (lwe_scene* scene, const lwe_scene_update* update);
 lwe_status lwe_scene_render (lwe_scene* scene, const lwe_scene_target* target);

@@ -6,6 +6,7 @@
 #include "WallpaperEngine/VideoPlayback/MPV/GLPlayer.h"
 
 #include <GL/glew.h>
+#include <functional>
 #include <glm/vec4.hpp>
 #include <memory>
 #include <mpv/client.h>
@@ -22,7 +23,7 @@ using namespace WallpaperEngine::VideoPlayback::MPV;
  */
 class CTexture final : public TextureProvider, public Helpers::ContextAware {
 public:
-    explicit CTexture (RenderContext& context, TextureUniquePtr header);
+    CTexture (RenderContext& context, TextureUniquePtr header, std::function<void (Texture&)> loadSpritesheet);
     ~CTexture () override;
 
     [[nodiscard]] GLuint getTextureID (uint32_t imageIndex) const override;
@@ -65,6 +66,7 @@ private:
      * @return The texture header
      */
     [[nodiscard]] const Texture& getHeader () const;
+    [[nodiscard]] const Texture& getSpritesheet () const;
 
     /**
      * Calculate's texture's resolution vec4
@@ -81,6 +83,7 @@ private:
 
     /** The texture header */
     TextureUniquePtr m_header;
+    mutable std::function<void (Texture&)> m_loadSpritesheet;
     /** OpenGL's texture ID */
     std::vector<GLuint> m_textureID;
     /** Resolution vector of the texture */

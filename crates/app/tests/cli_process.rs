@@ -128,3 +128,17 @@ fn unmapped_run_does_not_claim_product_playback_success() {
             .contains("unsupported_operation")
     );
 }
+
+#[test]
+fn live_property_command_reaches_the_daemon_without_a_wallpaper_argument() {
+    let fixture = Fixture::new();
+    let output = fixture
+        .command()
+        .args(["--screen-root", "DP-1", "--set-property", "position=100"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let error = String::from_utf8(output.stderr).unwrap();
+    assert!(error.contains("request rejected"), "{error}");
+    assert!(error.contains("unsupported_operation"), "{error}");
+}

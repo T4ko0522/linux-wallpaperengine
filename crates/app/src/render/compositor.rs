@@ -22,16 +22,18 @@ uniform sampler2D first_layer;
 uniform sampler2D second_layer;
 uniform vec2 weights;
 uniform vec2 top_left;
+uniform vec4 crop;
 layout(location = 0) out vec4 color;
 void main() {
+    vec2 canvas_uv = crop.xy + uv * crop.zw;
     vec3 rgb = vec3(0.0);
     // CEF already premultiplies RGB. Each weighted layer is over black.
     if (weights.x > 0.0) {
-        vec2 coord = vec2(uv.x, mix(uv.y, 1.0 - uv.y, top_left.x));
+        vec2 coord = vec2(canvas_uv.x, mix(canvas_uv.y, 1.0 - canvas_uv.y, top_left.x));
         rgb += texture(first_layer, coord).rgb * weights.x;
     }
     if (weights.y > 0.0) {
-        vec2 coord = vec2(uv.x, mix(uv.y, 1.0 - uv.y, top_left.y));
+        vec2 coord = vec2(canvas_uv.x, mix(canvas_uv.y, 1.0 - canvas_uv.y, top_left.y));
         rgb += texture(second_layer, coord).rgb * weights.y;
     }
     color = vec4(rgb, 1.0);
@@ -341,6 +343,7 @@ pub(super) struct Compositor {
     samplers: [NativeUniformLocation; 2],
     weights: NativeUniformLocation,
     top_left: NativeUniformLocation,
+    crop: NativeUniformLocation,
 }
 
 impl Compositor {
@@ -361,6 +364,7 @@ impl Compositor {
         ];
         let weights = uniform(reflection, "weights", glow::FLOAT_VEC2)?;
         let top_left = uniform(reflection, "top_left", glow::FLOAT_VEC2)?;
+        let crop = uniform(reflection, "crop", glow::FLOAT_VEC4)?;
         if !reflection
             .fragment_outputs()
             .iter()
@@ -412,6 +416,7 @@ impl Compositor {
             samplers,
             weights,
             top_left,
+            crop,
         })
     }
 
@@ -422,6 +427,7 @@ impl Compositor {
         proof: &RenderContext<'_>,
         size: BufferSize,
         layers: &[(&Texture, f32)],
+        crop: [f32; 4],
     ) -> Result<()> {
         let completed = self.binding.completed_program(proof, &self.lease)?;
         let program =
@@ -462,6 +468,7 @@ impl Compositor {
                 }
                 gl.uniform_2_f32(Some(&self.weights), weights[0], weights[1]);
                 gl.uniform_2_f32(Some(&self.top_left), top_left[0], top_left[1]);
+                gl.uniform_4_f32(Some(&self.crop), crop[0], crop[1], crop[2], crop[3]);
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 for unit in [1, 0] {
                     gl.active_texture(glow::TEXTURE0 + unit);

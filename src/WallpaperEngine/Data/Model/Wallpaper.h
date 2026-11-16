@@ -102,6 +102,7 @@ struct SceneData {
 	    UserSettingUniquePtr nearz;
 	    UserSettingUniquePtr farz;
 	    UserSettingUniquePtr fov;
+	    UserSettingUniquePtr zoom {};
 	} projection;
     } camera;
 

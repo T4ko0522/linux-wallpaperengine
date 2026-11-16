@@ -400,6 +400,17 @@ impl<R: GpuResources> WaylandHost<R> {
             self.resources.as_mut(),
         )
     }
+    /// Access share-group resources through the pbuffer after a surface retires.
+    pub fn access_group_resources<T>(
+        &mut self,
+        operation: impl FnOnce(RenderContext<'_>, &mut R) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let (Some(gpu), Some(resources)) = (&self.gpu, &mut self.resources) else {
+            return Ok(None);
+        };
+        gpu.current(None)?;
+        operation(RenderContext::new(gpu, &self.program_gpu_budget), resources).map(Some)
+    }
     /// Runtime updates the one span session once, then calls this for its output
     /// targets. No update/audio callback is run by the platform.
     pub fn render<T>(

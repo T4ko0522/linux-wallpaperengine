@@ -43,6 +43,48 @@ fn rejects_grid_rounding_outside_u32_instead_of_saturating() {
     assert!(s.for_texture_size(96, u32::MAX).is_err());
 }
 
+#[test]
+fn selects_an_authored_sequence_and_clamps_the_shader_neighbor_at_the_last_frame() {
+    let input = br#"{"spritesheetsequences":[
+        {"frames":2,"width":32,"height":32,"duration":1},
+        {"frames":4,"width":16,"height":32,"duration":2}
+    ]}"#;
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(4096, &cancel);
+    let raw = RawTexMetadata::parse(input, limits(), &mut budget).unwrap();
+    let selected = raw.sequence(1, &budget).unwrap().unwrap();
+    let sheet = selected.for_texture_size(64, 32).unwrap().unwrap();
+    assert_eq!((sheet.cols, sheet.rows, sheet.frames), (4, 1, 4));
+    let sample = sheet.sample_loop(0.875, 2.0).unwrap();
+    assert_eq!((sample.frame, sample.next_frame, sample.blend), (3, 3, 0.5));
+    let wrapped = sheet.sample_loop(1.0, 2.0).unwrap();
+    assert_eq!(
+        (wrapped.frame, wrapped.next_frame, wrapped.blend),
+        (0, 1, 0.0)
+    );
+    assert!(raw.sequence(2, &budget).unwrap().is_none());
+}
+
+#[test]
+fn sampling_rejects_invalid_timing_and_grid_and_keeps_single_frame_constant() {
+    let mut sheet = wallpaperengine_scene::input::TexSpritesheet {
+        cols: 1,
+        rows: 1,
+        frames: 1,
+        duration: 1.0,
+    };
+    let sample = sheet.sample_loop(0.8, 1.0).unwrap();
+    assert_eq!((sample.frame, sample.next_frame, sample.blend), (0, 0, 0.0));
+    assert!(sheet.sample_loop(-0.1, 1.0).is_none());
+    assert!(sheet.sample_loop(0.1, f32::NAN).is_none());
+    assert!(sheet.sample_loop(0.1, 0.0).is_none());
+    sheet.frames = 2;
+    assert!(sheet.sample_loop(0.1, 1.0).is_none());
+    sheet.frames = 1;
+    sheet.duration = 0.0;
+    assert!(sheet.sample_loop(0.1, 1.0).is_none());
+}
+
 fn patch_json(
     metadata: wallpaperengine_scene::input::TexMetadata,
     width: u32,

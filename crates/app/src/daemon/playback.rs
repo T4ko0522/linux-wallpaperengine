@@ -1,13 +1,12 @@
-//! Product Scene/Web activation. Settings metadata precedes any render owner.
-use super::threaded_backend::{ShutdownState, ThreadedBackend};
+//! Product desktop playback activation. Settings metadata precedes any render owner.
+use super::threaded_backend::{RenderWorker, ShutdownReceipt, ShutdownState, ThreadedBackend};
 use super::{Backend, BackendCommand, BackendEvent, Clock, Execution, SettingsExecution};
 use crate::render::scene_backend::{
-    SceneBackend, SceneCatalog,
+    SceneBackend, SceneCatalog, SharedSceneHost,
     av_trace::{self, AvTrace},
 };
 use std::{
-    cell::OnceCell,
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io,
     path::{Path, PathBuf},
     sync::mpsc,
@@ -23,13 +22,13 @@ use wallpaperengine_scene::{Budget, Preparation};
 
 type Capabilities = Box<dyn Fn(&Operation) -> bool>;
 
-fn output(operation: &Operation) -> Option<&OutputId> {
-    let outputs = match operation {
-        Operation::Select {
-            target: SelectionTarget::Independent { outputs },
-            ..
-        }
-        | Operation::Stop {
+const MAX_GROUPS: usize = 16;
+const MAX_GROUP_OUTPUTS: usize = 16;
+
+fn outputs(operation: &Operation) -> Option<&[OutputId]> {
+    match operation {
+        Operation::Select { target, .. } => Some(target.outputs()),
+        Operation::Stop {
             targets: Targets::Outputs { outputs },
         }
         | Operation::Resume {
@@ -37,19 +36,29 @@ fn output(operation: &Operation) -> Option<&OutputId> {
         }
         | Operation::Retry {
             targets: Targets::Outputs { outputs },
-        } => outputs,
-        _ => return None,
-    };
-    (outputs.len() == 1).then(|| &outputs[0])
+        }
+        | Operation::SetProperty {
+            targets: Targets::Outputs { outputs },
+            ..
+        } => Some(outputs),
+        _ => None,
+    }
 }
+
 pub fn supported(operation: &Operation) -> bool {
     match operation {
-        Operation::Select { wallpaper, .. } => {
-            output(operation).is_some() && SceneCatalog::product().supports(wallpaper)
+        Operation::Select { target, wallpaper } => {
+            let size = target.outputs().len();
+            (match target {
+                SelectionTarget::Independent { .. } => size == 1,
+                SelectionTarget::Span { .. } => (2..=MAX_GROUP_OUTPUTS).contains(&size),
+            }) && SceneCatalog::product().supports(wallpaper)
         }
-        Operation::Stop { .. } | Operation::Resume { .. } | Operation::Retry { .. } => {
-            output(operation).is_some()
-        }
+        Operation::Stop { .. }
+        | Operation::Resume { .. }
+        | Operation::Retry { .. }
+        | Operation::SetProperty { .. } => outputs(operation)
+            .is_some_and(|outputs| (1..=MAX_GROUP_OUTPUTS).contains(&outputs.len())),
         Operation::Cancel { .. } | Operation::RetrySave { .. } => true,
         _ => false,
     }
@@ -59,6 +68,32 @@ fn supports_with_audio(operation: &Operation, has_audio: bool) -> bool {
     supported(operation)
         && (has_audio
             || !matches!(operation, Operation::Select { wallpaper, .. } if wallpaper.playback.audio_enabled))
+}
+
+fn group_target(snapshot: &settings::Snapshot, output: &OutputId) -> SelectionTarget {
+    match snapshot
+        .assignments
+        .get(output)
+        .map(|assignment| &assignment.ownership)
+    {
+        Some(ownership @ settings::Ownership::Span { .. }) => SelectionTarget::Span {
+            outputs: snapshot
+                .assignments
+                .iter()
+                .filter(|(_, assignment)| &assignment.ownership == ownership)
+                .map(|(output, _)| output.clone())
+                .collect(),
+        },
+        _ => SelectionTarget::Independent {
+            outputs: vec![output.clone()],
+        },
+    }
+}
+
+type Groups = BTreeMap<Vec<OutputId>, Group>;
+struct Group {
+    execution: SettingsExecution<Owner>,
+    state: StateHub,
 }
 
 /// Configuration-directory selection does not inspect playback or display devices.
@@ -80,18 +115,20 @@ pub fn settings_directory() -> io::Result<PathBuf> {
 
 pub struct Playback {
     audio: Option<AudioClient>,
-    store: Option<SettingsStore>,
+    store: SettingsStore,
     snapshot: settings::Snapshot,
-    execution: Option<SettingsExecution<Owner>>,
-    pinned: Option<OutputId>,
+    groups: Groups,
+    retired: Vec<Group>,
+    renderer: Option<RenderOwner>,
     activation_error: Option<String>,
     failed: Vec<Dispatch>,
+    cancel_dispatches: Vec<(Dispatch, RequestKey)>,
     failed_keys: Vec<RequestKey>,
-    metadata_published: bool,
     restore: bool,
     metadata: Option<Metadata>,
     next_read: Instant,
     metadata_error: Option<ProtocolError>,
+    publication_error: Option<ProtocolError>,
 }
 impl Playback {
     /// Called only after the socket lock, before the control loop.
@@ -102,73 +139,119 @@ impl Playback {
         let snapshot = store.read().map_err(io::Error::other)?;
         Ok(Self {
             audio: None,
-            store: Some(store),
+            store,
             snapshot,
-            execution: None,
-            pinned: None,
+            groups: BTreeMap::new(),
+            retired: Vec::new(),
+            renderer: None,
             activation_error: None,
             failed: vec![],
+            cancel_dispatches: vec![],
             failed_keys: vec![],
-            metadata_published: false,
             restore,
             metadata: Some(metadata),
             next_read: Instant::now(),
             metadata_error: None,
+            publication_error: None,
         })
     }
     pub fn with_audio_client(mut self, audio: AudioClient) -> Self {
         self.audio = Some(audio);
         self
     }
-    fn audio_available(&self, operation: &Operation) -> bool {
-        if self.audio.is_some() {
-            return true;
+    fn target(&self, operation: &Operation) -> Option<SelectionTarget> {
+        if let Operation::Select { target, .. } = operation {
+            return Some(target.clone());
         }
-        match operation {
-            Operation::Select { wallpaper, .. } => !wallpaper.playback.audio_enabled,
-            Operation::Resume { .. } | Operation::Retry { .. } => {
-                let snapshot = self
-                    .execution
-                    .as_ref()
-                    .map_or(&self.snapshot, SettingsExecution::visible_snapshot);
-                output(operation)
-                    .and_then(|id| snapshot.assignments.get(id))
-                    .is_none_or(|a| !a.wallpaper.playback.audio_enabled)
+        let outputs = outputs(operation)?;
+        if matches!(
+            operation,
+            Operation::Stop { .. } | Operation::SetProperty { .. }
+        ) {
+            let mut key = outputs.to_vec();
+            key.sort_unstable();
+            if let Some(group) = self.groups.get(&key) {
+                return Some(group.execution.backend().target.clone());
             }
-            _ => true,
+        }
+        let first = outputs.first()?;
+        let target = group_target(&self.snapshot, first);
+        if target.outputs().len() == outputs.len()
+            && target
+                .outputs()
+                .iter()
+                .all(|output| outputs.contains(output))
+        {
+            Some(target)
+        } else {
+            None
         }
     }
-    fn activate(&mut self, output: OutputId, restore: bool) {
-        let Some(store) = self.store.take() else {
-            return;
-        };
-        self.metadata = None;
+
+    fn group_key(target: &SelectionTarget) -> Vec<OutputId> {
+        let mut outputs = target.outputs().to_vec();
+        outputs.sort_unstable();
+        outputs
+    }
+
+    fn route(&self, operation: &Operation) -> Option<Vec<OutputId>> {
+        if let Operation::Cancel { target } | Operation::RetrySave { target, .. } = operation {
+            return self
+                .groups
+                .iter()
+                .find(|(_, group)| group.execution.handles(target))
+                .map(|(key, _)| key.clone());
+        }
+        self.target(operation)
+            .map(|target| Self::group_key(&target))
+    }
+
+    fn activate(&mut self, target: SelectionTarget, restore: bool) -> io::Result<()> {
+        let key = Self::group_key(&target);
+        if self.groups.contains_key(&key) {
+            return Ok(());
+        }
         let owner = Owner {
             trace: av_trace::optional("control").map(ControlAvTrace::new),
             audio: self.audio.clone(),
-            output: output.clone(),
+            target: target.clone(),
+            renderer: self.renderer.as_ref().map(RenderOwner::registration),
             settings: self.snapshot.general.clone(),
             backend: None,
+            retirement: None,
             failed: VecDeque::new(),
             observed: false,
             shutdown_failed: false,
         };
-        let result = if restore {
-            SettingsExecution::new(output.clone(), store, owner).map(|mut execution| {
-                execution.require_single_restore();
-                execution
-            })
-        } else {
-            SettingsExecution::dormant(output.clone(), store, owner, self.snapshot.clone())
-        };
-        match result {
-            Ok(execution) => {
-                self.execution = Some(execution);
-            }
-            Err(error) => self.activation_error = Some(error.to_string()),
-        }
+        let execution = SettingsExecution::group(
+            target,
+            self.store.clone(),
+            owner,
+            self.snapshot.clone(),
+            restore,
+        )?;
+        let state = StateHub::new(
+            BootId::new("playback-group").unwrap(),
+            wallpaperengine_runtime::Limits::default(),
+        );
+        self.groups.insert(key, Group { execution, state });
+        Ok(())
     }
-    fn publish_metadata(&self, hub: &mut StateHub) -> Result<(), ErrorCode> {
+
+    fn ensure_renderer(&mut self) -> io::Result<()> {
+        if self.renderer.is_none() {
+            self.renderer = Some(RenderOwner::start()?);
+        }
+        Ok(())
+    }
+
+    fn retire_group(&mut self, key: &[OutputId]) {
+        let mut group = self.groups.remove(key).expect("existing group");
+        group.execution.begin_retirement();
+        self.retired.push(group);
+    }
+
+    fn metadata_outputs(&self) -> Result<BTreeMap<OutputId, OutputState>, ErrorCode> {
         // Bound each expansion before retaining it; an offline span can otherwise
         // multiply a settings document into an unbounded wire snapshot.
         let ids = self
@@ -177,38 +260,13 @@ impl Playback {
             .keys()
             .chain(self.snapshot.intents.keys())
             .collect::<std::collections::BTreeSet<_>>();
-        let mut outputs = Vec::new();
+        let mut outputs = BTreeMap::new();
         let mut bytes: usize = 64 * 1024;
         for id in ids {
             let saved = match self.snapshot.assignments.get(id) {
                 None => None,
                 Some(assignment) => {
-                    let target = match &assignment.ownership {
-                        settings::Ownership::Independent => SelectionTarget::Independent {
-                            outputs: vec![id.clone()],
-                        },
-                        settings::Ownership::Span { .. } => {
-                            let members = self
-                                .snapshot
-                                .assignments
-                                .iter()
-                                .filter(|(_, a)| a.ownership == assignment.ownership)
-                                .map(|(id, _)| id)
-                                .collect::<Vec<_>>();
-                            let member_bytes = members
-                                .iter()
-                                .try_fold(0usize, |n, id| {
-                                    serde_json::to_vec(id).map(|v| n.saturating_add(v.len()))
-                                })
-                                .map_err(|_| ErrorCode::InvalidMessage)?;
-                            if member_bytes > MAX_BODY_BYTES / 2 {
-                                return Err(ErrorCode::CapacityExceeded);
-                            }
-                            SelectionTarget::Span {
-                                outputs: members.into_iter().cloned().collect(),
-                            }
-                        }
-                    };
+                    let target = group_target(&self.snapshot, id);
                     Some(Assignment {
                         target,
                         wallpaper: assignment.wallpaper.clone(),
@@ -244,154 +302,240 @@ impl Playback {
             if bytes > MAX_BODY_BYTES {
                 return Err(ErrorCode::CapacityExceeded);
             }
-            outputs.push(state);
+            outputs.insert(id.clone(), state);
         }
-        if hub.snapshot().outputs != outputs
-            || hub.snapshot().config_generation != self.snapshot.generation
+        Ok(outputs)
+    }
+    fn publish(&self, hub: &mut StateHub) -> Result<(), ErrorCode> {
+        let mut outputs = self.metadata_outputs()?;
+        let mut sessions = Vec::new();
+        for group in self.groups.values() {
+            let snapshot = group.state.snapshot();
+            for output in &snapshot.outputs {
+                let mut output = output.clone();
+                if let Some(metadata) = outputs.get(&output.output_id) {
+                    output.saved = metadata.saved.clone();
+                    output.saved_intent = metadata.saved_intent;
+                    output.request_generation =
+                        output.request_generation.max(metadata.request_generation);
+                }
+                outputs.insert(output.output_id.clone(), output);
+            }
+            sessions.extend(snapshot.sessions.iter().cloned());
+        }
+        let outputs = outputs.into_values().collect::<Vec<_>>();
+        let current = hub.snapshot();
+        if current.outputs != outputs
+            || current.sessions != sessions
+            || current.config_generation != self.snapshot.generation
         {
-            super::publish_state(hub, self.snapshot.generation, outputs, vec![])?;
+            super::publish_state(hub, self.snapshot.generation, outputs, sessions)?;
         }
         Ok(())
     }
 }
 impl Execution for Playback {
     fn shutdown(&mut self) -> io::Result<()> {
-        self.execution.as_mut().map_or(Ok(()), Execution::shutdown)
+        let mut result = Ok(());
+        for group in self.groups.values_mut().chain(&mut self.retired) {
+            result = group.execution.shutdown().and(result);
+        }
+        self.groups.clear();
+        self.retired.clear();
+        if let Some(renderer) = self.renderer.take() {
+            result = renderer.shutdown().and(result);
+        }
+        result
     }
+
     fn restart_required(&self) -> bool {
-        self.execution
-            .as_ref()
-            .is_some_and(Execution::restart_required)
+        self.groups
+            .values()
+            .chain(&self.retired)
+            .any(|group| group.execution.restart_required())
     }
+
     fn supports(&self, operation: &Operation) -> bool {
-        if !self.audio_available(operation) {
-            return false;
-        }
-        if let Some(execution) = &self.execution {
-            if self.pinned.is_some() || output(operation).is_none() {
-                return execution.supports(operation);
-            }
-        }
-        if !supported(operation) {
+        if !supports_with_audio(operation, self.audio.is_some()) {
             return false;
         }
         match operation {
-            Operation::Select { .. } | Operation::Stop { .. } => true,
+            Operation::Cancel { .. } | Operation::RetrySave { .. } => true,
             Operation::Resume { .. } | Operation::Retry { .. } => {
-                let snapshot = self
-                    .execution
-                    .as_ref()
-                    .map_or(&self.snapshot, SettingsExecution::visible_snapshot);
-                if matches!(operation, Operation::Retry { .. })
-                    && output(operation).is_some_and(|id| {
-                        snapshot.intents.get(id) == Some(&settings::PlaybackIntent::Stopped)
-                    })
-                {
-                    return false;
-                }
-                output(operation)
-                    .and_then(|id| snapshot.assignments.get(id))
-                    .is_some_and(|a| {
-                        a.ownership == settings::Ownership::Independent
-                            && SceneCatalog::product().supports(&a.wallpaper)
-                    })
+                self.target(operation).is_some_and(|target| {
+                    let output = &target.outputs()[0];
+                    if matches!(operation, Operation::Retry { .. })
+                        && self.snapshot.intents.get(output)
+                            == Some(&settings::PlaybackIntent::Stopped)
+                    {
+                        return false;
+                    }
+                    self.snapshot
+                        .assignments
+                        .get(output)
+                        .is_some_and(|assignment| {
+                            (self.audio.is_some() || !assignment.wallpaper.playback.audio_enabled)
+                                && SceneCatalog::product().supports(&assignment.wallpaper)
+                        })
+                })
             }
-            _ => false,
+            _ => self.target(operation).is_some(),
         }
     }
+
     fn admission(&self, operation: &Operation) -> Result<(), ErrorCode> {
-        if !self.audio_available(operation) {
+        if !self.supports(operation) {
             return Err(ErrorCode::UnsupportedOperation);
         }
-        let snapshot = self
-            .execution
-            .as_ref()
-            .map_or(&self.snapshot, SettingsExecution::visible_snapshot);
-        if output(operation)
-            .and_then(|id| snapshot.assignments.get(id))
-            .is_some_and(|a| a.ownership != settings::Ownership::Independent)
+        if self.metadata_error.is_some()
+            || self.activation_error.is_some()
+            || self.restart_required()
         {
-            return Err(ErrorCode::UnsupportedOperation);
+            return Err(ErrorCode::Io);
         }
-        if let Some(execution) = &self.execution {
-            if self.pinned.is_some() || execution.supports(operation) {
-                return execution.admission(operation);
+        if matches!(operation, Operation::RetrySave { .. }) && self.route(operation).is_none() {
+            return Err(ErrorCode::StaleGeneration);
+        }
+        if let Some(key) = self.route(operation) {
+            if let Some(group) = self.groups.get(&key) {
+                return group.execution.admission(operation);
             }
-            if !execution.can_retarget_dormant() {
+            if matches!(operation, Operation::SetProperty { .. }) {
+                return Err(ErrorCode::NotFound);
+            }
+            if self.groups.len() + self.retired.len() >= 2 * MAX_GROUPS {
                 return Err(ErrorCode::CapacityExceeded);
             }
+            if self.groups.len() >= MAX_GROUPS
+                && self
+                    .groups
+                    .values()
+                    .all(|group| !group.execution.evictable())
+            {
+                return Err(ErrorCode::CapacityExceeded);
+            }
+            if self.groups.iter().any(|(other, group)| {
+                !group.execution.idle() && key.iter().any(|output| other.contains(output))
+            }) {
+                return Err(ErrorCode::UnsupportedOperation);
+            }
+            if key.iter().any(|output| {
+                !group_target(&self.snapshot, output)
+                    .outputs()
+                    .iter()
+                    .all(|member| key.contains(member))
+            }) {
+                return Err(ErrorCode::UnsupportedOperation);
+            }
         }
-        if self.metadata_error.is_some() {
-            return Err(ErrorCode::Io);
-        }
-        if self.activation_error.is_some() {
-            return Err(ErrorCode::Io);
-        }
-        // Same bounded output/assignment publication contract as SettingsExecution.
-        if matches!(operation, Operation::Select { target, wallpaper } if !super::execution::assignment_fits(&Assignment { target: target.clone(), wallpaper: wallpaper.clone() }))
-            || output(operation)
-                .is_some_and(|o| serde_json::to_vec(o).map_or(true, |s| s.len() > 4096))
+        if matches!(operation, Operation::Select { target, wallpaper }
+            if !super::execution::assignment_fits(&Assignment { target: target.clone(), wallpaper: wallpaper.clone() }))
+            || outputs(operation).is_some_and(|outputs| {
+                outputs
+                    .iter()
+                    .any(|output| serde_json::to_vec(output).map_or(true, |json| json.len() > 4096))
+            })
         {
             return Err(ErrorCode::CapacityExceeded);
         }
         Ok(())
     }
+
     fn state_error(&self) -> Option<ProtocolError> {
-        self.execution
-            .as_ref()
-            .and_then(Execution::state_error)
+        self.publication_error
+            .clone()
             .or_else(|| self.metadata_error.clone())
+            .or_else(|| {
+                self.groups
+                    .values()
+                    .find_map(|group| group.execution.state_error())
+            })
     }
+
     fn admitted(&mut self, key: RequestKey, operation: Operation) {
-        if self.execution.is_none() {
-            self.activate(output(&operation).expect("supported output").clone(), false);
+        let Some(route) = self.route(&operation) else {
+            if !matches!(operation, Operation::Cancel { .. }) {
+                self.failed_keys.push(key);
+            }
+            return;
+        };
+        if matches!(
+            operation,
+            Operation::Select { .. } | Operation::Resume { .. } | Operation::Retry { .. }
+        ) && let Err(error) = self.ensure_renderer()
+        {
+            self.activation_error = Some(error.to_string());
+            self.failed_keys.push(key);
+            return;
         }
-        if let Some(execution) = &mut self.execution {
-            if self.pinned.is_none() {
-                if let Some(output) = output(&operation) {
-                    if execution
-                        .retarget_dormant(output.clone(), |owner| owner.output = output.clone())
-                        .is_err()
-                    {
-                        self.failed_keys.push(key);
-                        return;
-                    }
-                    if matches!(
-                        operation,
-                        Operation::Select { .. }
-                            | Operation::Resume { .. }
-                            | Operation::Retry { .. }
-                    ) {
-                        self.pinned = Some(output.clone());
-                    }
+        if !self.groups.contains_key(&route) {
+            let target = self.target(&operation).expect("new playback target");
+            let overlapping: Vec<_> = self
+                .groups
+                .iter()
+                .filter(|(outputs, group)| {
+                    group.execution.idle() && outputs.iter().any(|output| route.contains(output))
+                })
+                .map(|(outputs, _)| outputs.clone())
+                .collect();
+            for outputs in overlapping {
+                self.retire_group(&outputs);
+            }
+            if self.groups.len() == MAX_GROUPS {
+                if let Some(idle) = self
+                    .groups
+                    .iter()
+                    .find(|(_, group)| group.execution.evictable())
+                    .map(|(key, _)| key.clone())
+                {
+                    self.retire_group(&idle);
                 }
             }
-            execution.admitted(key, operation);
+            if let Err(error) = self.activate(target, false) {
+                self.activation_error = Some(error.to_string());
+                self.failed_keys.push(key);
+                return;
+            }
         }
+        let group = self.groups.get_mut(&route).expect("active playback group");
+        if let Some(renderer) = &self.renderer {
+            group.execution.backend_mut().renderer = Some(renderer.registration());
+        }
+        group.execution.admitted(key, operation);
     }
+
     fn start(&mut self, dispatch: Dispatch) {
         if let Some(index) = self.failed_keys.iter().position(|key| *key == dispatch.key) {
             self.failed_keys.swap_remove(index);
-            self.failed.push(dispatch);
-        } else if let Some(execution) = &mut self.execution {
-            execution.start(dispatch);
+        } else if let Some(group) = self
+            .groups
+            .values_mut()
+            .find(|group| group.execution.handles(&dispatch.key))
+        {
+            group.execution.start(dispatch);
+            return;
+        }
+        if let Operation::Cancel { target } = &dispatch.operation {
+            let target = target.clone();
+            self.cancel_dispatches.push((dispatch, target));
         } else {
             self.failed.push(dispatch);
         }
     }
+
     fn tick(
         &mut self,
         ledger: &mut Ledger<Clock>,
         hub: &mut StateHub,
     ) -> Result<Vec<ValidatedMessage>, ErrorCode> {
+        self.retired.retain(|group| !group.execution.retired());
         if let Some(metadata) = &self.metadata {
             if let Ok(snapshot) = metadata.replies.try_recv() {
                 match snapshot {
                     Ok(snapshot) => {
                         self.metadata_error = None;
-                        if snapshot.generation != self.snapshot.generation {
+                        if snapshot.generation > self.snapshot.generation {
                             self.snapshot = snapshot;
-                            self.metadata_published = false;
                         }
                     }
                     Err(error) => {
@@ -407,84 +551,131 @@ impl Execution for Playback {
                 self.next_read = Instant::now() + Duration::from_millis(100);
             }
         }
-        if std::mem::take(&mut self.restore) && self.execution.is_none() {
-            let playing = self
+        if std::mem::take(&mut self.restore) {
+            let targets = self
                 .snapshot
                 .assignments
                 .iter()
-                .filter(|(id, _)| {
+                .filter(|(id, assignment)| {
                     self.snapshot.intents.get(*id) != Some(&settings::PlaybackIntent::Stopped)
+                        && (self.audio.is_some() || !assignment.wallpaper.playback.audio_enabled)
+                        && SceneCatalog::product().supports(&assignment.wallpaper)
                 })
-                .collect::<Vec<_>>();
-            if let [(id, assignment)] = playing.as_slice() {
-                if (self.audio.is_some() || !assignment.wallpaper.playback.audio_enabled)
-                    && assignment.ownership == settings::Ownership::Independent
-                    && SceneCatalog::product().supports(&assignment.wallpaper)
-                {
-                    self.activate((*id).clone(), true);
+                .map(|(id, _)| {
+                    let target = group_target(&self.snapshot, id);
+                    (Self::group_key(&target), target)
+                })
+                .collect::<BTreeMap<_, _>>();
+            if !targets.is_empty()
+                && targets.len() <= MAX_GROUPS
+                && targets.keys().all(|key| key.len() <= MAX_GROUP_OUTPUTS)
+            {
+                self.ensure_renderer().map_err(|_| ErrorCode::Io)?;
+                for target in targets.into_values() {
+                    self.activate(target, true).map_err(|_| ErrorCode::Io)?;
                 }
             }
         }
-        let mut result = if let Some(execution) = &mut self.execution {
-            let result = execution.tick(ledger, hub)?;
-            if self.pinned.is_none() {
-                self.pinned = execution.restored_output();
+        let mut result = Vec::new();
+        for group in self.groups.values_mut() {
+            match group.execution.tick(ledger, &mut group.state) {
+                Ok(completions) => result.extend(completions),
+                Err(code) if result.is_empty() => return Err(code),
+                Err(_) => break,
             }
-            result
-        } else {
-            if !self.metadata_published {
-                if let Err(code) = self.publish_metadata(hub) {
-                    self.metadata_error = Some(ProtocolError {
-                        code,
-                        message: "saved metadata exceeds publication capacity".into(),
-                    });
-                    return Err(code);
-                }
-                self.metadata_published = true;
+            let visible = group.execution.visible_snapshot();
+            if visible.generation > self.snapshot.generation {
+                self.snapshot = visible.clone();
             }
-            vec![]
-        };
+        }
+        self.publication_error = self.publish(hub).err().map(|code| ProtocolError {
+            code,
+            message: "desktop playback state exceeds publication capacity".into(),
+        });
         result.extend(self.failed.drain(..).filter_map(|dispatch| {
             ledger.complete(
                 &dispatch.token,
                 TerminalOutcome::Failed {
                     error: ProtocolError {
                         code: ErrorCode::Io,
-                        message: "execution worker initialization failed".into(),
+                        message: "playback request could not be dispatched".into(),
                     },
                     effect: FailureEffect::Unchanged,
                 },
             )
         }));
+        for (dispatch, target) in self.cancel_dispatches.drain(..) {
+            let outcome = match ledger.request_cancel(&target) {
+                Ok(decision) => {
+                    result.extend(decision.completion);
+                    TerminalOutcome::Success {
+                        result: match decision.status {
+                            wallpaperengine_runtime::CancelStatus::Requested => {
+                                SuccessResult::CancelRequested { target }
+                            }
+                            wallpaperengine_runtime::CancelStatus::AlreadyCompleted => {
+                                SuccessResult::AlreadyCompleted { target }
+                            }
+                        },
+                    }
+                }
+                Err(code) => TerminalOutcome::Failed {
+                    error: ProtocolError {
+                        code,
+                        message: "cancel target unavailable".into(),
+                    },
+                    effect: FailureEffect::Unchanged,
+                },
+            };
+            result.extend(ledger.complete(&dispatch.token, outcome));
+        }
         Ok(result)
     }
 }
 
 struct ControlAvTrace {
     writer: AvTrace,
-    pending: [Option<(wallpaperengine_runtime::session::SessionId, wallpaperengine_runtime::session::Mix)>; 2],
+    pending: [Option<(
+        wallpaperengine_runtime::session::SessionId,
+        wallpaperengine_runtime::session::Mix,
+    )>; 2],
 }
 
 impl ControlAvTrace {
     fn new(writer: AvTrace) -> Self {
-        Self { writer, pending: [None, None] }
+        Self {
+            writer,
+            pending: [None, None],
+        }
     }
 
     fn record(&mut self, command: &BackendCommand) {
-        if let BackendCommand::Prepare { session, generation, .. } = command {
-            self.writer.record("control_prepare", || serde_json::json!({
-                "session": format_args!("{session:?}").to_string(),
-                "generation": generation.0,
-            }));
+        if let BackendCommand::Prepare {
+            session,
+            generation,
+            ..
+        } = command
+        {
+            self.writer.record("control_prepare", || {
+                serde_json::json!({
+                    "session": format_args!("{session:?}").to_string(),
+                    "generation": generation.0,
+                })
+            });
         }
         if let BackendCommand::Mix { session, mix } = command {
             let item = (*session, *mix);
-            if let Some(slot) = self.pending.iter_mut().find(|slot| slot.is_some_and(|entry| entry.0 == *session)) {
+            if let Some(slot) = self
+                .pending
+                .iter_mut()
+                .find(|slot| slot.is_some_and(|entry| entry.0 == *session))
+            {
                 *slot = Some(item);
             } else if let Some(slot) = self.pending.iter_mut().find(|slot| slot.is_none()) {
                 *slot = Some(item);
             } else {
-                self.writer.record("control_mix_incomplete", || serde_json::json!({}));
+                self.writer
+                    .record("control_mix_incomplete", || serde_json::json!({}));
             }
         }
     }
@@ -502,49 +693,144 @@ impl ControlAvTrace {
     }
 }
 
-/// Control-side lazy transport; no native values cross the owning closure.
+type RenderConfiguration = (Preparation, Budget, Budget, SharedSceneHost);
+
+struct RenderGroup {
+    target: SelectionTarget,
+    settings: settings::GeneralSettings,
+    audio: Option<AudioClient>,
+    worker: RenderWorker,
+}
+
+#[derive(Clone)]
+struct RenderRegistration {
+    thread: std::thread::Thread,
+    sender: mpsc::SyncSender<RenderGroup>,
+}
+
+struct RenderOwner {
+    registration: Option<RenderRegistration>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl RenderOwner {
+    fn start() -> io::Result<Self> {
+        let (sender, incoming) = mpsc::sync_channel::<RenderGroup>(MAX_GROUPS);
+        let join = std::thread::Builder::new()
+            .name("wayland-render".into())
+            .spawn(move || {
+                let configuration = std::cell::OnceCell::<RenderConfiguration>::new();
+                let mut groups = Vec::<(LazyScene<'_>, RenderWorker)>::new();
+                let mut disconnected = false;
+                loop {
+                    match incoming.try_recv() {
+                        Ok(group) => groups.push((
+                            LazyScene {
+                                audio: group.audio,
+                                configuration: &configuration,
+                                backend: None,
+                                target: group.target,
+                                settings: group.settings,
+                                events: VecDeque::new(),
+                            },
+                            group.worker,
+                        )),
+                        Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
+                        Err(mpsc::TryRecvError::Empty) => (),
+                    }
+                    let mut index = 0;
+                    while index < groups.len() {
+                        let (backend, worker) = &mut groups[index];
+                        if worker.step(backend) {
+                            index += 1;
+                        } else {
+                            let (backend, worker) = groups.swap_remove(index);
+                            drop(backend);
+                            drop(worker);
+                        }
+                    }
+                    if disconnected && groups.is_empty() {
+                        break;
+                    }
+                    std::thread::park_timeout(Duration::from_millis(1));
+                }
+            })?;
+        Ok(Self {
+            registration: Some(RenderRegistration {
+                thread: join.thread().clone(),
+                sender,
+            }),
+            join: Some(join),
+        })
+    }
+
+    fn registration(&self) -> RenderRegistration {
+        self.registration
+            .as_ref()
+            .expect("running render thread")
+            .clone()
+    }
+
+    fn shutdown(mut self) -> io::Result<()> {
+        self.registration.take();
+        self.join
+            .take()
+            .unwrap()
+            .join()
+            .map_err(|_| io::Error::other("shared render thread failed"))
+    }
+}
+
+/// Each control group keeps its bounded transition transport. Native resources
+/// for all groups live on the desktop's common Wayland render thread.
 struct Owner {
     trace: Option<ControlAvTrace>,
     audio: Option<AudioClient>,
-    output: OutputId,
+    target: SelectionTarget,
+    renderer: Option<RenderRegistration>,
     settings: settings::GeneralSettings,
     backend: Option<ThreadedBackend<Capabilities>>,
+    retirement: Option<ShutdownReceipt>,
     failed: VecDeque<BackendEvent>,
     observed: bool,
     shutdown_failed: bool,
 }
 impl Owner {
     fn spawn(&mut self) -> io::Result<()> {
-        let output = self.output.clone();
-        let caps_output = output.clone();
-        let settings = self.settings.clone();
-        let audio = self.audio.clone();
-        let has_audio = audio.is_some();
-        let capabilities: Capabilities = Box::new(move |op| {
-            supports_with_audio(op, has_audio)
-                && crate::daemon::playback::output(op).is_none_or(|o| *o == caps_output)
-        });
-        self.backend = Some(ThreadedBackend::spawn(capabilities, move |worker| {
-            let service = OnceCell::new();
-            let mut lazy = LazyScene {
-                audio,
-                service: &service,
-                backend: None,
-                output,
-                settings,
-                events: VecDeque::new(),
-            };
-            worker.run(&mut lazy);
-            drop(lazy);
-            drop(service);
-        })?);
+        let renderer = self
+            .renderer
+            .as_ref()
+            .ok_or_else(|| io::Error::other("render thread unavailable"))?;
+        let capabilities: Capabilities = Box::new(supported);
+        let (backend, worker) = ThreadedBackend::pair(capabilities, renderer.thread.clone());
+        renderer
+            .sender
+            .try_send(RenderGroup {
+                target: self.target.clone(),
+                settings: self.settings.clone(),
+                audio: self.audio.clone(),
+                worker,
+            })
+            .map_err(|_| io::Error::other("render registration queue unavailable"))?;
+        renderer.thread.unpark();
+        self.backend = Some(backend);
         Ok(())
     }
 }
 impl Backend for Owner {
+    fn begin_retirement(&mut self) {
+        self.retirement = self.backend.take().map(ThreadedBackend::shutdown);
+    }
+    fn retired(&self) -> bool {
+        self.retirement.as_ref().is_none_or(|receipt| {
+            receipt.is_finished() && receipt.state() == ShutdownState::Complete
+        })
+    }
     fn shutdown(&mut self) -> io::Result<()> {
-        if let Some(backend) = self.backend.take() {
-            let receipt = backend.shutdown();
+        if self.backend.is_some() {
+            self.begin_retirement();
+        }
+        if let Some(receipt) = self.retirement.take() {
             while !receipt.is_finished() {
                 std::thread::sleep(Duration::from_millis(2));
             }
@@ -570,10 +856,13 @@ impl Backend for Owner {
         self.backend
             .as_ref()
             .is_some_and(ThreadedBackend::restart_required)
+            || self
+                .retirement
+                .as_ref()
+                .is_some_and(|receipt| receipt.state() == ShutdownState::OwnerLost)
     }
     fn supports(&self, op: &Operation) -> bool {
         supports_with_audio(op, self.audio.is_some())
-            && output(op).is_none_or(|o| *o == self.output)
     }
     fn command(&mut self, command: BackendCommand) {
         if let BackendCommand::Prepare { session, .. } = &command {
@@ -616,14 +905,18 @@ impl Backend for Owner {
         if let Some(trace) = &mut self.trace {
             match &event {
                 Some(BackendEvent::Ready { session }) => {
-                    trace.writer.record("control_ready", || serde_json::json!({
-                        "session": format_args!("{session:?}").to_string(),
-                    }));
+                    trace.writer.record("control_ready", || {
+                        serde_json::json!({
+                            "session": format_args!("{session:?}").to_string(),
+                        })
+                    });
                 }
                 Some(BackendEvent::Presented { session }) => {
-                    trace.writer.record("control_presented", || serde_json::json!({
-                        "session": format_args!("{session:?}").to_string(),
-                    }));
+                    trace.writer.record("control_presented", || {
+                        serde_json::json!({
+                            "session": format_args!("{session:?}").to_string(),
+                        })
+                    });
                 }
                 _ => {}
             }
@@ -642,7 +935,7 @@ impl Drop for Owner {
     fn drop(&mut self) {
         // Exceptional paths still reclaim; explicit shutdown already consumed
         // the receipt and returned its outcome to the daemon.
-        if self.backend.is_some() {
+        if self.backend.is_some() || self.retirement.is_some() {
             if let Err(error) = self.shutdown() {
                 eprintln!("{error}");
             }
@@ -651,15 +944,15 @@ impl Drop for Owner {
 }
 struct LazyScene<'a> {
     audio: Option<AudioClient>,
-    service: &'a OnceCell<(Preparation, Budget, Budget)>,
+    configuration: &'a std::cell::OnceCell<RenderConfiguration>,
     backend: Option<SceneBackend<'a>>,
-    output: OutputId,
+    target: SelectionTarget,
     settings: settings::GeneralSettings,
     events: VecDeque<BackendEvent>,
 }
 impl<'a> LazyScene<'a> {
     fn initialize(&mut self) -> wallpaperengine_platform::Result<()> {
-        if self.service.get().is_none() {
+        if self.configuration.get().is_none() {
             let cpu = Budget::new(usize::try_from(self.settings.cpu_active_bytes)?)?;
             let gpu = Budget::new(usize::try_from(self.settings.gpu_active_bytes)?)?;
             let config = wallpaperengine_scene::Config {
@@ -670,26 +963,30 @@ impl<'a> LazyScene<'a> {
                 ..Default::default()
             };
             let service = Preparation::new(config, cpu.clone())?;
-            let _ = self.service.set((service, cpu, gpu));
+            let host = SharedSceneHost::connect(
+                60,
+                gpu.clone(),
+                wallpaperengine_platform::gpu_cache::CacheLimits {
+                    in_use_bytes: usize::try_from(self.settings.gpu_active_bytes)?,
+                    unused_bytes: usize::try_from(self.settings.gpu_cache_bytes)?,
+                    unused_programs: usize::try_from(self.settings.gpu_cache_programs)?,
+                    ..Default::default()
+                },
+            )?;
+            let _ = self.configuration.set((service, cpu, gpu, host));
         }
-        let (service, cpu, gpu) = self.service.get().unwrap();
-        let (mut backend, _) = SceneBackend::connect(
+        let (service, cpu, gpu, host) = self.configuration.get().unwrap();
+        let (mut backend, _) = SceneBackend::connect_shared(
             service,
             SceneCatalog::product(),
-            self.output.clone(),
+            self.target.outputs().to_vec(),
             cpu.clone(),
             gpu.clone(),
-            None,
+            host.clone(),
         )?;
         if let Some(audio) = &self.audio {
             backend.set_audio_client(audio.clone());
         }
-        backend.configure_cache(wallpaperengine_platform::gpu_cache::CacheLimits {
-            in_use_bytes: usize::try_from(self.settings.gpu_active_bytes)?,
-            unused_bytes: usize::try_from(self.settings.gpu_cache_bytes)?,
-            unused_programs: usize::try_from(self.settings.gpu_cache_programs)?,
-            ..Default::default()
-        })?;
         self.backend = Some(backend);
         Ok(())
     }
@@ -791,20 +1088,30 @@ mod tests {
                     },
                 )?;
                 let output = OutputId::new("failure").unwrap();
-                playback.execution = Some(SettingsExecution::new(
-                    output.clone(),
-                    playback.store.take().unwrap(),
-                    Owner {
-                        trace: None,
-                        audio: None,
-                        output,
-                        settings: settings::GeneralSettings::default(),
-                        backend: Some(backend),
-                        failed: VecDeque::new(),
-                        observed: false,
-                        shutdown_failed: false,
+                playback.groups.insert(
+                    vec![output.clone()],
+                    Group {
+                        state: StateHub::new(BootId::new("test").unwrap(), Default::default()),
+                        execution: SettingsExecution::new(
+                            output.clone(),
+                            playback.store.clone(),
+                            Owner {
+                                trace: None,
+                                audio: None,
+                                target: SelectionTarget::Independent {
+                                    outputs: vec![output],
+                                },
+                                renderer: None,
+                                settings: settings::GeneralSettings::default(),
+                                backend: Some(backend),
+                                retirement: None,
+                                failed: VecDeque::new(),
+                                observed: false,
+                                shutdown_failed: false,
+                            },
+                        )?,
                     },
-                )?);
+                );
                 super::super::PropertyQueries::new(playback, None)
             })
             .unwrap();
@@ -864,9 +1171,13 @@ mod tests {
             let owner = Owner {
                 trace: None,
                 audio: None,
-                output: OutputId::new("drop-test").unwrap(),
+                target: SelectionTarget::Independent {
+                    outputs: vec![OutputId::new("drop-test").unwrap()],
+                },
+                renderer: None,
                 settings: settings::GeneralSettings::default(),
                 backend: Some(backend),
+                retirement: None,
                 failed: VecDeque::new(),
                 observed: false,
                 shutdown_failed: false,

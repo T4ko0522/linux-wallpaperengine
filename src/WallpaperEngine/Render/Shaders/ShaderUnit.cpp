@@ -160,6 +160,29 @@ std::string fixCast2BeforeTexCoord (std::string_view source, const std::string& 
     }
     return corrected;
 }
+
+bool unconditionalDeclaration (const std::string& source, const std::smatch& declaration) {
+    static const std::regex directive (R"((^|\n)[ \t]*#[ \t]*(if|ifdef|ifndef|endif)\b)");
+    const auto offset = static_cast<size_t> (declaration.position (2));
+    const auto comment = source.rfind ("/*", offset);
+    const auto commentEnd = source.rfind ("*/", offset);
+    if (comment != std::string::npos && (commentEnd == std::string::npos || comment > commentEnd)) {
+	return false;
+    }
+    size_t depth = 0;
+    for (auto it = std::sregex_iterator (source.cbegin (), declaration[2].first, directive);
+	 it != std::sregex_iterator (); ++it) {
+	if ((*it)[2] == "endif") {
+	    if (depth == 0) {
+		return false;
+	    }
+	    --depth;
+	} else {
+	    ++depth;
+	}
+    }
+    return depth == 0;
+}
 }
 
 struct ShaderUnit::PreprocessInputs {
@@ -494,6 +517,32 @@ std::string ShaderUnit::generateLightingV1 () const {
 }
 
 std::string ShaderUnit::applyLinkedVaryingCompatibility (std::string source, const ShaderUnit& linked) const {
+    if (this->m_type == GLSLContext::UnitType_Fragment) {
+	static const std::regex declaration (R"((^|\n)[ \t]*varying[ \t]+vec([234])[ \t]+v_TexCoord[ \t]*;)");
+	static const std::regex otherUse (
+	    R"((^|\n)[ \t]*#[^\n]*\bv_TexCoord\b|\.[ \t]*v_TexCoord\b|\b(in|out)[ \t]+(?:\w+[ \t]+)?vec[234][ \t]+v_TexCoord\b)"
+	);
+	static const std::regex vectorName (R"(\b[biud]?vec[234][ \t\n]+v_TexCoord\b)");
+	std::smatch fragment;
+	std::smatch vertex;
+	const auto& producer = linked.m_preprocessed;
+	if (std::regex_search (source, fragment, declaration) && fragment[2] == "2"
+	    && !std::regex_search (fragment.suffix ().first, source.cend (), declaration)
+	    && !std::regex_search (fragment.suffix ().first, source.cend (), vectorName)
+	    && !std::regex_search (source.cbegin (), fragment.prefix ().second, vectorName)
+	    && !std::regex_search (source, otherUse) && !std::regex_search (producer, otherUse)
+	    && std::regex_search (producer, vertex, declaration) && vertex[2] == "4"
+	    && !std::regex_search (vertex.suffix ().first, producer.cend (), declaration)
+	    && unconditionalDeclaration (source, fragment) && unconditionalDeclaration (producer, vertex)) {
+	    // Keep the linked vec4 interface while fragment expressions continue
+	    // to see the authored vec2. A macro is expanded only once per use.
+	    constexpr std::string_view narrow = "\n#define v_TexCoord (v_TexCoord.xy)\n";
+	    checkShaderSourceSize (source.size () + narrow.size (), this->m_file);
+	    source[fragment.position (2)] = '4';
+	    source.insert (fragment.position () + fragment.length (), narrow);
+	}
+	return source;
+    }
     if (this->m_type != GLSLContext::UnitType_Vertex) {
 	return source;
     }
@@ -780,8 +829,8 @@ ShaderUnit::prepareSource (const ShaderUnit& linked, const ComboMap& combos, con
     appendCombos (this->m_discoveredCombos);
     appendCombos (linked.m_discoveredCombos);
 
-    const auto body = this->applyFragmentTexCoordCompatibility (
-	this->applyLinkedVaryingCompatibility (this->m_preprocessed, linked)
+    const auto body = this->applyLinkedVaryingCompatibility (
+	this->applyFragmentTexCoordCompatibility (this->m_preprocessed), linked
     );
     checkShaderSourceSize (source.size () + body.size (), this->m_file);
     source += body;

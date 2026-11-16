@@ -16,6 +16,27 @@ ModelUniquePtr ModelParser::load (const Project& project, const std::string& fil
     return parse (model, project, filename);
 }
 
+ModelUniquePtr ModelParser::import (
+    const ImportedImageModel& model, const Project& project, const std::string& filename
+) {
+    if (model.filename != filename) {
+	throw std::runtime_error ("imported Image model reference differs from authored model");
+    }
+    return std::make_unique<ModelStruct> (ModelStruct {
+	.filename = filename,
+	.material = MaterialParser::load (project, model.material),
+	.solidlayer = (model.flags & 1) != 0,
+	.fullscreen = (model.flags & 2) != 0,
+	.passthrough = (model.flags & 4) != 0,
+	.autosize = (model.flags & 8) != 0,
+	.nopadding = (model.flags & 16) != 0,
+	.width = model.width,
+	.height = model.height,
+	.puppet = model.puppet,
+	.cropoffset = model.cropoffset,
+    });
+}
+
 ModelUniquePtr ModelParser::parse (const JSON& file, const Project& project, const std::string& filename) {
     const auto material = file.require<std::string> ("material", "Model must have a material");
 

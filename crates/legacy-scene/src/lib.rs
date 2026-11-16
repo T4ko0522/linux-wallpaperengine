@@ -48,7 +48,11 @@ impl std::fmt::Display for Error {
 }
 impl std::error::Error for Error {}
 
+mod audio_monitor;
+mod callbacks;
 mod evaluation;
+pub use audio_monitor::{AudioBands, AudioMonitor, AudioSpectrum};
+pub use evaluation::ParticleEvaluator;
 pub mod raw;
 mod staged;
 pub use staged::*;
@@ -413,9 +417,7 @@ pub struct Frame<'a> {
     pub artwork_url: Text<'a>,
     pub duration: f64,
     pub position: f64,
-    pub audio16: [f32; 16],
-    pub audio32: [f32; 32],
-    pub audio64: [f32; 64],
+    pub bands: AudioBands,
 }
 impl Default for Frame<'_> {
     fn default() -> Self {
@@ -436,9 +438,7 @@ impl Default for Frame<'_> {
             artwork_url: Text::default(),
             duration: 0.0,
             position: 0.0,
-            audio16: [0.0; 16],
-            audio32: [0.0; 32],
-            audio64: [0.0; 64],
+            bands: AudioBands::default(),
         }
     }
 }
@@ -564,6 +564,74 @@ impl Drop for Scene<'_, '_> {
 pub struct OwnedScene(NativeScene<'static>);
 
 impl OwnedScene {
+    /// Install synchronous event selection before the first render.
+    /// # Safety
+    /// Follow the render-thread/context contract of `Plan::attach_owned`.
+    /// The selector must follow the C ABI callback contract.
+    pub unsafe fn set_timeline_event_selector(
+        &mut self,
+        generation: u64,
+        select_events: raw::TimelineEventSelector,
+    ) -> Result<(), Error> {
+        let status = unsafe {
+            raw::lwe_scene_set_timeline_event_selector_v1(
+                self.0.active()?,
+                generation,
+                select_events,
+            )
+        };
+        self.0.result(status)
+    }
+
+    /// Install synchronous uniform evaluation before the first render.
+    /// # Safety
+    /// Follow the render-thread/context contract of `Plan::attach_owned`.
+    pub unsafe fn set_uniform_evaluator(
+        &mut self,
+        generation: u64,
+        evaluate: impl Fn(i32, &str, &str, f32) -> Result<Option<[f32; 4]>, Error> + 'static,
+    ) -> Result<(), Error> {
+        let callback = Rc::new(Box::new(evaluate) as Box<evaluation::EvaluateUniform<'static>>);
+        let status = unsafe {
+            raw::lwe_scene_set_uniform_evaluator_v1(
+                self.0.active()?,
+                generation,
+                evaluation::evaluate_uniform,
+                Rc::as_ptr(&callback).cast_mut().cast(),
+            )
+        };
+        self.0.result(status)?;
+        self.0.uniform_evaluator = Some(callback);
+        Ok(())
+    }
+
+    /// Evaluate Image effect visibility on the render thread. An absent result
+    /// preserves the visibility already supplied to the callback.
+    ///
+    /// # Safety
+    /// Install before the first render and follow the render-thread/context
+    /// contract of `Plan::attach_owned`. The callback must not reenter Scene.
+    pub unsafe fn set_effect_visibility_evaluator(
+        &mut self,
+        generation: u64,
+        evaluate: impl FnMut(i32, u32, f32, bool) -> Result<Option<bool>, Error> + 'static,
+    ) -> Result<(), Error> {
+        let callback: Rc<callbacks::EffectVisibilityEvaluator> =
+            Rc::new(std::cell::RefCell::new(Box::new(evaluate)));
+        let status = unsafe {
+            raw::lwe_scene_set_effect_visibility_evaluator_v1(
+                self.0.active()?,
+                generation,
+                callbacks::evaluate_effect_visibility,
+                Rc::as_ptr(&callback).cast_mut().cast(),
+            )
+        };
+        if status == raw::OK {
+            self.0.effect_visibility_evaluator = Some(callback);
+        }
+        self.0.result(status)
+    }
+
     /// Install an owned evaluator before the first render.
     /// # Safety
     /// Follow the original render-thread/context contract of `Plan::attach_owned`.
@@ -574,6 +642,40 @@ impl OwnedScene {
         evaluate: impl FnMut(&[u8], &mut [u8]) -> Result<usize, Error> + 'static,
     ) -> Result<(), Error> {
         self.0.set_evaluator(generation, layout, evaluate)
+    }
+
+    /// Install synchronous Particle evaluation before this session's first render.
+    /// # Safety
+    /// Follow the original render-thread/context contract of `Plan::attach_owned`.
+    pub unsafe fn set_particle_evaluator(
+        &mut self,
+        generation: u64,
+        evaluator: ParticleEvaluator,
+    ) -> Result<(), Error> {
+        self.0.set_particle_evaluator(generation, evaluator)
+    }
+
+    /// Install lifetime-relative spritesheet sampling for the native Particle renderer.
+    ///
+    /// # Safety
+    /// Install before rendering and follow the render-thread/context contract
+    /// of `Plan::attach_owned`. The evaluator must not reenter Scene.
+    pub unsafe fn set_particle_animation_evaluator(
+        &mut self,
+        generation: u64,
+        evaluate: fn(raw::ParticleAnimation, &mut [raw::ParticleAnimationRow]) -> bool,
+    ) -> Result<(), Error> {
+        let callback = Rc::new(evaluate);
+        self.0.result(unsafe {
+            raw::lwe_scene_set_particle_animation_evaluator_v1(
+                self.0.active()?,
+                generation,
+                callbacks::evaluate_particle_animation,
+                Rc::as_ptr(&callback).cast_mut().cast(),
+            )
+        })?;
+        self.0.particle_animation_evaluator = Some(callback);
+        Ok(())
     }
 
     /// Apply playback gain and mute. The host owns fade timing.
@@ -656,7 +758,12 @@ struct NativeScene<'host> {
     // A Box-derived pointer would carry the Box uniqueness requirements.
     callback: Rc<Callback<'host>>,
     evaluator: Option<Rc<evaluation::EvaluationCallback<'host>>>,
+    particle_evaluator: Option<Rc<evaluation::ParticleEvaluator>>,
+    particle_animation_evaluator: Option<Rc<callbacks::ParticleAnimationEvaluator>>,
+    uniform_evaluator: Option<Rc<Box<evaluation::EvaluateUniform<'host>>>>,
+    effect_visibility_evaluator: Option<Rc<callbacks::EffectVisibilityEvaluator>>,
     mesh_storage: Option<Box<dyn Send + Sync>>,
+    package_source: Option<std::sync::Arc<dyn PackageSource>>,
 }
 
 impl<'host> NativeScene<'host> {
@@ -681,6 +788,30 @@ impl<'host> NativeScene<'host> {
         Ok(())
     }
 
+    fn set_particle_evaluator(
+        &mut self,
+        generation: u64,
+        evaluate: evaluation::ParticleEvaluator,
+    ) -> Result<(), Error> {
+        let callback = Rc::new(evaluate);
+        let options = raw::ParticleEvaluatorOptions {
+            struct_size: size_of::<raw::ParticleEvaluatorOptions>() as u32,
+            abi_version: raw::PARTICLE_EVALUATOR_VERSION,
+            generation,
+            evaluate: Some(evaluation::evaluate_particle),
+            step: Some(evaluation::advance_particles),
+            curve: Some(evaluation::evaluate_curve),
+            oscillate: Some(evaluation::evaluate_oscillation),
+            events: Some(evaluation::child_events),
+            follow: Some(evaluation::child_follow),
+            initialize: Some(evaluation::evaluate_initializer),
+            userdata: Rc::as_ptr(&callback).cast_mut().cast(),
+        };
+        self.result(unsafe { raw::lwe_scene_set_particle_evaluator_v1(self.active()?, &options) })?;
+        self.particle_evaluator = Some(callback);
+        Ok(())
+    }
+
     fn set_audio_gain(&mut self, generation: u64, gain: f32, muted: bool) -> Result<(), Error> {
         let status = unsafe {
             raw::lwe_scene_set_audio_gain(self.active()?, generation, gain, muted.into())
@@ -693,7 +824,12 @@ impl<'host> NativeScene<'host> {
             handle: ptr::null_mut(),
             callback: Rc::new(Callback::new(resolver)),
             evaluator: None,
+            particle_evaluator: None,
+            particle_animation_evaluator: None,
+            uniform_evaluator: None,
+            effect_visibility_evaluator: None,
             mesh_storage: None,
+            package_source: None,
         }
     }
 
@@ -747,9 +883,7 @@ impl<'host> NativeScene<'host> {
             artwork_url: frame.artwork_url.raw(),
             duration: frame.duration,
             position: frame.position,
-            audio16: frame.audio16,
-            audio32: frame.audio32,
-            audio64: frame.audio64,
+            bands: frame.bands,
         };
         self.result(unsafe { raw::lwe_scene_update_frame(self.active()?, &frame) })
     }
@@ -782,6 +916,7 @@ impl<'host> NativeScene<'host> {
         let status = unsafe { raw::lwe_scene_destroy(&mut self.handle) };
         Error::from_status(status)?;
         self.mesh_storage = None;
+        self.package_source = None;
         Ok(())
     }
 

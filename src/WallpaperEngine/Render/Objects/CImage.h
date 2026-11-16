@@ -29,16 +29,21 @@ class CImage final : public CRenderable, public ScriptableObject {
 public:
     CImage (
 	Wallpapers::CScene& scene, const Image& image,
-	std::optional<Planning::ImagePlan> plan = std::nullopt
+	std::optional<Planning::ImagePlan> plan = std::nullopt, bool deferResources = false
     );
     ~CImage () override;
 
+    void prepareResources ();
     void setup () override;
     void render () override;
 
     [[nodiscard]] const Image& getImage () const;
-    [[nodiscard]] bool isInitialized () const { return m_initialized; }
+    [[nodiscard]] bool acceptsEvaluation () const {
+	return m_initialized || (m_passPlan && !m_passPlan->renderable);
+    }
     [[nodiscard]] const Planning::LoadedImagePuppet& getPuppet () const { return m_puppet; }
+    void collectPuppetEvents (std::vector<Evaluation::CrossedPuppetEvent>& events, size_t limit);
+    [[nodiscard]] std::optional<float> puppetClipTime (size_t layer, uint32_t clipId) const;
     [[nodiscard]] glm::vec2 getSize () const;
 
     [[nodiscard]] GLuint getSceneSpacePosition () const;
@@ -54,17 +59,7 @@ public:
     [[nodiscard]] const glm::vec4& getColor4 () const override;
     [[nodiscard]] const glm::vec3& getCompositeColor () const override;
 
-    /**
-     * Performs a ping-pong on the available framebuffers to be able to continue rendering things to them
-     *
-     * @param drawTo The framebuffer to use
-     * @param asInput The last texture used as output (if needed)
-     */
-    void pinpongFramebuffer (std::shared_ptr<const CFBO>* drawTo, std::shared_ptr<const TextureProvider>* asInput);
-
 protected:
-    void setupPasses ();
-
     void updateScreenSpacePosition ();
 
 private:
@@ -78,6 +73,8 @@ private:
 	const glm::vec3& origin, const glm::vec2& size, const glm::vec3& scale, float sceneWidth, float sceneHeight
     );
     void uploadGeometryBuffers (const glm::vec2& size);
+    void updateActivePasses ();
+    void setupPasses ();
     [[nodiscard]] bool shouldRenderFinalPass (bool isLastPass) const;
     bool configurePassTarget (
 	Effects::CPass* pass, std::shared_ptr<const CFBO>& drawTo,
@@ -96,6 +93,15 @@ private:
     Planning::LoadedImagePuppet m_puppet;
     std::vector<PuppetLayer> m_puppetLayers;
     std::vector<glm::vec3> m_puppetPositions;
+    std::optional<uint64_t> m_lastPuppetFrame;
+    struct PuppetClock {
+	uint32_t clipId;
+	Evaluation::PuppetPlaybackClock clock;
+	const Evaluation::PuppetEventTrack* track = nullptr;
+	std::optional<float> duration = std::nullopt;
+	bool looped = false;
+    };
+    std::vector<std::optional<PuppetClock>> m_puppetClocks;
 
     glm::mat4 m_modelViewProjectionScreen = {};
     glm::mat4 m_modelViewProjectionPuppet = {};
@@ -111,13 +117,24 @@ private:
 
     std::shared_ptr<const CFBO> m_mainFBO = nullptr;
     std::shared_ptr<const CFBO> m_subFBO = nullptr;
-    std::shared_ptr<const CFBO> m_currentMainFBO = nullptr;
-    std::shared_ptr<const CFBO> m_currentSubFBO = nullptr;
+    bool m_textureInUse = false;
 
     const Image& m_image;
+    float m_renderAlpha = 1.0f;
 
+    struct EffectVisibility {
+	std::optional<uint32_t> timeline;
+	bool visible = false;
+    };
+    std::vector<EffectVisibility> m_effectVisibility;
     std::optional<Planning::ImagePassPlan> m_passPlan;
-    std::vector<std::unique_ptr<Effects::CPass>> m_passes;
+    struct PreparedPassGroup {
+	std::optional<size_t> effectIndex;
+	std::vector<std::unique_ptr<Effects::CPass>> passes;
+    };
+    std::vector<PreparedPassGroup> m_passGroups;
+    std::vector<Effects::CPass*> m_activePasses;
+    std::vector<Effects::CPass*> m_nextPasses;
 
     glm::vec4 m_pos = {};
     glm::vec3 m_sceneCenter = {};

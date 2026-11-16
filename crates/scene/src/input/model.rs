@@ -38,8 +38,9 @@ impl RawModel {
         bytes: &[u8],
         limits: InputLimits,
         budget: &ReadBudget<'_>,
-    ) -> Result<Self, ParseError> {
-        super::project::decode_json(bytes, limits, budget).map(Self)
+    ) -> Result<(Self, u64), ParseError> {
+        let (value, payload) = super::project::decode_json(bytes, limits, budget)?;
+        Ok((Self(value), payload))
     }
     pub fn as_json(&self) -> &Value {
         &self.0

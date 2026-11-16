@@ -1,7 +1,10 @@
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 struct FT_LibraryRec_;
 struct FT_FaceRec_;
@@ -28,7 +31,7 @@ public:
 private:
     TextFont () = default;
     bool loadEmbeddedFont (const Data::Model::Text& text, const Assets::AssetLocator& locator);
-    bool loadSystemFont ();
+    bool loadSystemFont (const Data::Model::Text& text);
 
     friend std::unique_ptr<TextFont> prepareTextFont (const Data::Model::Text&, const Assets::AssetLocator&);
 
@@ -36,6 +39,9 @@ private:
     FT_FaceRec_* m_face = nullptr;
     std::string m_bytes;
 };
+
+[[nodiscard]] bool needsTextFont (const Data::Model::Text& text);
+[[nodiscard]] std::vector<uint32_t> textCodepoints (std::string_view text);
 
 // Empty static text and text without a usable font do not reach shader setup.
 [[nodiscard]] std::unique_ptr<TextFont>

@@ -18,7 +18,7 @@
       "image": "models/rectangle.json",
       "origin": {
         "value": "80 48 0",
-        "script": "function advance(value) { if (engine.runtime === 0) return value; return {x: value.x + 1, y: value.y, z: value.z}; } Promise.prototype.update = advance; engine.setInterval(() => { thisScene.clearcolor.x += 1 / 16; }, 0);"
+        "script": "export function update(value) { if (engine.runtime === 0) return value; return {x: value.x + 1, y: value.y, z: value.z}; } engine.setInterval(() => { thisScene.clearcolor.x += 1 / 16; }, 0);"
       },
       "visible": {
         "value": true,

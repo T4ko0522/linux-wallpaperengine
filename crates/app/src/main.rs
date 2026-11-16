@@ -41,57 +41,75 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         .map_err(Into::into);
     }
-    let operation = match args.as_slice() {
-        [flag] if flag == "--status" => Some(Operation::Status {}),
-        [flag] if flag == "--resync" => Some(Operation::Resync {}),
-        [flag] if flag == "--acquire-client" => Some(Operation::AcquireClient {}),
-        [flag, key] if flag == "--result" => Some(Operation::Result {
+    let operations = match args.as_slice() {
+        [flag] if flag == "--status" => vec![Operation::Status {}],
+        [flag] if flag == "--resync" => vec![Operation::Resync {}],
+        [flag] if flag == "--acquire-client" => vec![Operation::AcquireClient {}],
+        [flag, key] if flag == "--result" => vec![Operation::Result {
             target: serde_json::from_str(key)?,
-        }),
+        }],
         _ => match cli::parse_args(args.iter().map(String::as_str))? {
             cli::Command::Help => {
                 println!(
-                    "linux-wallpaperengine: --status | --resync | --acquire-client | --result <request-key-json>\nScene/Web desktop playback requires one --screen-root, --scaling stretch, --layer background, --no-fullscreen-pause, --noautomute, --no-audio-processing --disable-mouse. Use --fps 60 to select 60 FPS (default 30)."
+                    "linux-wallpaperengine: --status | --resync | --acquire-client | --result <request-key-json>\nScene, Video and Web desktop playback supports repeated --screen-root or --screen-span OUTPUT,OUTPUT,... and requires --scaling stretch, --layer background, --no-fullscreen-pause, --noautomute and --disable-mouse. Web additionally requires --no-audio-processing. Use --fps 60 to select 60 FPS (default 30).\nChange a running Scene property with --screen-root OUTPUT --set-property NAME=VALUE, or use --screen-span with all outputs of a span."
                 );
                 return Ok(());
             }
             cli::Command::Run(options) if options.operation == cli::Operation::ListProperties => {
-                Some(Operation::ListProperties {
+                vec![Operation::ListProperties {
                     query: cli::property_query(
                         &options,
                         &std::env::current_dir()?,
                         discovery().as_ref(),
                     )?,
-                })
+                }]
             }
-            cli::Command::Run(options) if options.operation == cli::Operation::Desktop => Some(
-                cli::desktop_operation(&options, &std::env::current_dir()?, discovery().as_ref())?,
-            ),
-            cli::Command::Run(_) => None,
+            cli::Command::Run(options) if options.operation == cli::Operation::Desktop => {
+                cli::desktop_operations(&options, &std::env::current_dir()?, discovery().as_ref())?
+            }
+            cli::Command::Run(options) if options.operation == cli::Operation::SetProperty => {
+                vec![cli::live_property_operation(&options)?]
+            }
+            cli::Command::Run(_) => Vec::new(),
         },
     };
-    if operation.is_none() {
+    if operations.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "unsupported_operation: renderer and configuration execution are not connected",
         )
         .into());
     }
-    if let Some(operation @ Operation::Select { .. }) = &operation {
-        if !wallpaperengine_app::daemon::playback::supported(operation) {
-            return Err(io::Error::new(io::ErrorKind::Unsupported,
-                "unsupported_operation: Scene/Web desktop requires 30 or 60 FPS, background layer, stretch/clamp, no fullscreen pause, automute, audio processing or mouse; property overrides and render debug are not supported (see --help)").into());
-        }
+    if operations.iter().any(|operation| {
+        matches!(operation, Operation::Select { .. })
+            && !wallpaperengine_app::daemon::playback::supported(operation)
+    }) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,
+            "unsupported_operation: desktop playback requires 30 or 60 FPS, background layer, stretch/clamp, and disabled fullscreen pause, automute and mouse; typed properties and render debug are not supported (see --help)").into());
     }
     let endpoint = Endpoint::from_environment()?;
-    let mut client = endpoint.connect_or_start(&std::env::current_exe()?)?;
-    let operation = operation.unwrap();
+    let mut client = if matches!(operations.as_slice(), [Operation::SetProperty { .. }]) {
+        endpoint.connect()?
+    } else {
+        endpoint.connect_or_start(&std::env::current_exe()?)?
+    };
+    for operation in operations {
+        execute(&endpoint, &mut client, operation)?;
+    }
+    Ok(())
+}
+
+fn execute(
+    endpoint: &Endpoint,
+    client: &mut wallpaperengine_protocol::client::Client,
+    operation: Operation,
+) -> Result<(), Box<dyn Error>> {
     let is_list = matches!(operation, Operation::ListProperties { .. });
     let overrides = match &operation {
         Operation::ListProperties { query } => query.raw_properties.clone(),
         _ => vec![],
     };
-    let reply = cli_client::execute(&mut client, operation, || endpoint.connect())?;
+    let reply = cli_client::execute(client, operation, || endpoint.connect())?;
     if let Message::Completed {
         outcome:
             TerminalOutcome::Success {

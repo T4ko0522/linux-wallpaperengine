@@ -4,8 +4,12 @@
 use crate::{Error, ErrorKind, NativeScene, OwnedScene, ResolverState, Text, raw};
 use std::{
     ffi::{CStr, c_char, c_void},
+    os::fd::{AsRawFd, BorrowedFd},
+    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     rc::Rc,
+    slice::from_raw_parts,
+    sync::Arc,
 };
 
 pub struct PlanOptions<'a> {
@@ -15,12 +19,77 @@ pub struct PlanOptions<'a> {
     pub properties: &'a [(Text<'a>, Text<'a>)],
 }
 
-/// Immutable CPU snapshot. Owned inputs are copied by native create. There is
-/// no asset resolver callback in plan ABI v1. Send/Sync allow CPU workers to
-/// read/convert concurrently; consuming attach and Drop require exclusive ownership.
+/// A callback-backed index of entries in the selected PKG mounts.
+///
+/// Lookups may run on preparation or render threads. Files backing returned
+/// entries must remain readable while this source is owned by the plan or Scene.
+pub trait PackageSource: Send + Sync {
+    fn lookup(&self, mount: u32, name: &[u8]) -> Option<PackageEntry<'_>>;
+}
+
+/// The absolute byte range of a package entry in a readable regular file.
+pub struct PackageEntry<'a> {
+    pub fd: BorrowedFd<'a>,
+    pub offset: u64,
+    pub length: u64,
+}
+
+unsafe extern "C" fn package_lookup<P: PackageSource>(
+    userdata: *mut c_void,
+    mount: u32,
+    name: raw::StringSlice,
+    out: *mut raw::PackageEntry,
+) -> i32 {
+    if userdata.is_null()
+        || !userdata.cast::<P>().is_aligned()
+        || mount > raw::PACKAGE_COMMON
+        || name.data.is_null()
+        || name.size == 0
+        || name.size > isize::MAX as usize
+        || out.is_null()
+        || !out.is_aligned()
+    {
+        return raw::PACKAGE_LOOKUP_FAILED;
+    }
+    // Native copies the pointer while the Rust plan or Scene retains the Arc.
+    let source = unsafe { &*userdata.cast::<P>() };
+    let name = unsafe { from_raw_parts(name.data.cast::<u8>(), name.size) };
+    match catch_unwind(AssertUnwindSafe(|| source.lookup(mount, name))) {
+        Ok(None) => raw::PACKAGE_MISSING,
+        Ok(Some(entry)) => {
+            if entry
+                .offset
+                .checked_add(entry.length)
+                .is_none_or(|end| end > i64::MAX as u64)
+            {
+                return raw::PACKAGE_LOOKUP_FAILED;
+            }
+            unsafe {
+                out.write(raw::PackageEntry {
+                    fd: entry.fd.as_raw_fd(),
+                    reserved: 0,
+                    offset: entry.offset,
+                    length: entry.length,
+                });
+            }
+            raw::PACKAGE_FOUND
+        }
+        Err(payload) => {
+            // Keep a panic in the payload's destructor from unwinding across C.
+            std::mem::forget(payload);
+            raw::PACKAGE_LOOKUP_FAILED
+        }
+    }
+}
+
+/// Immutable CPU snapshot. Native copies inputs and may query a retained PKG
+/// source. Send/Sync allow CPU workers to read/convert concurrently; consuming
+/// attach and Drop require exclusive ownership.
 pub struct Plan {
     pub(crate) handle: *mut raw::Plan,
     mesh_storage: Option<Box<dyn Send + Sync>>,
+    texture_storage: Option<Box<dyn Send + Sync>>,
+    package_source: Option<Arc<dyn PackageSource>>,
 }
 impl std::fmt::Debug for Plan {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -34,14 +103,36 @@ unsafe impl Send for Plan {}
 unsafe impl Sync for Plan {}
 impl Plan {
     pub fn create(options: &PlanOptions<'_>) -> Result<Self, Error> {
-        Self::create_inner(options, None)
+        Self::create_inner(options, None, None)
     }
-    /// Prepare using the supplied LWMP v1 packet. Native borrows the bytes
-    /// only for this call and owns the imported geometry thereafter.
+    /// Prepare using the supplied LWMP asset packet. Native borrows the bytes
+    /// only for this call and owns the imported scene data thereafter.
     pub fn create_with_meshes(options: &PlanOptions<'_>, packet: &[u8]) -> Result<Self, Error> {
-        Self::create_inner(options, Some(packet))
+        Self::create_inner(options, Some(packet), None)
     }
-    fn create_inner(options: &PlanOptions<'_>, packet: Option<&[u8]>) -> Result<Self, Error> {
+    /// Prepare using a supplied LWMP packet and a PKG source. One bit in
+    /// `mount_mask` selects each mount by its `raw::PACKAGE_*` ID. The plan
+    /// owns the source and transfers it to the Scene on successful attach.
+    pub fn create_with_packages<P: PackageSource + 'static>(
+        options: &PlanOptions<'_>,
+        packet: &[u8],
+        mount_mask: u32,
+        source: P,
+    ) -> Result<Self, Error> {
+        let source = Arc::new(source);
+        let packages = raw::PackageSource {
+            struct_size: size_of::<raw::PackageSource>() as u32,
+            mount_mask,
+            lookup: Some(package_lookup::<P>),
+            userdata: Arc::as_ptr(&source).cast_mut().cast(),
+        };
+        Self::create_inner(options, Some(packet), Some((packages, source)))
+    }
+    fn create_inner(
+        options: &PlanOptions<'_>,
+        packet: Option<&[u8]>,
+        packages: Option<(raw::PackageSource, Arc<dyn PackageSource>)>,
+    ) -> Result<Self, Error> {
         if options.properties.len() > 4096 {
             return Err(invalid("too many properties"));
         }
@@ -63,19 +154,29 @@ impl Plan {
             properties: properties.as_ptr(),
             property_count: count,
         };
+        let (packages, package_source) = packages.unzip();
         let mut plan = Self {
             handle: ptr::null_mut(),
             mesh_storage: None,
+            texture_storage: None,
+            package_source,
         };
         Error::from_status(unsafe {
-            match packet {
-                Some(packet) => raw::lwe_scene_plan_create_with_meshes_v1(
+            match (packet, packages.as_ref()) {
+                (Some(packet), Some(packages)) => raw::lwe_scene_plan_create_with_packages_v1(
+                    &input,
+                    packet.as_ptr(),
+                    packet.len(),
+                    packages,
+                    &mut plan.handle,
+                ),
+                (Some(packet), None) => raw::lwe_scene_plan_create_with_meshes_v1(
                     &input,
                     packet.as_ptr(),
                     packet.len(),
                     &mut plan.handle,
                 ),
-                None => raw::lwe_scene_plan_create(&input, &mut plan.handle),
+                (None, _) => raw::lwe_scene_plan_create(&input, &mut plan.handle),
             }
         })?;
         Ok(plan)
@@ -90,6 +191,16 @@ impl Plan {
         let mut count = 0;
         Error::from_status(unsafe { raw::lwe_scene_plan_count(self.handle, &mut count) })?;
         Ok(count)
+    }
+    /// Add a TEX-only LWMP packet before attachment.
+    pub fn add_textures(&mut self, packet: &[u8]) -> Result<(), Error> {
+        Error::from_status(unsafe {
+            raw::lwe_scene_plan_add_textures_v1(self.handle, packet.as_ptr(), packet.len())
+        })
+    }
+    pub fn retain_texture_storage(&mut self, storage: impl Send + Sync + 'static) {
+        assert!(self.texture_storage.is_none());
+        self.texture_storage = Some(Box::new(storage));
     }
     pub fn variant(&self, index: u32) -> Result<String, Error> {
         copy_string(self.variant_size(index)?, |buffer| {
@@ -572,7 +683,104 @@ impl Plan {
             scene.destroy_after_failed_attach();
             return Err(error);
         }
-        scene.mesh_storage = self.mesh_storage.take();
+        scene.mesh_storage = match self.texture_storage.take() {
+            Some(textures) => Some(Box::new((self.mesh_storage.take(), textures))),
+            None => self.mesh_storage.take(),
+        };
+        scene.package_source = self.package_source.take();
         Ok(scene)
+    }
+}
+
+#[cfg(test)]
+mod package_source_tests {
+    use super::*;
+    use std::{
+        fs::File,
+        os::fd::{AsFd, AsRawFd},
+    };
+
+    impl PackageSource for File {
+        fn lookup(&self, mount: u32, name: &[u8]) -> Option<PackageEntry<'_>> {
+            (mount == raw::PACKAGE_SCENE && name == b"scene.json").then(|| PackageEntry {
+                fd: self.as_fd(),
+                offset: 8,
+                length: 13,
+            })
+        }
+    }
+
+    #[test]
+    fn returns_file_range_from_the_requested_mount() {
+        let file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+        let userdata = std::ptr::from_ref(&file).cast_mut().cast();
+        let mut entry = raw::PackageEntry {
+            fd: -1,
+            reserved: 1,
+            offset: 0,
+            length: 0,
+        };
+        let status = unsafe {
+            package_lookup::<File>(
+                userdata,
+                raw::PACKAGE_SCENE,
+                slice("scene.json"),
+                &mut entry,
+            )
+        };
+        assert_eq!(status, raw::PACKAGE_FOUND);
+        assert_eq!(
+            (entry.fd, entry.reserved, entry.offset, entry.length),
+            (file.as_raw_fd(), 0, 8, 13)
+        );
+    }
+
+    #[test]
+    fn missing_entry_does_not_write_a_range() {
+        let file = File::open(concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml")).unwrap();
+        let userdata = std::ptr::from_ref(&file).cast_mut().cast();
+        let mut entry = raw::PackageEntry {
+            fd: -1,
+            reserved: 1,
+            offset: 0,
+            length: 0,
+        };
+        let status = unsafe {
+            package_lookup::<File>(
+                userdata,
+                raw::PACKAGE_COMMON,
+                slice("scene.json"),
+                &mut entry,
+            )
+        };
+        assert_eq!(status, raw::PACKAGE_MISSING);
+        assert_eq!(entry.fd, -1);
+    }
+
+    #[test]
+    fn lookup_panic_is_reported_as_failure() {
+        struct PanickingSource;
+        impl PackageSource for PanickingSource {
+            fn lookup(&self, _: u32, _: &[u8]) -> Option<PackageEntry<'_>> {
+                panic!("fixture panic");
+            }
+        }
+        let userdata = std::ptr::from_ref(&PanickingSource).cast_mut().cast();
+        let mut entry = raw::PackageEntry {
+            fd: -1,
+            reserved: 1,
+            offset: 0,
+            length: 0,
+        };
+        let status = unsafe {
+            package_lookup::<PanickingSource>(
+                userdata,
+                raw::PACKAGE_SCENE,
+                slice("scene.json"),
+                &mut entry,
+            )
+        };
+        assert_eq!(status, raw::PACKAGE_LOOKUP_FAILED);
+        assert_eq!(entry.fd, -1);
     }
 }

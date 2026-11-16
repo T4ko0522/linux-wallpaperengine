@@ -1,5 +1,9 @@
-use crate::{Budget, Error, budget::Reservation};
-use legacy_scene::{Plan, PlanOptions, Text, compiler_identity_into, compiler_identity_size};
+use crate::{Budget, Error, budget::Reservation, input::ScenePackages};
+use legacy_scene::{
+    PackageEntry, PackageSource, Plan, PlanOptions, Text, compiler_identity_into,
+    compiler_identity_size,
+};
+use std::os::fd::AsFd;
 
 // Each plan is exclusively owned by one worker or explicit CPU handoff.
 // ABI immutable operations permit independent plans to execute concurrently.
@@ -7,6 +11,23 @@ use legacy_scene::{Plan, PlanOptions, Text, compiler_identity_into, compiler_ide
 const MAX_JSON: usize = 32 << 20;
 
 pub(crate) struct NativePlan(Plan);
+
+#[derive(Debug)]
+pub(crate) struct PreparedPackages {
+    pub(crate) packages: ScenePackages,
+    pub(crate) storage: Reservation,
+}
+
+impl PackageSource for PreparedPackages {
+    fn lookup(&self, mount: u32, name: &[u8]) -> Option<PackageEntry<'_>> {
+        let (file, entry) = self.packages.lookup(mount, name)?;
+        Some(PackageEntry {
+            fd: file.as_fd(),
+            offset: entry.offset(),
+            length: entry.length(),
+        })
+    }
+}
 
 impl NativePlan {
     pub(crate) fn plan(&self) -> &Plan {
@@ -23,7 +44,7 @@ impl NativePlan {
         properties: &[(String, String)],
         generation: u64,
         budget: &Budget,
-        meshes: Option<&[u8]>,
+        meshes: Option<(&[u8], Option<PreparedPackages>)>,
     ) -> Result<Self, Error> {
         // Both borrowed property arrays coexist during Plan::create. The
         // original strings remain covered by the scheduler's input charge.
@@ -48,7 +69,13 @@ impl NativePlan {
             properties: &text_properties,
         };
         let plan = match meshes {
-            Some(packet) => Plan::create_with_meshes(&options, packet),
+            Some((packet, Some(packages))) => Plan::create_with_packages(
+                &options,
+                packet,
+                packages.packages.mount_mask(),
+                packages,
+            ),
+            Some((packet, None)) => Plan::create_with_meshes(&options, packet),
             None => Plan::create(&options),
         }
         .map_err(native_error)?;
@@ -56,6 +83,16 @@ impl NativePlan {
     }
     pub(crate) fn retain_mesh_storage(&mut self, storage: Reservation) {
         self.0.retain_mesh_storage(storage);
+    }
+
+    pub(crate) fn add_textures(
+        &mut self,
+        packet: &[u8],
+        storage: Reservation,
+    ) -> Result<(), Error> {
+        self.0.add_textures(packet).map_err(native_error)?;
+        self.0.retain_texture_storage(storage);
+        Ok(())
     }
 
     pub(crate) fn count(&self) -> Result<u32, Error> {

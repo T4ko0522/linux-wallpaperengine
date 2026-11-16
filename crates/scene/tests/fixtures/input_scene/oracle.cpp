@@ -1,7 +1,9 @@
 #include "WallpaperEngine/Data/Model/Project.h"
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
 #include "WallpaperEngine/Data/Parsers/ObjectParser.h"
+#include "WallpaperEngine/Data/Parsers/ModelParser.h"
 #include "WallpaperEngine/Data/Parsers/WallpaperParser.h"
+#include "WallpaperEngine/Render/Evaluation/FrameExchange.h"
 
 #include <iostream>
 #include <iterator>
@@ -17,11 +19,21 @@ std::vector<std::string_view> objectKinds;
 
 #include "oracle-parser.inc"
 
+ImageUniquePtr ObjectParser::importImage (
+    ImportedImage&, ObjectData, const ImportedImageModel&, const Project&, std::vector<ImportedImageEffect>&
+) {
+    throw std::runtime_error ("typed Image is outside the authored Scene oracle");
+}
+
+ParticleUniquePtr ObjectParser::importParticle (const JSON&, const Project&, ObjectData, ImportedParticleSettings&) {
+    throw std::runtime_error ("typed Particle is outside the authored Scene oracle");
+}
+
 namespace {
 // Explicit instantiation may name private members. Invoke the real Scene
 // branch directly without linking unrelated video and web parser branches.
 struct SceneParserAccess {
-    using Signature = SceneUniquePtr (*) (const JSON&, Project&);
+    using Signature = SceneUniquePtr (*) (const JSON&, Project&, std::optional<std::span<const ImportedImageModel>>);
     friend Signature sceneParser (SceneParserAccess);
 };
 template <SceneParserAccess::Signature parse> struct ExposeSceneParser {
@@ -141,7 +153,7 @@ int main () {
     project.assetLocator = std::make_shared<WallpaperEngine::Assets::AssetLocator> (nullptr);
     SceneUniquePtr scene;
     try {
-        scene = sceneParser (SceneParserAccess {}) (JSON ("fixture-scene.json"), project);
+        scene = sceneParser (SceneParserAccess {}) (JSON ("fixture-scene.json"), project, std::nullopt);
     } catch (const std::exception& error) {
         std::cerr << error.what () << '\n';
         std::cout << R"("rejected")";

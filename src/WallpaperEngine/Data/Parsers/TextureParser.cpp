@@ -11,7 +11,13 @@
 using namespace WallpaperEngine::Data::Assets;
 using namespace WallpaperEngine::Data::Parsers;
 
-TextureUniquePtr TextureParser::parse (const BinaryReader& file) {
+TextureFormat TextureParser::readFormat (const BinaryReader& file) {
+    Texture header;
+    parseTextureHeader (header, file);
+    return header.format;
+}
+
+TextureUniquePtr TextureParser::parse (const BinaryReader& file, bool projectSpritesheet) {
     auto result = std::make_unique<Texture> ();
 
     parseTextureHeader (*result, file);
@@ -33,6 +39,9 @@ TextureUniquePtr TextureParser::parse (const BinaryReader& file) {
     }
 
     parseAnimations (*result, file);
+    if (projectSpritesheet) {
+	projectEmbeddedSpritesheet (*result);
+    }
 
     return result;
 }
@@ -271,7 +280,9 @@ void TextureParser::parseAnimations (Texture& header, const BinaryReader& file) 
 	header.gifWidth = (*header.frames.begin ())->width1;
 	header.gifHeight = (*header.frames.begin ())->height1;
     }
+}
 
+void TextureParser::projectEmbeddedSpritesheet (Texture& header) {
     // Calculate spritesheet grid dimensions from animation frames
     // Spritesheets are grid-based textures where each frame is at a specific position
     if (!header.frames.empty () && header.width > 0 && header.height > 0) {
@@ -361,15 +372,18 @@ TextureUniquePtr TextureParser::parse (
     const BinaryReader& file, const std::string& filename,
     std::function<std::string (const std::string&)> metadataLoader
 ) {
-    // Parse the binary .tex file first
-    auto result = parse (file);
-
-    // Try to load optional .tex-json metadata for spritesheet data
-    if (metadataLoader) {
-	parseSpritesheetMetadata (*result, filename, metadataLoader);
-    }
-
+    auto result = parse (file, false);
+    loadSpritesheet (*result, filename, metadataLoader);
     return result;
+}
+
+void TextureParser::loadSpritesheet (
+    Texture& header, const std::string& filename, const std::function<std::string (const std::string&)>& metadataLoader
+) {
+    projectEmbeddedSpritesheet (header);
+    if (metadataLoader && header.frames.empty ()) {
+	parseSpritesheetMetadata (header, filename, metadataLoader);
+    }
 }
 
 void TextureParser::parseSpritesheetMetadata (

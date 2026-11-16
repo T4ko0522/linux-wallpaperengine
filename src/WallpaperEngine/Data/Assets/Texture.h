@@ -102,6 +102,9 @@ struct Mipmap {
     uint32_t width = 0;
     /** Height of the mipmap */
     uint32_t height = 0;
+    // Predecoded embedded RGBA pixels can have a different upload extent.
+    uint32_t decodedWidth = 0;
+    uint32_t decodedHeight = 0;
     /** If the mipmap data is compressed */
     uint32_t compression = 0;
     /** Uncompressed size of the mipmap */
@@ -158,6 +161,8 @@ struct Texture {
     FIF freeImageFormat = FIF_UNKNOWN;
     /** Indicates if we have an MP4 video */
     bool isVideoMp4 = false;
+    /** Imported embedded images with inspected dimensions, awaiting decode at upload. */
+    bool deferredImageDecode = false;
     /** The amount of images in the texture file */
     uint32_t imageCount = 0;
     /** List of mipmaps */

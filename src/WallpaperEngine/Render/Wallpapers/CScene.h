@@ -2,7 +2,9 @@
 
 #include <functional>
 #include <set>
+#include <span>
 
+#include "wallpaperengine/scene.h"
 #include "WallpaperEngine/Render/Camera.h"
 
 #include "WallpaperEngine/Render/CWallpaper.h"
@@ -41,6 +43,7 @@ public:
 
     // Values supplied by the host for the current frame.
     [[nodiscard]] float getTime () const;
+    [[nodiscard]] std::vector<Evaluation::CrossedPuppetEvent> collectPuppetEvents ();
     [[nodiscard]] float getDeltaTime () const;
     [[nodiscard]] float getFps () const;
 
@@ -54,9 +57,37 @@ public:
 
     using EvaluateFrame = std::function<std::vector<uint8_t> (const std::vector<uint8_t>&, size_t)>;
     void setEvaluator (Evaluation::AssetLayout layout, EvaluateFrame evaluate);
+    using EvaluateUniform = std::function<std::optional<std::array<float, 4>> (
+	int32_t, std::string_view, std::string_view, float
+    )>;
+    EvaluateUniform evaluateUniform;
+    using EvaluateEffectVisibility = std::function<std::optional<bool> (int32_t, uint32_t, float, bool)>;
+    EvaluateEffectVisibility evaluateEffectVisibility;
+    using SelectTimelineEvents = std::function<size_t (
+	uint32_t mode, uint32_t fps, uint32_t length, float elapsed,
+	std::span<const uint64_t> dueFrames, lwe_scene_timeline_event_cursor& cursor,
+	std::span<lwe_scene_timeline_event_range> ranges
+    )>;
+    SelectTimelineEvents selectTimelineEvents;
+    struct ParticleEvaluator {
+	std::function<lwe_scene_particle_output (const lwe_scene_particle_input&)> evaluate;
+	std::function<void (const lwe_scene_particle_step&, std::span<lwe_scene_particle_row>)> step;
+	std::function<void (const lwe_scene_particle_curve&, std::span<lwe_scene_particle_curve_row>)> curve;
+	std::function<void (const lwe_scene_particle_oscillation&, std::span<lwe_scene_particle_oscillation_row>)>
+	    oscillate;
+	std::function<void (bool, std::span<lwe_scene_particle_event_row>, lwe_scene_particle_draw_random, void*)> events;
+	std::function<void (std::span<const lwe_scene_particle_follow_source>, std::span<lwe_scene_particle_follow_row>)>
+	    follow;
+	std::function<std::array<float, 3> (const lwe_scene_particle_initializer&)> initialize;
+    };
+    void setParticleEvaluator (ParticleEvaluator evaluator);
+    [[nodiscard]] const std::optional<ParticleEvaluator>& particleEvaluator () const { return m_particleEvaluator; }
+    using EvaluateParticleAnimation = std::function<void (
+	const lwe_scene_particle_animation&, std::span<lwe_scene_particle_animation_row>
+    )>;
+    EvaluateParticleAnimation evaluateParticleAnimation;
     // Null denotes a legacy scene or a synthetic object outside the authored roster.
     [[nodiscard]] const Evaluation::FrameObject* evaluatedObject (const Object& object) const;
-    void refreshEvaluation ();
 
 protected:
     void renderFrame (const glm::ivec4& viewport) override;
@@ -66,10 +97,12 @@ protected:
 
 private:
     Render::CObject* createObject (const Object& object);
-    std::unique_ptr<Render::CObject> dispatchObjectType (const Object& object);
+    void buildImportedObjects (const Evaluation::ImportedObjectOrder& order);
+    std::unique_ptr<Render::CObject> dispatchObjectType (const Object& object, bool deferResources = false);
+    bool setupObject (Render::CObject& object);
     void addObjectToRenderOrder (const Object& object);
     void clearObjects ();
-    void evaluateFrame (uint64_t frame, bool refresh);
+    void evaluateFrame (uint64_t frame);
 
     struct Evaluator {
         Evaluation::AssetLayout layout;
@@ -77,11 +110,10 @@ private:
         std::map<const Object*, size_t> slots;
         size_t outputBytes;
         std::optional<uint64_t> attempted;
-        uint64_t revision = 0;
-        std::vector<Evaluation::InputObject> input;
         std::optional<Evaluation::EvaluatedFrame> frame;
     };
     std::optional<Evaluator> m_evaluator;
+    std::optional<ParticleEvaluator> m_particleEvaluator;
     bool m_renderAttempted = false;
 
     std::unique_ptr<Scripting::ScriptEngine> m_scriptEngine;

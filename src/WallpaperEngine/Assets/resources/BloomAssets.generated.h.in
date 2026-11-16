@@ -1,0 +1,7 @@
+#pragma once
+
+namespace WallpaperEngine::Assets::BloomAssets {
+constexpr auto effect = R"BLOOM(@BLOOM_EFFECT@)BLOOM";
+constexpr auto material = R"BLOOM(@BLOOM_MATERIAL@)BLOOM";
+constexpr auto model = R"BLOOM(@BLOOM_MODEL@)BLOOM";
+}

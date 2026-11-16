@@ -17,7 +17,8 @@ using namespace WallpaperEngine::Data::Model;
 
 class TextureParser {
 public:
-    static TextureUniquePtr parse (const BinaryReader& file);
+    static TextureFormat readFormat (const BinaryReader& file);
+    static TextureUniquePtr parse (const BinaryReader& file, bool projectSpritesheet = true);
     static TextureUniquePtr parse (
 	const BinaryReader& file, const std::string& filename,
 	std::function<std::string (const std::string&)> metadataLoader
@@ -26,15 +27,19 @@ public:
     static FrameSharedPtr parseFrame (const BinaryReader& file);
     static FrameSharedPtr parseFrameV1 (const BinaryReader& file);
     static TextureMap parseTextureMap (const JSON& it);
+    static TextureFormat parseTextureFormat (uint32_t value);
+    static void loadSpritesheet (
+	Texture& header, const std::string& filename, const std::function<std::string (const std::string&)>& metadataLoader
+    );
 
 private:
     static void parseTextureHeader (Texture& header, const BinaryReader& file);
     static void parseContainer (Texture& header, const BinaryReader& file);
     static void parseAnimations (Texture& header, const BinaryReader& file);
+    static void projectEmbeddedSpritesheet (Texture& header);
     static void parseSpritesheetMetadata (
 	Texture& header, const std::string& filename, std::function<std::string (const std::string&)> metadataLoader
     );
-    static TextureFormat parseTextureFormat (uint32_t value);
     static uint32_t parseTextureFlags (uint32_t value);
     static FIF parseFIF (uint32_t value);
 };

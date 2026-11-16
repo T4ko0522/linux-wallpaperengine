@@ -4,6 +4,7 @@
 #include "WallpaperEngine/Assets/SceneAssets.h"
 #include "WallpaperEngine/Audio/Drivers/SDLAudioDriver.h"
 #include "WallpaperEngine/Data/Parsers/ProjectParser.h"
+#include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Media/MediaSource.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
 #include <GL/glew.h>
@@ -440,6 +441,31 @@ int main (int argc, char** argv) {
     options.get_proc_address = resolveGL;
     const lwe_scene_target target { sizeof (target), hostFramebuffer, 0 };
 
+    namespace fs = std::filesystem;
+    char particlePath[] = "/tmp/lwe-particle-lifecycle.XXXXXX";
+    assert (mkdtemp (particlePath));
+    WallpaperEngine::Data::Utils::ScopeGuard removeParticle ([&] {
+	std::error_code error;
+	fs::remove_all (particlePath, error);
+    });
+    fs::copy (argv[6], particlePath, fs::copy_options::recursive);
+    const auto particleScene = fs::path (particlePath) / "scene.json";
+    {
+	std::ifstream input (particleScene);
+	auto json = WallpaperEngine::Data::JSON::JSON::parse (input);
+	// Reproduce the explicit zero count in the Workshop triangle particle.
+	json["objects"][0]["particle"]["initializer"] = WallpaperEngine::Data::JSON::JSON::array (
+	    { { { "name", "mapsequencearoundcontrolpoint" },
+		{ "count", 0 },
+		{ "speedmin", "0 0 0" },
+		{ "speedmax", "0 0 0" } } }
+	);
+	input.close ();
+	std::ofstream output (particleScene);
+	output << json.dump ();
+	assert (output);
+    }
+
     struct Fixture {
 	const char* project;
 	const char* assets;
@@ -453,7 +479,7 @@ int main (int argc, char** argv) {
 				 { argv[3], argv[3], false },
 				 { argv[4], argv[2], false }, // Scripted text uses the shared test font.
 				 { argv[5], argv[1], true, false, false, failedShaderGL },
-				 { argv[6], argv[1], false, false, true },
+				 { particlePath, argv[1], false, false, true },
 				 { argv[8], argv[7], true, true, false, sceneGL },
 				 { argv[7], argv[7], false, true, false, sceneGL } };
     const auto processCounts = [] {

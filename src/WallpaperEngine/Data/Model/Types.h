@@ -12,6 +12,7 @@ class Scene;
 class Web;
 class Video;
 struct UserSetting;
+struct TimelineEvents;
 struct ImageAnimationLayer;
 class Object;
 class Sound;

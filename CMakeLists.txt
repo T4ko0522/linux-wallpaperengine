@@ -366,7 +366,6 @@ set(COMMON_SOURCES
     src/WallpaperEngine/FileSystem/Adapters/Virtual.h
     src/WallpaperEngine/FileSystem/Adapters/MediaCover.h
 
-    src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp
     src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.h
     src/WallpaperEngine/Audio/Drivers/Recorders/PlaybackRecorder.h
 

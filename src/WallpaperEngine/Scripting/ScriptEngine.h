@@ -7,13 +7,17 @@
 #include "Modules/ScriptModule.h"
 #include "SceneObject.h"
 
+#include <cstdint>
 #include <future>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
+#include <variant>
+#include <vector>
 
 #include "WallpaperEngine/Data/Model/DynamicValue.h"
 #include "WallpaperEngine/Data/Model/Types.h"
@@ -44,9 +48,14 @@ static constexpr ScriptLayerHandle kInvalidLayerHandle = 0;
 
 class ScriptEngine {
 public:
+    enum class Target { Layer, Effect };
+
     struct LoadedModule {
 	DynamicValue& value;
 	JSValue module;
+	std::weak_ptr<const bool> layerLifetime;
+	int layerId;
+	std::optional<uint64_t> propertyRevision;
     };
     struct JSObjectAdapters {
 	std::unique_ptr<Adapters::VectorAdapter<4>> vec4;
@@ -66,21 +75,33 @@ public:
     LoadedModule* getRunningModule () const { return m_runningModule; }
     const ScriptPropertiesObject* getScriptPropertiesObject () const { return m_scriptPropertiesObject.get (); }
     JSValue dynamicToJs (DynamicValue& value) const;
+    void writeJsValue (JSValueConst value, DynamicValue& destination) const;
 
     /**
-     * Evaluate a WallpaperEngine script's update() function.
-     *
-     * @param key The full JS script text (ES6 module with export function update(value))
-     * @param currentValue The current value to pass to update()
-     * @return The modified value from update(), or a copy of currentValue on error
+     * Load a property script and keep its current value for subsequent callbacks.
+     * The Effect target binds thisObject.visible to that value.
      */
-    void queueScript (const std::string& key, DynamicValue& currentValue, ScriptableObject& object);
+    void queueScript (
+	const std::string& key, DynamicValue& currentValue, ScriptableObject& object, Target target = Target::Layer
+    );
 
     /**
      * Runs a frame tick in the javascript engine. Dispatches any pending events,
      * timeouts, intervals AND calls any update() functions.
      */
     void tick ();
+    JSValue registerAudioBuffers (int argc, JSValueConst* argv);
+    void userPropertyChanged (const std::string& name);
+    uint32_t registerTimelineEvents (
+	const TimelineEvents& track, const ScriptableObject& layer, const std::string& key
+    );
+    std::map<std::string, uint32_t> registerShaderTimelines (
+	const ScriptableObject& layer, const ShaderConstantMap& material, const ShaderConstantMap& overrides
+    );
+    std::optional<uint32_t> findAnimation (int layerId, std::string_view name) const;
+    void playAnimation (uint32_t id);
+    std::optional<float> timelineElapsed (const TimelineEvents& track) const;
+    std::optional<float> timelineElapsed (uint32_t id) const;
 
     // -------------------------------------------------------------------
     // Layer-script API (Phase 2 — dynamic text)
@@ -112,7 +133,7 @@ public:
      */
     ScriptLayerHandle createLayerScript (
 	const std::string& scriptSource, std::map<std::string, UserSettingUniquePtr>& initialScriptProps,
-	const std::string& initialText
+	const std::string& initialText, ScriptableObject& object
     );
 
     /**
@@ -140,10 +161,21 @@ public:
     const std::map<std::string, std::unique_ptr<Modules::ScriptModule>>& getModules () const { return m_modules; }
 
 private:
+    static JSValue effectVisibility (
+	JSContext* ctx, JSValueConst receiver, int argc, JSValueConst* argv, int write, JSValueConst* data
+    );
+    JSValue effectObject (const std::string& key) const;
+
     JSValue call (JSValue module, int argc, JSValueConst argv[], const char* name);
 
     void installBuiltins ();
     void releaseScript ();
+
+    void dispatchTimelineEvents ();
+    template<typename VisitModule, typename VisitText>
+    void visitLayerScripts (int layerId, const VisitModule& visitModule, const VisitText& visitText);
+    void applyUserProperties (JSValue script, std::optional<uint64_t>& revision);
+    JSValue userPropertyValue (Property& property) const;
 
     void notifyMediaUpdate (const Media::MediaSource::MediaInfo& media);
 
@@ -162,13 +194,42 @@ private:
     std::unique_ptr<ScriptPropertiesObject> m_scriptPropertiesObject;
 
     std::map<std::string, std::unique_ptr<Modules::ScriptModule>> m_modules = {};
-    std::map<std::string, LoadedModule> m_scriptModules = {};
+    std::map<std::string, LoadedModule, std::less<>> m_scriptModules = {};
+    using ScheduledScript = std::variant<LoadedModule*, ScriptLayerHandle>;
+    struct LayerUpdates {
+	std::map<std::string_view, ScheduledScript> properties;
+	std::vector<LoadedModule*> effects;
+    };
+    std::map<int, LayerUpdates> m_layerUpdates;
 
+    struct TimelineCursor {
+	const TimelineEvents& track;
+	std::weak_ptr<const bool> layerLifetime;
+	int layerId;
+	std::optional<float> started;
+	std::string key;
+	bool shaderConstant = false;
+	std::optional<uint32_t> shaderParent = std::nullopt;
+	double cycle = 0;
+	size_t next = 0;
+	std::vector<uint64_t> dueFrames {};
+    };
+    const TimelineCursor* timelineParent (const TimelineCursor& child) const;
+    const TimelineCursor* timelineClock (const TimelineCursor& cursor) const;
+    std::vector<TimelineCursor> m_timelineCursors;
+    std::multimap<const TimelineEvents*, uint32_t> m_shaderOverrideCursors;
     LoadedModule* m_runningModule = nullptr;
 
     ScriptLayerHandle m_nextLayerId = 1;
     bool m_layerRegistryReady = false;
-    std::map<ScriptLayerHandle, bool> m_layerInitialized;
+    struct LayerState {
+	int layerId;
+	bool initialized = false;
+	std::optional<uint64_t> propertyRevision;
+    };
+    std::map<ScriptLayerHandle, LayerState> m_layers;
+    uint64_t m_propertyRevision = 0;
+    std::map<std::string, uint64_t> m_userPropertyRevisions;
     Media::MediaSource& m_mediaSource;
     using MediaSubscription = Data::Utils::ScopeGuard<std::function<void ()>>;
     std::optional<MediaSubscription> m_mediaSubscription;

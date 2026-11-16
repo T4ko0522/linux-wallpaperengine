@@ -1,0 +1,15 @@
+{
+  "title": "Timeline event to SceneScript, rendering and sound",
+  "type": "scene",
+  "file": "scene.json",
+  "general": {
+    "properties": {
+      "position": {
+        "type": "slider",
+        "value": 30,
+        "min": 0,
+        "max": 160
+      }
+    }
+  }
+}

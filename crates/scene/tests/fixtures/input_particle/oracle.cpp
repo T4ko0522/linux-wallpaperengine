@@ -3,7 +3,11 @@
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
 #include "WallpaperEngine/Data/Parsers/MaterialParser.h"
 #include "WallpaperEngine/Data/Parsers/ObjectParser.h"
+#include "WallpaperEngine/Render/Evaluation/FrameExchange.h"
 
+#include "WallpaperEngine/Data/Utils/ScopeGuard.h"
+
+#include <algorithm>
 #include <glm/gtc/constants.hpp>
 #include <iostream>
 #include <sstream>
@@ -11,12 +15,19 @@
 using namespace WallpaperEngine::Data::Model;
 using namespace WallpaperEngine::Data::Parsers;
 
+namespace WallpaperEngine::Render::Evaluation {
+ImportedParticleBehaviors decodeParticleBehaviors (std::string_view, const Data::Model::Properties&) {
+    throw std::runtime_error ("typed behaviors are outside the authored Particle oracle");
+}
+}
+
 #include "oracle-parser.inc"
 
 namespace {
 // Expose the private parser to the harness via explicit instantiation.
 struct ParticleParserAccess {
-    using Signature = ParticleUniquePtr (*) (const JSON&, const Project&, ObjectData);
+    using Signature = ParticleUniquePtr (*) (const JSON&, const Project&, ObjectData,
+        std::vector<std::string>&, size_t&, ImportedParticleSettings*);
     friend Signature particleParser (ParticleParserAccess);
 };
 template <ParticleParserAccess::Signature parse> struct ExposeParticleParser {
@@ -119,7 +130,14 @@ int main () {
     project.assetLocator = std::make_shared<WallpaperEngine::Assets::AssetLocator> (nullptr);
     ParticleUniquePtr particle;
     try {
-        particle = particleParser (ParticleParserAccess {}) (input, project, ObjectData {});
+        std::vector<std::string> ancestors;
+        size_t children = 0;
+        ObjectData base {};
+        base.groupScale = WallpaperEngine::Data::Builders::UserSettingBuilder::fromValue (glm::vec3 (1.0f));
+        base.groupAngles = WallpaperEngine::Data::Builders::UserSettingBuilder::fromValue (glm::vec3 (0.0f));
+        particle = particleParser (ParticleParserAccess {}) (
+            input, project, std::move (base), ancestors, children, nullptr
+        );
     } catch (const std::exception& error) {
         std::cerr << error.what () << '\n';
         std::cout << R"("rejected")";

@@ -1,5 +1,6 @@
 {
-  "title": "Evaluation ABI observes render-time text script mutations",
+  "title": "Evaluation ABI observes ordered text script updates",
   "type": "scene",
-  "file": "scene.json"
+  "file": "scene.json",
+  "general": {"properties": {"offset": {"type": "slider", "value": 1}}}
 }

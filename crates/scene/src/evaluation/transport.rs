@@ -1,11 +1,11 @@
 //! Versioned CPU evaluation layout and frame packets. All fields use little endian.
 use super::{
     AnimationLayerSnapshot, EvaluatedFrame, FrameEvaluationError, FrameKey, FrameObjectInput,
-    FrameObjectOutput, FrameSnapshot, LocalObjectSnapshot, ResolvedObjectSnapshot,
-    SceneFrameEvaluator, SceneIdentity,
+    FrameObjectOutput, FrameSnapshot, LocalObjectSnapshot, ObjectTrackInput,
+    ResolvedObjectSnapshot, SceneFrameEvaluator, SceneIdentity,
 };
 use crate::input::ObjectKind;
-use glam::Vec3;
+use glam::{Quat, Vec3};
 use sha2::{Digest, Sha256};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -16,12 +16,14 @@ const FRAME: u16 = 2;
 const INPUT: u16 = 3;
 const HEADER_SIZE: usize = 16;
 const LAYOUT_PREFIX: usize = HEADER_SIZE + 20;
-const FRAME_PREFIX: usize = HEADER_SIZE + 68;
+const FRAME_OVERHEAD: usize = HEADER_SIZE + 104;
 const INPUT_PREFIX: usize = HEADER_SIZE + 72;
 const LAYOUT_ROW: usize = 52;
-const FRAME_ROW: usize = 44;
-const INPUT_ROW: usize = 52;
-const INPUT_LAYER: usize = 16;
+const FRAME_VERSION: u16 = 6;
+const FRAME_ROW: usize = 48;
+const INPUT_VERSION: u16 = 7;
+const INPUT_ROW: usize = 84;
+const INPUT_LAYER: usize = 20;
 const POSITION: usize = 12;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +93,9 @@ pub enum TransportError {
         vertex: usize,
     },
     InvalidTime,
+    InvalidCameraZoom,
+    InvalidCameraOrigin,
+    InvalidCameraOrientation,
     InvalidLayer {
         slot: usize,
         layer: usize,
@@ -238,7 +243,7 @@ impl AssetLayout {
             checkpoint(cancel)?;
             totals.add(object.layer_additive.len(), vertex_count(object), limits)?;
         }
-        let size = sized(FRAME_PREFIX, self.objects.len(), FRAME_ROW)?;
+        let size = sized(FRAME_OVERHEAD, self.objects.len(), FRAME_ROW)?;
         let size = sized(size, totals.vertices, POSITION)?;
         require_bound(size, limits.max_bytes)?;
         Ok(size)
@@ -333,6 +338,7 @@ pub fn encode_frame(
             || positions.is_some() != descriptor.puppet.is_some()
             || count != vertex_count(descriptor)
             || !finite_transform(object.transform())
+            || !object.alpha().is_finite()
         {
             return Err(TransportError::InvalidObject { slot });
         }
@@ -348,12 +354,26 @@ pub fn encode_frame(
             0,
         ]);
         write(&to_u32(count)?.to_le_bytes());
+        write(&object.alpha().to_le_bytes());
         for (vertex, &value) in positions.unwrap_or_default().iter().enumerate() {
             checkpoint(cancel)?;
             validate_position(value, slot, vertex)?;
             write_vec(&mut write, value);
         }
     }
+    write(&frame.camera_zoom().to_le_bytes());
+    if !frame.camera_origin().is_finite() {
+        return Err(TransportError::InvalidCameraOrigin);
+    }
+    write_vec(&mut write, frame.camera_origin());
+    let orientation = frame.camera_orientation();
+    if !valid_camera_orientation(orientation) {
+        return Err(TransportError::InvalidCameraOrientation);
+    }
+    for component in orientation.to_array() {
+        write(&component.to_le_bytes());
+    }
+    write(&u32::from(frame.camera_selected()).to_le_bytes());
     checkpoint(cancel)?;
     Ok(packet)
 }
@@ -390,10 +410,28 @@ pub fn decode_frame(
             validate_position(checked.vec3()?, slot, vertex)?;
         }
     }
+    let camera_zoom = checked.f32()?;
+    if !camera_zoom.is_finite() || camera_zoom <= 0.0 {
+        return Err(TransportError::InvalidCameraZoom);
+    }
+    let camera_origin = checked.vec3()?;
+    if !camera_origin.is_finite() {
+        return Err(TransportError::InvalidCameraOrigin);
+    }
+    let orientation = Quat::from_xyzw(
+        checked.f32()?,
+        checked.f32()?,
+        checked.f32()?,
+        checked.f32()?,
+    );
+    let camera_selected = checked.u32()?;
+    if !valid_camera_orientation(orientation) || camera_selected > 1 {
+        return Err(TransportError::InvalidCameraOrientation);
+    }
     let mut objects = reserve(count)?;
     for (slot, descriptor) in layout.objects.iter().enumerate() {
         checkpoint(cancel)?;
-        let transform = reader.frame_row(slot, descriptor)?;
+        let (transform, alpha) = reader.frame_row(slot, descriptor)?;
         let positions = if descriptor.puppet.is_some() {
             let count = vertex_count(descriptor);
             let mut positions = reserve(count)?;
@@ -410,10 +448,23 @@ pub fn decode_frame(
             descriptor.id,
             transform,
             positions,
+            alpha,
         ));
     }
     checkpoint(cancel)?;
-    Ok(EvaluatedFrame::from_parts(key, digest, objects))
+    Ok(EvaluatedFrame::from_parts(
+        key,
+        digest,
+        objects,
+        camera_zoom,
+        camera_origin,
+        orientation,
+        camera_selected == 1,
+    ))
+}
+
+fn valid_camera_orientation(orientation: Quat) -> bool {
+    (orientation.length_squared() - 1.0).abs() <= 1e-4
 }
 
 /// An owned snapshot of already-resolved local values. The layout identity
@@ -430,6 +481,9 @@ pub struct OwnedFrameInput {
 struct OwnedInputObject {
     local: LocalObjectSnapshot,
     layers: Vec<AnimationLayerSnapshot>,
+    origin_timeline_time: Option<f32>,
+    script_wrote_origin: bool,
+    object_tracks: ObjectTrackInput,
 }
 
 impl OwnedFrameInput {
@@ -455,6 +509,9 @@ impl OwnedFrameInput {
             views.push(FrameObjectInput {
                 local: object.local,
                 layers: &object.layers,
+                origin_timeline_time: object.origin_timeline_time,
+                script_wrote_origin: object.script_wrote_origin,
+                object_tracks: object.object_tracks,
             });
         }
         evaluator.evaluate(
@@ -500,17 +557,63 @@ pub fn encode_frame_input(
         write_vec(&mut write, object.local.origin);
         write_vec(&mut write, object.local.scale);
         write_vec(&mut write, object.local.angles);
-        write(&[u8::from(object.local.visible), 0, 0, 0]);
+        if let Some(time) = object.origin_timeline_time {
+            validate_time(time)?;
+        }
+        write(&[
+            u8::from(object.local.visible),
+            u8::from(object.origin_timeline_time.is_some()),
+            u8::from(object.script_wrote_origin),
+            u8::from(object.object_tracks.script_wrote_scale)
+                | (u8::from(object.object_tracks.script_wrote_angles) << 1)
+                | (u8::from(object.object_tracks.script_wrote_visible) << 2)
+                | (u8::from(object.object_tracks.script_wrote_alpha) << 3)
+                | (u8::from(object.object_tracks.script_wrote_zoom) << 4),
+        ]);
+        write(&object.origin_timeline_time.unwrap_or(0.0).to_le_bytes());
+        let tracks = object.object_tracks;
+        for clock in [
+            tracks.scale_time,
+            tracks.angles_time,
+            tracks.visibility_time,
+        ] {
+            if let Some(time) = clock {
+                validate_time(time)?;
+            }
+            write(&clock.unwrap_or(-1.0).to_le_bytes());
+        }
         write(&to_u32(object.layers.len())?.to_le_bytes());
+        if !tracks.alpha.is_finite() || !tracks.zoom.is_finite() {
+            return Err(TransportError::InvalidObject { slot });
+        }
+        if let Some(time) = tracks.alpha_time {
+            validate_time(time)?;
+        }
+        write(&tracks.alpha.to_le_bytes());
+        write(&tracks.alpha_time.unwrap_or(-1.0).to_le_bytes());
+        if let Some(time) = tracks.zoom_time {
+            validate_time(time)?;
+        }
+        write(&tracks.zoom.to_le_bytes());
+        write(&tracks.zoom_time.unwrap_or(-1.0).to_le_bytes());
         for (layer, value) in object.layers.iter().enumerate() {
             checkpoint(cancel)?;
-            if !value.rate.is_finite() || !value.blend.is_finite() {
+            if !value.rate.is_finite()
+                || !value.blend.is_finite()
+                || value.clip_time.is_some_and(|time| !time.is_finite())
+            {
                 return Err(TransportError::InvalidLayer { slot, layer });
             }
             write(&value.animation_id.to_le_bytes());
             write(&value.rate.to_le_bytes());
             write(&value.blend.to_le_bytes());
-            write(&[u8::from(value.visible), 0, 0, 0]);
+            write(&[
+                u8::from(value.visible),
+                u8::from(value.clip_time.is_some()),
+                0,
+                0,
+            ]);
+            write(&value.clip_time.unwrap_or(0.0).to_le_bytes());
         }
     }
     checkpoint(cancel)?;
@@ -572,13 +675,20 @@ fn decode_input(
     let mut objects = reserve(count)?;
     for (slot, descriptor) in layout.objects.iter().enumerate() {
         checkpoint(cancel)?;
-        let local = reader.input_row(slot, descriptor)?;
+        let (local, origin_timeline_time, script_wrote_origin, object_tracks) =
+            reader.input_row(slot, descriptor)?;
         let mut layers = reserve(descriptor.layer_additive.len())?;
         for layer in 0..descriptor.layer_additive.len() {
             checkpoint(cancel)?;
             layers.push(reader.input_layer(slot, layer)?);
         }
-        objects.push(OwnedInputObject { local, layers });
+        objects.push(OwnedInputObject {
+            local,
+            layers,
+            origin_timeline_time,
+            script_wrote_origin,
+            object_tracks,
+        });
     }
     checkpoint(cancel)?;
     Ok(OwnedFrameInput {
@@ -692,7 +802,7 @@ impl<'a> Reader<'a> {
             return Err(TransportError::InvalidHeader);
         }
         let version = reader.u16()?;
-        if version != VERSION {
+        if version != packet_version(kind) {
             return Err(TransportError::UnsupportedVersion(version));
         }
         let actual = reader.u16()?;
@@ -794,7 +904,7 @@ impl<'a> Reader<'a> {
         &mut self,
         slot: usize,
         descriptor: &ObjectLayout,
-    ) -> Result<ResolvedObjectSnapshot, TransportError> {
+    ) -> Result<(ResolvedObjectSnapshot, f32), TransportError> {
         let actual_slot = self.u32()? as usize;
         let id = i32::from_le_bytes(self.take()?);
         let origin = self.vec3()?;
@@ -802,6 +912,7 @@ impl<'a> Reader<'a> {
         let angle = self.f32()?;
         let [visible, has_pose, r1, r2] = self.take()?;
         let count = self.u32()? as usize;
+        let alpha = self.f32()?;
         let transform = ResolvedObjectSnapshot {
             origin,
             scale,
@@ -816,23 +927,32 @@ impl<'a> Reader<'a> {
             || r2 != 0
             || count != vertex_count(descriptor)
             || !finite_transform(&transform)
+            || !alpha.is_finite()
         {
             return Err(TransportError::InvalidObject { slot });
         }
-        Ok(transform)
+        Ok((transform, alpha))
     }
     fn input_row(
         &mut self,
         slot: usize,
         descriptor: &ObjectLayout,
-    ) -> Result<LocalObjectSnapshot, TransportError> {
+    ) -> Result<(LocalObjectSnapshot, Option<f32>, bool, ObjectTrackInput), TransportError> {
         let actual_slot = self.u32()? as usize;
         let id = i32::from_le_bytes(self.take()?);
         let origin = self.vec3()?;
         let scale = self.vec3()?;
         let angles = self.vec3()?;
-        let [visible, a, b, c] = self.take()?;
+        let [visible, has_time, script_wrote_origin, writes] = self.take()?;
+        let timeline_time = self.f32()?;
+        let scale_time = self.f32()?;
+        let angles_time = self.f32()?;
+        let visibility_time = self.f32()?;
         let count = self.u32()? as usize;
+        let alpha = self.f32()?;
+        let alpha_time = self.f32()?;
+        let zoom = self.f32()?;
+        let zoom_time = self.f32()?;
         let local = LocalObjectSnapshot {
             origin,
             scale,
@@ -842,13 +962,46 @@ impl<'a> Reader<'a> {
         if actual_slot != slot
             || id != descriptor.id
             || visible > 1
-            || [a, b, c] != [0; 3]
+            || has_time > 1
+            || script_wrote_origin > 1
+            || writes > 31
+            || !alpha.is_finite()
+            || !zoom.is_finite()
+            || [
+                scale_time,
+                angles_time,
+                visibility_time,
+                alpha_time,
+                zoom_time,
+            ]
+            .iter()
+            .any(|&time| time != -1.0 && validate_time(time).is_err())
+            || (has_time == 0 && timeline_time.to_bits() != 0)
+            || validate_time(timeline_time).is_err()
             || count != descriptor.layer_additive.len()
             || !finite_local(&local)
         {
             return Err(TransportError::InvalidObject { slot });
         }
-        Ok(local)
+        Ok((
+            local,
+            (has_time == 1).then_some(timeline_time),
+            script_wrote_origin == 1,
+            ObjectTrackInput {
+                scale_time: (scale_time >= 0.0).then_some(scale_time),
+                angles_time: (angles_time >= 0.0).then_some(angles_time),
+                script_wrote_scale: writes & 1 != 0,
+                script_wrote_angles: writes & 2 != 0,
+                visibility_time: (visibility_time >= 0.0).then_some(visibility_time),
+                script_wrote_visible: writes & 4 != 0,
+                alpha,
+                alpha_time: (alpha_time >= 0.0).then_some(alpha_time),
+                script_wrote_alpha: writes & 8 != 0,
+                zoom,
+                zoom_time: (zoom_time >= 0.0).then_some(zoom_time),
+                script_wrote_zoom: writes & 16 != 0,
+            },
+        ))
     }
 
     fn input_layer(
@@ -859,8 +1012,16 @@ impl<'a> Reader<'a> {
         let animation_id = self.u32()?;
         let rate = self.f32()?;
         let blend = self.f32()?;
-        let [visible, a, b, c] = self.take()?;
-        if !rate.is_finite() || !blend.is_finite() || visible > 1 || [a, b, c] != [0; 3] {
+        let [visible, has_clip_time, b, c] = self.take()?;
+        let clip_time = self.f32()?;
+        if !rate.is_finite()
+            || !blend.is_finite()
+            || visible > 1
+            || has_clip_time > 1
+            || [b, c] != [0; 2]
+            || !clip_time.is_finite()
+            || (has_clip_time == 0 && clip_time != 0.0)
+        {
             return Err(TransportError::InvalidLayer { slot, layer });
         }
         Ok(AnimationLayerSnapshot {
@@ -868,6 +1029,7 @@ impl<'a> Reader<'a> {
             rate,
             blend,
             visible: visible == 1,
+            clip_time: (has_clip_time == 1).then_some(clip_time),
         })
     }
 }
@@ -878,7 +1040,7 @@ fn write_header(
     size: usize,
 ) -> Result<(), TransportError> {
     write(&MAGIC);
-    write(&VERSION.to_le_bytes());
+    write(&packet_version(kind).to_le_bytes());
     write(&kind.to_le_bytes());
     write(
         &u64::try_from(size)
@@ -886,6 +1048,14 @@ fn write_header(
             .to_le_bytes(),
     );
     Ok(())
+}
+
+fn packet_version(kind: u16) -> u16 {
+    match kind {
+        FRAME => FRAME_VERSION,
+        INPUT => INPUT_VERSION,
+        _ => VERSION,
+    }
 }
 
 fn write_identity(mut write: impl FnMut(&[u8]), identity: SceneIdentity) {

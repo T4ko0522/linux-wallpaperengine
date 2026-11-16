@@ -1,0 +1,26 @@
+{
+  "camera": {
+    "center": "0 0 0",
+    "eye": "0 0 1",
+    "up": "0 1 0"
+  },
+  "general": {
+    "orthogonalprojection": {
+      "width": 160,
+      "height": 96
+    },
+    "clearcolor": "0.2 0.4 0.8"
+  },
+  "objects": [
+    {
+      "id": 1,
+      "name": "Rectangle moved by a property event",
+      "image": "models/rectangle.json",
+      "origin": {
+        "value": "80 48 0",
+        "script": "let x = 80;\nlet offset = 0;\nlet events = 0;\nengine.setTimeout(() => { shared.layerX = thisLayer.origin.x; }, 0);\nexport function applyUserProperties(changed) {\n    ++events;\n    if (events === 1 && changed.hasOwnProperty('position') && changed.hasOwnProperty('offset')) {\n        x = changed.position;\n        offset = changed.offset;\n    } else if (events === 2 && changed.hasOwnProperty('position') && !changed.hasOwnProperty('offset')) {\n        x = changed.position;\n    } else {\n        x = 150;\n    }\n}\nexport function update(value) {\n    if (shared.layerX !== 80) return {x: 150, y: value.y, z: value.z};\n    if (engine.runtime === 4) return NaN;\n    if (engine.runtime === 5) return {};\n    if (engine.runtime === 6) { value.x = NaN; return; }\n    return {x: x + offset, y: value.y, z: value.z};\n}"
+      },
+      "size": "24 24"
+    }
+  ]
+}

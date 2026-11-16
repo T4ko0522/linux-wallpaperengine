@@ -65,6 +65,17 @@ int main (int argc, char** argv) {
 	}
     } cleanup { directory };
 
+    // Keep the unavailable-font cases independent of the host's installed fonts.
+    const auto fontConfig = cleanup.path / "fonts.conf";
+    {
+	std::ofstream config (fontConfig);
+	config.exceptions (std::ios::badbit | std::ios::failbit);
+	config << "<?xml version=\"1.0\"?><fontconfig/>";
+    }
+    assert (unsetenv ("FONTCONFIG_SYSROOT") == 0);
+    assert (setenv ("FONTCONFIG_FILE", fontConfig.c_str (), 1) == 0);
+    assert (setenv ("FONTCONFIG_PATH", cleanup.path.c_str (), 1) == 0);
+
     const auto project = cleanup.path / "project";
     fs::copy (fs::path (argv[1]) / "tests/rewrite/fixtures/parented-text", project, fs::copy_options::recursive);
     const auto scenePath = project / "scene.json";
@@ -102,10 +113,7 @@ int main (int argc, char** argv) {
     glyph["font"] = "systemfont_fixture";
     writeScene (scenePath, scene);
     assert (createPlan (project) == missing);
-    assert (missing == empty || missing == nonempty);
-    if (!fs::exists ("/usr/share/fonts")) {
-	assert (missing == empty);
-    }
+    assert (missing == empty);
 
     std::cout << "CPU shader plan: static, scripted and unavailable-font text verified\n";
 }

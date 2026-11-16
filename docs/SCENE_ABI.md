@@ -25,6 +25,8 @@
 
 `lwe_scene_attach_managed_audio_v1(plan, options, bridge, out)` はdevice操作をホストへ委譲する追加入口。既存scene／attach optionsのサイズ・版と旧入口は変更しない。bridgeは `LWE_SCENE_AUDIO_BRIDGE_VERSION`（1）、完全一致のstruct_size、非NULL contextと全関数ポインターを要求する。検証失敗時はplanを保持し、構築開始後は消費する。bridgeをコピーしてcontextをretainし、音声無効時も検証・保持は行うがdeviceは開かない。
 
+システム音の入力は `lwe_scene_audio_monitor_create`、`poll`、`destroy` を同じ描画スレッドで呼ぶ。GL コンテキストは不要。poll は PulseAudio の既定出力のモニターを進め、モノラルの16・32・64帯域をコピーする。通常CLIは対象 Scene 間でモニターを共有し、各 Scene のフレーム更新に帯域を渡す。
+
 specは固定幅u32の5フィールド。native endian・interleaved F32、48kHz、stereo、512framesを要求し、取得specの完全一致を検査する。ホストがsink変換とopaque deviceを所有し、callbackへ渡すframe数は512以下、bufferはframes×2要素を保証する。取得spec不一致やopen／start失敗は回収後に `LWE_FAILED`・NULL出力となる。
 
 順序はopen paused→renderer／streams構築→startで、初期gainは0。ホストはstartまでcallbackを呼ばない。render ownerからのopen／start／closeはprocess main threadへ同期proxyし、ホストはopen前にclose処理枠を予約する。停止完了までmainのpumpを継続し、その前にrender／control workerをjoinしない。startは先行書込みをcallback threadへ公開し、失敗を返す場合もcallbackが開始済みになり得る。vtableは例外・panic・Scene再入を禁止し、render ownerでのretain／releaseは失敗しないこと。
@@ -49,9 +51,13 @@ create／update／render／stop／未停止の destroy は元の GL コンテキ
 
 `lwe_scene_plan_create` は `LWE_SCENE_PLAN_VERSION` と構造体サイズ、世代、project／assets、property snapshotから不変のplanを生成する。GL current・RenderContext・音声・SceneScript起動は不要。入力文字列をコピーし、独立planの生成と不変readは並行可能だが、attach／destroyは全read・convert・program-set準備の終了後に排他的に実行する。生成失敗時の出力はNULL、destroyはNULL handleを受理してポインターをNULLにする。
 
-既知 MDL の描画用メッシュを渡す場合は `lwe_scene_plan_create_with_meshes_v1` に LWMP v1 パケットを渡す。パケットは必須で、native が借りるのは呼出中だけ。パペットを参照する全 Image について、作者順に一対一で行を渡す。native は形式・世代・サイズ・UV・インデックスと、各行の作者 Image ID・論理 MDL 名を検査する。欠落、順序違い、余剰行は拒否し、検証したメッシュを plan の所有データに取り込む。ホストはメッシュと元データの SHA-256 を同じ検証済み MDL から生成する。native は元 MDL を開かず、登録時はメッシュに付随するダイジェストと頂点数を評価器のレイアウトと照合する。取り込んだメッシュの描画には対応する外部評価ポーズが必要。旧 `lwe_scene_plan_create` と同期 CLI は従来の読込経路を使う。
+通常の Rust 経路は `lwe_scene_plan_create_with_packages_v1` に LWMP と PKG 検索コールバックを渡す。コールバックはマウント ID とルート相対の名前に対し、検証済みのファイル記述子・絶対オフセット・長さを返す。記述子と userdata は plan の破棄まで、attach 後は Scene の破棄まで有効に保つ。native は範囲を検査して `pread` で読む。Rust の既定 TEX 準備も同じ索引を使う。
 
-`lwe_scene_plan_count` で件数を取得し、`lwe_scene_plan_copy_variant` で世代・pass ID・variant ID・補正済みvertex／fragment・変換条件・接続宣言をUTF-8 JSONとして呼出側へコピーする。NULL／容量0で必要長（NUL込み）を問い合わせ、容量不足はバッファを変更せず `LWE_BUFFER_TOO_SMALL` を返す。エラーは `lwe_scene_error` で取得する。接続宣言はactive reflectionではなく、variant IDだけではcompiler／toolchain版を含むcache keyにならない。
+LWMP v14〜v22 の型付き情報は `lwe_scene_plan_create_with_meshes_v1` でも渡せる。v22 はシーン共通の `general.zoom` を型付き設定として末尾に追加する。v21 の Scene オブジェクト行は共通設定の後に Camera の zoom の有無と、存在する場合は型付きの設定を置く。zoom を同じオブジェクトのタイムラインの親にできる。v20 は生成 Bloom の Model を Image Model 表の末尾に置き、通常のオブジェクト数をスロットに使う。対応する Effect と参照 Material は既存の表に含める。v19 は埋め込み形式ワードの bit 30 でアップロード時の復号を示す。TEX 行は検査済みの実画像寸法と符号化 mipmap を持ち、動画との併用を拒否する。1 TEX の RGBA 展開は合計 64 MiB まで。追加 TEX の ABI でも受理する。v18 は native がアップロードする Image 主 TEX の形式表を bit 11 で示し、パケット末尾に論理名と形式を置く。v17 はマーカーのないパペットクリップの長さと再生方式も渡す。v16 は Particle グリッドの各行の末尾に TEX 形式を u32 で追加する。値 `0xfffffffe` は形式未指定で、`0xffffffff` は TEX の UNKNOWN を表す。TEX 行の画像数は v15 と同様に明示する。v15 は TEX 行の画像数を常に明示し、アニメーション指定のない複数画像を扱う。v14 は外部 Particle の参照名を型付きで渡し、オブジェクト行から JSON を除く。v13 はインライン・外部 Particle 定義のヘッダーと子の参照・設定を含め、定義全体を型付きで渡す。v12 はインラインと外部 Particle 定義の初期化子と演算子を型付きで渡す。v11 はインラインと外部 Particle 定義のレンダラー設定と制御点を型付きで渡す。v10 はインラインと外部 Particle 定義のエミッターを型付きで渡す。v9 はルート Particle の変換、可視性、instance 上書きを型付きでオブジェクト行に追加する。v8 は Sound の音源リスト、再生方式、初期無音フラグを型付きでオブジェクト行に追加する。v7 は Image の描画設定、パペットレイヤー、instance テクスチャを型付きでオブジェクト行に追加する。v6 は Text の文字列、スクリプト設定、フォント、寸法、配置を型付きでオブジェクト行に追加する。v5 は Scene の Image エフェクトとパス上書きをオブジェクト行に追加する。v4 は作者指定 Material の定数に、共通設定と同じ型付き表現を使う。v3 はカメラ・全体設定と共通オブジェクト設定のタイムラインを、再生設定・リンク名・イベントのフレーム番号と JSON ペイロードで渡す。補間キーは Rust が評価する。 型付きタイムラインのフラグ bit 4 は準備済みのイベント順を示す。イベント行はフレーム昇順と同フレームの記述順で並ぶ。往復再生では続けて終端フレーム未満のイベント数だけ u32 の行インデックスを置く。復路はフレーム降順で、同フレームの記述順を保つ。bit 4 なしの旧形式を読み込める。bit 4 付きのデータには対応する native デコーダーが必要。パケットは既知 MDL のメッシュ、作者順のオブジェクト ID、生成順と依存先のスロット、任意の Particle グリッドとパペットのイベント表を含む。主 Particle のグリッドは bit 0、子のグリッドは bit 2 で示す。bit 3 の Image Model 表は作者順のオブジェクトスロットと、Rust が検証した Model の参照名・属性を渡す。bit 4 の Material 表は解決済みのパスを論理名ごとに渡す。続いて bit 5 の Effect、bit 6 の Project、bit 7 のカメラ・全体設定、bit 9 のオブジェクト、bit 10 の外部 Particle 定義、bit 8 の Image TEX の順にメッシュ行の前に置く。オブジェクト表は共通設定と型固有の設定を持つ。Rust が確定した文字列は空白の有無にかかわらず型タグ7で渡す。旧パケットの型タグ8は従来の文字列変換を使う。TEX は論理名、形式・フラグ・寸法、展開済み mipmap と任意のアニメーション表、埋め込み画像の実画素寸法を持ち、attach 時にセッションへ移す。動画 TEX は先頭画像の mipmap に符号化ストリームを渡す。TEXS がある場合は後続画像を寸法と長さ0の mipmap 各1件として渡せる。B4 の動画 indicator は埋め込み形式ワードの bit 31 で示す。bit 8 または bit 11 付きのパケットは128 MiBまで、その他は32 MiBまで。シェーダー定数の設定は native がプロジェクトのプロパティへ接続する。子の行は親のオブジェクトスロットと、定義内の作者順インデックスを並べたパスで識別する。メッシュ行は作者順で、ID・論理 MDL 名・ダイジェストと頂点数を対応付ける。イベント表はフラグ bit 1 が立つ場合にメッシュ行の後に置き、Image ID、クリップ ID、長さ・再生方式、イベントの秒位置と文字列を渡す。元 MDL は Rust が読み、native は取り込んだメッシュを評価器のポーズで描く。LWMP v1 と同期 CLI は従来のオブジェクト生成順の経路を使う。
+
+`lwe_scene_plan_count` で件数を取得し、`lwe_scene_plan_copy_variant` で世代・pass ID・variant ID・補正済みvertex／fragment・変換条件・接続宣言をUTF-8 JSONとして呼出側へコピーする。`default_texture_files` には両ステージのプリプロセス後の既定 TEX 論理名が入る。NULL／容量0で必要長（NUL込み）を問い合わせ、容量不足はバッファを変更せず `LWE_BUFFER_TOO_SMALL` を返す。エラーは `lwe_scene_error` で取得する。接続宣言はactive reflectionではなく、variant IDだけではcompiler／toolchain版を含むcache keyにならない。
+
+`lwe_scene_plan_add_textures_v1` は attach 前の plan を排他的に借用し、同世代の TEX 専用 LWMP v2 または v15 を一度取り込む。bit 8 だけを立て、オブジェクトとメッシュの件数をともに0にする。既存 TEX と名前が重複する場合はパケットを拒否する。variant の既定 TEX 名からは、最初のパケットで取り込み済みの名前を除く。
 
 入力は1文字列1MiB・property4096件・文字列総量8MiB、出力はvariant4096件・source各stage4MiB／総量64MiB・JSON総量256MiBを上限とする。展開行・token・宣言数の詳細上限はヘッダーを正本とする。入力総量は読込前に検査するが、source上限は読込後の検査であり、既存asset全量読込・TEX全mipmap decodeを含む処理全体の容量保証ではない。
 
@@ -65,7 +71,7 @@ stage1は解析・variant列挙までを担い、後続の変換・借用は次�
 
 GL不要の `lwe_scene_program_set_prepare` は全pass／variantの一意な充足、世代・share group、digest・接続型を検証し、そのplan個体に結び付く不変handleを返す。JSONは各32MiB・総量256MiB以下をparse前に検査し、入力バッファは戻り後に解放できる。digest等の検査は真正性を保証しないため、呼出側は自己検証済みの変換結果または信頼済みcache metadataを渡す。setはGL programを所有しない。attach中は保持し、戻り後に `lwe_scene_program_set_destroy` で解放する。destroyは使用と排他にする。
 
-`lwe_scene_attach` は元の描画contextをcurrentにし、planとsetへ排他的にアクセスして呼ぶ。optionsは `LWE_SCENE_ATTACH_VERSION`、外側struct_sizeは現構造体以上、内側scene.struct_sizeは完全一致、世代はplanと一致させる。sceneのパスは使わずplanの解析済み資源を消費する。検証失敗ではplanを保持するが、検証後の構築開始時に消費してNULL化し、その後の構築失敗でも戻さない。失敗時のScene出力はNULL。shader／model／fontの再読込はしないが、texture decode／upload等の資源生成は残る。
+`lwe_scene_attach` は元の描画contextをcurrentにし、planとsetへ排他的にアクセスして呼ぶ。optionsは `LWE_SCENE_ATTACH_VERSION`、外側struct_sizeは現構造体以上、内側scene.struct_sizeは完全一致、世代はplanと一致させる。sceneのパスは使わずplanの解析済み資源を消費する。検証失敗ではplanを保持するが、検証後の構築開始時に消費してNULL化し、その後の構築失敗でも戻さない。失敗時のScene出力はNULL。shader／model／font は準備済み資源を使う。取り込んだ TEX は GPU 転送時に使い、それ以外の TEX は native が展開・転送する。
 
 attachはJSON parse・source hash・reflection JSON生成を行わず、実GL programのlink／completion・reflectionの双方向一致を検査し、暗黙fragment出力は位置0、明示locationは宣言値と照合する。GLuintだけではsourceやshare groupを証明できないため、ホストは再利用しない非ゼロgroup IDと対応sourceから作った不変programを保証する。completion query非対応環境の完成確認もホストの責任。C++はborrowed programを再link・削除せずcompile待機もしない。ホストはattach前からstop／destroyまたは失敗cleanupの完了まで使用参照を保持し、その後に解放する。共通programを複数Sceneで借用できるが、直列化したrenderer呼出外でuniformを変更しない。
 
@@ -75,13 +81,21 @@ attachはJSON parse・source hash・reflection JSON生成を行わず、実GL pr
 
 ## Rust フレーム評価器の登録
 
-初回描画前に、Scene の所有スレッドで `lwe_scene_set_evaluator_v1` を一度呼ぶ。登録には構造体サイズの完全一致、`LWE_SCENE_EVALUATOR_VERSION`（1）、Scene と同じ世代、LWET v1 のアセットレイアウトと評価 callback が必要。native はレイアウトをコピーし、作者順のオブジェクト ID・親・種類や Image のレイヤー構成を照合する。パペット付き Image は初期化時に保持した MDL の SHA-256 と頂点数を照合する。登録時の MDL 再読込はない。
+初回描画前に、Scene の所有スレッドで `lwe_scene_set_evaluator_v1` を一度呼ぶ。登録には構造体サイズの完全一致、`LWE_SCENE_EVALUATOR_VERSION`（6）、Scene と同じ世代、LWET v1 のアセットレイアウトと評価 callback が必要。native はレイアウトをコピーし、作者順のオブジェクト ID・親・種類や Image のレイヤー構成を照合する。パペット付き Image は初期化時に保持した MDL の SHA-256 と頂点数を照合する。登録時の MDL 再読込はない。
 
-callback は描画中に所有スレッドで同期実行する。入力は読み取り専用の LWET v1 kind 3、出力は同じ入力に対応する kind 2。成功時は `LWE_OK` を返し、`output_size` に `output_capacity` と同じ正確なバイト数を書く。入出力領域とサイズの書込先は native が所有し、呼出中だけ有効。callback と userdata は stop／destroy 完了まで有効に保つ。同一 Scene の API への再入、例外、FFI 境界を越える unwind は禁止する。Rust wrapper は panic を失敗に変換し、その callback の再実行を拒否する。
+callback は描画中に所有スレッドで同期実行する。入力は読み取り専用の LWET v7 kind 3、出力は同じ入力に対応する LWET v6 kind 2。成功時は `LWE_OK` を返し、`output_size` に `output_capacity` と同じ正確なバイト数を書く。入出力領域とサイズの書込先は native が所有し、呼出中だけ有効。callback と userdata は stop／destroy 完了まで有効に保つ。同一 Scene の API への再入、例外、FFI 境界を越える unwind は禁止する。Rust wrapper は panic を失敗に変換し、その callback の再実行を拒否する。
 
-native はプロパティ反映と通常の SceneScript tick の後に作者順のローカル値を渡す。結果は Scene ID・世代・frame ID・revision・レイアウトダイジェストが一致した場合に採用する。各フレームの revision は0から始め、Text 専用 script の実行後に入力が変わった場合だけ進めて再評価する。以降の描画が新しい評価を使い、描画済みオブジェクトは描き直さない。
+native はプロパティ反映と通常の SceneScript tick の後に作者順のローカル値を渡す。SceneScript の `applyUserProperties` は初回にプロジェクトの設定値を受け取り、その後は前回の通知から変更されたキーと最新値を受け取る。プロパティ通知、タイムラインイベント、スクリプトの `update` の順に処理する。通知と `update` はレイヤーの記述順で処理し、同じレイヤーのプロパティスクリプトには名前順で通知・イベントを渡して `update` を実行する。専用 Text はこの順の `text` に位置する。後続のスクリプトは先行スクリプトの書き込みを読める。パペットの時刻はプロパティ通知後に各レイヤーで進める。入力はそのクリップ時刻を渡し、姿勢をイベント区間の終点で評価する。Text の通知、イベント配送、スクリプトの更新は可視性に依存しない。入力の各行は、位置・拡大率・回転・可視性・不透明度・カメラ倍率ごとに開始時停止トラックの経過秒とスクリプト書き込みの有無を持つ。結果は不透明度と、描画に使うカメラ倍率・XYZ 座標・単位クォータニオン・選択フラグを含む。Scene ID・世代・frame ID・revision・レイアウトダイジェストが一致した場合に採用する。各フレームでは全スクリプトの更新後に revision 0 の入力を一度評価し、同じ結果を全レイヤーの描画に使う。
 
-callback の失敗や不正パケットは描画エラーとなり、評価結果を破棄する。同じフレームの再描画は拒否するため script も再実行しない。通常の評価エラーは次の `lwe_scene_update_frame` 後に回復できる場合がある。登録済み Scene で旧フレーム評価へ切り替える経路はない。既存 native の初期資源生成と Particle 固有の評価は残る。
+通常CLIは最初の描画前に `lwe_scene_set_timeline_event_selector_v1` を登録する。native は有効なトラックの経過時刻と準備済みのイベントフレーム列を渡す。Rust が次のカーソル位置と配送対象の連続範囲を返し、native がレイヤー間の時刻順をそろえて SceneScript を呼ぶ。ループの時計の刻みが周期以上の場合は、配送時刻を f32 に丸める前に経過時刻と比較する。
+
+Image エフェクト可視性のキーがある場合、LWMP ヘッダーの bit 13 が、可視性タイムラインに bit 5 を使うことを示す。bit 5 は Rust が補間用に準備したトラックに付く。通常 CLI は `lwe_scene_set_effect_visibility_evaluator_v1` も登録する。native は開始済みのトラックについて、Image ID、作者順のエフェクト番号、経過秒、現在の可視性を渡す。結果があれば描画パス選択に使う。SceneScript が可視性に書き込んだ場合はその値を優先する。
+
+callback の失敗や不正パケットは描画エラーとなり、評価結果を破棄する。同じフレームの再描画は拒否するため script も再実行しない。通常の評価エラーは次の `lwe_scene_update_frame` 後に回復できる場合がある。登録済み Scene で旧フレーム評価へ切り替える経路はない。既存 native の初期資源生成は残る。
+
+通常再生は `lwe_scene_set_particle_evaluator_v1` で Particle 評価器も初回描画前に登録する。箱と球のエミッターは発生率、経過時間、前回の端数、空き数、音声帯域を渡し、次の端数と発生数を受け取る。vortex は同じ入力契約で音声応答を取得する。callback は所有スレッドで同期実行し、登録と再入の制約は Scene 評価器に従う。`step` は加齢と寿命判定、位置・速度・回転・角速度を評価する。版7では、解決済みの制御点、音声応答、速度設定などを `force` に載せ、引力・渦・乱流による速度更新も `step` で評価する。`curve` は、粒子の初期値と寿命の経過率から透明度・大きさ・色を計算する。`oscillate` は C++ が乱数で初期化した周波数・位相と、現在の基準値から、透明度・大きさまたは位置の差分を計算する。`initialize` は版8で追加した。作者順に生成した乱数から初期値を返し、C++ が粒子へ適用する。`events` と `follow` は動的な子の生成判定と親の最終位置を返す。C++ は子の生成・停止と死亡粒子の除去を行う。
+
+通常 CLI は `lwe_scene_set_particle_animation_evaluator_v1` で Particle のスプライト再生位置の評価器を登録する。native はフレーム数、Sequence のモード値、倍率、各粒子の経過時間と寿命を渡す。Rust がフレーム位置を返し、native が寿命に達した粒子を取り除く前に反映する。Random frame は出生時に native が連続値の位相を一度抽選し、描画へ渡す。
 
 ## 検証
 

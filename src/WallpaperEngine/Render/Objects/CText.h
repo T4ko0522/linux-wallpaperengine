@@ -31,7 +31,7 @@ public:
 
     void setup () override;
     void render () override;
-    [[nodiscard]] bool isValid () const { return m_valid; }
+    [[nodiscard]] bool acceptsEvaluation () const;
 
 private:
     // Rebuilds the glyph texture (and matching quad VBO) from the given string.
@@ -42,7 +42,7 @@ private:
     void uploadQuadVertices ();
 
     // setup() helpers (kept small to keep the setup flow linear).
-    unsigned int computeEffectivePixelSize (const glm::vec3& scale) const;
+    unsigned int pixelSize () const;
     void initScriptLayer ();
 
     const Text& m_text;

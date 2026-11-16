@@ -24,6 +24,11 @@ add_test(NAME scene-abi-media COMMAND scene-abi-media
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/media
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/rewrite/fixtures/authored-size)
 set_tests_properties(scene-abi-media PROPERTIES TIMEOUT 30)
+add_executable(scene-abi-particle-evaluation tests/abi/scene_particle_evaluation.cpp)
+target_link_libraries(scene-abi-particle-evaluation PRIVATE legacy-scene glfw)
+target_compile_options(scene-abi-particle-evaluation PRIVATE -UNDEBUG)
+add_test(NAME scene-abi-particle-evaluation COMMAND scene-abi-particle-evaluation ${PROJECT_SOURCE_DIR})
+set_tests_properties(scene-abi-particle-evaluation PROPERTIES TIMEOUT 30)
 add_executable(scene-abi-lifecycle tests/abi/scene_lifecycle.cpp)
 target_link_libraries(scene-abi-lifecycle PRIVATE legacy-scene glfw ${CMAKE_DL_LIBS})
 target_compile_options(scene-abi-lifecycle PRIVATE -UNDEBUG)

@@ -141,7 +141,7 @@
             0.75,
             false
           ],
-          "audioprocessingexponent": 3,
+          "audioprocessingexponent": 2.5,
           "audioprocessingfrequencystart": 2,
           "audioprocessingfrequencyend": 11,
           "audioprocessingmode": 1,

@@ -28,8 +28,13 @@ struct Slot {
     snapshot: Snapshot,
     prepare: Option<BackendCommand>,
 }
+#[derive(Default)]
+struct Mailbox {
+    slots: [Option<Slot>; SESSION_CAPACITY],
+    property: Option<BackendCommand>,
+}
 struct Shared {
-    mailbox: Mutex<[Option<Slot>; SESSION_CAPACITY]>,
+    mailbox: Mutex<Mailbox>,
     shutdown: AtomicBool,
     lost: AtomicBool,
     finished: AtomicBool,
@@ -41,6 +46,7 @@ pub struct ThreadedBackend<C> {
     capabilities: C,
     shared: Arc<Shared>,
     staged: [Option<Slot>; SESSION_CAPACITY],
+    property: Option<BackendCommand>,
     events: mpsc::Receiver<BackendEvent>,
     thread: Thread,
     dirty: bool,
@@ -82,24 +88,19 @@ impl ShutdownReceipt {
 pub struct RenderWorker {
     shared: Arc<Shared>,
     events: mpsc::SyncSender<BackendEvent>,
+    live: Vec<SessionId>,
+    pending: Option<BackendEvent>,
+    stopping: bool,
+    ended: bool,
+    finish_on_drop: bool,
 }
 impl<C: Fn(&Operation) -> bool> ThreadedBackend<C> {
     pub fn spawn(
         capabilities: C,
         owner: impl FnOnce(RenderWorker) + Send + 'static,
     ) -> io::Result<Self> {
-        let shared = Arc::new(Shared {
-            mailbox: Mutex::new([None, None]),
-            shutdown: AtomicBool::new(false),
-            lost: AtomicBool::new(false),
-            finished: AtomicBool::new(false),
-            terminal: AtomicBool::new(false),
-        });
-        let (send, events) = mpsc::sync_channel(EVENT_CAPACITY);
-        let worker = RenderWorker {
-            shared: shared.clone(),
-            events: send,
-        };
+        let (worker, events) = RenderWorker::new(false);
+        let shared = worker.shared.clone();
         let guard = shared.clone();
         let handle = thread::Builder::new()
             .name("render-owner".into())
@@ -116,16 +117,34 @@ impl<C: Fn(&Operation) -> bool> ThreadedBackend<C> {
         // Never join on the control loop, including Drop. The owner drains its
         // receipts before leaving run, then drops native/context/Preparation locally.
         drop(handle);
-        Ok(Self {
+        Ok(Self::new(capabilities, shared, events, thread))
+    }
+
+    /// Create a route on an existing render thread. Drop the worker after
+    /// destroying the backend and any resources covered by its shutdown receipt.
+    pub(super) fn pair(capabilities: C, render_thread: Thread) -> (Self, RenderWorker) {
+        let (worker, events) = RenderWorker::new(true);
+        let control = Self::new(capabilities, worker.shared.clone(), events, render_thread);
+        (control, worker)
+    }
+
+    fn new(
+        capabilities: C,
+        shared: Arc<Shared>,
+        events: mpsc::Receiver<BackendEvent>,
+        thread: Thread,
+    ) -> Self {
+        Self {
             capabilities,
             shared,
             staged: [None, None],
+            property: None,
             events,
             thread,
             dirty: false,
             highest: None,
             lost_reported: false,
-        })
+        }
     }
     pub fn shutdown(self) -> ShutdownReceipt {
         let receipt = ShutdownReceipt(self.shared.clone());
@@ -162,6 +181,12 @@ impl<C: Fn(&Operation) -> bool> Backend for ThreadedBackend<C> {
             return;
         }
         let session = match &command {
+            BackendCommand::SetProperty { .. } => {
+                // SettingsExecution waits for the previous update's receipt.
+                assert!(self.property.replace(command).is_none());
+                self.dirty = true;
+                return;
+            }
             BackendCommand::Prepare { session, .. }
             | BackendCommand::Stop { session }
             | BackendCommand::Mix { session, .. }
@@ -225,7 +250,7 @@ impl<C: Fn(&Operation) -> bool> Backend for ThreadedBackend<C> {
         let Ok(mut mailbox) = self.shared.mailbox.try_lock() else {
             return;
         };
-        for (destination, source) in mailbox.iter_mut().zip(&mut self.staged) {
+        for (destination, source) in mailbox.slots.iter_mut().zip(&mut self.staged) {
             let Some(source) = source else {
                 continue;
             };
@@ -246,6 +271,9 @@ impl<C: Fn(&Operation) -> bool> Backend for ThreadedBackend<C> {
             }
             *destination = Some(Slot { snapshot, prepare });
             source.snapshot.present = false;
+        }
+        if let Some(property) = self.property.take() {
+            assert!(mailbox.property.replace(property).is_none());
         }
         self.dirty = false;
         drop(mailbox);
@@ -295,114 +323,213 @@ impl<C> Drop for ThreadedBackend<C> {
     }
 }
 impl RenderWorker {
+    fn new(finish_on_drop: bool) -> (Self, mpsc::Receiver<BackendEvent>) {
+        let shared = Arc::new(Shared {
+            mailbox: Mutex::new(Mailbox::default()),
+            shutdown: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+            finished: AtomicBool::new(false),
+            terminal: AtomicBool::new(false),
+        });
+        let (events, receiver) = mpsc::sync_channel(EVENT_CAPACITY);
+        let worker = Self {
+            shared,
+            events,
+            live: Vec::with_capacity(SESSION_CAPACITY),
+            pending: None,
+            stopping: false,
+            ended: false,
+            finish_on_drop,
+        };
+        (worker, receiver)
+    }
+
     /// Run until control drops. Backend output events must share `poll` ordering:
     /// Lost before retired-session events, Reconnected only after cleanup/configure.
     /// A backend must eventually acknowledge Stop with a real Released receipt.
-    pub fn run(self, backend: &mut impl Backend) {
-        let mut live: Vec<SessionId> = Vec::with_capacity(SESSION_CAPACITY);
-        let mut pending = None;
-        let mut stopping = false;
-        loop {
-            if backend.restart_required() {
-                self.shared.lost.store(true, Ordering::Release);
-            }
-            let shutdown = self.shared.shutdown.load(Ordering::Acquire);
-            if shutdown && !stopping {
-                for &session in &live {
-                    backend.command(BackendCommand::Stop { session });
-                }
-                backend.flush();
-                stopping = true;
-            }
-            if let Some(event) = pending.take() {
-                if !shutdown {
-                    match self.events.try_send(event) {
-                        Ok(()) => {}
-                        Err(mpsc::TrySendError::Full(event)) => {
-                            pending = Some(event);
-                            thread::park_timeout(Duration::from_millis(1));
-                            continue;
-                        }
-                        Err(mpsc::TrySendError::Disconnected(_)) => continue,
-                    }
-                }
-            }
-            // Drain before another tick: full result queue pauses native polling,
-            // retaining the exact receipt instead of dropping/coalescing it.
-            if let Some(event) = backend.poll() {
-                if let BackendEvent::Released { session } = &event {
-                    live.retain(|id| id != session);
-                }
-                if matches!(event, BackendEvent::OwnerLost) {
-                    self.shared.lost.store(true, Ordering::Release);
-                    self.shared.terminal.store(true, Ordering::Release);
-                    return;
-                }
-                pending = Some(event);
-                continue;
-            }
-            if backend.restart_required() {
-                self.shared.lost.store(true, Ordering::Release);
-                self.shared.terminal.store(true, Ordering::Release);
-                return;
-            }
-            if shutdown && live.is_empty() {
-                return;
-            }
-            if !shutdown {
-                let batch = {
-                    let mut mailbox = self.shared.mailbox.lock().expect("render mailbox poisoned");
-                    std::mem::take(&mut *mailbox)
-                };
-                let mut presents = [None, None];
-                for (index, slot) in batch.into_iter().flatten().enumerate() {
-                    let s = slot.snapshot;
-                    if let Some(prepare) = slot.prepare {
-                        live.push(s.session);
-                        backend.command(prepare);
-                    }
-                    if !live.contains(&s.session) {
-                        continue;
-                    }
-                    if let Some(mix) = s.mix {
-                        backend.command(BackendCommand::Mix {
-                            session: s.session,
-                            mix,
-                        });
-                    }
-                    if let Some(paused) = s.paused {
-                        backend.command(BackendCommand::Pause {
-                            session: s.session,
-                            paused,
-                        });
-                    }
-                    if s.stop {
-                        backend.command(BackendCommand::Stop { session: s.session });
-                    } else if s.present {
-                        presents[index] = Some(s.session);
-                    }
-                }
-                for session in presents.into_iter().flatten() {
-                    backend.command(BackendCommand::Present { session });
-                }
-                backend.flush();
-            }
-            backend.tick();
-            if backend.restart_required() {
-                // Publish health immediately to prevent control-side saves, but
-                // keep draining genuine receipts before publishing terminal.
-                self.shared.lost.store(true, Ordering::Release);
-            }
+    pub fn run(mut self, backend: &mut impl Backend) {
+        while self.step(backend) {
             thread::park_timeout(Duration::from_millis(1));
         }
+    }
+
+    /// Process bounded work for this route. A full event channel defers this
+    /// route without blocking other workers sharing the render thread.
+    pub(super) fn step(&mut self, backend: &mut impl Backend) -> bool {
+        if self.ended {
+            return false;
+        }
+        if backend.restart_required() {
+            self.shared.lost.store(true, Ordering::Release);
+        }
+        let shutdown = self.shared.shutdown.load(Ordering::Acquire);
+        if shutdown && !self.stopping {
+            for &session in &self.live {
+                backend.command(BackendCommand::Stop { session });
+            }
+            backend.flush();
+            self.stopping = true;
+        }
+        // Drain before ticking. Keep at most one polled event outside the
+        // channel and retry it first when the control loop drains the channel.
+        for _ in 0..=EVENT_CAPACITY {
+            if let Some(event) = self.pending.take()
+                && !shutdown
+                && let Err(mpsc::TrySendError::Full(event)) = self.events.try_send(event)
+            {
+                self.pending = Some(event);
+                return true;
+            }
+            let Some(event) = backend.poll() else {
+                if backend.restart_required() {
+                    return self.owner_lost();
+                }
+                if shutdown && self.live.is_empty() {
+                    self.ended = true;
+                    return false;
+                }
+                if !shutdown {
+                    self.apply_mailbox(backend);
+                }
+                backend.tick();
+                if backend.restart_required() {
+                    // Publish health before control can save, then drain queued
+                    // receipts before publishing terminal on the next step.
+                    self.shared.lost.store(true, Ordering::Release);
+                }
+                return true;
+            };
+            match event {
+                BackendEvent::OwnerLost => return self.owner_lost(),
+                BackendEvent::Released { session } => self.live.retain(|id| *id != session),
+                _ => {}
+            }
+            self.pending = Some(event);
+        }
+        true
+    }
+
+    fn owner_lost(&mut self) -> bool {
+        self.shared.lost.store(true, Ordering::Release);
+        self.shared.terminal.store(true, Ordering::Release);
+        self.ended = true;
+        false
+    }
+
+    fn apply_mailbox(&mut self, backend: &mut impl Backend) {
+        let batch = {
+            let mut mailbox = self.shared.mailbox.lock().expect("render mailbox poisoned");
+            std::mem::take(&mut *mailbox)
+        };
+        let mut presents = [None, None];
+        for (index, slot) in batch.slots.into_iter().flatten().enumerate() {
+            let s = slot.snapshot;
+            if let Some(prepare) = slot.prepare {
+                self.live.push(s.session);
+                backend.command(prepare);
+            }
+            if !self.live.contains(&s.session) {
+                continue;
+            }
+            if let Some(mix) = s.mix {
+                backend.command(BackendCommand::Mix {
+                    session: s.session,
+                    mix,
+                });
+            }
+            if let Some(paused) = s.paused {
+                backend.command(BackendCommand::Pause {
+                    session: s.session,
+                    paused,
+                });
+            }
+            if s.stop {
+                backend.command(BackendCommand::Stop { session: s.session });
+            } else if s.present {
+                presents[index] = Some(s.session);
+            }
+        }
+        for session in presents.into_iter().flatten() {
+            backend.command(BackendCommand::Present { session });
+        }
+        if let Some(property) = batch.property {
+            backend.command(property);
+        }
+        backend.flush();
     }
 }
 
 impl Drop for RenderWorker {
     fn drop(&mut self) {
-        if std::thread::panicking() || !self.shared.shutdown.load(Ordering::Acquire) {
-            self.shared.lost.store(true, Ordering::Release);
-            self.shared.terminal.store(true, Ordering::Release);
+        if thread::panicking()
+            || !self.shared.shutdown.load(Ordering::Acquire)
+            || (self.finish_on_drop && !self.ended)
+        {
+            self.owner_lost();
         }
+        if self.finish_on_drop {
+            self.shared.finished.store(true, Ordering::Release);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct OutputEvents {
+        remaining: usize,
+        ticks: usize,
+    }
+
+    impl Backend for OutputEvents {
+        fn supports(&self, _: &Operation) -> bool {
+            true
+        }
+
+        fn command(&mut self, _: BackendCommand) {}
+
+        fn tick(&mut self) {
+            self.ticks += 1;
+        }
+
+        fn poll(&mut self) -> Option<BackendEvent> {
+            self.remaining = self.remaining.checked_sub(1)?;
+            Some(BackendEvent::OutputsReconnected)
+        }
+    }
+
+    #[test]
+    fn full_route_preserves_events_and_leaves_other_route_free_to_tick() {
+        let (mut control, mut worker) = ThreadedBackend::pair(|_| true, thread::current());
+        let (other_control, mut other_worker) = ThreadedBackend::pair(|_| true, thread::current());
+        let mut busy = OutputEvents {
+            remaining: EVENT_CAPACITY + 2,
+            ticks: 0,
+        };
+        let mut other = OutputEvents {
+            remaining: 0,
+            ticks: 0,
+        };
+        assert!(worker.step(&mut busy));
+        assert!(worker.step(&mut busy));
+        assert_eq!(busy.ticks, 0);
+        assert!(other_worker.step(&mut other));
+        assert_eq!(other.ticks, 1);
+
+        let drained = std::iter::from_fn(|| control.poll()).count();
+        assert_eq!(drained, EVENT_CAPACITY);
+        assert!(worker.step(&mut busy));
+        assert_eq!(std::iter::from_fn(|| control.poll()).count(), 2);
+
+        let receipt = control.shutdown();
+        assert!(!worker.step(&mut busy));
+        assert_eq!(receipt.state(), ShutdownState::Draining);
+        drop(worker);
+        assert_eq!(receipt.state(), ShutdownState::Complete);
+        let receipt = other_control.shutdown();
+        assert!(!other_worker.step(&mut other));
+        drop(other_worker);
+        assert_eq!(receipt.state(), ShutdownState::Complete);
     }
 }

@@ -36,11 +36,17 @@ NATIVE = [
 
 
 def generate():
+    generated = OUT.resolve() / "generated"
+    subprocess.run(
+        ["cmake", f"-DWPENGINE_GENERATED_DIR={generated}",
+         "-P", "CMakeModules/EmbedBloomAssets.cmake"],
+        check=True,
+    )
     for name in NATIVE:
         print(f"{name} SHA256: {hashlib.sha256((SRC / name).read_bytes()).hexdigest()}", flush=True)
     subprocess.run(
         [
-            "c++", "-std=c++20", "-Isrc", "-Isrc/External/json/include",
+            "c++", "-std=c++20", "-Isrc", "-Isrc/External/json/include", f"-I{generated}",
             FIXTURES / "oracle.cpp", *(SRC / name for name in NATIVE),
             "-o", OUT / "oracle",
         ],

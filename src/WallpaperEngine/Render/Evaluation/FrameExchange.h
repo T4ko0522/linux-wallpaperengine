@@ -1,18 +1,115 @@
 #pragma once
 
+#include "WallpaperEngine/Data/Assets/Texture.h"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
+#include <glm/gtc/quaternion.hpp>
+
+#include "WallpaperEngine/Data/Parsers/ModelParser.h"
+#include "WallpaperEngine/Data/Parsers/ProjectParser.h"
+#include "WallpaperEngine/Data/Model/Project.h"
+#include "WallpaperEngine/Data/Model/Wallpaper.h"
+
+namespace WallpaperEngine::Data::Parsers {
+struct ImportedImageEffect {
+    int id;
+    std::string name;
+    std::string file;
+    Data::Model::UserSettingUniquePtr visible;
+    std::vector<Data::Model::ImageEffectPassOverrideUniquePtr> passes;
+};
+struct ImportedImage {
+    std::string model;
+    Data::Model::ImageData data;
+    Data::Model::TextureMap textures;
+    Data::Model::TextureMap userTextures;
+};
+struct ImportedParticleSettings {
+    Data::Model::UserSettingUniquePtr scale;
+    Data::Model::UserSettingUniquePtr angles;
+    Data::Model::UserSettingUniquePtr visible;
+    Data::Model::UserSettingUniquePtr parallaxDepth;
+    Data::Model::ParticleInstanceOverride instance;
+    std::optional<std::vector<Data::Model::ParticleEmitter>> emitters;
+    std::optional<Data::Model::ImportedParticleRendering> rendering;
+    std::optional<std::string> behaviors;
+    std::optional<Data::Model::ImportedParticleDefinition> inlineDefinition;
+    bool typedDefinition = false;
+    std::optional<std::string> reference;
+};
+struct ImportedSceneObject {
+    Data::Model::ObjectData common;
+    std::string authoredFields;
+    std::optional<std::vector<ImportedImageEffect>> imageEffects;
+    std::optional<Data::Model::TextData> text;
+    std::optional<ImportedImage> image;
+    bool typedVisuals = false;
+    std::optional<Data::Model::SoundData> sound;
+    bool typedSound = false;
+    std::optional<ImportedParticleSettings> particle;
+    bool typedParticles = false;
+    bool typedOnly = false;
+};
+struct ImportedSceneSettings {
+    Data::Model::SceneData scene;
+    std::optional<std::vector<ImportedSceneObject>> objects;
+};
+}
 
 namespace WallpaperEngine::Render::Evaluation {
 using Sha256Digest = std::array<uint8_t, 32>;
+
+struct PuppetEvent {
+    float time;
+    std::string payload;
+};
+
+struct PuppetEventTrack {
+    PuppetEventTrack (uint32_t clipId, float duration, bool looped, std::vector<PuppetEvent> events);
+
+    uint32_t clipId;
+    float duration;
+    bool looped;
+
+    [[nodiscard]] std::span<const PuppetEvent> events () const { return m_events; }
+    [[nodiscard]] std::span<const uint32_t> timeOrder () const { return m_timeOrder; }
+
+private:
+    std::vector<PuppetEvent> m_events;
+    std::vector<uint32_t> m_timeOrder;
+};
+
+struct CrossedPuppetEvent {
+    int32_t layerId;
+    std::string_view payload;
+};
+
+class PuppetPlaybackClock {
+public:
+    [[nodiscard]] float position () const { return m_position; }
+    std::optional<std::pair<float, float>> advance (float delta, std::optional<float> duration, bool looped);
+
+private:
+    float m_position = 0.0f;
+    bool m_pendingEndpoint = true;
+};
+
+// Each traversal visits events in MDL record order. Payload views borrow the track.
+void appendPuppetEvents (
+    const PuppetEventTrack& track, int32_t layerId, double from, double to,
+    std::vector<CrossedPuppetEvent>& events, size_t limit
+);
 
 struct ImportedPuppetMesh {
     int32_t id;
@@ -20,11 +117,56 @@ struct ImportedPuppetMesh {
     Sha256Digest sourceDigest;
     std::vector<glm::vec2> texcoords;
     std::vector<uint16_t> indices;
+    std::vector<PuppetEventTrack> eventTracks;
 };
 
-using ImportedPuppetMeshes = std::vector<ImportedPuppetMesh>;
+struct ImportedObjectOrder {
+    std::vector<int32_t> ids;
+    std::vector<uint32_t> creation;
+    std::vector<uint32_t> render;
+    std::vector<std::vector<uint32_t>> dependencies;
+};
 
-[[nodiscard]] ImportedPuppetMeshes decodePuppetMeshes (std::span<const uint8_t> packet, uint64_t expectedGeneration);
+struct ImportedParticleSheet {
+    uint32_t cols;
+    uint32_t rows;
+    uint32_t frames;
+    float duration;
+    std::optional<Data::Assets::TextureFormat> format;
+};
+
+struct ImportedParticleSheetRow {
+    uint32_t slot;
+    std::vector<uint32_t> children;
+    ImportedParticleSheet sheet;
+};
+
+struct ImportedSceneAssets {
+    std::vector<ImportedPuppetMesh> meshes;
+    std::optional<ImportedObjectOrder> order;
+    std::vector<ImportedParticleSheetRow> particleSheets;
+    std::optional<std::vector<Data::Parsers::ImportedImageModel>> imageModels;
+    std::optional<Data::Parsers::ImportedImageModel> bloomModel;
+    Data::Model::ImportedMaterials materials;
+    Data::Model::ImportedEffects effects;
+    std::optional<Data::Parsers::ImportedProject> project;
+    std::optional<Data::Parsers::ImportedSceneSettings> settings;
+    std::optional<Data::Model::ImportedParticleDefinitions> particles;
+    std::map<std::string, Data::Assets::TextureUniquePtr> textures;
+    std::map<std::string, Data::Assets::TextureFormat> nativeUploadFormats;
+};
+
+[[nodiscard]] ImportedSceneAssets decodePuppetMeshes (std::span<const uint8_t> packet, uint64_t expectedGeneration);
+struct ImportedParticleBehaviors {
+    std::vector<Data::Model::ParticleInitializerUniquePtr> initializers;
+    std::vector<Data::Model::ParticleOperatorUniquePtr> operators;
+};
+[[nodiscard]] ImportedParticleBehaviors decodeParticleBehaviors (
+    std::string_view payload, const Data::Model::Properties& properties
+);
+[[nodiscard]] Data::Model::ShaderConstantMap decodeMaterialConstants (
+    std::string_view payload, const Data::Model::Properties& properties
+);
 
 struct ExchangeLimits {
     size_t maxBytes = 64 * 1024 * 1024;
@@ -90,11 +232,16 @@ struct FrameObject {
     float angle;
     bool visible;
     std::vector<glm::vec3> positions;
+    float alpha = 1.0f;
 };
 
 struct EvaluatedFrame {
     FrameKey key;
     std::vector<FrameObject> objects;
+    float cameraZoom = 1.0f;
+    glm::vec3 cameraOrigin {};
+    glm::quat cameraOrientation { 1, 0, 0, 0 };
+    bool cameraSelected = false;
 };
 
 struct InputLayer {
@@ -102,6 +249,7 @@ struct InputLayer {
     float rate;
     float blend;
     bool visible;
+    std::optional<float> clipTime = std::nullopt;
 };
 
 struct InputObject {
@@ -110,6 +258,20 @@ struct InputObject {
     glm::vec3 angles;
     bool visible;
     std::vector<InputLayer> layers;
+    std::optional<float> originTimelineTime = std::nullopt;
+    bool scriptWroteOrigin = false;
+    std::optional<float> scaleTimelineTime = std::nullopt;
+    std::optional<float> anglesTimelineTime = std::nullopt;
+    bool scriptWroteScale = false;
+    bool scriptWroteAngles = false;
+    std::optional<float> visibilityTimelineTime = std::nullopt;
+    bool scriptWroteVisible = false;
+    float alpha = 1.0f;
+    std::optional<float> alphaTimelineTime = std::nullopt;
+    bool scriptWroteAlpha = false;
+    float zoom = 1.0f;
+    std::optional<float> zoomTimelineTime = std::nullopt;
+    bool scriptWroteZoom = false;
 };
 
 [[nodiscard]] Sha256Digest sha256 (std::span<const uint8_t> bytes);

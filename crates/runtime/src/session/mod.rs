@@ -26,6 +26,11 @@ const MAX_DEFERRED_STOPS: usize = 64;
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SessionId(u64);
+impl SessionId {
+    pub fn get(self) -> u64 {
+        self.0
+    }
+}
 /// Unique backend ownership capability; deliberately neither Clone nor Copy.
 #[derive(Debug)]
 pub struct SessionLease {

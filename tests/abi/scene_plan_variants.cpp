@@ -18,6 +18,75 @@ static void write (const fs::path& path, const json& value) {
     fs::create_directories (path.parent_path ());
     std::ofstream (path) << value.dump (2);
 }
+static void addTextures (const fs::path& path, uint8_t version) {
+    const auto directory = path.string ();
+    lwe_scene_plan_options options {};
+    options.struct_size = sizeof (options);
+    options.abi_version = LWE_SCENE_PLAN_VERSION;
+    options.generation = 5;
+    options.project_directory = slice (directory);
+    options.assets_directory = slice (directory);
+    lwe_scene_plan* value = nullptr;
+    assert (lwe_scene_plan_create (&options, &value) == LWE_OK);
+    const std::string name = "fallback/second";
+    const bool multiImage = version == 15;
+    const bool deferred = version == 19;
+    std::vector<uint8_t> packet { 'L', 'W', 'M', 'P', version, 0, 0, 1 };
+    const auto append = [&packet] (uint64_t value, size_t length = 4) {
+	for (size_t i = 0; i < length; ++i) {
+	    packet.push_back (static_cast<uint8_t> (value >> (i * 8)));
+	}
+    };
+    const size_t packetSize = (multiImage ? 112 : deferred ? 100 : 88) + name.size ();
+    append (packetSize, 8);
+    append (5, 8);
+    for (const auto word : { 0u, 0u, 1u, static_cast<uint32_t> (name.size ()) }) {
+	append (word);
+    }
+    packet.insert (packet.end (), name.begin (), name.end ());
+    const uint32_t embedded = deferred ? (1u << 30) | 13u : UINT32_MAX;
+    for (const auto word : { 0u, 0u, 1u, 1u, 1u, 1u, embedded }) {
+	append (word);
+    }
+    if (multiImage) {
+	append (2);
+    } else if (deferred) {
+	append (1);
+    }
+    const size_t mipStart = packet.size ();
+    for (int i = 0; i < (multiImage ? 2 : 1); ++i) {
+	for (const auto word : { 1u, 1u, 1u }) {
+	    append (word);
+	}
+	if (deferred) {
+	    append (1);
+	    append (1);
+	}
+	append (4);
+	append (0xff204080u);
+    }
+    assert (packet.size () == packetSize);
+    if (deferred) {
+	// Reject zero-sized data, or a declared 32,768 × 1,024 RGBA image.
+	packet[mipStart + 20] = 0;
+	assert (lwe_scene_plan_add_textures_v1 (value, packet.data (), packet.size ()) != LWE_OK);
+	packet[mipStart + 20] = 4;
+	packet[mipStart + 12] = 0;
+	packet[mipStart + 13] = 128;
+	packet[mipStart + 16] = 0;
+	packet[mipStart + 17] = 4;
+	assert (lwe_scene_plan_add_textures_v1 (value, packet.data (), packet.size ()) != LWE_OK);
+	packet[mipStart + 12] = packet[mipStart + 16] = 1;
+	packet[mipStart + 13] = packet[mipStart + 17] = 0;
+    }
+    packet[16] = 6;
+    assert (lwe_scene_plan_add_textures_v1 (value, packet.data (), packet.size ()) != LWE_OK);
+    packet[16] = 5;
+    assert (lwe_scene_plan_add_textures_v1 (value, packet.data (), packet.size () - 1) != LWE_OK);
+    assert (lwe_scene_plan_add_textures_v1 (value, packet.data (), packet.size ()) == LWE_OK);
+    assert (lwe_scene_plan_add_textures_v1 (value, packet.data (), packet.size ()) != LWE_OK);
+    assert (lwe_scene_plan_destroy (&value) == LWE_OK);
+}
 static json plan (const fs::path& path, const std::vector<std::pair<std::string, std::string>>& properties = {}) {
     auto directory = path.string ();
     lwe_scene_plan_options options {};
@@ -77,6 +146,30 @@ int main (int argc, char** argv) {
 	}
     }
     assert (position);
+    const auto fragmentPath = directory / "shaders/rectangle.frag";
+    const auto vertexPath = directory / "shaders/rectangle.vert";
+    std::ifstream originalFragment (fragmentPath);
+    const std::string fragmentSource ((std::istreambuf_iterator<char> (originalFragment)), {});
+    originalFragment.close ();
+    std::ifstream originalVertex (vertexPath);
+    const std::string vertexSource ((std::istreambuf_iterator<char> (originalVertex)), {});
+    originalVertex.close ();
+    std::ofstream (directory / "shaders/default-texture.h")
+	<< "uniform sampler2D g_Texture3; // {\"default\":\"fallback/first\"}\n";
+    std::ofstream (vertexPath) << "#include \"default-texture.h\"\n" << vertexSource;
+    std::ofstream (fragmentPath)
+	<< "uniform sampler2D g_Texture1; // {\"default\":\"fallback/second\"}\n"
+	<< "uniform sampler2D g_Texture2; // {\"default\":\"fallback/second\"}\n"
+	<< "uniform sampler2D g_Texture4; // {\"default\":\"_rt_FullFrameBuffer\"}\n"
+	<< fragmentSource;
+    const auto defaults = plan (directory);
+    assert (defaults[0].at ("default_texture_files") == json::array ());
+    assert (defaults[1].at ("default_texture_files") == json::array ({ "fallback/first", "fallback/second" }));
+    addTextures (directory, 2);
+    addTextures (directory, 15);
+    addTextures (directory, 19);
+    std::ofstream (fragmentPath) << fragmentSource;
+    std::ofstream (vertexPath) << vertexSource;
     auto scene = read (directory / "scene.json");
     auto project = read (directory / "project.json");
     project["general"]["properties"] = { { "blend", { { "type", "slider" }, { "value", 0 } } },

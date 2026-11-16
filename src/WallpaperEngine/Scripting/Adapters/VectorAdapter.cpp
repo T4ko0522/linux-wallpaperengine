@@ -4,6 +4,8 @@
 #include "WallpaperEngine/Data/Utils/SFINAE.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 
+#include <cmath>
+#include <limits>
 #include <variant>
 
 using namespace WallpaperEngine::Data::Utils;
@@ -190,7 +192,7 @@ JSValue vector_property_get (JSContext* ctx, JSValueConst obj_val, JSAtom atom, 
 	}
     }
 
-    return JS_EXCEPTION;
+    return JS_UNDEFINED;
 }
 
 template JSValue vector_property_get<2> (JSContext* ctx, JSValueConst obj_val, JSAtom atom, JSValueConst receiver);
@@ -260,9 +262,21 @@ int vector_property_set (
 
     double value = 0;
 
-    JS_ToFloat64 (ctx, &value, val);
-
-    *static_cast<float*> (into) = static_cast<float> (value);
+    if (JS_ToFloat64 (ctx, &value, val) < 0) {
+	return -1;
+    }
+    if (!(std::abs (value) <= std::numeric_limits<float>::max ())) {
+	JS_ThrowRangeError (ctx, "Invalid vector component");
+	return -1;
+    }
+    const auto converted = static_cast<float> (value);
+    if (into == &vec.x
+	&& (static_cast<double> (converted) < std::numeric_limits<int>::min ()
+	    || static_cast<double> (converted) > std::numeric_limits<int>::max ())) {
+	JS_ThrowRangeError (ctx, "Vector x component is out of range");
+	return -1;
+    }
+    *static_cast<float*> (into) = converted;
 
     container->value.update (vec, DynamicValue::UpdateSource::Script);
 

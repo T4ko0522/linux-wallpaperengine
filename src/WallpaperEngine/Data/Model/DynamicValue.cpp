@@ -296,7 +296,8 @@ void DynamicValue::setProperties (std::map<std::string, UserSettingUniquePtr> pr
     this->m_properties = std::move (properties);
 }
 
-void DynamicValue::propagate (UpdateSource source) const {
+void DynamicValue::propagate (UpdateSource source) {
+    m_writtenByScript = source == UpdateSource::Script;
     for (const auto& callback : this->m_listeners) {
 	callback (*this, source);
     }

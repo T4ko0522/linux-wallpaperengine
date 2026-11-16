@@ -1,0 +1,11 @@
+{
+  "title": "SceneScript user property notification",
+  "type": "scene",
+  "file": "scene.json",
+  "general": {
+    "properties": {
+      "position": {"type": "slider", "value": 30, "min": 0, "max": 160},
+      "offset": {"type": "slider", "value": 10, "min": 0, "max": 160}
+    }
+  }
+}

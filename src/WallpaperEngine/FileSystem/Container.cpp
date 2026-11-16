@@ -65,12 +65,16 @@ AdapterSharedPtr Container::mount (const std::filesystem::path& path, const std:
 	    continue;
 	}
 
-	return this->m_mountpoints.emplace_back (mountPoint, factory->create (path)).second;
+	return this->mountAdapter (factory->create (path), mountPoint);
     }
 
     throw std::filesystem::filesystem_error (
 	"The specified mount cannot be handled by any of the filesystem adapters", path, std::error_code ()
     );
+}
+
+AdapterSharedPtr Container::mountAdapter (AdapterSharedPtr adapter, const std::filesystem::path& mountPoint) {
+    return this->m_mountpoints.emplace_back (mountPoint, std::move (adapter)).second;
 }
 
 VirtualAdapter& Container::getVFS () const { return *this->m_vfs; }

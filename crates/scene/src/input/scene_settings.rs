@@ -1,9 +1,9 @@
 //! Camera/general input only. No object validation, property binding or script execution.
 use super::project::{invalid, object, optional, parse_json, required, string};
-use super::{InputLimits, ParseError, ReadBudget};
+use super::{InputLimits, ParseError, ReadBudget, Timeline};
 use glam::{Vec2, Vec3, Vec4};
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SettingValue {
@@ -22,7 +22,8 @@ pub struct SettingReference {
     pub condition: Option<String>,
 }
 /// Unbound setting. Original JSON values and script metadata survive conversion.
-/// Unknown wrapper fields are discarded by validation; RawSceneSettings retains them.
+/// Unknown wrapper fields outside the timeline are discarded by validation;
+/// RawSceneSettings retains them.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UserSetting {
     pub value: SettingValue,
@@ -30,9 +31,15 @@ pub struct UserSetting {
     pub reference: Option<SettingReference>,
     pub script: Option<String>,
     pub script_properties: BTreeMap<String, UserSetting>,
-    /// Includes inactive/non-object properties, which C++ does not interpret.
-    pub script_properties_raw: Option<Value>,
+    raw_metadata: Option<Arc<RawSettingMetadata>>,
 }
+
+#[derive(Debug, PartialEq)]
+struct RawSettingMetadata {
+    script_properties: Option<Value>,
+    timeline: Option<Value>,
+}
+
 impl UserSetting {
     pub(super) fn default_value(value: SettingValue) -> Self {
         Self {
@@ -41,8 +48,36 @@ impl UserSetting {
             reference: None,
             script: None,
             script_properties: BTreeMap::new(),
-            script_properties_raw: None,
+            raw_metadata: None,
         }
+    }
+
+    /// Includes inactive/non-object properties, which C++ does not interpret.
+    pub fn script_properties_raw(&self) -> Option<&Value> {
+        self.raw_metadata.as_ref()?.script_properties.as_ref()
+    }
+
+    pub fn timeline_raw(&self) -> Option<&Value> {
+        self.raw_metadata.as_ref()?.timeline.as_ref()
+    }
+
+    pub(crate) fn timeline_channels(
+        &self,
+        budget: &ReadBudget<'_>,
+    ) -> Result<Option<super::timeline::TimelineChannels>, ParseError> {
+        self.timeline_raw()
+            .map(|raw| super::timeline::parse_channels(raw, budget))
+            .transpose()
+    }
+
+    /// Decode timeline metadata without changing the static setting or binding.
+    pub fn timeline<'a>(
+        &'a self,
+        budget: &ReadBudget<'_>,
+    ) -> Result<Option<Timeline<'a>>, ParseError> {
+        self.timeline_raw()
+            .map(|raw| super::timeline::parse(raw, budget))
+            .transpose()
     }
 }
 #[derive(Debug, PartialEq)]
@@ -63,6 +98,7 @@ pub struct SceneProjection {
 #[derive(Debug, PartialEq)]
 pub struct GeneralSettings {
     pub camerapreview: bool,
+    pub zoom: Option<UserSetting>,
     pub ambientcolor: UserSetting,
     pub skylightcolor: UserSetting,
     pub clearcolor: UserSetting,
@@ -152,6 +188,9 @@ pub(super) fn parse_root(
         },
         general: GeneralSettings {
             camerapreview: boolean(optional(&mut general, "camerapreview"))?,
+            zoom: optional(&mut general, "zoom")
+                .map(|value| parse_setting(value, budget))
+                .transpose()?,
             ambientcolor: setting(
                 budget,
                 &mut general,
@@ -263,7 +302,7 @@ pub(super) fn parse_setting_color(
     color: bool,
 ) -> Result<UserSetting, ParseError> {
     budget.checkpoint(0)?;
-    let (value, reference, script, props) = if let Value::Object(mut m) = data {
+    let (value, reference, script, props, timeline_raw) = if let Value::Object(mut m) = data {
         // require() in C++ accepts explicit null; only a missing key is invalid.
         let value = m.remove("value").ok_or_else(invalid)?;
         let reference = match optional(&mut m, "user") {
@@ -281,9 +320,15 @@ pub(super) fn parse_setting_color(
             }
         };
         let script = optional(&mut m, "script").map(string).transpose()?;
-        (value, reference, script, m.remove("scriptproperties"))
+        (
+            value,
+            reference,
+            script,
+            m.remove("scriptproperties"),
+            m.remove("animation"),
+        )
     } else {
-        (data, None, None, None)
+        (data, None, None, None, None)
     };
     let (script_properties, script_properties_raw) = match (script.is_some(), props) {
         (true, Some(Value::Object(properties))) => {
@@ -306,7 +351,12 @@ pub(super) fn parse_setting_color(
         reference,
         script,
         script_properties,
-        script_properties_raw,
+        raw_metadata: (script_properties_raw.is_some() || timeline_raw.is_some()).then(|| {
+            Arc::new(RawSettingMetadata {
+                script_properties: script_properties_raw,
+                timeline: timeline_raw,
+            })
+        }),
     })
 }
 pub(super) fn number(n: &serde_json::Number) -> Result<f32, ParseError> {
@@ -379,8 +429,10 @@ fn dynamic(v: &Value) -> Result<SettingValue, ParseError> {
             // std::stof throws on underflow; its catch path preserves the text.
             _ => SettingValue::String(s.clone()),
         },
-        // C++ silently leaves these Null. Reject unsupported value shapes.
-        _ => return Err(invalid()),
+        // An explicitly wrapped object has no native scalar representation.
+        // Keep its authored JSON and a Null default, which the binding can replace.
+        Value::Object(_) => SettingValue::Null,
+        Value::Array(_) => return Err(invalid()),
     })
 }
 fn boolean(value: Option<Value>) -> Result<bool, ParseError> {

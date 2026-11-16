@@ -22,12 +22,15 @@ struct CleanupState {
 #[derive(Clone, Default)]
 pub struct VideoCleanup(Rc<RefCell<CleanupState>>);
 impl VideoCleanup {
-    fn push(&self, receipt: StopReceipt) {
+    pub(super) fn push(&self, receipt: StopReceipt) {
         self.0.borrow_mut().cpu.push(receipt);
     }
     pub fn pending(&self) -> usize {
         let s = self.0.borrow();
         s.cpu.len() + s.gpu.len()
+    }
+    pub(super) fn gpu_released(&self) -> bool {
+        self.0.borrow().gpu.is_empty()
     }
     pub fn poll_gpu(&self, proof: &RenderContext<'_>) -> Result<bool> {
         let mut state = self.0.borrow_mut();
@@ -231,6 +234,11 @@ impl OwnedVideo {
         muted: bool,
     ) -> Result<()> {
         self.call(proof, |v| v.set_audio(volume, gain, muted))
+    }
+    pub(super) fn controls_idle(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(VideoSession::controls_idle)
     }
     /// Only Complete replaces the retained image; Pending never publishes its
     /// partially drawn candidate. False is not a new native presentation credit.
