@@ -15,6 +15,10 @@ pub(crate) struct Queue {
     next_id: u64,
 }
 impl Queue {
+    pub fn is_idle(&self) -> bool {
+        self.waiting.is_empty() && self.flight.is_none()
+    }
+
     pub fn enqueue<const N: usize>(&mut self, actions: [Action; N]) -> Result<(), String> {
         if self.waiting.len() + usize::from(self.flight.is_some()) + N > 64 {
             return Err("media control queue is full".into());

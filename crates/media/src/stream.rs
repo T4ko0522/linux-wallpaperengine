@@ -22,6 +22,14 @@ pub struct MemoryAsset {
     stats: Arc<StreamStats>,
 }
 
+impl std::fmt::Debug for MemoryAsset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryAsset")
+            .field("encoded_bytes", &self.encoded_bytes())
+            .finish_non_exhaustive()
+    }
+}
+
 #[derive(Clone)]
 enum Encoded {
     Comparison(Arc<[u8]>),

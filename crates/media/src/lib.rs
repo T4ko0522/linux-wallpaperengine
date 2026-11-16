@@ -185,6 +185,7 @@ fn prepare_core_with_wakeup(
             ("hwdec", "no"),
             ("idle", "yes"),
             ("keep-open", "yes"),
+            ("loop-file", "inf"),
             ("pause", "yes"),
             ("volume", "0"),
             ("mute", if muted { "yes" } else { "no" }),
@@ -193,6 +194,9 @@ fn prepare_core_with_wakeup(
         }
         if matches!(audio, AudioOutput::Null) {
             init.set_option("ao", "null")?;
+        }
+        if asset.is_accounted() {
+            init.set_option("keepaspect", "no")?;
         }
         Ok(())
     })
@@ -748,13 +752,18 @@ impl<'host> VideoSession<'host> {
         if self.state == State::Loading && gain != 0.0 {
             return Err("preparing video must retain zero session gain".into());
         }
-        self.enqueue([
-            Action::Mute(true),
-            Action::Volume(mix.effective_percent()),
-            Action::Mute(muted),
-        ])?;
+        let volume = Action::Volume(mix.effective_percent());
+        match (self.mix.muted, muted) {
+            (false, true) => self.enqueue([Action::Mute(true), volume])?,
+            (true, false) => self.enqueue([volume, Action::Mute(false)])?,
+            _ => self.enqueue([volume])?,
+        }
         self.mix = mix;
         Ok(())
+    }
+
+    pub fn controls_idle(&self) -> bool {
+        self.controls.is_idle()
     }
     /// Query after all earlier controls have acknowledged completion.
     pub fn request_volume(&mut self) -> Result<()> {
