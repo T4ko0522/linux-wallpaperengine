@@ -19,7 +19,10 @@ pub use tex::{
 mod tex_metadata;
 pub use tex_metadata::{RawTexMetadata, TexMetadata, TexSpritesheetSequence};
 mod mdl;
-pub use mdl::{Mdl, MdlBone, MdlClip, MdlFrame, MdlLimits, MdlVersion, MdlVertex, RawMdl};
+pub use mdl::{
+    Mdl, MdlAuxiliaryElement, MdlAuxiliaryTrack, MdlBone, MdlBoneDirection, MdlClip, MdlClipMarker,
+    MdlFrame, MdlIkGroup, MdlIkRule, MdlIkSubgroup, MdlLimits, MdlVersion, MdlVertex, RawMdl,
+};
 mod model;
 pub use model::{ModelMetadata, RawModel};
 mod material;

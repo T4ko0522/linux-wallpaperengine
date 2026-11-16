@@ -1,4 +1,6 @@
-use crate::input::{AssetDocument, Mdl, MdlClip, MdlFrame, MdlVertex};
+mod ik;
+
+use crate::input::{AssetDocument, Mdl, MdlClip, MdlFrame, MdlVersion, MdlVertex};
 use glam::{Mat3, Mat4, Quat, Vec3};
 use std::{
     mem::size_of,
@@ -9,6 +11,60 @@ use std::{
 };
 
 const SCALE_EPSILON: f32 = 1.0e-6;
+
+/// Payloads crossed in MDL record order within each traversal of a clip.
+/// Times are seconds in clip space. Loop catch-up covers at most one period.
+pub fn puppet_event_payloads(
+    model: &Mdl,
+    clip_index: usize,
+    previous: f32,
+    current: f32,
+    loop_duration: Option<f32>,
+) -> impl Iterator<Item = &str> {
+    let mut markers = Vec::new();
+    if let Some(clip) = model.clips.get(clip_index)
+        && previous.is_finite()
+        && current.is_finite()
+        && previous != current
+    {
+        let forward = previous < current;
+        let duration = loop_duration
+            .filter(|duration| duration.is_finite() && *duration > 0.0)
+            .map(f64::from);
+        let from = f64::from(previous);
+        let to = f64::from(current);
+        let segments = match duration {
+            Some(duration) => {
+                let mut start = from.rem_euclid(duration);
+                if start == 0.0 && from > 0.0 {
+                    start = duration;
+                }
+                let end = start + (to - from).clamp(-duration, duration);
+                if end < 0.0 {
+                    [(start, 0.0, true), (duration, end + duration, false)]
+                } else if end > duration {
+                    [(start, duration, true), (0.0, end - duration, false)]
+                } else {
+                    [(start, end, false), (0.0, 0.0, false)]
+                }
+            }
+            None => [(from, to, false), (0.0, 0.0, false)],
+        };
+        for (start, end, include_end) in segments {
+            markers.extend(clip.markers.iter().filter(|marker| {
+                let time = f64::from(marker.position);
+                if forward {
+                    time >= start && (time < end || (include_end && time == end))
+                } else {
+                    time <= start && (time > end || (include_end && time == end))
+                }
+            }));
+        }
+    }
+    markers
+        .into_iter()
+        .filter_map(move |marker| std::str::from_utf8(model.marker_payload(marker)?).ok())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PuppetLimits {
@@ -71,6 +127,11 @@ pub enum PuppetError {
         bone: usize,
         frame: usize,
     },
+    InvalidAuxiliaryFrame {
+        clip: usize,
+        element: usize,
+        frame: usize,
+    },
     NonFiniteTime,
     NonFiniteLayer {
         layer: usize,
@@ -84,6 +145,15 @@ pub enum PuppetError {
     NonFiniteVertex {
         vertex: usize,
     },
+}
+
+/// One clip's sampled auxiliary transform before layer composition or IK.
+#[derive(Debug, Clone, Copy)]
+pub struct PuppetAuxiliaryPose {
+    pub reference_key: u32,
+    pub kind: u32,
+    pub flags: u32,
+    pub local: Mat4,
 }
 
 impl std::fmt::Display for PuppetError {
@@ -101,7 +171,9 @@ impl std::error::Error for PuppetError {}
 pub struct PreparedPuppet<'a> {
     model: PuppetModelRef<'a>,
     bind_pose: Vec<Pose>,
+    reference_pose: Vec<Option<Pose>>,
     clips_by_id: Vec<(u32, usize)>,
+    ik: Vec<ik::PreparedIk>,
     limits: PuppetLimits,
 }
 
@@ -133,6 +205,22 @@ impl PreparedPuppet<'static> {
 impl<'a> PreparedPuppet<'a> {
     pub(super) fn source_model(&self) -> &Mdl {
         self.model.model()
+    }
+
+    pub(super) fn pose_payload_bytes(&self) -> usize {
+        self.reference_pose.capacity() * size_of::<Option<Pose>>()
+            + self.ik.capacity() * size_of::<ik::PreparedIk>()
+            + self
+                .ik
+                .iter()
+                .map(ik::PreparedIk::heap_bytes)
+                .sum::<usize>()
+            + self
+                .ik
+                .iter()
+                .map(|group| group.scratch_bytes(self.bind_pose.len()))
+                .max()
+                .unwrap_or(0)
     }
 
     pub fn compile(
@@ -192,6 +280,11 @@ impl<'a> PreparedPuppet<'a> {
         }
 
         let mut bind_pose = reserved(bones)?;
+        let has_reference = model
+            .bones
+            .iter()
+            .any(|bone| bone.reference_local.is_some());
+        let mut reference_pose = reserved(if has_reference { bones } else { 0 })?;
         for (bone, input) in model.bones.iter().enumerate() {
             checkpoint(cancel)?;
             let parent = input.parent;
@@ -205,6 +298,16 @@ impl<'a> PreparedPuppet<'a> {
                 return Err(PuppetError::InvalidBone { bone });
             }
             bind_pose.push(bind(local).ok_or(PuppetError::InvalidBone { bone })?);
+            if has_reference {
+                let reference = match input.reference_local {
+                    Some(matrix) => Some(
+                        bind(Mat4::from_cols_array(&matrix))
+                            .ok_or(PuppetError::InvalidBone { bone })?,
+                    ),
+                    None => None,
+                };
+                reference_pose.push(reference);
+            }
         }
 
         let mut clips_by_id = reserved(model.clips.len())?;
@@ -224,6 +327,33 @@ impl<'a> PreparedPuppet<'a> {
                 .and_then(|count| frames.checked_add(count))
                 .ok_or(PuppetError::Limit(PuppetLimit::Frames))?;
             bound(frames, limits.max_frames, PuppetLimit::Frames)?;
+            if input.auxiliary_tracks.len() != model.auxiliary_elements.len() {
+                return Err(PuppetError::InvalidClip { clip });
+            }
+            frames = length
+                .checked_mul(input.auxiliary_tracks.len())
+                .and_then(|count| frames.checked_add(count))
+                .ok_or(PuppetError::Limit(PuppetLimit::Frames))?;
+            bound(frames, limits.max_frames, PuppetLimit::Frames)?;
+            for (element, track) in input.auxiliary_tracks.iter().enumerate() {
+                if track.frames.len() != length {
+                    return Err(PuppetError::InvalidClip { clip });
+                }
+                for (frame, key) in track.frames.iter().enumerate() {
+                    checkpoint(cancel)?;
+                    if [key.position, key.rotation, key.scale]
+                        .iter()
+                        .flatten()
+                        .any(|value| !value.is_finite())
+                    {
+                        return Err(PuppetError::InvalidAuxiliaryFrame {
+                            clip,
+                            element,
+                            frame,
+                        });
+                    }
+                }
+            }
             for (bone, track) in input.tracks.iter().enumerate() {
                 checkpoint(cancel)?;
                 if track.len() != length {
@@ -244,10 +374,13 @@ impl<'a> PreparedPuppet<'a> {
         }
         // Sorting by (ID, authored index) preserves native first-match lookup.
         clips_by_id.sort_unstable();
+        let ik = ik::PreparedIk::compile_groups(model, cancel)?;
         checkpoint(cancel)?;
         Ok(Self {
+            ik,
             model: source,
             bind_pose,
+            reference_pose,
             clips_by_id,
             limits,
         })
@@ -258,6 +391,16 @@ impl<'a> PreparedPuppet<'a> {
     pub fn evaluate(
         &self,
         layers: &[PuppetLayer],
+        time: f32,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Vec3>, PuppetError> {
+        self.evaluate_with_clip_times(layers, std::iter::empty(), time, cancel)
+    }
+
+    pub(super) fn evaluate_with_clip_times(
+        &self,
+        layers: &[PuppetLayer],
+        mut clip_times: impl Iterator<Item = Option<f32>>,
         time: f32,
         cancel: &AtomicBool,
     ) -> Result<Vec<Vec3>, PuppetError> {
@@ -278,14 +421,21 @@ impl<'a> PreparedPuppet<'a> {
         let mut samples = reserved(layers.len())?;
         for (index, layer) in layers.iter().enumerate() {
             checkpoint(cancel)?;
-            if !layer.rate.is_finite() || !layer.blend.is_finite() {
+            let clip_time = clip_times.next().flatten();
+            if !layer.rate.is_finite()
+                || !layer.blend.is_finite()
+                || clip_time.is_some_and(|time| !time.is_finite())
+            {
                 return Err(PuppetError::NonFiniteLayer { layer: index });
             }
             if let Some(clip) = self.clip_index(layer.animation_id) {
                 matched = true;
                 if layer.visible {
-                    let position = frame_position(&model.clips[clip], time, layer.rate)
-                        .ok_or(PuppetError::NonFiniteFramePosition { clip })?;
+                    let position = match clip_time {
+                        Some(time) => frame_position(&model.clips[clip], time, 1.0),
+                        None => frame_position(&model.clips[clip], time, layer.rate),
+                    }
+                    .ok_or(PuppetError::NonFiniteFramePosition { clip })?;
                     let bone_samples = if layer.additive {
                         bones.checked_mul(2)
                     } else {
@@ -303,8 +453,14 @@ impl<'a> PreparedPuppet<'a> {
         let skin = if !samples.is_empty() {
             check_skin_work(work, bones, self.limits.max_frame_work)?;
             let mut pose = reserved(bones)?;
-            pose.extend_from_slice(&self.bind_pose);
-            for (clip, position, blend, additive) in samples {
+            pose.extend(self.bind_pose.iter().enumerate().map(|(bone, &bind)| {
+                self.reference_pose
+                    .get(bone)
+                    .copied()
+                    .flatten()
+                    .unwrap_or(bind)
+            }));
+            for &(clip, position, blend, additive) in &samples {
                 for (bone, (pose, track)) in
                     pose.iter_mut().zip(&model.clips[clip].tracks).enumerate()
                 {
@@ -312,8 +468,20 @@ impl<'a> PreparedPuppet<'a> {
                     let sampled =
                         sample(track, position).ok_or(PuppetError::NonFinitePose { bone })?;
                     *pose = if additive {
-                        let reference =
-                            frame_pose(&track[0]).ok_or(PuppetError::NonFinitePose { bone })?;
+                        let reference = self
+                            .reference_pose
+                            .get(bone)
+                            .copied()
+                            .flatten()
+                            .or_else(|| {
+                                matches!(
+                                    model.version,
+                                    MdlVersion::V14 | MdlVersion::V17 | MdlVersion::V19
+                                )
+                                .then_some(self.bind_pose[bone])
+                            })
+                            .or_else(|| frame_pose(&track[0]))
+                            .ok_or(PuppetError::NonFinitePose { bone })?;
                         apply_additive(*pose, sampled, reference, blend)
                     } else {
                         apply_blend(*pose, sampled, blend)
@@ -321,7 +489,7 @@ impl<'a> PreparedPuppet<'a> {
                     .ok_or(PuppetError::NonFinitePose { bone })?;
                 }
             }
-            self.skin_matrices(&pose, cancel)?
+            self.skin_matrices(&pose, &samples, work, cancel)?
         } else if !matched && !model.clips.is_empty() {
             let clip = &model.clips[0];
             let work = work
@@ -335,7 +503,7 @@ impl<'a> PreparedPuppet<'a> {
                 checkpoint(cancel)?;
                 pose.push(sample(track, position).ok_or(PuppetError::NonFinitePose { bone })?);
             }
-            self.skin_matrices(&pose, cancel)?
+            self.skin_matrices(&pose, &[(0, position, 1.0, false)], work, cancel)?
         } else {
             // If the caller matched only hidden layers, use the source mesh.
             Vec::new()
@@ -352,6 +520,60 @@ impl<'a> PreparedPuppet<'a> {
         Ok(positions)
     }
 
+    /// Sample the clip-local auxiliary rotation and translation in MDLS element order.
+    pub fn sample_auxiliary_clip(
+        &self,
+        animation_id: u32,
+        time: f32,
+        rate: f32,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Vec<PuppetAuxiliaryPose>>, PuppetError> {
+        checkpoint(cancel)?;
+        let Some(index) = self.clip_index(animation_id) else {
+            return Ok(None);
+        };
+        let model = self.model.model();
+        let clip = &model.clips[index];
+        let position = frame_position(clip, time, rate)
+            .ok_or(PuppetError::NonFiniteFramePosition { clip: index })?;
+        let count = clip.auxiliary_tracks.len();
+        bound(count, self.limits.max_frame_work, PuppetLimit::FrameWork)?;
+        let output = count
+            .checked_mul(size_of::<PuppetAuxiliaryPose>())
+            .ok_or(PuppetError::Limit(PuppetLimit::OutputBytes))?;
+        bound(
+            output,
+            self.limits.max_output_bytes,
+            PuppetLimit::OutputBytes,
+        )?;
+        let mut poses = reserved(count)?;
+        for (element, (metadata, track)) in model
+            .auxiliary_elements
+            .iter()
+            .zip(&clip.auxiliary_tracks)
+            .enumerate()
+        {
+            checkpoint(cancel)?;
+            let invalid = || PuppetError::InvalidAuxiliaryFrame {
+                clip: index,
+                element,
+                frame: position as usize,
+            };
+            let pose = sample(&track.frames, position).ok_or_else(invalid)?;
+            let local = Mat4::from_rotation_translation(pose.rotation, pose.position);
+            if !local.is_finite() {
+                return Err(invalid());
+            }
+            poses.push(PuppetAuxiliaryPose {
+                reference_key: metadata.reference_key,
+                kind: metadata.kind,
+                flags: track.flags,
+                local,
+            });
+        }
+        Ok(Some(poses))
+    }
+
     fn clip_index(&self, id: u32) -> Option<usize> {
         let index = self
             .clips_by_id
@@ -362,26 +584,45 @@ impl<'a> PreparedPuppet<'a> {
             .map(|(_, clip)| *clip)
     }
 
-    fn skin_matrices(&self, pose: &[Pose], cancel: &AtomicBool) -> Result<Vec<Mat4>, PuppetError> {
+    fn skin_matrices(
+        &self,
+        pose: &[Pose],
+        samples: &[(usize, f32, f32, bool)],
+        work: usize,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Mat4>, PuppetError> {
+        ik::PreparedIk::check_work(
+            &self.ik,
+            samples.len(),
+            pose.len(),
+            work,
+            self.limits.max_frame_work,
+        )?;
         let mut world = reserved(pose.len())?;
-        let mut skin = reserved(pose.len())?;
         for (bone, (input, pose)) in self.model.model().bones.iter().zip(pose).enumerate() {
             checkpoint(cancel)?;
-            let local =
-                Mat4::from_scale_rotation_translation(pose.scale, pose.rotation, pose.position);
+            let local = pose.local_matrix();
             let matrix = if input.parent < 0 {
                 local
             } else {
                 world[input.parent as usize] * local
             };
-            let skin_matrix = matrix * Mat4::from_cols_array(&input.inverse_bind_world);
-            if !matrix.is_finite() || !skin_matrix.is_finite() {
+            if !matrix.is_finite() {
                 return Err(PuppetError::NonFinitePose { bone });
             }
             world.push(matrix);
-            skin.push(skin_matrix);
         }
-        Ok(skin)
+        for ik in &self.ik {
+            ik.apply(self.model.model(), samples, pose, &mut world, cancel)?;
+        }
+        for (bone, (matrix, input)) in world.iter_mut().zip(&self.model.model().bones).enumerate() {
+            checkpoint(cancel)?;
+            *matrix *= Mat4::from_cols_array(&input.inverse_bind_world);
+            if !matrix.is_finite() {
+                return Err(PuppetError::NonFinitePose { bone });
+            }
+        }
+        Ok(world)
     }
 }
 
@@ -393,6 +634,10 @@ struct Pose {
 }
 
 impl Pose {
+    fn local_matrix(self) -> Mat4 {
+        Mat4::from_scale_rotation_translation(self.scale, self.rotation, self.position)
+    }
+
     fn checked(self) -> Option<Self> {
         (self.position.is_finite() && self.rotation.is_finite() && self.scale.is_finite())
             .then_some(self)

@@ -7,7 +7,10 @@ mod mesh_packet;
 pub use mesh_packet::{MeshPacketError, MeshPacketPlan, prepare_mesh_packet};
 
 mod puppet;
-pub use puppet::{PreparedPuppet, PuppetError, PuppetLayer, PuppetLimit, PuppetLimits};
+pub use puppet::{
+    PreparedPuppet, PuppetAuxiliaryPose, PuppetError, PuppetLayer, PuppetLimit, PuppetLimits,
+    puppet_event_payloads,
+};
 mod scene_frame;
 pub use scene_frame::{
     AnimationLayerSnapshot, EvaluatedFrame, FrameEvaluationError, FrameEvaluationLimits, FrameKey,
