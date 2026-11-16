@@ -1,5 +1,6 @@
 #include "WallpaperEngine/Render/Planning/ConvertedShader.h"
 #include "WallpaperEngine/Render/Planning/FixedShaders.h"
+#include "WallpaperEngine/Render/Shaders/ShaderUnit.h"
 #include "wallpaperengine/scene.h"
 
 #include <algorithm>
@@ -85,6 +86,44 @@ void parallelRoundtrip () {
 	);
     }
     require (!shaderCompilerIdentity ().empty (), "compiler identity is empty");
+}
+
+void simpleAudioBarsChannelMasks () {
+    using namespace WallpaperEngine::Render::Shaders;
+    const WallpaperEngine::Assets::AssetLocator assets (
+	std::make_unique<WallpaperEngine::FileSystem::Container> ()
+    );
+    const ShaderUnit vertexUnit (
+	GLSLContext::UnitType_Vertex, "effects/Simple_Audio_Bars", "void main () { gl_Position = vec4(0.0); }\n",
+	assets, {}, {}, {}, {}, {}
+    );
+    for (const int antialias : { 0, 1 }) {
+	const ComboMap combos { { "ANTIALIAS", antialias } };
+	const ShaderUnit fragmentUnit (
+	    GLSLContext::UnitType_Fragment, "workshop/fixture/effects/Simple_Audio_Bars", R"glsl(
+uniform float position;
+void main () {
+    bool isLeftChannel = position < 0.49;
+    bool isRightChannel = position > 0.51;
+#if ANTIALIAS == 1
+    float barLeft = smoothstep(0.0, 1.0, position);
+    float barRight = smoothstep(0.0, 1.0, 1.0 - position);
+#else
+    int barLeft = step(0.5, position);
+    int barRight = step(0.5, 1.0 - position);
+#endif
+    barLeft *= isLeftChannel; barRight *= isRightChannel;
+    gl_FragColor = vec4(float(barLeft), float(barRight), 0.0, 1.0);
+}
+)glsl",
+	    assets, {}, {}, {}, combos, {}
+	);
+	const auto converted = convertShader (
+	    vertexUnit.prepareSource (fragmentUnit, combos, {}), fragmentUnit.prepareSource (vertexUnit, combos, {}),
+	    true
+	);
+	require (connection (converted, "uniform", "position").at ("gl_type") == 0x1406, "bar input is not a float");
+    }
 }
 
 void requireLinkError (const char* vertexSource, const char* fragmentSource) {
@@ -190,6 +229,7 @@ void convertFixture (const char* project, const char* assets) {
 int main (int argc, char** argv) try {
     fixedSource ();
     parallelRoundtrip ();
+    simpleAudioBarsChannelMasks ();
     rejectMismatchedVarying ();
     rejectInvalidSyntax ();
     codeChangePreservesConnectionIdentity ();

@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <iterator>
 #include <regex>
 #include <set>
@@ -207,6 +208,19 @@ void ShaderUnit::preprocess (const PreprocessInputs& inputs) {
     this->preprocessIncludes (inputs.assetLocator);
     this->preprocessRequires ();
     this->preprocessVariables (inputs);
+
+    if (this->m_type == GLSLContext::UnitType_Fragment
+	&& std::filesystem::path (this->m_file).filename () == "Simple_Audio_Bars") {
+	// The center modes multiply by bool channel masks. Make the 0/1 conversion
+	// explicit so the integer (AA off) and float (AA on) bars keep their types.
+	constexpr std::string_view masks = "barLeft *= isLeftChannel; barRight *= isRightChannel;";
+	const auto position = this->m_preprocessed.find (masks);
+	if (position != std::string::npos) {
+	    this->m_preprocessed.replace (
+		position, masks.size (), "barLeft *= int(isLeftChannel); barRight *= int(isRightChannel);"
+	    );
+	}
+    }
 
     // replace gl_FragColor with the equivalent
     const std::string from = "gl_FragColor";
