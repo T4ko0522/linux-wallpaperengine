@@ -1,6 +1,40 @@
 # Rust rewrite 検証記録
 
-2026-11-14 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
+2026-11-15 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
+
+## 残件の再監査（2026-11-15）
+
+未コミット変更を含むコードと保存済みの検証結果で、採用16件と計画の残件を見直した。今回は新たな製品コード修正・製品機能の試験の再実行はしていない。Coffee Break は直前の実素材検証と利用者の目視確認を採用する。上流の Open 状態・採否のスナップショットと、ローカルでの解消判定は別に管理し、[台帳](ISSUES.json)の `local_verification` に判定・確認済み内容・根拠、既存の `wait_reason` に残件を記録した。
+
+「解消確認済み」は記載した報告症状・経路の判定。「部分解消」はその部分を追加修正待ちから外すが、Issue 内の別条件が残ることを意味する。旧 C++ だけの修正を Rust 通常 CLI の完了根拠にはしない。
+
+| Issue | 現在の判定 | 既存変更で確認できたこと | 残る作業 |
+| --- | --- | --- | --- |
+| #169 | 部分解消 | Rust の v3 bind・xdg-output 名解決・名前不在診断を模擬 compositor で確認 | 実機 v3 と別報告の Arch ハング。旧 C++ の固定 v4 bind は残る |
+| #438 | 部分解消 | Rust の出力破棄・再登録、再接続制御と模擬イベント試験 | 製品での物理切断・同名復帰・span 再計算 |
+| #448 | 部分解消 | Sound の ScriptableObject 化と `play()`、通常 CLI のイベントから PCM 出力まで | 順次再生、pause/stop、曲送りとループ設定。同一 Sound の複数ファイルはまだ同時登録 |
+| #469 | 旧経路で部分解消 | 旧 C++ の初回動画フレーム待ちと撮影 fixture | Rust CLI の撮影操作は未接続。動画・複数画面での受け入れ |
+| #626 | Coffee Break は解消確認済み | 通常 CLI で0019を読み、骨・重み・4レイヤーを評価し、髪・顔の分離がないことを確認 | 別作品3796026374の頭部追従と intro。Coffee Break の全画素一致は別の比較項目 |
+| #628 | 部分解消 | CEF 別 host 化と、外部 loader 環境変数なしの Nix host の実描画・終了 | 報告された Arch/Ubuntu 配布ビルドの依存・起動条件 |
+| #659 | 未解消 | Scene のキャプチャ・音声反応・切替時の解放は接続済み | recorder は100ms・7.6秒設定。10ms/750ms条件と長時間 backlog |
+| #669 | 読込実装済み・報告素材未検証 | 0017の既知形式を合成入力と骨なしの実 camera で確認 | 作品3113287126の骨付き2モデルの読込・評価・描画 |
+| #680 | 部分解消 | CEF host の1〜60 FPS指定、旧製品の低 FPS fixture | Rust CLI は30/60 FPSのみ。低 FPS の接続と実 GPU の頻度・負荷 |
+| #718 | 静的な縮小無効は解消確認済み | 親 scale 0.5で字形が16 pxから8 pxへ縮む。原版比較も実施済み | スクリプトによる動的縮小と報告作品。原版との絶対寸法・配置差は別件 |
+| #725 | 旧経路で部分解消 | 旧 C++ の D-Bus 不在・非同期取得。Rust は D-Bus アドレス未設定の隔離環境で描画 | 明示的なバス不在の製品確認、Rust 通常 CLI の MPRIS 更新・利用不可診断と実プレーヤー連携 |
+| #727 | 単位変換は実装済み | Rust の秒・分・時変換とテスト | 通常 CLI の playlist は未接続。実際の秒・分指定の切替 |
+| #731 | 非表示の非継承は解消確認済み | Image/Text/Particle の祖先可視性、複数階層と表示復帰 | 元作品3299228616の言語・位置によるグループ選択 |
+| #732 | 未解消 | メソッド登録はあるが、Vec getter が非成分名を undefined にする経路と例外生成なしの JS_EXCEPTION が残る | メソッド取得・原因付き例外を JS 試験で再現・修正 |
+| #733 | 日付文字列の型誤変換は解消確認済み | Text/Image の scriptproperties → JS → 通常描画で文字列保持と数値 Vec を確認 | 型誤変換について追加修正待ちはない。元作品全体は未検証 |
+| #737 | 旧経路で部分解消 | 旧 C++ の2秒間隔の別スレッド取得・250ms問い合わせ期限と fake player 試験 | Rust 通常 CLI の MPRIS 更新接続、実プレーヤーの問い合わせ回数・フレーム時間 |
+
+Issue 以外にも、次の「未接続・未照合」という概要記載を後続の実装・検証に合わせた。
+
+- **通常再生への接続済み**：Scene 音声解析、Particle の主要評価演算・子生成、リンクしたタイムラインとシェーダー定数、二段エフェクトの切替・FBO 再配線・スキニング順。Particle の抽選・一部組立、FFT・ノイズ・時間刻みの原版照合は残る。
+- **限定照合済み**：実素材由来の Bézier・`wraploop`、イベント追記 MDL の引数・周回順、sora の逆 bind と加算の参照姿勢、親付き Text の縮小。作者自身の非空イベント、同時刻の親子イベント順、特殊な骨・IK、Text の絶対寸法・配置は残る。
+- **TEX 移管済みの範囲**：Image/Particle の転送枠内の TEX と動画ストリーム、親子 Particle の埋め込み TEXS 優先。生成リソース、転送枠外の読込、作者指定の複数シーケンスは残る。
+- **worker 回収済みの範囲**：Settings と Project 準備 worker の停止・join。property query は JoinHandle を保持しておらず、全 worker の join 完了とはしない。
+
+通常 CLI の独立ウィンドウ・撮影・playlist・ポインター入力・Web プロパティ/音声解析、MPRIS 接続、稼働中の独立↔span再割当は引き続き残る。Rust レンダラー・SceneScript ホストへの移行と旧 C++ 削除、GUI/プレビュー/自動起動、正式 AV・性能・資源・耐久試験も完了の根拠は得られていない。既存の成功記録をこれら全体の合格へ拡張しない。
 
 ## 移行の進捗と残件（2026-11-13）
 
@@ -169,11 +203,25 @@ Scene DSOのNix packageは固定snapshotのx86_64単体build、配置header／DS
 
 follow／RetryはV2 `saved_requests` と同一flock／rename下のreceiptでローカル保存と外部更新を区別した。66件それぞれの成功を複数回に分けて確認したが、当時のgroupは35成功・11timeoutで、その不合格記録を保持する。fsyncが3秒超となる一例を確認したものの、全timeoutの原因は確定していない（[follow／Retry記録](../../.cache/rewrite/p2-follow-retry/RESULTS.md)）。後続のplayback Box化追補では限定136試験とstrict Clippyが成功し、その内訳のcontrol46件＋daemon15件は今回group実行で通過した。別pipeline harnessは初回timeout後、同じ閾値の単独再実行で成功したが原因未確定であり、全経路の安定合格とはしない（[playback追補](../../.cache/rewrite/p2-playback-contract/RESULTS.md)）。Scene backendと通常CLIの無音単一出力は隔離nested niriで通し成功したが、必須環境全体の受け入れは未合格。CEF namespaceとScene gainの限定検証は上記のとおり。GPU共通budgetのowned adapter局所接続は検証済みだが、daemon全体予算注入・Video音声接続と正式なplayback受け入れは未完了であり、製品合格に含めない。製品統合も継続中。実施できない検証は理由・必要環境・再開条件を記録して後続実装へ進むが、未検証を受け入れ合格にはしない。P1の実モニター検証等の未完了条件を持ち越し、P2全体の受け入れ完了とは扱わない。
 
+### P2 — 通常CLIの単一出力Video接続（2026-11-14）
+
+固定libmpv 0.41.0と共有GPUプログラム準備を単一出力の通常CLIに接続した。動画ファイルはプロジェクトのディレクトリ内から開き、共有CPU予算を確保してから読む。初回フレームを準備する間は無音とし、最終ゲインの適用確認と画面への提出を操作完了の条件にした。初回フレームの待機上限を30秒とした。
+
+隔離nested niriで、無音と音声付きの連番動画を通常CLIから選択した。Scene→Video→Scene、連番の進行、破損動画を拒否した後の旧動画の進行、停止後のsurface回収を確認した。音声付き試験は旧CLIと同じ0〜128の音量指定で上限128を使った。private PulseAudioでアプリのsink入力が1本、停止後は0本で、録音した200ms区間の最大RMSは0.0884だった。Backendの限定試験では動画再生中に所有者を破棄し、CPU／GPU予算が0に戻ることを確認した。Sceneソケット試験も同じ隔離環境で成功し、中間の合成フレームを16回swapした。描画tickの区間は310.30msで、物理提示時刻や音声との同期は測定していない。実desktopでの既存の失敗記録は維持する。
+
+Videoの入力試験2件、カタログ4件、libmpvの音量・停止と制御キュー3件、対象バイナリの型検査が通過した。既存のScene準備試験はグループ実行で一時的な `Busy` により失敗し、単独再実行では成功した。通常Nixパッケージ、WebとVideo間の実切替、音声付き壁紙どうしのクロスフェード、実desktop複数出力・物理hotplug、正式性能と耐久試験は未検証（[ローカルログ](../../.cache/rewrite/p2-video-cli/)）。
+
+### P2 — 通常CLIの3画面独立・span再生（2026-11-14）
+
+実機niriのDP-2、HDMI-A-1、90度回転したDP-1で、通常CLIからScene・Video・Webを別々に選択し、Web・Scene・Videoへ切り替えた。独立セッション3件を停止後、同じデーモンで3画面のspanをScene→Video→Webの順に選択した。各spanは1セッションで、4920×1920のキャンバスから各画面の領域を出力した。各切替で3出力へのswap提出を記録し、停止後に試験前のniriレイヤー構成へ戻った。物理提示時刻、画素互換性、実音声はこの試験では測定していない。
+
+独立とspanは同じ描画スレッド、EGL描画コンテキスト、CPU／GPU予算を共有する。稼働中の独立再生からspanへの切替には先に各出力の停止が必要。保存済みspanから一部出力を独立させる操作と、実機hotplugは今回の受け入れに含めていない。通常Nixパッケージ、正式AV・性能と耐久試験は未検証。[ローカル検証ログ](../../.cache/rewrite/p2-multi-output/final-live.log)
+
 ## P3 — 入力基盤（2026-11-13）
 
 [Wallpaper Engine との互換性調査](COMPATIBILITY.md)に、公開仕様と現行コードの照合で見つけた差と追加検証の候補を記す。
 
-この節の既存 C++ 比較値は、Linux 版の既存挙動との差の検出に使う。MDL 入力14件、パペット頂点評価30件（後続の逆再生・加算・非表示の対照を含め34件）、Scene フレーム評価29件の比較はこの範囲に入る。Linux の合成 fixture は画像サイズやエフェクトと変形の組み合わせを限定検証している。親付き Text は10点中5点の一致で、出力方向の差は原因候補。Wallpaper Engine 本体との画素互換は未検証。今後は対象ビルドの本体解析から期待値を導き、手計算 fixture と実素材で Rust を照合する（[MDL fixture の由来](../../crates/scene/tests/fixtures/input_mdl/README.md)、[パペット評価記録](../../.cache/rewrite/p3-puppet-evaluation/RESULTS.md)、[5パッチの記録](../../.cache/rewrite/p3-patch-pixels/HANDOFF.md)）。
+この節の既存 C++ 比較値は、Linux 版の既存挙動との差の検出に使う。MDL 入力14件、パペット頂点評価30件（後続の逆再生・加算・非表示の対照を含め34件）、Scene フレーム評価29件の比較はこの範囲に入る。Linux の合成 fixture は画像サイズやエフェクトと変形の組み合わせを限定検証している。親付き Text はこの時点で10点中5点が一致し、後続の出力方向修正で10点が一致した。Wallpaper Engine 本体との画素互換は未検証。今後は対象ビルドの本体解析から期待値を導き、手計算 fixture と実素材で Rust を照合する（[MDL fixture の由来](../../crates/scene/tests/fixtures/input_mdl/README.md)、[パペット評価記録](../../.cache/rewrite/p3-puppet-evaluation/RESULTS.md)、[5パッチの記録](../../.cache/rewrite/p3-patch-pixels/HANDOFF.md)）。
 
 PKG入力は限定20試験、project／property入力は17試験が成功し、親レビューを確認した。現C++ oracleとの一致は自作fixture・対象metadata／propertyの範囲に限る。後続のCLIプロパティ一覧には接続済みだが、#733のscriptproperties→script全経路、Scene AST・再生経路接続・旧C++削除は未完了（[PKG記録](../../.cache/rewrite/p3-package-input/RESULTS.md)、[project／property記録](../../.cache/rewrite/p3-project-input/RESULTS.md)）。
 
@@ -201,6 +249,8 @@ Material入力はRawMaterial→metadataとしてpass順序・描画モード・s
 
 Raw入力単体は引き続き参照を開かない。後続のpuppet MDL対応を除き、resolverも子Particle・Effect dependencies・TEX／shader／font／sound、親関係・評価・native adapter・app描画接続はこのresolverの対象外で、後続の独立階層評価を含めても解決済みScene全体やP3合格を示さない。
 
+通常 CLI の Scene 準備は Rust が解析した PKG 索引を native の素材検索と Rust の既定 TEX 読込で共有する。処理中に元のファイル名が消えても、native は Rust が保持する記述子から位置指定で読む。隔離 niri で PKG 内のシェーダー・インクルード・TEX の画素を確認した。読み取り用の open は通常素材で2回から1回、シェーダー既定 TEX がある場合は3回から1回になった。未加工の Workshop 3212731906 の再生・撮影・停止も確認した。従来の同期 ABI の PKG 読み込みは残る。[変更前](../../.cache/rewrite/p3-pkg-runtime/red.log) · [通常 CLI](../../.cache/rewrite/p3-pkg-runtime/green.log) · [ABI 契約](../../.cache/rewrite/p3-pkg-runtime/native-package-contract.log) · [実素材](../../.cache/rewrite/p3-pkg-runtime/workshop.log)
+
 後続resolverはModelのpuppet参照から既知形式MDLのCPU mesh／bone／clipを読み、同じ論理名をモデル間で共有する。Imageごとのanimation layerは未評価のまま保持し、読取バイトを二重課金しない。関連196試験・対象Clippy／format、実ImagePlan::loadImagePuppet／PuppetParserとの6一致、既存graph13比較回帰が成功した。C++が空meshで続行する空名・欠損・破損の3件はRustのstrict errorと分けて記録する。この単位時点では階層評価も未対応だった。このresolver単位ではadapter・製品接続も未対応だった。MDLV0017/0019・TEX・子Particleは未完了で、RawModel単体の非読込契約は変わらない（[puppet asset記録](../../.cache/rewrite/p3-puppet-assets/RESULTS.md)）。
 
 独立SceneHierarchyは親IDと処理順を確定し、呼出側がproperty／script処理後に確定したsnapshotから親子変換と祖先AND可視性を返す。専用9件を含む関連205試験・対象Clippy／formatと、C++変換6ケース／9snapshot比較が成功した。祖先ANDは現C++の自身のみの可視性とは意図的に異なり、別期待値で検証する。Raw入力／resolver自体は評価しない。この独立評価単位ではnative adapterとapp描画接続は未対応だった。property／script評価のRust移行、別変換を使うParticle描画、#731全体は未完了（[階層評価記録](../../.cache/rewrite/p3-hierarchy-evaluation/RESULTS.md)）。
@@ -218,6 +268,288 @@ Scene のCPU関連227試験とApp project 12試験が成功した。RTX 4070の�
 Rust encoder／評価24件、native契約2件、Rust/C ABIレイアウト2件、scheduler27件、App準備13件が成功した。Appの初回並列試験は取消fixtureの待機期限で失敗し、同期方法の修正後に並列13件が通った。MDL削除後に描画パスを生成できたのはCPU計画試験。別の隔離nested niri描画1件は0.60秒で成功し、画素と停止後の追跡CPU／GPU予算0を確認した。旧CLI、nativeのJSON／TEX処理と初期変換、MDLV0017／0019の対応は残る（[メッシュ移管の検証記録](../../.cache/rewrite/p3-mesh-assets/RESULTS.md)）。
 
 5パッチのうちeffect-before-skinは、AV診断無効の通常SceneBackendを専用nested niriで検証した。各ケースの同一フレーム内で元位置x80と外側x128は背景色、移動先x104／119はmirrorありで青緑、mirrorを外した対照で橙だった。並行実装の途中状態での初回ビルド失敗を保持し、最終試験は1.48秒で成功。停止後の追跡CPU／GPU予算0と専用プロセス回収を確認した。全画素比較、他4パッチの全挙動、daemon／CLI経由、本番3出力は別途検証が必要（[effect-before-skinの検証記録](../../.cache/rewrite/p3-effect-before-skin/RESULTS.md)）。
+
+### MDLV0017／0019 の Rust 読込と評価（2026-11-14）
+
+本体調査に基づき、単一メッシュの属性マスク `0x0000000f` と `0x0180000f`、MDLS0002／MDLA0005の観測済みレイアウトをRustに追加した。ハッシュを固定したローカルSteam素材3件で、付属cameraの692頂点・1,671インデックス、後髪モデルの1骨・1クリップ（121キー）、soraの8骨・2クリップ（各トラック61キー）を確認した。後髪とsoraでは既存評価器で各クリップの0秒と0.5秒の頂点位置が変化した。合成fixtureでは既知の平行移動を半フレームで評価し、3頂点を手計算値と照合した。
+
+MDL入力20件（ローカル素材試験1件を含む）、パペット評価6件、パペット参照解決6件、メッシュパケット3件、App準備1件が通過した。合成fixtureで短い骨格・クリップと未知の非ゼロ件数の拒否を確認した。追加属性、未知の末尾レコード、0017のアニメーション付き報告素材、本体との画素比較は未検証。旧C++同期パーサーの対応範囲は従来どおり。[MDL形式](../formats/rendering/MDL_FILES.md) · [ローカル試験ログ](../../.cache/rewrite/p3-mdl-17-19/final.log)
+
+隔離nested niriで、同じパペットを持つ合成MDLV0021とMDLV0019を通常CLIから切り替えた。両方の撮影PNGが同じSHA-256になり、0019のアニメーションレイヤーを隠すと中央画素が背景色から期待のテクスチャ色に変わった。描画回帰試験では各切替の中央画素、停止通知、終了後のCPU／GPU予算0を確認した。Workshopの2素材はRustの参照解決と評価器構築が成功し、通常CLIでは後段のGLSL変換で失敗した。soraはフラグメントの `#if`、後髪素材は頂点の `#endif` が拒否された。[CLI試験](../../.cache/rewrite/p3-mdl-cli/live.log) · [描画回帰](../../.cache/rewrite/p3-mdl-cli/backend.log) · [実素材の診断](../../.cache/rewrite/p3-mdl-cli/steam-daemon.log)
+
+### P3 の互換性回帰と実素材（2026-11-14）
+
+ローカルの Steam 共通アセットと Workshop の Scene PKG で MDL 67件を確認した。MDLV0017 は骨を持たない付属 camera の1件。Workshop 4素材の MDLV0019 15件はすべて Rust で読み込めた。追加マーカーは `MDAT0001` が2件、`MDLE0002` が9件、`MDMP0001` が0件だった。追加セクションの評価への影響と、アニメーション付き MDLV0017 は未確認。[素材一覧](../../.cache/rewrite/p3-completion/mdl-inventory.log) · [0019 の読込結果](../../.cache/rewrite/p3-completion/mdl-19.log)
+
+未加工の sora（3250881746）では uniform を参照する `#if`、後髪素材（3232289987）では対応する開始指令がない `#endif` で GLSL 変換が止まる。sora は一時コピーのシェーダーで同じ定義を返す両分岐を単一の定義に置き換え、通常CLIから隔離 niri に描画できた。後髪素材は一時コピーで余分な指令を除くと、別のフラグメントで入力変数への代入が拒否された。3233141951 でも対応する開始指令がない頂点シェーダーの `#endif` を確認した。2901582518 は当初 Particle 定義の予算を超えた。[シェーダー診断](../../.cache/rewrite/p3-mdl-cli/dump.log) · [sora の描画結果](../../.cache/rewrite/p3-completion/shader/result.log) · [後髪の追加診断](../../.cache/rewrite/p3-completion/hair/daemon.log) · [3233141951 の診断](../../.cache/rewrite/p3-completion/alternate-shader/steam-daemon.log)
+
+後髪の MDLV0019 を元の PKG からバイト列のまま取り出し、リポジトリの素材を使う最小 Scene に組み込んだ。通常CLIで再生し、160×96に縮小した隔離 niri の画像2枚でアニメーション有効時は477画素が変化し、同レイヤーを隠すと0画素だった。[有効時](../../.cache/rewrite/p3-completion/real-mdl/result.log) · [非表示時](../../.cache/rewrite/p3-completion/real-mdl/hidden.log)
+
+5パッチの限定検証では、パペット評価とレイヤー合成は C++ 比較34ケースと Rust 評価6件、骨メタデータは異なる2骨と後続2クリップの読込を確認した。通常 SceneBackend の FBO を旧 Wayland と同じ出力方向に合わせ、隔離 niri の親付き Text 10点と authored-size 9点が一致した。パペット描画とエフェクト適用後のスキニングも通過した。[CPU 試験](../../.cache/rewrite/p3-completion/patches/build-and-cpu.log) · [骨メタデータ](../../.cache/rewrite/p3-completion/patches/metadata.log) · [画素回帰](../../.cache/rewrite/p3-completion/patches/scene-orientation.log) · [通常CLIの0019回帰](../../.cache/rewrite/p3-completion/cli-0019.log)
+
+MDLS0003 の2骨に異なるメタデータを持たせた試験を `input_mdl` に追加した。各骨の範囲・内容、親 ID、後続2クリップの読込を検証する。隔離 niri の SceneBackend でパペット描画・エフェクト適用順・作者指定の画像サイズと親付き Text の画素試験を再実行した。[Rust 試験](../../.cache/rewrite/p3-typed-bloom/mdl.log) · [描画試験](../../.cache/rewrite/p3-typed-bloom/patches.log)
+
+Rust の TEX sidecar でシーケンスをインデックス指定できるようにし、正の再生時間を持つグリッドのループ位置、速度倍率、補間率を CPU で計算できるようにした。TEX 読込20件とメタデータ8件が通過した。通常描画の TEX 選択と Particle 評価は引き続き C++ が担当する。[TEX 試験](../../.cache/rewrite/p3-completion/tex-green.log)
+
+従来の SceneScript ABI では、Text 専用スクリプトが書き換えた値は、後続 Image では同一フレームの revision 1、描画済みの先行 Image では次フレームに反映されることを、スナップショットと画素で確認した。旧 revision の拒否と次フレームの回復も確認した。後続の回帰では、非表示の Text が初回プロパティ通知から `thisLayer.getAnimation().play()` で停止中のトラックを開始する。フレーム0のイベントと経過時間を確認し、描画中の Text が `thisScene.getLayer().origin` に直接代入しても、先行・後続 Image に同じ順序で反映されることを確認した。[複合 ABI 試験](../../.cache/rewrite/p3-scene-script-revision/native.log)[ABI 試験](../../.cache/rewrite/p3-completion/scene-script.log)
+
+原版 build `26168761` の Wine／Xvfb で、先行・後続のスクリプトが同じレイヤーの位置を読み、中間の Image または Text スクリプトが位置を毎フレーム切り替える fixture を撮影した。先行スクリプトは切り替え前、後続は切り替え後の値を読んだ。先行・後続の書き込み先はどちらも切り替え後の位置に描画された。レイヤー ID を逆順にしても結果は同じで、書き込み元が非表示でも更新された。Linux はレイヤーの記述順で更新し、全更新後のスナップショットを一度評価するよう変更した。隔離 niri の通常 CLI で Image・Text の表示と非表示の4条件が原版の画素パターンと一致した。ABI では再描画や評価エラーの再試行で書き込みを繰り返さないことを確認した。再生中の CLI プロパティ変更でイベントに連動した描画と非ゼロ PCM が出ることも再確認した。同じレイヤー内の順序と原版の音声は下記の fixture で追加検証した。[画素の照合](../../.cache/rewrite/p3-original-script-order/parity.log) · [ABI 回帰](../../.cache/rewrite/p3-original-script-order/final-native.log) · [通常 CLI と PCM](../../.cache/rewrite/p3-original-script-order/final-audio.log)
+
+### SceneScript のプロパティ通知とタイムライン入力（2026-11-14）
+
+原版 build `26168761` では、Image と Text のプロパティスクリプトが名前順に `update` を受けた。JSON のキーを逆順にしても結果は同じだった。初回 `applyUserProperties` と通常タイムラインの `animationEvent` でも同じ順になり、専用 Text の文字列スクリプトは `text` の位置で呼ばれた。Linux は3種類の呼び出しに同じ順序を使う。隔離 niri の通常 CLI で画素を比較し、CLI の再生中プロパティ変更と ABI の回帰試験も通過した。原版での再生中プロパティ変更と Effect スクリプトの並びは未照合。[呼び出し順の照合](../../.cache/rewrite/p3-script-property-order/parity.log) · [ABI 回帰](../../.cache/rewrite/p3-script-property-order/hooks-green.log) · [通常 CLI の PCM 試験](../../.cache/rewrite/p3-script-property-order/final-hooks-audio.log)
+
+原版 build `26168761` のタイムラインイベントで赤マーカーを消し、1 kHz の Sound を開始する fixture を、Wine／Xvfb と専用 PulseAudio sink で2回実行した。タイマーで鳴らした400 Hz とイベントで鳴らした1 kHz は各1回で、開始間隔は両試行とも1.880秒だった。2回目では、赤マーカーが消えた画面を観測してから1 kHz の開始を含む PCM チャンクの受信まで34–45 msだった。X11 の取得間隔と Wine／PulseAudio のバッファを含むホスト側の観測値である。原版と Linux の音声反映時点を同一条件で測る比較は未実施。[原版の画像・PCM 測定](../../.cache/rewrite/p3-original-audio-research/measurements.log)
+
+同一の3レイヤー fixture で、`trigger=1` の通知で緑を表示し、30 FPS の停止トラックのフレーム6で赤を消して1 kHz を1回再生した。隔離 niri の通常 CLI では3回とも、`trigger=0` の赤・無音から、同じセッションで赤＋緑、緑のみへ進み、PulseAudio の録音には各0.450秒の cue が1回だけ入った。CLI 応答から音の開始を含む PCM チャンクの受信までは219–241 ms。赤が消えた観測区間と PCM 受信時刻は重なり、厳密な先後は判定できなかった。原版の Wine ポップアウトで初期値を1にすると、同じ画素遷移と1 kHz の cue が1回出た。再生中に `applyProperties` をポップアウト名指定と全体指定で送った試行は赤・無音のままだった。同じポップアウト名の `closeWallpaper` は作動し、通常の壁紙出力は隔離 X11 で撮影できなかった。原版で再生中に変更が届く条件は未確定。[Linux の3回目の計測](../../.cache/rewrite/p3-live-audio-parity/linux/run-3.log) · [原版の対照と PCM 測定](../../.cache/rewrite/p3-live-audio-parity/original/measurements.log) · [原版 CLI のプロパティ指定](https://help.wallpaperengine.io/en/functionality/cli.html#apply-wallpaper-settings)
+
+通常の SceneScript は QuickJS のモジュールから export を取得する。評価 ABI の試験では、初回の `applyUserProperties` に slider 2件の初期値、後続の通知に変更したキーが入り、等価な値の再指定で通知が発生しないことをスナップショットと画素で確認した。この時点のプロパティ通知は非表示の Text にもフレーム評価前に届いた。Scene の通常CLIで `--set-property` を初期設定に反映した。隔離 niri で既知キーによる位置変更、未知キーの無視、不正値を指定したときの表示維持を画素で確認した。[公式の通知仕様](https://docs.wallpaperengine.io/en/scene/scenescript/reference/event/applyUserProperties.html) · [ABI 試験](../../.cache/rewrite/p3-completion/property-suite.log) · [通常CLIでの上書き](../../.cache/rewrite/p3-cli-properties/green-cli.log) · [描画回帰](../../.cache/rewrite/p3-cli-properties/nested-test.log)
+
+Rust の `UserSetting` にタイムラインの原文を保持し、キー、ハンドル、再生オプション、イベントを必要時に型として読み出せるようにした。Workshop と Steam 付属素材の86件の型変換が成功した。Bézier ハンドルの単位、ループ境界、イベント発火順の照合と通常描画への接続は残る。[実素材の型変換](../../.cache/rewrite/p3-timeline-input/real-assets.log) · [関連試験](../../.cache/rewrite/p3-timeline-input/related.log)
+
+Workshop 2901582518 の Particle 定義が累積 JSON 予算を超えていた。累積計上を文書別の上限検査と同じ字句数ベースにそろえ、既存上限で73オブジェクトの解決と評価準備が通過した。98シェーダーの CPU 変換も成功した。GPU 準備は待ち行列が一時的に満杯の場合、空きを待って残りを投入する。Particle の周回配置では素材が指定した `count: 0` を1として扱い、描画中のゼロ除算を解消した。未加工の素材を通常CLIで隔離 niri に表示し、状態照会と撮影で確認した。明示的な停止でレイヤーが試験前の状態に戻った。[入力試験](../../.cache/rewrite/p3-json-budget/green.log) · [GPU 試験](../../.cache/rewrite/p3-json-budget/gpu-final.log) · [Particle 試験](../../.cache/rewrite/p3-json-budget/particle-fixture-final.log) · [通常CLIでの再生](../../.cache/rewrite/p3-json-budget/unmodified-0019.log)
+
+### 線形タイムラインと画像パス計画（2026-11-14）
+
+ハンドルを無効にした単一再生の `origin` を、親子変換の前に Rust で評価する。未指定の成分と、プロパティ参照を併用する設定は既存の値を使う。受け取った座標が元の静的値と異なる成分もそのまま使う。この時点ではスクリプトを併用する設定も評価対象外で、スナップショットには同値書き込みの情報がなかった。試験では開始、中間、終了後の座標と子の追従を確認した。通常CLIと SceneBackend の隔離 niri 試験では、矩形が開始位置から終了位置へ移動した。Bézier とループは未接続。イベントの接続は次節に記録する。[CPU 試験と通常CLI](../../.cache/rewrite/p3-p4-start/frame-green.log) · [SceneBackend の画素試験](../../.cache/rewrite/p3-p4-start/nested.log)
+
+Rust の画像パス計画は、基底マテリアル、可視エフェクト、copy の順序、パスID、上書き、FBO参照を保持する。既存のパペット素材と複数パスの試験で確認した。通常描画は引き続きC++の計画を使用しており、互換用の生成パスとパペットの最終パスはRust側に残る。[画像パス計画の試験](../../.cache/rewrite/p4-image-plan/related.log)
+
+### 再生中のプロパティ変更と単一タイムラインのイベント（2026-11-14）
+
+通常CLIの `--screen-root OUTPUT --set-property NAME=VALUE` で実行中の Scene を更新する。span は `--screen-span` で全出力を指定する。変更は現在のセッションに適用し、保存設定には書き込まない。隔離 niri でセッション ID が同じまま描画が変わり、不正値を拒否して変更後の画素を維持することを確認した。
+
+ABI fixture は同一フレームで `applyUserProperties`、`animationEvent`、`update`、評価スナップショット、描画の順を確認する。描画処理に入るまでは無音で、イベントによる `play()` の後に非ゼロ PCM が出力された。描画間に飛び越えたイベントは時刻順、同時刻は記述順に配送し、時刻が戻っても再配送しない。隔離 niri でも通常CLIの変更後に矩形が表示され、PCM が出力された。物理画面と音声デバイスの提示時刻は測定していない。[イベント仕様](https://docs.wallpaperengine.io/en/scene/timeline/animationevents.html) · [ABI 試験](../../.cache/rewrite/p3-live-timeline/abi-verified.log) · [通常CLIの検証](../../.cache/rewrite/p3-live-timeline/cli-final.log)
+
+作者指定のタイムラインイベントは、`frame` と `name` を含む JSON オブジェクト全体を `animationEvent` に渡す。Rust の型付き入力もオブジェクト全体を参照できる。入れ子の数値と配列を条件にした ABI fixture と通常 CLI で、プロパティ変更後に矩形と PCM が出力されることを確認した。1フレームで解析する JSON は、通常タイムラインとパペットイベントごとに合計1 MiBに制限する。[Rust 試験](../../.cache/rewrite/p3-live-timeline/authored-payload-rust.log) · [ABI 試験](../../.cache/rewrite/p3-live-timeline/authored-payload-abi-verified.log) · [通常CLIの検証](../../.cache/rewrite/p3-live-timeline/authored-payload-cli.log)
+
+通常 CLI の共通設定では、Rust が LWMP v3 にタイムラインの FPS、再生モード、リンク名、イベントのフレーム番号とペイロードを載せる。C++ はスクリプトへの配送に必要な時刻を組み立てる。ABI fixture で往復時のイベント順、v2 JSON パケット、FPS 0 の拒否を確認した。隔離 niri の通常 CLI では、同一セッションでプロパティを変更し、入れ子のイベント引数による画素変化と非ゼロ PCM を確認した。この時点では型固有の設定とマテリアル定数のタイムラインを C++ が解析した。[ABI 試験](../../.cache/rewrite/p3-typed-timeline/native.log) · [Rust 試験](../../.cache/rewrite/p3-typed-timeline/rust.log) · [通常 CLI](../../.cache/rewrite/p3-typed-timeline/cli.log)
+
+作者指定 Material のパス定数は LWMP v4 で型付き設定として渡す。通常 CLI の fixture 2件で、再生中のプロパティ変更から開始した連動トラックが2パスの画素を変え、イベントを1回配送することを確認した。SceneBackend の fixture では Material を1回だけ開き、プロパティに直接接続した定数の画素も更新された。この時点では Scene 内のパス上書きを C++ が解析した。[Rust 試験](../../.cache/rewrite/p3-typed-material/rust.log) · [ABI 試験](../../.cache/rewrite/p3-typed-material/native.log) · [通常 CLI](../../.cache/rewrite/p3-typed-material/cli.log) · [プロパティ接続](../../.cache/rewrite/p3-typed-material/property.log)
+
+Scene 内の Image エフェクトは LWMP v5 で可視性とパス上書きを渡す。定数のタイムライン、コンボ、テクスチャのスロットを作者設定から構築する。通常 CLI でプロパティ変更後のイベント1回と2パスの画素、および二段エフェクトの可視性切替後のパペット描画を確認した。[Rust 試験](../../.cache/rewrite/p3-typed-overrides/rust.log) · [ABI 試験](../../.cache/rewrite/p3-typed-overrides/native.log) · [タイムライン fixture](../../.cache/rewrite/p3-typed-overrides/cli.log) · [エフェクト可視性 fixture](../../.cache/rewrite/p3-typed-overrides/effect-visibility.log)
+
+通常再生の Text は LWMP v6 の型付きデータから生成する。隔離 niri で親の回転と非一様スケールを含む親付き Text の15画素を確認した。通常 CLI では再生中にプロパティを変更し、非表示の Text が日付書式文字列を初期値とスクリプトプロパティの両方で受け取り、イベント順に従って画像と音を更新することを確認した。[Rust 試験](../../.cache/rewrite/p3-typed-text/rust.log) · [親付き Text](../../.cache/rewrite/p3-typed-text/staged.log) · [通常 CLI](../../.cache/rewrite/p3-typed-text/cli.log)
+
+通常 Image の SceneScript も、Rust が文字列と判定した設定値を LWMP の文字列型で受け取る。再生中のプロパティ変更で日付書式と `12 hours` の型・内容を確認し、数値3成分は Vec3 のまま届くことを画素で検証した。旧 ABI の混在文字列の変換は既存契約試験を維持した。[変更前](../../.cache/rewrite/p3-scriptproperties-string-fixture/red.log) · [通常 CLI](../../.cache/rewrite/p3-scriptproperties-string-fixture/green.log) · [Rust 試験](../../.cache/rewrite/p3-typed-setting-strings/rust.log)
+
+Workshop 3212731906 の変換済み shader は、頂点の vec4 に合わせてフラグメントの `v_TexCoord` を広げた結果、vec2 への代入を GPU が拒否していた。無条件の vec4／vec2 宣言ではリンク上の vec4 を保ち、フラグメントの読み取りには XY を使う。通常CLIで XY と ZW の違いが色に出る fixture と、無効な条件分岐の vec4 が有効な vec2 宣言に影響しない対照を確認した。元の壁紙はシェーダーコンパイルを通過し、SceneScript がエフェクト可視性を変える構成の準備で停止する。[通常CLI](../../.cache/rewrite/p3-shader-varying-width-fixture/green.log) · [実素材の診断](../../.cache/rewrite/p3-shader-varying-width/backend-final.log)
+
+初期非表示でも SceneScript が可視性を変える通常の Image エフェクトは準備時にパスを作る。隔離 niri の通常 CLI で、再生中のプロパティ変更を受けた `update(value)` と、タイマーからの `thisObject.visible` の読み書きでパスが追加され、非表示に戻すと元の画素に戻ることを確認した。通常タイムラインのイベントによる描画と PCM 出力も再確認した。未加工の Workshop 3212731906 はエフェクト可視性の準備を通過し、次に Text の評価器登録で停止した。エフェクト可視性トラック固有のイベントは未接続で、実素材でのアルバムアート通知は未検証。[IEffect の仕様](https://docs.wallpaperengine.io/en/scene/scenescript/reference/class/IEffect.html) · [変更前](../../.cache/rewrite/p3-effect-visibility-fixture/red-this-object.log) · [通常 CLI](../../.cache/rewrite/p3-effect-visibility-fixture/cli.log) · [PCM](../../.cache/rewrite/p3-effect-visibility-fixture/timeline-audio.log) · [ABI](../../.cache/rewrite/p3-effect-visibility-fixture/abi.log) · [実素材の診断](../../.cache/rewrite/p3-effect-visibility-fixture/backend.log)
+
+Text のシステムフォントは Fontconfig からファイルと face index を取得し、FreeType で開く。隔離したフォント設定で `systemfont_arial` と埋め込みフォントが同じ F を描画した。未加工の Workshop 3212731906 を隔離 niri の通常 CLI から起動し、160×96 に縮小した2枚の撮影で 15,062 画素の変化と、停止後のレイヤー回収を確認した。[変更前](../../.cache/rewrite/p3-system-font-fixture/red.log) · [通常 CLI](../../.cache/rewrite/p3-system-font-fixture/green.log) · [ABI](../../.cache/rewrite/p3-system-font-fixture/abi.log) · [実素材](../../.cache/rewrite/p3-system-font-fixture/workshop.log)
+
+Text は UTF-8 をコードポイントに変換して FreeType に渡す。通常 CLI で、同じ字形を割り当てた F と「脚」の画素が一致した。システムフォントの検索には初期テキストの文字集合も渡す。未加工の Workshop 3212731906 で Noto Sans CJK のフォントファイルが開かれ、再生・撮影・停止が完了した。本体との文字の画素比較や、SceneScript が後から別の文字集合を設定する場合のフォント切替は未検証。[文字の fixture](../../.cache/rewrite/p3-text-utf8/green.log) · [Text の ABI](../../.cache/rewrite/p3-text-utf8/text-abi.log) · [実素材](../../.cache/rewrite/p3-text-utf8/workshop.log) · [フォント読込](../../.cache/rewrite/p3-text-utf8/font-opens.log)
+
+Image エフェクトの可視性設定にあるイベントトラックを、Image の SceneScript を実行する前に一度登録する。隔離 niri の通常 CLI で、プロパティ変更から開始したフレーム0のイベントが `thisObject.visible` を変更し、再度 `play()` しても重複配送されないことを画素で確認した。エフェクト側にスクリプトがない自動開始トラックは、所有 Image にイベントを渡す。Scene ABI にアルバムアートの URL を入力すると `mediaThumbnailChanged` でエフェクトが表示され、タイマーの期限と URL の削除のどちらでも元の画素に戻った。エフェクト可視性の補間キーとリンクの実素材例は未確認で、通常 CLI のメディア連携も未検証。[通常 CLI](../../.cache/rewrite/p3-effect-timeline/green.log) · [Scene ABI](../../.cache/rewrite/p3-effect-timeline/abi.log) · [描画と PCM](../../.cache/rewrite/p3-effect-timeline/timeline-audio.log)
+
+通常の Image エフェクトの可視性キーを Rust で補間し、0.5 以上を可視として描画パスを選ぶ。隔離 niri の通常 CLI で、プロパティ変更からの開始、匿名の自動開始、SceneScript による同値書き込みの優先を画素で確認した。範囲外のイベントを含む設定でも有効なキーは再生される。イベントだけを持つ非表示エフェクトは、シェーダーが欠けていても所属 Image にイベントを届ける。親リンク付きの可視性キーと composite tint の補間は未接続。0.5 のしきい値の原版照合は未実施。[通常 CLI](../../.cache/rewrite/p3-effect-visibility-keys/green-final.log) · [Rust 評価](../../.cache/rewrite/p3-effect-visibility-keys/rust.log) · [Scene ABI](../../.cache/rewrite/p3-effect-visibility-keys/native-abi.log)
+
+通常再生の Image は LWMP v7 の型付き設定から生成する。パペットレイヤー、描画設定、instance テクスチャを渡し、instance は Material の空きスロットを補う。隔離 niri で既知形式と MDLV0019 の変形後の画素、およびレイヤー停止時の instance テクスチャの画素を確認した。色文字列 `"255, 128, 0"` は Rust の区切り処理に従い橙色になる。旧 C++ の Image 色変換とは異なる。[Rust 試験](../../.cache/rewrite/p3-typed-image/rust.log) · [ABI 試験](../../.cache/rewrite/p3-typed-image/native.log) · [パペット描画](../../.cache/rewrite/p3-typed-image/staged.log) · [通常 CLI](../../.cache/rewrite/p3-typed-image/cli.log)
+
+通常再生の Sound は LWMP v8 の音源リスト、再生方式、初期無音フラグから生成する。音源リストの作者順と、初期無音の省略・null・真偽値を Rust fixture で確認した。隔離 niri の通常 CLI では、初期状態で無音の Sound が再生中のプロパティ変更後のタイムラインイベントで鳴り、同じセッションで画素も変化した。[Rust 試験](../../.cache/rewrite/p3-typed-sound/rust.log) · [ABI 試験](../../.cache/rewrite/p3-typed-sound/native.log) · [通常 CLI](../../.cache/rewrite/p3-typed-sound/cli.log)
+
+通常再生では、Rust が検証したルート Particle の変換・可視性・instance 上書きを LWMP v9 で渡す。隔離 niri で子 Particle の画素を確認し、通常 CLI で非表示の Particle をプロパティ変更で表示して、無音時とトーン入力時の画素を確認した。発生率の instance 上書きはエミッター生成時に読み取る。定義本体と子の設定は C++ が引き続き組み立てる。[Rust 試験](../../.cache/rewrite/p3-typed-particle/rust.log) · [ABI 試験](../../.cache/rewrite/p3-typed-particle/native.log) · [親子描画](../../.cache/rewrite/p3-typed-particle/staged.log) · [通常 CLI](../../.cache/rewrite/p3-typed-particle/cli-override-final.log)
+
+LWMP v10 はインライン定義と外部定義のエミッターを型付きで渡す。通常 CLI では両方の定義で無音と帯域6の入力を切り替え、Particle と SceneScript の画素を確認した。親子 Particle の描画と定義 oracle の再生成も通過した。エミッター ID が符号付き32ビットを超える入力は Rust が拒否する。旧 C++ は値を縮小していた。[Rust 試験](../../.cache/rewrite/p3-typed-emitters/rust.log) · [ABI 試験](../../.cache/rewrite/p3-typed-emitters/native.log) · [通常 CLI](../../.cache/rewrite/p3-typed-emitters/cli.log) · [親子描画](../../.cache/rewrite/p3-typed-emitters/staged.log)
+
+LWMP v11 はインラインと外部 Particle 定義のレンダラー設定と制御点を型付きで渡す。通常 CLI では制御点の X オフセット12を加えた位置で、無音時と帯域6の入力時の画素を両形式で確認した。親子描画と C++ 定義 oracle の再生成も通過した。型が不正なレンダラー設定や、完全な3成分を持たない制御点の文字列は Rust が拒否する。[Rust 試験](../../.cache/rewrite/p3-typed-particle-renderer/rust.log) · [ABI 試験](../../.cache/rewrite/p3-typed-particle-renderer/native.log) · [通常 CLI](../../.cache/rewrite/p3-typed-particle-renderer/cli.log) · [親子描画](../../.cache/rewrite/p3-typed-particle-renderer/staged.log)
+
+LWMP v12 はインラインと外部 Particle 定義の初期化子9種と演算子12種を型付きで渡す。通常 CLI では両形式で、初期化子が設定したサイズと `sizechange` による拡大を画素で確認した。ABI fixture で寿命と運動の値、および未知の初期化子タグの拒否を確認した。[Rust 試験](../../.cache/rewrite/p3-typed-behavior/rust.log) · [ABI 試験](../../.cache/rewrite/p3-typed-behavior/native.log) · [通常 CLI](../../.cache/rewrite/p3-typed-behavior/cli-final.log)
+
+LWMP v13 はインラインと外部の Particle 定義全体を型付きで渡す。通常再生の C++ は定義 JSON を再解析せず、子を作者順に構築する。親と子の元ファイルを準備後に削除しても描画計画を作成でき、隔離 niri で静的な子と eventspawn の期待画素を確認した。ABI は外部定義表を欠く v13 の Scene オブジェクト表を拒否する。[Rust 試験](../../.cache/rewrite/p3-typed-children/rust.log) · [ABI 試験](../../.cache/rewrite/p3-typed-children/native.log) · [元ファイル削除](../../.cache/rewrite/p3-typed-children/source-removal.log) · [親子描画](../../.cache/rewrite/p3-typed-children/staged.log) · [通常 CLI](../../.cache/rewrite/p3-typed-children/cli.log)
+
+LWMP v14 の Scene オブジェクト行は外部 Particle の参照名まで型付きで渡す。Rust は native 用にオブジェクト JSON を複製せず、通常再生の準備は型付き行からオブジェクトを生成する。Light・Shape・未知のオブジェクトはこれまでと同じく描画を持たない親として扱い、旧 C++ パーサーの種別警告は v14 では出さない。元ファイル削除後の準備、親付き Text の画素、および通常 CLI の Particle 音声連動・シェーダータイムラインを確認した。[Rust 試験](../../.cache/rewrite/p3-typed-objects/rust.log) · [ABI 試験](../../.cache/rewrite/p3-typed-objects/native.log) · [元ファイル削除](../../.cache/rewrite/p3-typed-objects/source-removal.log) · [描画試験](../../.cache/rewrite/p3-typed-objects/staged.log) · [通常 CLI](../../.cache/rewrite/p3-typed-objects/cli.log)
+
+生成 Bloom は Image とパス定数を型付きで構築する。ABI fixture で浮動小数のサイズ・座標が文字列化で丸められないことと、5つの Bloom パスのシェーダー順を確認した。隔離 niri の通常 CLI で Bloom 有効・無効の画素を確認した。生成 Image が参照する Model／Effect／Material は既存のローダーを使う。[ABI 試験](../../.cache/rewrite/p3-typed-bloom/native.log) · [Bloom 有効](../../.cache/rewrite/p3-typed-bloom/cli-enabled.log) · [Bloom 無効](../../.cache/rewrite/p3-typed-bloom/cli-disabled.log)
+
+LWMP v20 は生成 Bloom の Model・Effect と参照 Material を Rust の検証済みデータで渡す。隔離 niri の通常 CLI で有効・無効と起動時プロパティ上書きの画素を比較した。プロパティ連動で依存ファイルに不備があっても、Bloom を無効のまま使うシーンは準備できる。再生中の Bloom 切替は描画の再準備が必要として CLI が拒否する。[Rust 試験](../../.cache/rewrite/p3-bloom-assets/rust.log) · [ABI 試験](../../.cache/rewrite/p3-bloom-assets/native.log) · [有効](../../.cache/rewrite/p3-bloom-assets/cli-enabled.log) · [無効](../../.cache/rewrite/p3-bloom-assets/cli-disabled.log) · [起動時上書き](../../.cache/rewrite/p3-bloom-assets/cli-override.log)
+
+Nix が Rust パッケージ向けに絞り込むソースに、Rust と C++ が共有する Bloom の JSON 3件を含めた。生成したソースで元ファイルと内容が一致することを確認し、そのソースから通常CLIを `cargo build --offline --locked` でビルドした。[ビルド記録](../../.cache/rewrite/p3-bloom-package/cargo-build.log)
+
+画像の色合成とブレンド用 Material も Rust が準備し、既存の LWMP Material 表で渡す。起動時のプロパティ値に応じてパスを選ぶ ABI fixture では、元の2ファイルを取り除いた後も両パスを個別に準備できた。隔離 niri は起動時の権限エラーで停止し、通常 CLI の画素は未検証。[関連試験](../../.cache/rewrite/p3-generated-image-materials/rust.log)
+
+通常再生では Scene 上の Particle も Rust の親子変換・継承可視性とローカルのタイムライン評価を使う。隔離 niri の通常 CLI で、非表示の親を再生中に表示すると、親の X 移動を反映した位置に Particle が現れることを確認した。無音と帯域6の入力をインライン・外部定義の両方で試した。生成された子 Particle は親のシミュレーション変換を使う。[Rust 試験](../../.cache/rewrite/p3-particle-hierarchy/rust.log) · [ABI 試験](../../.cache/rewrite/p3-particle-hierarchy/native.log) · [通常 CLI](../../.cache/rewrite/p3-particle-hierarchy/cli.log)
+
+同じオブジェクト設定に SceneScript とタイムラインがある場合も、スクリプトが値を書き込むまではタイムラインを評価する。Rust fixture で同値を書き込んだ場合もスクリプトが優先されることを確認した。隔離 niri の通常 CLI では、停止中の Particle の位置トラックを再生中のプロパティ変更で開始し、移動前後と音声入力時の画素をインライン・外部定義の両方で確認した。[Rust 試験](../../.cache/rewrite/p3-particle-timeline/rust.log) · [通常 CLI](../../.cache/rewrite/p3-particle-timeline/green.log)
+
+グループも共通設定の SceneScript とタイムラインを登録する。隔離 niri の通常 CLI で、非表示だった親を表示し、再生中のプロパティ変更で親の位置トラックを開始すると、子 Particle が親の補間に追従した。 Sound・Light・Shape を親にした場合も、共通の位置トラックの補間が子 Particle に反映された。[親レイヤーの回帰試験](../../.cache/rewrite/p3-nonvisual-timeline/cli.log)[通常 CLI](../../.cache/rewrite/p3-group-timeline/cli.log)
+
+Workshop 3212731906 のオブジェクト297と557には、停止開始の alpha トラック `LogoShake` とフレーム0のイベント `文本框` がある。オブジェクト297のキーとイベントを通常 CLI の fixture に移し、元の `cursorClick` を再生中のプロパティ更新で置き換えた。イベント内の別レイヤーへの `visible` 代入は評価スナップショットに反映される。fixture でフレーム0の引数、別レイヤーの表示、alpha の補間と終了、再度の `play()` でのイベント重複がないことを確認した。[通常 CLI](../../.cache/rewrite/p3-workshop-alpha-cue/cli.log)
+
+### タイムライン補間とイベント配送（2026-11-14）
+
+Workshop 3233141951 の位置トラック2件を、全3成分のキーとハンドルを保ったまま矩形の fixture に移した。座標の基準を撮影範囲内に置き、ID 242 の従属 scale・alpha は外した。原版 build `26168761` を Wine／Xvfb、Linux の通常 CLI を隔離 niri で撮影し、同じフレームの線形マーカーの X で時計を合わせた。ID 45 のフレーム432–456付近では、両出力の X の差は平均0.47 px、最大1.31 px（15点、フレーム間は線形補間）。原版の誤差は Bézier の計算値に対して平均0.20 px、線形キー補間に対して3.26 pxだった。ID 242 の `wraploop` 境界付近では、原版と Linux の差は平均0.48 px、最大2.75 px（44点）。末尾の作者キー（847）から減速して先頭位置に着き、周期をまたいでその位置を保つことを両方で確認した。別の診断 fixture では原版は位置のキー配列が1・2成分のとき静止し、3成分そろうと進んだ。Linux の評価器は部分チャンネルも評価する。元作品全体の合成や画素一致は未検証。[入力の照合](../../.cache/rewrite/p3-authored-bezier/provenance.log) · [Bézier の比較](../../.cache/rewrite/p3-authored-bezier/compare-wide.log) · [ループ境界の比較](../../.cache/rewrite/p3-authored-bezier/compare-wrap.log) · [成分数の診断](../../.cache/rewrite/p3-authored-bezier/channel-count.log) · [Rust のタイムライン試験](../../.cache/rewrite/p3-authored-bezier/rust.log)
+
+30 FPS・17フレームのループでは、イベント配送が使う f32 の境界を Rust の補間と共有する。直前の表現可能時刻では末尾側の値を保ち、境界で位置とシェーダー定数が先頭キーに戻る。Xwayland の描画 ABI fixture で同じ時刻に終端から先頭の順でイベントが配送され、同じ時刻を再描画しても重複しないことを確認した。[変更前の Rust 試験](../../.cache/rewrite/p3-timeline-clock-boundary/red.log) · [Rust 試験](../../.cache/rewrite/p3-timeline-clock-boundary/rust.log) · [描画 ABI](../../.cache/rewrite/p3-timeline-clock-boundary/native.log)
+
+通常再生のイベント表は Rust が往路を整列し、往復再生の復路を行インデックスで渡す。fixture で未整列の入力と同フレーム2件を使い、記述順、折り返し端点の1回配送、ペイロードの共有を確認した。ABI は重複する復路インデックスと範囲外のインデックスを拒否する。SceneScript に配送する時刻とコールバックは引き続き native が扱う。[変更前](../../.cache/rewrite/p3-ordered-timeline-events/red.log) · [Rust 試験](../../.cache/rewrite/p3-ordered-timeline-events/rust.log) · [ABI 試験](../../.cache/rewrite/p3-ordered-timeline-events/native.log)
+
+通常CLIはタイムラインイベントの配送対象を Rust の選択器で決める。単一・ループ・往復、同時刻、巻き戻し、長時間のスキップを確認した。f32 の時計の刻みがループ周期以上の場合は、イベント時刻を丸める前に比較し、先の周期を一度に配送しない。Xwayland の描画 ABI fixture に製品と同じ Rust 関数を接続し、プロパティ通知後のイベント順、同一フレームの画素、PCM 出力、巻き戻し後の重複防止を確認した。[Rust 試験](../../.cache/rewrite/p3-timeline-selector/unit.log) · [ABI 試験](../../.cache/rewrite/p3-timeline-selector/native.log) · [Rust 選択器付き描画試験](../../.cache/rewrite/p3-timeline-selector/production.log)
+
+ABI fixture ではループ境界で終端を次周期の先頭より先に配送し、往復の折り返しでは端点を一度だけ配送した。非表示の専用 Text スクリプトにもイベントを届け、その書き込みを同じフレームの評価スナップショットで確認した。[ABI 試験](../../.cache/rewrite/p3-finish/final-abi.log) · [通常CLIの停止トラック試験](../../.cache/rewrite/p3-finish/paused-cli.log)
+
+本体 build `26168761` の `0x1401a9d60–0x1401a9d87` では Bézier の X オフセットにキー間隔の半分を掛ける。Y はキー値へのオフセットを使い、`0x140172459–0x14017248c` は隣接する整数フレームの値を補間する。Rust をこれらに合わせ、`wraploop` も `0x1401a98b0` と同様に終端へ先頭値を置き、先頭の front の符号を反転して終端の back に使う。本体は `0x1401a8fed` で `step` をキーのビットにし、`0x1401a9d18` で次のキーの直前まで前の値を保持する。Rust の試験では、その保持と整数フレームの値同士を補間する境界を確認した。省略されたハンドルの `enabled` は本体と同様に有効とする。非単調な X や本体の f32 の停止誤差までの一致は未確認。[タイムライン試験](../../.cache/rewrite/p3-timeline-step/green.log) · [step の通常CLI試験](../../.cache/rewrite/p3-timeline-step/cli.log)
+
+位置に加えて拡大率と回転を親子変換の前に評価する。LWET v3 で開始時停止トラックの経過秒と同値を含む SceneScript 書き込みを個別に渡す。隔離 niri の通常CLIで、親の拡大と90度回転によって子が移動することを画素で確認した。[Rust 試験](../../.cache/rewrite/p3-transform-tracks/rust.log) · [通常CLI](../../.cache/rewrite/p3-transform-tracks/cli.log)
+
+LWET v4 で可視性トラックの経過秒と書き込みフラグも渡す。親の可視性が変わると子に継承し、SceneScript の書き込みを優先することを Rust fixture で確認した。通常CLIでは表示と非表示の画素を確認した。数値チャンネルの 0.5 を可視のしきい値とし、本体の変換規則との照合は残る。[Rust 試験](../../.cache/rewrite/p3-visibility-track/rust.log) · [通常CLI](../../.cache/rewrite/p3-visibility-track/cli.log)
+
+相対ベクトルのタイムラインは、キーを準備する前に作者指定の基準値を各成分へ加える。本体の `0x1401a538a–0x1401a55c9` と `0x1401a8a86–0x1401a8a8e` でキー変換を確認した。Workshop 3400879974 の id 1127 から回転を取り出し、Bézier 補間、5秒周期の境界、子の追従とスクリプト書き込みの優先を fixture で確認した。同じトラックを描画 fixture に移して通常CLIで再生し、隔離 niri で子画像の位置変化を確認した。親子リンク付きタイムラインの評価は残る。[Rust 試験](../../.cache/rewrite/p3-real-puppet-events/relative-final.log) · [通常CLI](../../.cache/rewrite/p3-real-puppet-events/relative-cli.log)
+
+本体の `0x1401a5269–0x1401a52f1` は `options.parent.key` を文字列として保持する。調べた実素材のリンク5組は、同じオブジェクトまたは同じシェーダー定数内で相互参照し、再生設定が一致していた。同一オブジェクト内で自動開始するこの形の組は、Rust が共通のシーン時刻で評価する。Workshop 3233141951 の位置と回転を使い、4倍の FPS にそろえた描画 fixture を通常CLIで再生した。位置と回転がともに反映された子画像の画素を確認した。シェーダー定数の評価は未接続。[Rust 試験](../../.cache/rewrite/p3-linked-timeline/final.log) · [通常CLI](../../.cache/rewrite/p3-linked-timeline/cli.log)
+
+同一レイヤー内で相互参照し再生設定が一致するリンクは、最上位のトラックの経過時刻を共有する。位置 → 拡大率 → 回転の fixture では、通常 CLI で再生中のプロパティを変更すると、拡大率が画素に反映され、末端トラックのイベントが非ゼロ PCM を出した。ABI では開始前にイベントが発火せず、開始後に3トラックが同じ経過時刻を渡すことと、参照先が欠損または循環するリンクからイベントが発火しないことを確認した。本体の親子間の同時刻イベント順は未照合。[ABI 試験](../../.cache/rewrite/p3-timeline-chain/native-final.log) · [Rust 試験](../../.cache/rewrite/p3-timeline-chain/rust-final.log) · [通常 CLI](../../.cache/rewrite/p3-timeline-chain/cli.log)
+
+Workshop 3554161528 の Camera（ID 3727）は 18 FPS・90 フレームの `zoom` を `origin` の親に指定する。ローカル Workshop 84件のうち、この組み合わせは1件だった。Rust は `zoom` を保持して LWMP v21 で渡し、相互リンクが成立する `origin` を評価する。Scene JSON を退避した準備試験と、再生中のプロパティ変更で停止中の `zoom` を開始すると子トラックのイベントが描画に反映される Xwayland の ABI fixture が通過した。カメラの投影とパス再生への適用は残る。[Rust 試験](../../.cache/rewrite/p3-camera-zoom-clock/rust.log) · [描画 ABI](../../.cache/rewrite/p3-camera-zoom-clock/native.log)
+
+本体 build `26168761` の `0x140189205–0x14018924e` は末尾から可視の Camera を探し、祖先の可視性も確認する。正射影の `0x14017fd50–0x14017ff47` は共通の `zoom` と選択 Camera 側の `zoom` の積を XY 軸に掛ける。Rust は選択 Camera の倍率を評価し、LWET 入力 v7・出力 v3 で描画に渡す。通常CLIのプロパティ変更で停止中の倍率1→2のトラックを開始し、中心を保つ矩形が上下左右に広がる画素を確認した。描画 ABI では投影が特異になる倍率を既定値に戻すことも確認した。この時点では選択 Camera の倍率を適用した。[CameraTransforms の仕様](https://docs.wallpaperengine.io/en/scene/scenescript/reference/class/CameraTransforms.html) · [本体の命令](../../.cache/rewrite/p3-camera-projection/reference.log) · [描画 ABI](../../.cache/rewrite/p3-camera-projection/native.log) · [通常CLI](../../.cache/rewrite/p3-camera-projection/cli.log)
+
+LWMP v22 はシーン共通の `general.zoom` をプロパティ参照ごと渡す。通常CLIで共通0.75と選択 Camera の2が合成1.5になり、Camera を非表示にすると共通倍率だけが残ることを確認した。共通1.25で再表示すると合成2.5になった。Camera のない未加工の Workshop 2832179930 でも、再生中の `zoom=1.4` の受付、撮影、停止を確認した。個別の倍率は fixture の画素で検証した。共通設定そのものに付く SceneScript の実行は残る。[描画 ABI](../../.cache/rewrite/p3-camera-general-zoom/native-final.log) · [通常CLI fixture](../../.cache/rewrite/p3-camera-general-zoom/cli-final.log) · [実素材の再生](../../.cache/rewrite/p3-camera-general-zoom/workshop-cli.log)
+
+本体 build `26168761` は Camera の `path` を解決し、参照先の `paths` 配列から `options` と `center`・`eye`・`up`・`zoom`・`fov` を読む。Rust のアセット解決もこの形式を読み、同一ファイルを参照する複数の Camera で型付きデータを共有する。fixture では小数 FPS、ベクトルとスカラーのキー、不正なパスやキーの除外、壊れた参照先でも Camera が残ることを確認した。Workshop PKG の4件はすべて要素数0の `paths` 配列だった。[本体の読込](../../.cache/rewrite/p3-camera-path-input/reference-load.log) · [実素材](../../.cache/rewrite/p3-camera-path-input/workshop-inventory.log) · [Rust 試験](../../.cache/rewrite/p3-camera-path-input/related.log)
+
+通常CLIでは選択 Camera のパスを正射影の位置・回転・倍率に反映する。本体の既定の選択分岐は候補から一巡につき一度ずつ抽選する。単一再生が終了した場合は次の更新で次候補を選ぶ。Rust は同一フレームの再評価で時計を進めず、可視のフレームだけでパスを進める。通常CLIの fixture は初期・中間・終端の画素と、非表示から再表示した最初の画素が停止位置に戻ることを確認した。本体の時計呼出し `0x1401f2e95–0x1401f2eda` はイベント通知先に null を渡す。順次再生の選択方法、SceneScript への姿勢反映、FOV と非空の実素材による比較は残る。[本体の選択処理](../../.cache/rewrite/p3-camera-path-playback/reference-selection.log) · [本体の時計](../../.cache/rewrite/p3-camera-path-playback/reference-clock.log) · [Rust 試験](../../.cache/rewrite/p3-camera-path-playback/related.log) · [通常CLI](../../.cache/rewrite/p3-camera-path-playback/cli-final.log)
+
+本体 build `26168761` の `0x1401892d3–0x140189361` は選択 Camera の親子合成後の行列から位置と向きを取り、`0x14019db1c–0x14019db69` は位置をビュー座標から差し引く。LWET 出力 v4 は選択 Camera の評価済み `origin` を渡す。通常CLIでは停止中の原点トラックをプロパティ変更で開始し、カメラと逆向きのXY移動、2倍ズームとの合成、非表示後の中央への復帰を画素で確認した。v4 の正射影は移動をXYに限り、Zだけを変更しても表示を保つことをABIで確認した。[本体の命令](../../.cache/rewrite/p3-camera-pan/reference.log) · [実素材のRust評価](../../.cache/rewrite/p3-camera-pan/workshop-rust.log) · [描画ABI](../../.cache/rewrite/p3-camera-pan/native-final.log) · [通常CLI](../../.cache/rewrite/p3-camera-pan/cli-final.log)
+
+本体の選択 Camera は合成行列の第2列を上方向、第3列を視線の逆方向に使う。LWET 出力 v5 では平面回転を渡し、通常CLIで横長の矩形が回転することを確認した。出力 v6 は親子の `Rz・Ry・Rx` 回転とスケールを適用した単位クォータニオンと XYZ 位置を渡す。パスの `eye`、`center`、`up` もビューに反映する。通常CLIで視線を60度傾けると平面画像の幅が半分になり、高さを保った。描画 ABI では選択解除時のビュー復元と遠クリップ面を確認した。透視 FOV は残る。[本体の Euler 行列](../../.cache/rewrite/p3-camera-3d/reference-euler.log) · [Rust 試験](../../.cache/rewrite/p3-camera-3d/rust.log) · [描画 ABI](../../.cache/rewrite/p3-camera-3d/native.log) · [通常CLI](../../.cache/rewrite/p3-camera-path-tilt-fixture/green.log)
+
+Image の解決済み Z を画面投影に使う。通常CLIで同じ XY の2画像が、直接指定した Z と親から継承した Z の両方で、傾いたカメラの下では別位置に映り、カメラを隠すと重なることを確認した。描画 ABI ではパペットの最終パスに同じ Z が反映された。元の Workshop 3600630828 は再生・撮影・停止を確認した。3212731906 は変更前後とも準備に失敗し、本体の既定投影で正のワールド Z がどう扱われるかは未照合。[通常CLI](../../.cache/rewrite/p3-camera-image-depth-fixture/green.log) · [描画 ABI](../../.cache/rewrite/p3-camera-image-depth/native.log) · [実素材](../../.cache/rewrite/p3-camera-image-depth/workshop-3600630828.log)
+
+SceneScript の `getCameraTransforms` と `setCameraTransforms` は静的カメラの `eye`、`center`、`up`、`zoom` を扱う。同梱 `scenescript64.dll` の setter は未指定の項目を null ポインターでホストへ渡す。通常CLIでは再生中のプロパティ通知から位置だけ、次に倍率だけを更新し、画素による反映と初期状態への復帰を確認した。getter のベクトルを変更してもカメラは変わらず、投影できない倍率を含む更新は全項目を拒否する。JS の `Vec3` コンストラクターとメソッドの既存の公開差、選択 Camera の切替と静的設定の組み合わせは残る。[公式 API](https://docs.wallpaperengine.io/en/scene/scenescript/reference/class/CameraTransforms.html) · [同梱 DLL](../../.cache/rewrite/p3-camera-transform-script/reference-api.log) · [通常CLI](../../.cache/rewrite/p3-camera-transform-script/cli-final.log)
+
+本体の `0x140208252–0x1402083d3` では `fullscreen` の Image は通常画像の投影準備を飛ばす。Linux も全画面四角形の最終パスと全画面 passthrough の初回コピーに描画先全体を覆う投影を使う。通常CLIの2件で、Camera の移動と縮小後も全画面 Image の外周と色境界が固定され、通常 Image は追従することを確認した。全画面 Puppet と本体との画素比較は未検証。[本体の命令](../../.cache/rewrite/p3-camera-view-investigation/scene-projection-and-fullscreen.log) · [通常 CLI](../../.cache/rewrite/p3-fullscreen-camera-fixture/green.log)
+
+本体 build `26168761` の `0x1401a8fb2–0x1401a8fc8` はキーの順序を検査する。`wraploop` の分岐 `0x1401a5762–0x1401a5787` を通る場合だけ、`0x1401a990f–0x1401a9959` が再生長を超える末尾キーを除く。単一再生では `0x1401aa177–0x1401aa188` が時刻を length / fps に固定し、評価側の `0x1401a9bc0` は保持されたキーから補間区間を選ぶ。Rust も `wraploop` が無効なら再生長を超えるキーを保持する。Workshop 3554161528 の PKG から ID 3727 を取り出し、`origin` のフレーム0・41・90と、118フレーム目のキーを保持した `zoom` の開始値3・終了値1を確認した。合成 fixture では、再生長より先のキーが終端の補間に使われ、5秒以降の値が止まることを確認した。[変更前](../../.cache/rewrite/p3-authored-camera-timeline/red.log) · [関連試験](../../.cache/rewrite/p3-authored-camera-timeline/rust.log) · [実素材試験](../../.cache/rewrite/p3-authored-camera-timeline/real.log)
+
+3554161528 の Camera を取り出した試験では、Rust の評価結果が開始時3、終了時1になった。壁紙全体は、1111が描画順で411に依存し、411が1111を親に持つため、従来は構築順が循環していた。Rust は親子関係と描画依存をそれぞれ検証し、構築順を共有できない場合は LWMP で描画順も渡す。描画側は親を先に構築し、子のFBOを準備してから親の主テクスチャとエフェクト入力を解決する。通常CLIのfixtureで両入力の画素を確認し、親のサイズを省略した場合も子の48×24のFBOから寸法を取得できた。各順序内だけで循環するデータは引き続き拒否する。[変更前の試験](../../.cache/rewrite/p3-compose-order/red-rust.log) · [描画ABI](../../.cache/rewrite/p3-compose-order/native-final.log) · [通常CLI fixture](../../.cache/rewrite/p3-compose-dependency-fixture/green.log)
+
+未加工の3554161528は `Simple_Audio_Bars.vert` の余分な `#endif` で止まる。検証用にシェーダーの一行だけを補正すると、元の依存を保持した通常CLIで描画と停止が通過し、1111が411の220×220のFBOを解決した。カメラ移動を接続した版でも、同じシェーダー補正で通常CLIから再生し、実素材の Opening animation を同じセッションで無効・有効に変更して撮影と停止を確認した。本体同梱の D3D コンパイラーも余分な `#endif` をエラーとして返し、本体アプリ側の扱いは未確認。実素材の合成画素とカメラの動きは本体との比較が残る。[実素材のプロパティ操作](../../.cache/rewrite/p3-camera-pan/workshop-toggle.log) · [D3D コンパイラー試験](../../.cache/rewrite/p3-camera-projection/d3d-preprocessor-probe.log) · [シェーダーの診断](../../.cache/rewrite/p3-camera-projection/workshop-fbo-after-fix-unmodified-daemon.log) · [補正後の通常CLI](../../.cache/rewrite/p3-compose-order/workshop-final.log) · [FBOの登録と参照](../../.cache/rewrite/p3-camera-projection/workshop-fbo-compose-order-final-daemon.log)
+
+自動開始する Image の数値シェーダー定数を Rust で補間し、オブジェクト ID・パス ID・定数名で通常描画に渡す。共有エフェクトマテリアルを使う2画像の通常 CLI fixture では、片方の赤成分が36から229へ変化し、未指定の緑・青は25、静的に上書きした画像の3成分は64を保った。[Rust 試験](../../.cache/rewrite/p3-shader-timeline/draw-rust-final.log) · [ABI 試験](../../.cache/rewrite/p3-shader-timeline/native.log) · [通常 CLI](../../.cache/rewrite/p3-shader-timeline/cli-final.log)
+
+定数間で相互参照し再生設定が一致するリンクを、エフェクト上書き適用後の定数からパスごとに解決する。通常 CLI の fixture は、SceneScript の初期化時に取得した `getAnimation()` を再生中のプロパティ変更で開始する。同じ上書きが適用される2パスの補間とイベント1回の配送を画素で確認した。無名の停止トラックと、リンクの親を静的値で上書きした別画像は静止した。[通常 CLI fixture](../../tests/rewrite/test_scene_shader_timeline.py) · [ABI 試験](../../.cache/rewrite/p3-uniform-script/final-native.log)
+
+Workshop 3660962877 と 3723257973 のタイムライン14件に `smoothing: null` があった。Rust はこの値を省略と同様に扱う。3660962877 の Image から取り出した alpha キーで開始・中間・終了の補間値を、通常 CLI の fixture で再生中のプロパティ変更によるシェーダー定数の補間とイベント配送を確認した。[Rust 試験](../../.cache/rewrite/p3-timeline-null-smoothing/rust.log) · [通常 CLI](../../.cache/rewrite/p3-timeline-null-smoothing/cli.log)
+
+Image と Text の `alpha` トラックを Rust で評価し、描画値を LWET v2 の出力へ載せる。開始時停止の経過秒と SceneScript の同値書き込みを入力で区別する。通常CLIでは `alpha=1.0` の橙色と、`alpha=0.5` の背景との混合を画素で確認した。[Rust 試験](../../.cache/rewrite/p3-alpha-track/final-rust.log) · [通常CLI](../../.cache/rewrite/p3-alpha-track/cli.log)
+
+通常の Scene 準備は Rust が検証した Image Model を LWMP で渡す。C++ はスロットと参照名を照合して描画用の型を組み立てる。隔離 niri で複数 Image の共有 Model が一度だけ開かれ、親の可視性に応じた画素を確認した。作者指定の Material も Rust が解決し、パス設定を LWMP で渡す。隔離 niri で Material の open が2回から1回になり、プロパティ変更がシェーダー定数と描画へ反映された。生成 Material と旧 ABI のファイル読込、定数設定のプロパティ接続は C++ が担当する。[Rust 試験](../../.cache/rewrite/p3-particle-evaluation/model-rust.log) · [Model の描画試験](../../.cache/rewrite/p3-particle-evaluation/model-green.log) · [Material の描画試験](../../.cache/rewrite/p3-particle-evaluation/material-green.log)
+
+作者指定の Effect も Rust が FBO、パス順、描画先、bind と Material 参照を解決し、LWMP で渡す。隔離 niri で共有 Effect の open が3回から1回に減り、画素とスキニング前の適用順を確認した。生成 Effect と直接 ABI は C++ が担当し、Material を持たない `Swap` の実行は未対応。[ABI 試験](../../.cache/rewrite/p3-particle-evaluation/effect-abi.log) · [描画試験](../../.cache/rewrite/p3-particle-evaluation/effect-green.log) · [適用順](../../.cache/rewrite/p3-particle-evaluation/effect-order.log)
+
+通常の Scene 準備で Rust が検証済みの Project を LWMP で渡す。隔離 niri で `project.json` の open が2回から1回になり、別名のシーンファイル、プロパティの初期値と再生中の変更を画素で確認した。`project.json` を退避しても準備でき、型タグが不正なパケットは拒否した。数値の Workshop ID は Rust の整数値を保持し、旧 C++ の32ビット変換とは異なる。この変更の時点では C++ がシーンファイルを開いていた。[描画試験](../../.cache/rewrite/p3-particle-evaluation/project-image-tex-nested.log) · [プロパティ試験](../../.cache/rewrite/p3-particle-evaluation/project-property-nested.log) · [ABI 試験](../../.cache/rewrite/p3-particle-evaluation/project-abi.log)
+
+Image のシェーダー準備は主 TEX のヘッダーだけを参照し、Scene 内で同じ TEX のフォーマットを再利用する。共有 TEX の open が3回から2回になり、MDLV0017／0019 とアニメーションを隠した対照の画素を確認した。この変更の時点ではピクセルの展開とアップロードを C++ が担当した。[変更前](../../.cache/rewrite/p3-particle-evaluation/image-tex-red-matched.log) · [描画試験](../../.cache/rewrite/p3-particle-evaluation/image-tex-green.log)
+
+通常 CLI で Rust が検証済みのカメラと全体設定を渡す。`camera` と `general` を削ったシーンでも準備でき、隔離 niri でプロパティに接続した背景色の画素を確認した。この変更の時点では一部の空白入り文字列とタイムライン原文を C++ が変換し、オブジェクト用にシーンファイルを開いていた。[ABI 試験](../../.cache/rewrite/p3-particle-evaluation/settings-abi.log) · [描画試験](../../.cache/rewrite/p3-particle-evaluation/settings-matched.log)
+
+単一画像の静的 Image 主 TEX は、Rust が mipmap を検証・LZ4 展開し、LWMP で GPU アップロード用のデータを渡す。ARGB8888・RG88・R8・DXT1／3／5 が対象。共有 TEX が一度だけ開かれ、非圧縮・LZ4 の両方で期待画素を確認した。展開後の TEX はシーンあたり96 MiB、TEX 付き LWMP は128 MiBまでとした。Yuuka を含む Workshop 3件を通常 CLI で再生した。この変更の時点では埋め込み画像・動画、アニメーション、Image の主 TEX 以外と GPU 転送を C++ が処理した。[Rust 試験](../../.cache/rewrite/p3-tex-runtime/rust-final.log) · [描画試験](../../.cache/rewrite/p3-tex-runtime/app-verified.log) · [実素材](../../.cache/rewrite/p3-tex-runtime/steam-verified.log)
+
+通常再生では Rust が `scene.json` を一度だけ開く。C++ は LWMP で受け取った共通設定と、型固有の作者指定フィールドからオブジェクトを作る。準備済みの `project.json`、`scene.json`、MDL を削除してもシェーダー計画を生成できた。この変更の時点では外部 Particle 定義の読込と型固有フィールドの解釈を C++ が担当した。[準備試験](../../.cache/rewrite/p3-particle-evaluation/scene-once-final.log) · [ABI 試験](../../.cache/rewrite/p3-particle-evaluation/scene-once-abi.log)
+
+Image の主 TEX で、Rust が検証した TEXS0001〜0003 のフレーム表と各画像の mipmap も渡す。隔離 niri で TEXS0003 の異なる2画像が切り替わり、ファイルの open は1回だった。この変更の時点では埋め込み画像・動画と主 TEX 以外のデコードを C++ が担当した。[描画試験](../../.cache/rewrite/p3-animated-tex/app-verified.log)
+
+外部 Particle の親と子の定義を Rust が解決して LWMP で渡す。元ファイルを削除してもシェーダー計画を生成できた。隔離 niri で親と子を1回ずつ開き、通常 CLI で eventspawn の左右の画素を確認した。各挙動フィールドと作者順の子設定は C++ がメモリー上で解釈する。[準備試験](../../.cache/rewrite/p3-particle-evaluation/external-project.log) · [描画試験](../../.cache/rewrite/p3-particle-evaluation/external-nested.log) · [通常 CLI](../../.cache/rewrite/p3-particle-evaluation/external-cli-final.log)
+
+Image の埋め込み画像を Rust の準備処理から同梱の stb_image で RGBA8 に展開する。公称 mipmap 寸法と実画素寸法を別々に渡す。隔離 niri で公称8×4、実画素2×2の PNG 2枚が入った TEXS0003 の表示と一度だけの読込を確認した。埋め込み画像はシーンあたり24 MiBまで展開し、上限を超える画像は C++ で読む。[描画試験](../../.cache/rewrite/p3-embedded-image/nested.log) · [Rust 試験と実素材](../../.cache/rewrite/p3-embedded-image/final.log)
+
+動画 TEX の単一ストリームを Rust が読み、展開済みの動画バイト列を LWMP で既存の libmpv プレイヤーに渡す。B4 の動画 indicator と、Workshop で確認した動画ビット付き B3 形式の mipmap に対応する。転送枠に収まらない素材は既存のファイル読込経路を使う。隔離 niri の fixture で赤と緑のフレーム、1回の TEX 読込、セッションの解放を確認した。Workshop 3351072238 と 3723257973 から取り出した TEX は通常CLIで描画できた。転送上限を超える素材を含む Workshop 3600630828 は、既存の動画ファイル読込で未加工の壁紙を表示できた。3351072238、3660962877、3723257973 の壁紙全体は GLSL 変換で停止した。埋め込み libmpv の端末機能を無効にし、動画から静止 Scene への切り替え後もデーモンの SIGTERM ハンドラーが残り、終了コード0で止まることを確認した。[対象試験](../../.cache/rewrite/p3-video-tex/final.log) · [終了試験](../../.cache/rewrite/p3-video-tex/shutdown-green.log) · [元素材の診断](../../.cache/rewrite/p3-video-tex/steam-diagnostic.log)
+
+Image のベース・追加パス、instance、Effect の Material と上書きが指定したファイル TEX を Rust の準備対象に含める。主 TEX を先に確保し、任意 TEX は残りの転送枠に収まる分だけ渡す。隔離 niri で追加スロットとアニメーション TEX が各1回だけ開かれ、任意ユーザーテクスチャが欠けても期待画素が表示された。この時点では、シェーダー宣言の既定テクスチャを C++ が解決した。[Rust 試験](../../.cache/rewrite/p3-image-pass-textures/rust-verified.log) · [描画試験](../../.cache/rewrite/p3-image-pass-textures/combined.log) · [実素材](../../.cache/rewrite/p3-image-pass-textures/steam-combined.log)
+
+MDLV0019 の sora と後髪の実素材では、骨行列、頂点重み、キーの値から手計算した座標を Rust の出力と比較した。後髪はキー間と負速度も確認した。比較値は現行評価規則に基づく。この検証時点では #626 と #669 の報告対象素材は登録済み Steam ライブラリに未配置で、本体の実行出力との比較は未実施。[実素材試験](../../.cache/rewrite/p3-finish/mdl-real.log)
+
+通常再生の準備ワーカーは、シェーダーのプリプロセス後に得た既定 TEX を Rust で読み、同じ描画計画に追加する。隔離 niri で include が指定した TEX の CPU 準備中の読込と画素を確認した。通常 CLI の音声連動 fixture でも、帯域6に反応する Image が既定 TEX の色で描画された。準備枠外の TEX は既存の native 読込を使う。[描画試験](../../.cache/rewrite/p3-shader-default-cli/result.log) · [通常 CLI](../../.cache/rewrite/p3-shader-default-cli/cli.log)
+
+LWMP v15 は TEX の画像数を明示する。隔離 niri で、アニメーション指定のない2画像入り TEX の先頭画像が Particle に描画され、元 TEX の open が4回から1回に減った。既定 TEX の追加 ABI も v15 を受け付ける。[変更前](../../.cache/rewrite/p3-multi-image-tex/red.log) · [描画試験](../../.cache/rewrite/p3-multi-image-tex/result.log) · [ABI 試験](../../.cache/rewrite/p3-multi-image-tex/native.log)
+
+LWMP v18 は画素を転送しない Image 主 TEX の形式をシェーダー準備へ渡す。ABI fixture では主 TEX を退避してもシェーダー計画を作成できた。隔離 niri の通常 CLI で、25 MiB に展開される PNG 入り TEX の画素を保ち、open を3回から2回に減らした。残る2回は Rust 準備と native アップロード。形式表は画素転送後の残り枠に収まる場合に渡す。[Rust 試験](../../.cache/rewrite/p3-image-header-format/rust.log) · [ABI 試験](../../.cache/rewrite/p3-image-header-format/native.log) · [変更前の CLI](../../.cache/rewrite/p3-image-header-format/cli-red.log) · [変更後の CLI](../../.cache/rewrite/p3-image-header-format/cli.log)
+
+LWMP v19 は、Rust 側で展開済み RGBA が転送枠を超える場合に、埋め込み画像の符号化データと検査した寸法を渡す。native はアップロード時に実寸を再確認して復号する。隔離 niri の通常 CLI で、25 MiB に展開される PNG 入り TEX の画素が一致し、元の TEX の open が2回から1回に減った。符号化データが準備枠に収まらない場合や、TEX 1件の RGBA 展開が 64 MiB を超える場合はファイルから読む。ABI 試験では追加 TEX として受理し、空データと展開上限超過を拒否した。[変更前](../../.cache/rewrite/p3-encoded-image-tex/red.log) · [通常 CLI](../../.cache/rewrite/p3-encoded-image-tex/cli.log) · [ABI 試験](../../.cache/rewrite/p3-encoded-image-tex/native.log)
+
+### Coffee Break の実素材検証（2026-11-15）
+
+**判定：既存変更で解消確認済み（現在の通常 CLI）。** #626 本文の MDLV0019 未対応と髪・顔の分離について、実素材の読込・評価・描画と利用者の目視確認を根拠とする。MDLV0019 を受理する Rust パーサーと、骨・重み・アニメーションを適用する通常再生経路は今回の確認以前から作業ツリーにあり、今回追加したのは回帰テストと検証記録である。旧 C++ 同期パーサーは0019未対応のままで、旧経路までの解消を意味しない。原版との全画素一致は、この報告症状の解消判定とは分ける。
+
+#626 の Coffee Break（Workshop 2844426226）を導入し、未加工の `scene.pkg` から MDLV0019 の1036頂点・5229インデックス・20骨・4クリップを読めた。骨1に重み1を持つ頂点718で、clip 526 のフレーム10と作者指定4加算レイヤーの時刻0を、素材バイトから独立に計算した座標と照合した。時刻1での移動も確認した。実素材テストは1件成功、関連する `input_mdl` は39件成功・4件 ignored。実素材はリポジトリに同梱せず、`LWE_STEAMAPPS` を指定して追加テストを実行する。[実素材テスト](../../crates/scene/tests/input_mdl.rs) · [独立計算](../../.cache/rewrite/p3-coffee-break/mdl-independent.log) · [対象試験](../../.cache/rewrite/p3-coffee-break/mdl-test.log) · [関連試験](../../.cache/rewrite/p3-coffee-break/mdl-regression.log)
+
+現在のソースで Scene DSO と app を対象ビルドし、隔離 niri の通常 CLI `--bg 2844426226` から無音・入力無効・60 FPS・stretch で起動した。Status の保存・表示状態、3時点の撮影、制御ソケット経由の Stop 成功とデーモンの正常終了を確認した。目視では髪・顔が大きく分離する症状は見られなかった。[通常 CLI](../../.cache/rewrite/p3-coffee-break/cli-id.log) · [描画](../../.cache/rewrite/p3-coffee-break/frame-0.png) · [バイナリ・素材の SHA-256](../../.cache/rewrite/p3-coffee-break/artifacts.json)
+
+原版2.8.42は専用 Wine prefix・Xvfb・隔離 PulseAudio で同一ハッシュの素材を描画した。640×360の15秒・25秒でポーズの変化を確認し、935×1009でも撮影した。同寸法でも原版の popout は左右を切る構図、Linux は stretch で全体を表示し、時計の相対サイズも異なる。表示方式と再生位相は未統一で、画素互換や全頂点の正しさは未判定。#626 の別素材3796026374と #669 の素材3113287126は未検証であり、Issue全体の完了とはしない。[原版15秒](../../.cache/rewrite/p3-coffee-reference/pulse-frame-15.png) · [原版25秒](../../.cache/rewrite/p3-coffee-reference/pulse-frame-25.png) · [同寸法の原版](../../.cache/rewrite/p3-coffee-reference/matched-frame-20.png)
+
+### Particle、TEX、親付き Text と依存順（2026-11-14）
+
+原版 build `26168761` の `0x140237022–0x140237080` は、Sequence の位相を `age / lifetime × sequencemultiplier` から求める。シェーダーは位相の小数部分をフレーム数へ写す。通常 CLI では Rust がこの位置を評価する。寿命が同じ2粒子で異なる sidecar の `duration` を指定しても進行画素は一致し、ABI で半寿命の進行値が 0.5 になった。固定入力で倍率 0 と負の倍率も確認した。未加工の Workshop 2901706564 と 3003054952 は通常 CLI で再生・撮影・停止できた。原版との画素比較は未実施。`once` の末尾停止と Random frame の整数フレーム抽選には既存 Linux と原版の差がある。[公式のスプライトシート仕様](https://docs.wallpaperengine.io/en/scene/particles/tutorial/spritesheet.html) · [原版の実行式](../../.cache/rewrite/p3-particle-sequence/original.log) · [通常 CLI](../../.cache/rewrite/p3-particle-sequence/green-cli.log) · [ABI](../../.cache/rewrite/p3-particle-sequence/abi-final.log) · [実素材 2901706564](../../.cache/rewrite/p3-particle-sequence/workshop-2901706564.log) · [実素材 3003054952](../../.cache/rewrite/p3-particle-sequence/workshop-3003054952.log)
+
+本体同梱の `.tex-json` 298件のうち、配列を持つ52件はいずれもシーケンスが1件だった。ローカル Workshop 84件では `.tex-json` がなく、Scene・Particle・Material の JSON 1,834件からシーケンス番号や名前の指定例は得られなかった。複数シーケンスの作者指定形式は未確認。[素材走査](../../.cache/rewrite/p3-particle-sequence/corpus.log)
+
+原版 build `26168761` の `0x14023b361–0x14023b381` は出生時に乱数の上位24ビットから位相を作り、`0x14023b4e9–0x14023b50e` で Random frame に設定する。Linux も位相を小数のまま保持する。倍率0と0.5の各32粒子で、位相の分布と生存中の画素の保持を確認した。原版のモード判定は `randomframe` のみを区別するため、`once` も Sequence として周回する。ABI で半寿命・倍率2の位相が0に戻ることを確認した。通常 CLI では Random frame を使う未加工の Workshop 2172298197 が再生・撮影・停止まで通った。[ABI](../../.cache/rewrite/p3-particle-random-frame/abi-final.log) · [実素材](../../.cache/rewrite/p3-particle-random-frame/workshop-random.log)
+
+同じ build の `resourcecompiler64.exe` で、1フレームと2フレームのシーケンスを記述した sidecar から TEX を生成した。出力の `TEXS0003` には合計3行が順番に並び、シーケンス境界を表す別テーブルはなかった。Linux はコンパイル済みフレーム表を優先する。Rust のメタデータ読込とアップロード準備、通常 CLI のシェーダーで3フレームを確認した。コンパイル済みフレームのない素材には既存の sidecar 読み込みを使う。[原版コンパイラー](../../.cache/rewrite/p3-particle-random-frame/texture-compiler/frames.log) · [Rust](../../.cache/rewrite/p3-particle-random-frame/tex-green.log) · [通常 CLI](../../.cache/rewrite/p3-particle-random-frame/cli-final.log)
+
+通常再生では箱・球エミッターの発生数と端数、および vortex の音声応答を、Scene に登録した Rust の評価器で計算する。Rust の固定帯域試験でしきい値と空き数を確認した。通常 CLI の無音入力では、音声応答なしのエミッターが発生し、音声連動のエミッターが止まることを画素で確認した。この変更の時点では、粒子の寿命・運動、子の生成管理と入力音声の帯域分割を C++ が担当した。[Rust 試験](../../.cache/rewrite/p3-particle-evaluation/runtime-rust.log) · [ABI 試験](../../.cache/rewrite/p3-particle-evaluation/runtime-ctest.log) · [通常 CLI](../../.cache/rewrite/p3-particle-evaluation/runtime-cli.log)
+
+加齢と寿命判定、movement の位置・速度・重力・減衰を Rust に移した。寿命に達したフレームでも作者指定順に運動を適用し、その最終位置で子イベントを処理する。通常 CLI で死亡イベントの子が移動後の位置に描画された。[Rust 試験](../../.cache/rewrite/p3-particle-texture/final.log) · [ABI 試験](../../.cache/rewrite/p3-particle-evaluation/advance-ctest.log) · [通常 CLI](../../.cache/rewrite/p3-particle-evaluation/advance-cli.log)
+
+Particle 評価器の版4で `angularmovement` の回転・角速度更新を Rust に移した。寿命に達したフレームでも直前の角速度で回転し、次のフレーム用に力と減衰を適用する。ABI fixture で `movement` に続く回転の配送順と45度回転した四角形の画素を、隔離 niri の通常 CLI で回転に伴う画素の変化を確認した。[Rust 試験](../../.cache/rewrite/p3-angular-movement/rust.log) · [ABI 試験](../../.cache/rewrite/p3-angular-movement/native.log) · [通常 CLI](../../.cache/rewrite/p3-angular-movement/cli.log)
+
+Particle 評価器の版5で `alphafade`、`alphachange`、`sizechange`、`colorchange` を Rust に移した。隔離 niri の通常 CLI でフェード中の色と、寿命曲線後の値を振動演算の基準にした透明度・大きさの画素を確認した。[Rust 試験](../../.cache/rewrite/p3-particle-curves/rust.log) · [ABI 試験](../../.cache/rewrite/p3-particle-curves/native.log) · [通常 CLI](../../.cache/rewrite/p3-particle-curves/cli.log)
+
+Particle 評価器の版6で `oscillatealpha`、`oscillatesize`、`oscillateposition` を Rust に移した。周波数・位相の抽選は従来どおり C++ で行う。描画 ABI で寿命曲線の出力が振動演算に渡る順序と画素を、隔離 niri の通常 CLI で透明度・大きさと X 軸だけに移動する粒子の画素を確認した。[Rust 試験](../../.cache/rewrite/p3-particle-oscillation/rust.log) · [ABI 試験](../../.cache/rewrite/p3-particle-oscillation/native.log) · [大きさと透明度](../../.cache/rewrite/p3-particle-oscillation/curves-cli.log) · [位置](../../.cache/rewrite/p3-particle-oscillation/cli.log)
+
+Particle 評価器の版7で `controlpointattract`、`vortex`、`turbulence` の速度更新を Rust に移した。固定入力で制御点のしきい値と、非ゼロの音声応答が渦の接線成分だけを変えることを検証した。curl noise は旧 C++ の6点と比較し、描画 ABI で作者順と解決済みの値を確認した。隔離 niri の通常 CLI で3演算それぞれの移動先の画素を確認した。[Rust 試験](../../.cache/rewrite/p3-particle-forces/rust.log) · [curl noise](../../.cache/rewrite/p3-particle-forces/noise.log) · [ABI 試験](../../.cache/rewrite/p3-particle-forces/native.log) · [引力](../../.cache/rewrite/p3-particle-forces/cli-attract.log) · [渦](../../.cache/rewrite/p3-particle-forces/cli-vortex.log) · [乱流](../../.cache/rewrite/p3-particle-forces/cli-turbulence.log)
+
+Particle 評価器の版8で定義済み初期化子9種の計算を Rust に移した。C++ は既存の乱数列、初期化の作者順、制御点とシーケンス番号を管理する。描画 ABI で生成時の大きさが寿命曲線の基準になることと、2個目の初期化で失敗したフレームの新規粒子が次の描画に残らないことを確認した。隔離 niri の通常 CLI で制御点を起点にした放射状の移動、乱流の初期速度による移動、角運動と寿命曲線の回帰を確認した。[Rust 試験](../../.cache/rewrite/p3-particle-initializers/rust.log) · [乱流の C++ 比較](../../.cache/rewrite/p3-particle-initializers/noise.log) · [ABI 試験](../../.cache/rewrite/p3-particle-initializers/native.log) · [放射状の移動](../../.cache/rewrite/p3-particle-initializers/cli-sequence.log) · [乱流の初期速度](../../.cache/rewrite/p3-particle-initializers/cli-turbulent.log)
+
+通常CLIは `supportsaudioprocessing` を指定した Scene に、既定出力のモニターで得た平均帯域を渡す。隔離 PulseAudio と niri で、無音時と `--no-audio-processing` 指定時は対照の粒子だけが描画され、帯域6のトーンでは音声連動の粒子も描画された。壁紙の音声出力は `--silent` で停止し、音声処理を無効にした Scene へ切り替えた後は入力ストリームが解放された。[通常 CLI fixture](../../tests/rewrite/test_scene_audio_capture.py)
+
+Scene ABI v2 で左右の16・32・64帯域を渡す。SceneScript の `engine.registerAudioBuffers` は左右それぞれと帯域ごとの算術平均を `Float32Array` で返す。ABI fixture で、メディア通知、タイマー、`update` が同じフレームの値を読み、配列の一つを転送した後も残りの配列が更新されることを確認した。シェーダーの `g_AudioSpectrum*` は左右を入れ替えた2フレームの画素で確認した。[AudioBuffers の仕様](https://docs.wallpaperengine.io/en/scene/scenescript/reference/class/AudioBuffers.html) · [ABI 試験](../../.cache/rewrite/p3-stereo-scene-abi/native.log)
+
+PulseAudio の左右は KissFFT で個別に解析する。本体 build `26168761` の `0x14022a8a0` ではモード1と2が別の帯域配列を参照し、3は帯域ごとの平均からピークを取る。Linux では1を左、2を右に割り当てる。`0x14022aad2–0x14022aae5` に合わせ、正規化したピークには smoothstep をかけてから指数を適用する。隔離 niri の通常 CLI で片側トーンに対応する Particle と SceneScript の配列だけが反応し、平均は片側トーンにも逆位相トーンにも反応した。本体での物理チャンネルの割当と FFT 帯域分割は未照合。[Rust 試験](../../.cache/rewrite/p3-stereo-scene-abi/rust-particle.log) · [変更前の通常 CLI](../../.cache/rewrite/p3-particle-stereo-channels-fixture/red.log) · [変更後の通常 CLI](../../.cache/rewrite/p3-particle-stereo-channels-fixture/green.log)
+
+乱流の公式文書は音声応答が位相に作用すると説明する。本体 build `26168761` の `0x14024295a–0x140242aa9` では応答を速度範囲に掛ける。位相差と速度範囲には、粒子生成時に保存した同じ補間値を使う。位相差と時刻によるオフセットを3軸に加え、作者指定の scale を掛ける。この経路には位相最小値の加算とノイズの正規化がない。[公式の乱流仕様](https://docs.wallpaperengine.io/en/scene/particles/component/operator.html#turbulence) · [本体の命令](../../.cache/rewrite/p3-stereo-scene-abi/turbulence-reference.log)
+
+Particle 評価器の版9で粒子ごとの補間値を Rust へ渡し、音声応答で乱流の速度項を変える。描画 ABI で同じ粒子が2フレームで同じ補間値を使うことを確認した。隔離 niri の通常CLIでは、左指定の乱流が左トーンで粒子を移動させ、無音と右トーンでは生成位置を保った。モード3の乱流が2件ある Workshop 2901582518 は、未加工の状態で隔離 PulseAudio のトーンを再生し、描画と停止後の入力解放を確認した。個別の乱流の画素は fixture で検証した。本体のノイズ関数と補正済み時間刻みは未照合。[Rust 試験](../../.cache/rewrite/p3-turbulence-audio/rust.log) · [描画 ABI](../../.cache/rewrite/p3-turbulence-audio/native.log) · [通常CLI fixture](../../.cache/rewrite/p3-particle-audio-turbulence-fixture/green.log) · [実素材の走査](../../.cache/rewrite/p3-stereo-scene-abi/turbulence-inventory.log) · [実素材の再生](../../.cache/rewrite/p3-turbulence-audio/workshop-audio.log)
+
+Workshop 3660962877 と 3723257973 の入れ子の `scriptproperties` に、明示的な `value` の中へオブジェクトを置く設定があった。Rust は作者指定 JSON と外側のプロパティ参照を保持し、C++ と同じく初期値を Null とする。通常CLIが Scene 入力を通過してシェーダー変換まで進むことを確認した。[入力 fixture](../../crates/scene/tests/input_scene_settings.rs) · [通常CLI](../../.cache/rewrite/p3-scene-workshop/cli-diagnose.log)
+
+固定音声の Particle fixture で、無音・低振幅・高振幅の発生数と vortex による画素位置の移動を検証した。静的な子は親の制御点を座標変換してコピーし、指定時は親の粒子位置を子の制御点へ割り当てる。動的な子は、発生と死亡の位置、同じ親への追従、親の死亡後の放出停止、確率と個数上限を ABI fixture で確認した。Rust は3種類の動的な子の定義とマテリアルも事前解決する。隔離 niri の通常CLIでは同じ定義から生成した2インスタンスが準備済みプログラムを共有し、左右に同時に描画された。動的な子の境界条件と音声帯域処理は本体との照合が残る。[Particle 試験](../../.cache/rewrite/p3-particle-evaluation/dynamic-final-abi.log) · [Rust の参照解決](../../.cache/rewrite/p3-particle-evaluation/dynamic-resolver-green.log) · [通常CLI](../../.cache/rewrite/p3-particle-evaluation/dynamic-cli.log)
+
+動的な子の生成判定と親から受け取る最終座標を Rust の評価器へ移した。通常CLIで、発生時の位置、追従終了時の位置、死亡時の位置の画素を確認した。[ABI 試験](../../.cache/rewrite/p3-particle-evaluation/child-events-ctest.log) · [通常CLI](../../.cache/rewrite/p3-particle-evaluation/child-events-cli.log)
+
+本体 build `26168761` の `0x1401d1354–0x1401d13ad` は `eventfollow`、`eventspawn`、`eventdeath` を区別する。Rust と C++ で子の `maxcount` 省略時の値を本体の `0x1401c16f5` と同じ10にした。親11個を同時に発生させ、子が10個に制限されることを ABI fixture で確認した。Workshop 3212731906 の `particles/11.json` には `maxcount=0` の `eventspawn` がある。明示値は `0x1401d13e0–0x1401d13f7` で子レコードの `+0x70` にそのまま格納される。[入力試験](../../.cache/rewrite/p3-particle-child-default/rust-green.log) · [描画試験](../../.cache/rewrite/p3-particle-child-default/abi-green.log) · [子 Particle の公式仕様](https://docs.wallpaperengine.io/en/scene/particles/component/children.html)
+
+本体の `0x14023aed0–0x14023aef4` は `eventfollow` と `eventspawn` の稼働数を上限と比較する。稼働数と `maxcount` がともにゼロなら生成せず、Linux の画素 fixture でも両方を確認した。`eventdeath` は `0x140237160–0x14023717a` で全行の残数を合算し、`0x1402373c8` で合計ゼロなら生成を飛ばす。残数のある別の行と混在すると、`0x1402373f0–0x1402374bc` の分岐では上限ゼロの行も生成候補になる。この混在時の分岐は実行コードからの推定で、本体での動的実行は未確認。[Linux の画素試験](../../.cache/rewrite/p3-particle-child-zero/native.log)
+
+本体は死亡候補群の前に残数を32bitで合算し、`0x1402376a7–0x1402376aa` で生成ごとに減らす。行の稼働数が上限に達した際は `0x1402376ad–0x1402376bf` で当該死亡候補の後続行を飛ばす。`0x140237408–0x14023743b` は各訪問行で抽選を消費し、抽選値が確率より大きい場合だけ生成を拒否する。Linux は子を生成するたびに増える稼働数から同じ残数を再計算する。上限0・1・1の3行と同時に死亡する親2個の fixture では、最初の親から先頭2行の子が出た。3行目と次の親からは生成されなかった。Rust の固定乱数試験、Xwayland の描画 ABI、隔離 niri の通常CLIで確認した。[変更前](../../.cache/rewrite/p3-particle-death-budget/red.log) · [Rust 試験](../../.cache/rewrite/p3-particle-death-budget/rust.log) · [描画 ABI](../../.cache/rewrite/p3-particle-death-budget/native.log) · [通常CLI](../../.cache/rewrite/p3-particle-death-budget/cli.log)
+
+追従する親が死亡すると、本体 build `26168761` の `0x140237320–0x1402373b0` は親IDに一致する子の放出を止め、`0x14022f640–0x14022f6b1` を通じて静的子孫にも停止を伝える。静的子の列への登録は `0x14022f080–0x14022f09b`、活動判定は `0x14022c310–0x14022c3ad`。更新後に活動がなくなった動的子は `0x140236512–0x140236594` で稼働配列から外れる。Linux の3世代 fixture では、親が死亡した後も静的な孫の既存粒子が寿命まで残り、放出停止と消滅の後、別の親が同じ1枠を使えた。Xwayland の描画 ABI と隔離 niri の通常CLIで確認した。本体で配列から外れた子が再利用されるかは未確認。[描画 ABI](../../.cache/rewrite/p3-particle-follow-grandchild/native.log) · [通常CLI](../../.cache/rewrite/p3-particle-follow-grandchild/cli.log)
+
+Rust は生成順と依存先スロットを解決し、LWMP v2 で native へ渡す。隔離 niri の staged 経路で依存先と重なる画像の前後関係を確認した。Particle の主テクスチャは、有効な sidecar の先頭シーケンスか、埋め込み TEX のアニメーション表から Rust がグリッドを準備する。隔離 niri で両形式の画素を確認し、公式アニメーション TEX 52件を sidecar なしで読めた。別画像を参照するアニメーションのフレーム表は引き続き native が処理する。作者が別のシーケンスを指定する項目は確認できなかった。[描画試験](../../.cache/rewrite/p3-embedded-tex/nested-final.log) · [公式素材](../../.cache/rewrite/p3-embedded-tex/official.log)
+
+主 Particle が Rust のグリッドを受け取る場合、C++ は sidecar と埋め込みグリッドの再計算を省く。隔離 niri で sidecar の open が2回から1回になり、画素が一致した。子 Particle も Rust がグリッドを解決し、LWMP で定義内の作者順インデックスを渡す。隔離 niri で静的な子と eventspawn の子の期待画素を確認し、親子で共有する sidecar の open が1回だった。[変更前](../../.cache/rewrite/p3-particle-evaluation/texture-cache-red.log) · [描画試験](../../.cache/rewrite/p3-particle-evaluation/child-sheet-nested-final.log)
+
+親と子の主 Particle TEX は、Rust が検証した mipmap を既存の GPU アップロードへ渡す。アップロード用の TEX にある寸法とフレーム表をグリッド解決にも使い、同じ TEX の open が2回から1回になった。隔離 niri で sidecar、埋め込み、静的な親子 Particle の期待画素を確認した。転送枠に収まらない TEX のグリッドは別途ヘッダーから求める。[変更前](../../.cache/rewrite/p3-particle-tex-read/red.log) · [描画試験](../../.cache/rewrite/p3-particle-tex-read/green.log)
+
+親・子 Particle の先頭 Material パスでは、追加スロットの `textures` と `usertextures` も Rust が準備する。fixture で両方のマテリアルを確認し、隔離 niri では追加スロットの期待画素を確認した。[入力試験](../../.cache/rewrite/p3-particle-pass-textures/rust.log) · [描画試験](../../.cache/rewrite/p3-particle-pass-textures/nested.log)
+
+LWMP v16 は親・子 Particle のグリッドと同じヘッダーから取得した TEX 形式も渡す。隔離 niri の複数 mipmap を含む動画 TEX では、描画計画での形式再読込がなくなり、期待画素を保ったまま open が4回から3回に減った。この時点では動画データの読込と再生を native が担当した。[変更前](../../.cache/rewrite/p3-particle-tex-format/red.log) · [描画試験](../../.cache/rewrite/p3-particle-tex-format/regression.log)
+
+単一画像で複数 mipmap を持つ動画 TEX は、Rust が先頭の符号化ストリームだけを渡す。後続の mipmap は範囲を検査し、ペイロードを読み飛ばす。隔離 niri では Particle と Image の TEX が各1回だけ開かれ、Image で赤と緑の動画フレームを確認した。動画の復号と描画は既存の libmpv 経路を使う。[描画・終了試験](../../.cache/rewrite/p3-video-mipmap/result.log)
+
+アニメーション表のない複数画像の動画 TEX でも、Rust は第1画像の先頭ストリームだけを渡す。単一画像で TEXS アニメーション表を持つ場合はフレーム表も渡す。隔離 niri で両形式の赤・緑フレームと TEX の open 1回を確認し、TEXS の幅がシェーダーの `g_Texture0Rotation` に反映されることも画素で確認した。複数画像と TEXS を併用する場合も、先頭ストリームに加えて後続画像の寸法を渡す。幅128の先頭画像で動画を再生し、TEXS が参照する幅64の別画像でフレーム幅32を正規化する fixture で、期待画素と TEX の open 1回を確認した。[描画・終了試験](../../.cache/rewrite/p3-video-images/result.log)
+
+静的な主 TEX にグリッドがない場合も、Rust がその結果を LWMP で渡す。親と eventspawn の子が空の sidecar を共有する fixture では、期待画素を保ったまま sidecar の open が4回から1回になった。sidecar がない場合の静的描画と、壊れた sidecar があっても埋め込みグリッドを使う場合の画素も確認した。[変更前](../../.cache/rewrite/p3-static-particle-grid/empty-red.log) · [描画試験](../../.cache/rewrite/p3-static-particle-grid/verified-niri.log)
+
+Particle は非空の TEXS フレーム表があれば、そのグリッドを採用し sidecar を開かない。埋め込み表を持つ親と eventspawn の子が上限超過の sidecar を共有する fixture で、sidecar の open が0回、TEX の open が1回で、期待画素を確認した。通常 CLI でも上限超過の sidecar がある状態で描画を確認した。埋め込み表がなく sidecar が必要な場合は、サイズ上限超過を引き続き拒否する。[入力試験](../../.cache/rewrite/p3-compiled-particle-sidecar/input.log) · [描画試験](../../.cache/rewrite/p3-compiled-particle-sidecar/nested.log) · [通常 CLI](../../.cache/rewrite/p3-compiled-particle-sidecar/cli.log)
+
+親付き Text では、親の90度回転と非一様スケールを同時に適用し、手計算したアンカー、字形の線・空白・外周を native ABI の9点と隔離 niri の15点で確認した。本体との画素比較は未実施。[native 試験](../../.cache/rewrite/p3-parented-text/native.log) · [staged 描画試験](../../.cache/rewrite/p3-parented-text/staged-final.log)
+
+原版 build `26168761` を Wine の隔離ウィンドウで実行し、同じ埋め込み F と `pointsize=16` で親スケール1と0.5を比較した。160×96 出力の字形幅・高さは原版で67 pxと34 px、Linux では逆数補正の削除後に16 pxと8 pxだった。原版の `0x1401ad1c9–0x1401ad1f2` は FreeType に300 DPIを渡し、既定の縦アンカーはフォント指標を用いる中央揃え。Linux はピクセル指定と上端アンカーを使うため、絶対寸法と配置の差が残る。半スケールの親付き Text を含む未加工の Workshop 3122339805 は通常 CLI で再生・撮影・停止できた。[画素計測](../../.cache/rewrite/p3-parented-text/original/geometry.log) · [原版の命令](../../.cache/rewrite/p3-parented-text/original/layout-instructions.log) · [通常 CLI](../../.cache/rewrite/p3-parented-text/fractional-green.log) · [Scene ABI](../../.cache/rewrite/p3-parented-text/fractional-abi.log) · [実素材](../../.cache/rewrite/p3-parented-text/workshop-3122339805.log)
+
+二段エフェクトでは、中間 FBO に書く反転パスと後続の反転パスを通常CLIから個別に切り替えた。同じセッションで0回・1回・2回の反転が切り替わり、エフェクト適用後にパペットで変形した位置の画素が期待値に一致した。プロパティで変わるパスは事前準備し、可視パスの構成が変わった時点で描画先と入力を組み直す。生成される合成 tint を切り替える条件は再準備を要する。[パス計画試験](../../.cache/rewrite/p3-finish/patches-final-rust.log) · [通常CLIの画素](../../.cache/rewrite/p3-effect-visibility/cli.log)
 
 ### Wallpaper Engine 本体の MDL 読込分岐（2026-11-14）
 
@@ -242,9 +574,9 @@ Rust encoder／評価24件、native契約2件、Rust/C ABIレイアウト2件、
 
 **推定** — 後段のマスクから計算した幅を頂点のストライドと解釈すると、3素材の48／80バイトの頂点列と整合する。後続列の値は16ビットの頂点インデックスとして範囲内に収まる。6個の float は camera では頂点先頭3成分の各軸最小・最大に一致するが、0019の2素材ではすべてゼロ。各属性の名前、先行するマスクの役割、6個の float の一般的な意味は未確定。
 
-現行 Rust パーサーは対応する MDLV のマーカーから頂点幅を選び、0017／0019 を未対応として扱う。[既知形式の文書](../formats/rendering/MDL_FILES.md)はこの Linux 側の読込方式を記述している。今回の本体調査で得たマスクと版分岐を、追加形式の fixture を作る際の根拠にする。
+調査時点のRustパーサーはMDLVのマーカーから頂点幅を選び、0017／0019を拒否していた。今回の本体調査で得たマスクと版分岐を、追加形式のfixtureの根拠にした。
 
-**未解明** — 呼出箇所から描画までの経路と、上記素材の実行時のロード成功は未確認。0017 のアニメーション付き素材と #626／#669 の報告対象素材はローカル未配置。骨格末尾とクリップ境界は次節、ボーン変換・補間・レイヤー・エフェクト順の独立した参照値は残件。Rust の MDLV0017／0019 対応と対象 Issue は未完了で、本体との画素互換は未検証。
+**未解明** — 呼出箇所から描画までの経路と、本体での上記素材の実行時ロードは未確認。この調査時点では0017のアニメーション付き素材と #626／#669 の報告対象素材はローカル未配置だった。Coffee Break は11月15日に導入し、[実素材検証](#coffee-break-の実素材検証2026-11-15)を行った。骨格末尾とクリップ境界は次節、ボーン変換・補間・レイヤー・エフェクト順の独立した参照値は残件。本体との画素互換は未検証。
 
 #### MDLS0002 の末尾と MDLA0005 のクリップ境界
 
@@ -274,16 +606,70 @@ Rust encoder／評価24件、native契約2件、Rust/C ABIレイアウト2件、
 
 表の件数、フラグ、float は3クリップともすべてゼロ。版5は `0x140264e05` で版6以上の追加フラグを飛ばす。クリップヘッダーの `[rbp+0xc0]` に保存された u32 もゼロで、`0x140264fc9` の bit 0 による追加読込を通らない。末尾件数が正なら `0x140265390–0x140265486` が float と NUL 終端文字列を反復して読む。末尾を読んだ後に `0x140265556–0x14026556b` が次のクリップの有無を判定するため、最終クリップにも同じ読込がある。
 
+MDLA0005 の末尾が非ゼロの場合、Rust は float と文字列範囲を保持する。本体の `0x1401fcd8c–0x1401fcda4` と `0x1401fcf32–0x1401fcf4f` はこの列を再生状態へコピーする。JSON タイムライン側は `0x1401a953b–0x1401a9544` でフレーム番号を FPS で割り、イベント項目全体を文字列化して同じ形の列へ置く。この対応から MDLA の float も秒単位と判断した。`0x1401a9f60` は順方向で旧時刻を含み新時刻を除き、逆方向では新時刻を除き旧時刻を含む。周回時は境界の反対側も走査する。`0x1402001de–0x14020023a` が文字列を `animationEvent` フックへ渡す。
+
+通常再生では Rust が LWMP v2 にイベント表を載せ、native がプロパティ通知後の時刻でイベントを選び、JSON オブジェクトを該当 Image の SceneScript に渡す。fixture では `name`、`frame`、追加フィールドを受け取ったイベントで Image が表示されることを、通常CLIと隔離 niri で確認した。一度の周回を含む区間選択は Rust fixture で確認した。長い時間飛躍では配送を1周分に制限し、1フレームのイベントを4,096件、JSON を合計1 MiBまで扱う。この時点では、非空イベントを持つ実素材、JS 引数の形式、速度変更と複数周回時の本体挙動の照合を残した。[Rust 試験](../../.cache/rewrite/p3-puppet-cues/final-rust-and-cli.log) · [ABI 試験](../../.cache/rewrite/p3-puppet-cues/abi-final.log) · [通常再生](../../.cache/rewrite/p3-puppet-cues/normal-final.log)
+
 **推定** — MDLS の64バイト列は行列、最後の u32 列は骨インデックスに見える。どの座標空間の行列か、インデックスの参照先は利用側の追跡が必要。MDLA で観測した34バイトは、この3クリップの件数とフラグがゼロのときの読込幅。現行 Rust の MDLA0006 用の固定35バイト処理を版5に転用する根拠にはならない。
 
-**未解明** — MDLS の非ゼロ件数で読むレコードの全形式、12バイト値と行列の用途、MDLA の追加データと末尾の float／文字列の意味、最終 NUL の後続処理は未検証。ここで確認したのは静的命令と素材内オフセットの対応。実行時のロード、Rust の対応、ボーン評価、本体との画素互換は未検証。
+通常描画のパペットイベントは、周回時にクリップの両端で区間を分ける。長いフレーム間隔を1周期分に制限し、順再生では終端から先頭、逆再生では先頭から終端の順に配送する。ちょうど境界に到達した場合は、次の区間で端点を配送する。範囲外マーカーと配送件数の上限を native fixture で確認した。この時点では Rust と native の両方で時刻順に整列し、逆再生時には逆順にした。端点を含む周回区間と1周期の上限もそろえた。未整列のマーカーと長い順・逆再生区間を fixture で確認した。通常CLIの隔離 niri ではイベントが Image を表示する画素回帰を確認した。[Rust 試験](../../.cache/rewrite/p3-puppet-cue-parity/rust.log) · [native 試験](../../.cache/rewrite/p3-puppet-cue-parity/native.log) · [通常 CLI](../../.cache/rewrite/p3-puppet-seams/cli.log)
+
+本体 build `26168761` のパペット更新 `0x1401fed67–0x1401fed89` はイベントの選択を `0x1401a9f60` に渡す。順方向の `0x1401aa00f` と逆方向の `0x1401aa03e` はいずれもレコード幅 `0x28` ずつ先へ進む。Rust と native は区間内で MDL の記録順を使うよう修正した。native は時刻索引で候補を絞り、配送上限を記録順に適用する。時刻が前後するレコードと同時刻の複数レコードを fixture で確認した。本体の `scenescript64.dll` はイベント種別6の解析 `0x18164eb0c–0x18164eb5b` で JSON のルート値を受け取る。ルート解析 `0x1801d63a0` には数値・文字列・真偽値・null の分岐もある。通常 CLI と隔離 niri の fixture で4種類のプリミティブが記録順で `animationEvent` に届くことを画素で確認した。不正 JSON ではライブラリが null を引数に設定する命令を確認したが、例外が残った状態でコールバックが実行されるかは未確認。[Rust 試験](../../.cache/rewrite/p3-authored-puppet-events/rust.log) · [ABI 試験](../../.cache/rewrite/p3-authored-puppet-events/native.log) · [SceneBackend 試験](../../.cache/rewrite/p3-authored-puppet-events/app.log) · [通常 CLI](../../.cache/rewrite/p3-authored-puppet-events/cli.log)
+
+同一 Image に通常タイムラインのフレーム0イベントと、負速度の MDLV0019 ループクリップのマーカー2件を設定した。隔離 niri の通常 CLI で、タイムラインのイベント、逆再生の先頭と周回後のマーカーの順に SceneScript が受け取り、期待する位置と色に描画されることを確認した。[SceneBackend 試験](../../.cache/rewrite/p3-mixed-cues/result.log) · [通常 CLI](../../.cache/rewrite/p3-mixed-cues/cli.log)
+
+パペットのマーカー区間は、レイヤーごとに保持した前フレームのクリップ位置と、現在の速度から求めた位置を使う。隔離 niri の通常 CLI で、非ループのクリップを速度0で待機させ、再生中に `rate=1` へ変更すると、0.25秒のマーカーを受け取って Image が表示された。非表示からの復帰やクリップ切替は新しい区間の起点から追跡する。この時点では通常再生にシーン時刻と現在の速度の積を使った。本体の `0x1401fed81–0x1401fed89` は速度を掛けた時間差を渡し、`0x1401a9fd9` で前の位置に加算するため、この時点では速度変更後のクリップ位置が異なった。[通常 CLI](../../.cache/rewrite/p3-puppet-live-rate/cli.log) · [SceneBackend 試験](../../.cache/rewrite/p3-puppet-live-rate/result.log)
+
+ローカルの Workshop PKG 84件から MDL 65件とクリップ78件をエラーなく読み込み、非空のマーカーは0件だった。インストール本体の loose MDL 28件にはアニメーションセクションがなかった。Steam の userdata と compatdata にも追加の MDL・PKG はなかった。[Workshop 走査結果](../../.cache/rewrite/p3-real-puppet-events/workshop-final.log)
+
+Workshop 3232289987 の後髪モデルのクリップ775に、フレーム0の JSON オブジェクト・null・数値・文字列・真偽値と、0.25秒の JSON オブジェクトを追記した。メッシュ・骨格・姿勢キーのバイト列は保持した。原版 build `26168761`（Wine／Xvfb）と隔離 niri の通常 CLI（`--silent`）の両方で、フレーム0の5件が記録順に届くことと、第2引数にバインド先の `origin` が入ることを画素で確認した。速度 +2 では起動直後、−2 では最初の周回直前に0.25秒のマーカーが届いた。いずれも2周分発火し、アニメーションレイヤーを初期非表示にした対照では発火しなかった。作者自身がイベントを設定した MDL と、再生中に非表示を解除した場合の原版挙動は未確認。[比較の検証結果](../../.cache/rewrite/p3-original-puppet-events/verify.log) · [原版の描画記録](../../.cache/rewrite/p3-original-puppet-events/original-value-trace.log) · [通常 CLI の描画記録](../../.cache/rewrite/p3-original-puppet-events/linux-value-trace.log)
+
+通常再生のパペットはレイヤーごとにクリップ時刻を持ち、プロパティ通知後にフレーム間の時間差と速度の積を加える。LWET v6 で同じ時刻を姿勢評価へ渡す。LWMP v17 はマーカーのないクリップにも長さと再生方式を渡す。ABI fixture で一時停止と反転、非ループ端点への正確な到達と一度だけの配送を確認した。隔離 niri の通常 CLI では、停止中の待機時間を含めずに0.25秒のマーカーへ進み、受信後に Image を描画した。非表示中は時計を止め、クリップ ID が変われば時刻0から進める。本体の非表示・差し替え時の状態遷移は未確認。[Rust 試験](../../.cache/rewrite/p3-puppet-clock/rust.log) · [ABI 試験](../../.cache/rewrite/p3-puppet-clock/native.log) · [SceneBackend 試験](../../.cache/rewrite/p3-puppet-clock/app.log) · [通常 CLI](../../.cache/rewrite/p3-puppet-clock/cli.log)
+
+**未解明** — MDLS の非ゼロ件数で読むレコードの全形式、12バイト値と行列の用途、MDLA の追加データ、最終 NUL の後続処理は未検証。本体とパペットの姿勢・合成画素が一致するかも未検証。
+
+#### MDLV0014 と MDLA0006 の実素材（2026-11-14）
+
+Workshop 2832179930 の MDLV0014 3モデルは、先行マスク `0x01800009` と52バイト頂点、MDLS0002、MDLA0002 を使う。Rust でメッシュ・骨・クリップを読み、モデルの SHA-256 と件数を fixture に固定した。
+
+Workshop 3320489297 の Yuuka は MDLS0004 の補助要素2件に対応する MDLA0006 の271キートラックを持つ。主トラックの後のオフセット441470と451234から、フラグ 1／0 とそれぞれ9,756バイトのデータを確認した。Rust は補助要素の行列、各キーの位置・角度・拡大率と元データの範囲を保持する。2番目のトラックは開始位置が (94.61987, −168.3125, 0) で、100フレーム目には (95.924194, −214.49524, 0) に移動する。1番目のトラックは全271フレームで一定だった。本体は `0x1401fef25–0x1401fef7b` で補助トラックを評価し、`0x140200520–0x140200638` で要素別の行列を生成する。`0x140271ad6–0x140271b21` で補助行列の位置を読み、`0x1402723f2–0x140272452` では条件付きで別の階層行列の第4列を更新する。本体の `0x1402626c6–0x1402626ef` は補助要素の先行 u32 を参照キー、後続 u32 をマップ選択に使う。Yuuka の参照値 15 は `ik:true` を持つ `hand-tws` 骨のインデックスと一致する。MDLA の先行 u32 は本体がビットを検査し、要素とトラックの対応付けは記述順で行う。最終的な描画への影響は未確認。MDLE0002 はこの素材では18骨分の64バイト行列列で、MDLA0006 の終了位置の直後にある。Workshop 3464255936 では、MDLS0004 の直後がファイル終端になる2モデルも読めることを確認した。補助トラックが姿勢へ及ぼす効果は未確定。[MDL 試験](../../.cache/rewrite/p3-mdla6/steam.log) · [Workshop 内の読込走査](../../.cache/rewrite/p3-mdla6/inventory-final.log)
+
+描画パスを持たない passthrough 画像と空の Text が評価器登録を妨げず、子の変換に使えることを ABI fixture で確認した。隔離 niri の通常CLIでは 2832179930、3320489297、3464255936 の未加工の素材がいずれも描画された。[ABI 試験](../../.cache/rewrite/p3-mdla6/empty-text-green.log) · [通常CLI](../../.cache/rewrite/p3-mdla6/steam-text-final.log)
+
+Yuuka の補助行列はクリップ107のフレーム0・1・100で作者データと一致した。Rust は MDLS0004 の IK グループと、`0x140262a19–0x140262af1` が読む長さ配列を保持する。Yuuka の骨列は13・14・15。骨14と15の長さの合計は、f32 でルールの距離閾値 2049.11328125 と一致した。2番目の値は距離の下限で、Yuuka では0だった。長さ配列を持たないモデルも読める。`0x140272334–0x140272452` の位置更新は、通常分岐を通ったルールの件数が正の場合に行う。Yuuka には該当ルールが1件ある。実行時に選ばれる距離分岐と最終姿勢の変化量は未確認。[MDL と補助行列の試験](../../.cache/rewrite/p3-ik-distance/directions-final.log)
+
+長さ配列は loader の引数から model object の `+0xe0` に置かれ、`0x140203797–0x1402037a6` が同じ配列を solver に渡す。solver は `0x140271da3–0x140271ddc` で骨列のインデックスを使って長さを読む。Rust は長さ配列に続く方向の一覧も保持する。Yuuka で骨13から14、骨14から15の方向を照合し、一覧がセクション末尾を越える入力を拒否することを fixture で確認した。
+
+再生セッションの CPU 予算に、保持する骨長・方向レコード・IK グループとルールの配列を計上する。合成入力の追加割り当てが計上されることを試験した。Yuuka の読込試験も再実行した。IK の姿勢評価は後述の3骨チェーンで接続した。[予算試験](../../.cache/rewrite/p3-ik-distance/payload-green.log) · [Yuuka の読込試験](../../.cache/rewrite/p3-ik-distance/yuuka-recheck.log)
+
+本体の `0x140200520–0x140200638` は補助要素の quaternion を行列に変換し、第4列に平行移動を置く。Rust の補助行列もスケールを適用せず、非一様スケールを持つ合成入力で90度回転とキー間の平行移動を確認した。Yuuka の Scene ではレイヤー `Arm` が clip 107 を既定で有効にし、速度は0.7。作者キーから IK 適用前の階層を再構成すると、全271フレームで骨13から補助目標までの距離は1005.41〜1024.83で、到達閾値2049.11を下回った。本体は到達可能分岐でチェーンを逆方向・順方向に更新し、先端と目標の距離の二乗が0.1以下で収束、最大10回で打ち切る（`0x140272c94–0x140272de8`）。方向制約と更新後の回転・子孫への伝播は照合が残る。[合成試験](../../.cache/rewrite/p3-ik-distance/aux-matrix-green.log) · [実素材試験](../../.cache/rewrite/p3-ik-distance/aux-matrix-yuuka.log)
+
+本体の `0x140271c88–0x140271d06` は補助目標から曲がり方向を指定する補助点へのベクトルを、始点から補助目標への軸に垂直な平面に投影し、`0x1402720e5–0x14027221d` は位置の逆方向更新で平面への投影と反射を行う。固定 root の3骨を使う参照計算で、合成入力の逆向きの曲がりが1回で反転した。実素材の全271キーでは骨長を保ち、先端の距離の二乗が0.1以下になるまで最大5回かかった。この計算は追加の方向制約が無効という仮定を置く。本体の `0x1402731aa–0x140273489` は別配列に保持した基底に補正回転を右から掛け、位置を保持する。基底は `0x1401fc292–0x1401fc462` で組み立てた bind 階層からコピーされる。末端骨と通常評価の最終頂点は次段落に記録する。[合成試験](../../.cache/rewrite/p3-ik-distance/chain-fixtures-final.log) · [実素材試験](../../.cache/rewrite/p3-ik-distance/chain-yuuka-final.log)
+
+Rust の通常評価で、Yuuka と同じ単一・分岐なしの3骨チェーンを、レイヤー評価と逆 bind 行列の適用の間に解く。到達範囲内では固定した基部から反復し、範囲外では目標から骨長に沿って逆方向に配置し、前進処理で根を元の位置へ戻す。末端骨の補助基底、親基底のコピー、距離による補間は `0x1402734c2–0x1402737ad` の分岐に従う。Yuuka の骨15は `ikr:true`、`ikrd:25` で、`ikfe` がない。実素材のフレーム100では、末端だけに重みを持つ2頂点で位置と向きを確認した。未加工の Yuuka を含む Workshop 3素材を通常 CLI で表示した。複数ルールの合成は後述する。特殊な子骨への伝播と、複数アニメーションレイヤーでの本体との照合は残る。[通常 CLI](../../.cache/rewrite/p3-ik-distance/pose-cli-final.log) · [実素材試験](../../.cache/rewrite/p3-ik-distance/pose-green.log) · [チェーンの合成試験](../../.cache/rewrite/p3-ik-distance/solver-rust-final.log)
+
+補助トラックの加算基準は MDLS の補助行列を使う。本体は `0x1401ff8c9–0x1401ff8e1` でこの基準を渡す。末端基底の直接適用では `0x140214eb0` の近似正規化を再現した。通常の子骨は `0x140200c36–0x140200dc5` と同じく補正後の親とローカル行列を掛ける。Yuuka の派生 fixture で加算基準と末端に追加した子骨の頂点位置を確認した。元の Yuuka にはチェーン外の子がない。特殊フラグを持つ子骨と、MDLA 補助トラックフラグから最終適用マスクへの変換は未確認。[実素材と派生 fixture](../../.cache/rewrite/p3-ik-distance/propagation-real.log) · [通常 CLI](../../.cache/rewrite/p3-ik-distance/propagation-cli.log)
+
+3骨チェーンの中間関節は、`ikce` と `ikrminl`／`ikrmaxl` に従い、入射骨を基準に逆方向・順方向の両方で角度を制限する（`0x14026df30–0x14026e339`）。補助目標が距離下限より近い場合は基部から下限まで押し出し、収束は元の補助目標との距離で判定する（`0x140271b8a–0x140271bd7`、`0x140272c94–0x140272d1f`）。ポールを持たない場合は投影・反射を省く。Yuuka の派生 fixture で距離下限を2200にしたときの、到達範囲内に収まる末端の位置と、許容角0にした中間関節で骨列が直線になることを確認した。方向がゼロ長のときは、有限な姿勢を保つ処理を選んだ。[ソルバー試験](../../.cache/rewrite/p3-ik-distance/limits-solver.log) · [実素材と派生 fixture](../../.cache/rewrite/p3-ik-distance/limits-real.log)
+
+影響する骨が重ならない IK グループは、基部の骨順に通常評価する。本体はグループの基部を評価した時点で solver を呼ぶ（`0x1402037a6`）。合成 fixture で独立した2チェーンの末端位置、フレーム作業枠の上限、片方がもう片方の子孫に入る場合の扱いを確認した。準備済みグループと子孫のインデックスもセッションの CPU 予算に計上する。同じ subgroup の複数ルールは本体で記述順に固定係数 `1/N` の slerp を繰り返す（`0x140273804–0x140273cae`）。親子階層でつながる別グループの評価は後述する。[合成 fixture](../../.cache/rewrite/p3-ik-distance/multigroup-related.log) · [実素材](../../.cache/rewrite/p3-ik-distance/multigroup-real.log)
+
+同じ根から分岐する3骨チェーンの複数ルールは、逆順の後退処理と記述順の前進処理をグループ単位で繰り返す。各前進ルールでは親を持つ共通根を元の位置に戻す（`0x140272a26–0x140272a58`）。最後に記述順の slerp を根の bind world 基底へ適用する。合成 fixture は2末端の位置と、ルール順の反転で根の角度が ±22.5 度に変わることを確認する。単一ルールにも同じ前進処理を適用し、到達範囲外でも根を固定する。通常 CLI で未加工の Yuuka を含む3素材を描画した。複数サブグループの評価は後述する。[合成 fixture](../../.cache/rewrite/p3-ik-distance/shared-root-related.log) · [実素材](../../.cache/rewrite/p3-ik-distance/shared-root-real.log) · [通常 CLI](../../.cache/rewrite/p3-ik-distance/shared-root-cli.log)
+
+中間骨を共有し末端が異なる3骨ルールは、同じ位置配列に後退・前進の結果を書き戻す。収束判定は各ルールの前進直後に行い（`0x140272c94–0x140272d1f`）、最終基底は共有する最終位置から記述順に作る（`0x140272ea0–0x140273489`）。合成 fixture で後続ルールが先行ルールによる中間位置を使うことと、共有中間骨の基底を最後のルールが決めることを頂点で確認した。同じ末端へのルールも記述順に処理し、根の回転合成ではルールごとの寄与を保持する。同じ3骨・補助目標を参照する2ルールで、末端の位置と基底、および単独なら90度の根の回転が67.5度になることを合成 fixture で確認した。[合成 fixture](../../.cache/rewrite/p3-ik-distance/shared-tip-related.log) · [実素材](../../.cache/rewrite/p3-ik-distance/shared-tip-real.log) · [通常 CLI](../../.cache/rewrite/p3-ik-distance/shared-tip-cli.log)
+
+1つの IK グループ内の複数サブグループは、共有位置に後退結果を逆順で書き、サブグループごとに根の位置を平均する（`0x140272334–0x140272452`）。前進は記述順で、親を持つグループ根だけを元の位置に戻し、ほかの根は共有位置を使う（`0x140272a26–0x140272a70`）。合成 fixture で両方の根の扱い、平均位置、共有骨の更新順を頂点で確認した。対象は補助目標を使う3骨ルールで、特殊ルールは未接続。[合成 fixture](../../.cache/rewrite/p3-ik-distance/subgroups-related.log) · [実素材](../../.cache/rewrite/p3-ik-distance/subgroups-real.log) · [共有骨](../../.cache/rewrite/p3-ik-distance/subgroups-shared.log) · [通常 CLI の再試験](../../.cache/rewrite/p3-ik-distance/subgroups-cli-final.log)
+
+チェーン自体は別で、親側のチェーンの子孫に別グループがある場合も、骨順に評価する。Rust は親側の補正後に子孫の world 行列を更新し、その位置で後続グループを解く。親側の末端に子側をつないだ fixture では、親側の末端位置を保ち、子側の末端が親の補正を受けた位置へ移ることを確認した。本体の骨ループは補正後の親行列から通常の子骨を更新する（`0x140200c36–0x140200dc5`）。本体では未評価の骨の world 位置が前フレームから残る場合があり（`0x1401fdfef–0x1401fe038`）、Rust の同一フレームから再構築する初期姿勢との比較は未実施。別グループがチェーン骨を直接共有する場合も未接続。[合成 fixture](../../.cache/rewrite/p3-ik-distance/nested-group-related.log) · [実素材](../../.cache/rewrite/p3-ik-distance/nested-group-real.log)
+
+本体の MDL loader は根骨ごとに IK グループ番号を記述順で上書きし（`0x140262ccb–0x140262d0e`）、骨の評価時はその番号のグループを呼ぶ（`0x14020365b–0x1402037a6`）。Rust も根骨ごとに最後のグループを選ぶ。同じ根とチェーンを指定し、距離下限が異なる2グループを入れ替える fixture で末端頂点の変化を確認した。隔離 niri では Yuuka を含む未加工の Workshop 3素材を通常 CLI から描画した。選ばれなかったグループだけに属する IK 子骨の行列保持と、根の異なるグループが同じチェーン骨を使う場合は未対応。[関連試験](../../.cache/rewrite/p3-ik-root-selection/green.log) · [実素材の回帰試験](../../.cache/rewrite/p3-ik-root-selection/workshop.log) · [通常 CLI](../../.cache/rewrite/p3-ik-root-selection/cli.log)
 
 #### sora の基準姿勢と MDLS0002 末尾配列の利用先
 
 同じ build `26168761` と sora 素材を使用。以下のオフセットは MDL 先頭からの10進値で、骨番号は0始まり。
 
 - 本体の `0x1401d6e20–0x1401d6f45` は親の合成済み行列とローカル行列を掛ける。sora のデータを当てはめると候補の別配列は空なので、`0x1401d6e40` で主骨行列（`186421 + 78 × 骨番号`）を選ぶ。`0x1401d6f83` で合成結果を逆行列関数 `0x14005f730` に渡す。別経路の `0x1401d43cd` では逆行列と現在の骨行列を合成する。現行 Rust も主骨行列から逆バインドを作り、現在のワールド行列と掛ける。[Rust の逆バインド生成](../../crates/scene/src/input/mdl.rs) · [Rust のスキニング](../../crates/scene/src/evaluation/puppet.rs)
-- 末尾の64バイト列（`187035 + 64 × 骨番号`）は主骨行列と6骨でバイト一致する。骨4の X 移動は主骨 `186781` の −1749.0742 に対し末尾 `187339` で −259.6343、骨5は主骨 `186859` の −1106.3613 に対し末尾 `187403` で −114.8583。両クリップの先頭キーを8骨分照合し、末尾側の行列と平行移動・回転・スケールが一致した。アニメーション側の基準姿勢とみられるが、格納後の参照命令や加算レイヤーでの利用は未確認。
+- 末尾の64バイト列（`187035 + 64 × 骨番号`）は主骨行列と6骨でバイト一致する。骨4の X 移動は主骨 `186781` の −1749.0742 に対し末尾 `187339` で −259.6343、骨5は主骨 `186859` の −1106.3613 に対し末尾 `187403` で −114.8583。両クリップの先頭キーを8骨分照合し、末尾側の行列と平行移動・回転・スケールが一致した。本体はローダー引数の `+0x48`（実行時オブジェクトの `+0x50`）へ直接格納する（`0x1401fbec4–0x1401fbedd`、`0x140262454`、`0x140262749–0x1402627d2`）。`0x1401fe309` が行列を読み、分解した姿勢を `0x1401ff874` が加算の参照値として渡す。Rust は主骨行列を逆 bind に使い、加算レイヤーの差分には末尾行列を使う。合成 fixture では先頭キー、末尾行列、描画用の逆 bind を区別して頂点で確認した。初回の部分ブレンドと加算も、分解済みの参照姿勢から始まる（`0x1401fee94–0x1401fee9b`、`0x1401ff32d–0x1401ff38e`、`0x1401ff837–0x1401ff874`）。参照列が空なら本体は主骨行列を分解する（`0x1401fe2d3–0x1401fe315`）。Rust は構造化 MDLV0014／0017／0019 の加算でもこの分岐を使う。[関連試験](../../.cache/rewrite/p3-ik-distance/mdls-partial-green.log) · [実素材試験](../../.cache/rewrite/p3-ik-distance/mdls-partial-real.log) · [sora の通常 CLI](../../.cache/rewrite/p3-ik-distance/reference-sora/cli.log)
 - 末尾の76バイト列（`187556 + 76 × 骨番号`）は `0x1401d70ed–0x1401d71fb` で先頭の float 成分と後続行列を読み、階層合成行列と組み合わせて座標を計算する。座標判定後の `0x1401d7437` は対象レコードに骨番号を書き込む。別経路の `0x1401d4920–0x1401d4986` と `0x1401d4ab8–0x1401d4aca` も先頭3 float と後続行列を演算に使う。骨に紐づく判定領域の候補で、各 float の用途と最終頂点への寄与は未確認。
 
 上記は命令と素材バイト列の照合結果。sora の実行時の到達経路、最終頂点、本体との画素互換は未検証。

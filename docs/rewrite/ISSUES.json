@@ -2,6 +2,7 @@
   "repository": "Almamu/linux-wallpaperengine",
   "snapshot_date": "2026-11-12",
   "scope": "Open issues selected for concrete upstream reproduction consistent with current code. Excluded issues are archived separately and are not completion requirements.",
+  "local_verification_scope": "未コミット変更を含む現在の通常 Rust CLI。旧経路の証拠は明記する。upstream_findings と selection.reason は選定時の調査・判断で、現在の判定・根拠は local_verification、残件は wait_reason を参照する。",
   "issues": [
     {
       "number": 169,
@@ -33,7 +34,7 @@
       "reproduction": "Nobara Wayland で --screen-root HDMI-1 1319209973、次に Arch Xorg の別報告を単独で試す。",
       "environment": "Nobara/Fedora 37 系 Wayland v3。別報告は Arch Xorg、af72b81、PulseAudio 16.1。",
       "upstream_findings": "Wayland 本文には have 3 wanted 4 が明示され、現行 WaylandOutputViewport に 4 固定が残る。Arch のログは音声接続失敗で wl_output エラーを含まない。",
-      "wait_reason": "v3 での出力名解決を検証し、Arch のハングはスタックを取得して関連を判定する。",
+      "wait_reason": "実機 v3 と別報告の Arch ハングを確認する。旧 C++ の固定 v4 bind は残る。",
       "review_basis": {
         "source_sha256": "defd63289355f2ea844654a807bad1e561112c8d256ea15c66cbe45e0eb34cbc",
         "comment_count": 2,
@@ -52,6 +53,15 @@
         "reason": "wl_output v3にv4を要求する明示的エラーと現行の固定bindが一致する。",
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
+      },
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "partially_resolved",
+        "confirmed": "Rust の wl_output v3 bind・xdg-output 名解決・名前不在診断は模擬 compositor で検証済み。",
+        "evidence": [
+          "../../.cache/rewrite/p2-platform-wayland/RESULTS.md",
+          "../../crates/platform/src/wayland/wire_tests.rs"
+        ]
       }
     },
     {
@@ -79,7 +89,7 @@
       "reproduction": "Hyprland の HDMI-A-1 で通常の DPMS off/on と TV 電源による wl_output 消失・復帰を比較し、単画面と span で繰り返す。",
       "environment": "Arch 6.18.2、Hyprland。追試は Hyprland 0.56.2、Omarchy、NVIDIA、r678.bee233a。",
       "upstream_findings": "追試では DPMS で正常、出力消失で layer surface が閉じる。現行 onLayerClose は viewport を破棄、global_remove は TODO、再出現時は viewport 生成のみで setupOutputLayerSurfaces は起動時。#668 は open で最終面の終了案。",
-      "wait_reason": "登録解除・同名出力の復帰・span 再計算を Wayland 実機で確認する。",
+      "wait_reason": "製品で物理切断・同名復帰・span 再計算を検証する。",
       "review_basis": {
         "source_sha256": "04209c96cb7b95fdcffa093a6cf0ebc91695d365165a7d26de94f3190263537a",
         "comment_count": 2,
@@ -97,6 +107,15 @@
         "reason": "出力消失とDPMSを比較した追試があり、現行の出力削除・再接続処理にも未処理経路が残る。",
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
+      },
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "partially_resolved",
+        "confirmed": "Rust の出力破棄・再登録と再接続制御、模擬イベントの検証は実装済み。",
+        "evidence": [
+          "../../crates/platform/src/wayland/client.rs",
+          "../../crates/app/src/daemon/execution.rs"
+        ]
       }
     },
     {
@@ -126,8 +145,8 @@
       "present_in_snapshot": true,
       "reproduction": "本文の--screen-root DP-3 --bg 3596485909で起動し、初期再生数と曲遷移を記録。音声制御scriptのinit/updateとplay/pause/stop呼出しを分離確認する。",
       "environment": "Kubuntu 25.10、Hyprland Wayland。",
-      "upstream_findings": "ログのscriptはgetChildrenで音声を列挙しstopAllSongs後に1曲をplayする。維持者は当時JS未対応と説明。現行にはSceneScriptはあるがCSoundはScriptableObjectを継承せず、各音声をストリームへ登録する。SceneObjectのgetLayerはScriptableObjectのみを返すため、音声レイヤーAPIの未対応をJS一般の有無と分ける。",
-      "wait_reason": "音声レイヤーAPIと初期再生規則を定義し、複数音声の最小fixtureで同時再生を再現する。GLEW/MP3 timestamp警告だけを主因と断定しない。",
+      "upstream_findings": "ログのscriptはgetChildrenで音声を列挙しstopAllSongs後に1曲をplayする。維持者は当時JS未対応と説明。選定時の旧実装にはSceneScriptはあったがCSoundはScriptableObjectを継承せず、各音声をストリームへ登録していた。SceneObjectのgetLayerはScriptableObjectのみを返すため、音声レイヤーAPIの未対応をJS一般の有無と分けた。現在の実装・検証結果はlocal_verificationを参照する。",
+      "wait_reason": "順次再生・pause/stop・曲送り・ループ設定の受け入れは残る。同一 Sound の複数ファイルは同時登録する。",
       "review_basis": {
         "source_sha256": "318414272710d9abac0cd18da4242f208cff5c8e3685ab0b8bc62128faab8d0d",
         "comment_count": 1,
@@ -140,9 +159,18 @@
       "selection": {
         "status": "included",
         "category": "reproducible_bug",
-        "reason": "3596485909の起動コマンド・音声制御script・同時再生の結果があり、現行CSoundは該当script APIを提供しない。",
+        "reason": "3596485909の起動コマンド・音声制御script・同時再生の結果があり、選定時の旧CSoundは該当script APIを提供しなかった。",
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
+      },
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "partially_resolved",
+        "confirmed": "Sound は ScriptableObject を継承し、play() は通常 CLI のイベントから PCM 出力まで確認済み。",
+        "evidence": [
+          "../../src/WallpaperEngine/Render/Objects/CSound.cpp",
+          "../../.cache/rewrite/p3-live-timeline/authored-payload-cli.log"
+        ]
       }
     },
     {
@@ -171,7 +199,7 @@
       "reproduction": "3005368270 と 3314492008 で screenshot-delay 5/10/20 と初回 decoded frame の時点を記録し、Intel と dGPU で JPEG の画素・寸法を比較する。",
       "environment": "Arch/CachyOS、Niri/Hyprland Wayland、Intel iGPU、NVIDIA hybrid、AMD の成功例。",
       "upstream_findings": "上流では黒または乱れた撮影画像、3840×2160素材から4096×2304の出力が報告され、待機上限を外して10フレーム以上で成功した追試がある。ローカルでは5フレーム上限を撤廃し、指定フレーム数と初回動画描画の両方を待つよう修正した。",
-      "wait_reason": "上流のWorkshop素材と実GPU、複数画面で出力寸法を確認する。",
+      "wait_reason": "Rust 通常 CLI の Screenshot dispatch と動画撮影を接続し、複数画面の寸法を検証する。",
       "review_basis": {
         "source_sha256": "55c4ee3ee01e14cf360d280cbd4b928aea29349348234c6db1673ba390139722",
         "comment_count": 6,
@@ -196,7 +224,16 @@
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
       },
-      "local_validation": "Xvfb／Mesaの統合バイナリで、D-Bus不在のまま動画撮影3テストが通過。5/10/20フレーム待機、delay=0の初回フレーム待ち、デコード不能時に撮影しないこと、80×48動画から160×96 BMPの寸法・画素を確認。Workshop素材、Wayland、実GPU、複数画面の合成寸法は未検証。"
+      "local_validation": "Xvfb／Mesaの統合バイナリで、D-Bus不在のまま動画撮影3テストが通過。5/10/20フレーム待機、delay=0の初回フレーム待ち、デコード不能時に撮影しないこと、80×48動画から160×96 BMPの寸法・画素を確認。Workshop素材、Wayland、実GPU、複数画面の合成寸法は未検証。",
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "partially_resolved",
+        "confirmed": "旧 C++ の初回動画フレーム準備待ちと撮影は fixture で検証済み。",
+        "evidence": [
+          "../../tests/rewrite/test_video_screenshot.py",
+          "../../crates/app/src/main.rs"
+        ]
+      }
     },
     {
       "number": 626,
@@ -219,7 +256,7 @@
       "reproduction": "2844426226 と 3796026374 を起動し、後者は --set-property intro=3 も使って、読込・bind pose・neck movement を確認する。",
       "environment": "Arch Hyprland Wayland。追加は Omarchy、Hyprland 0.56.2、RTX 4090、b016d7d1。",
       "upstream_findings": "現行 PuppetParser は MDLV0013/0021/0023 の重みと MDLS を解釈し、CImage は skinPuppet を実行する。0019 は未受理。コメントの 0023 の旧実装で静止頂点になる原因は現行構成と異なる。",
-      "wait_reason": "0019 のバイナリ fixture と 0023 の bind pose 比較を準備し、intro の SceneScript エラーは個別に扱う。",
+      "wait_reason": "別素材3796026374の頭部追従と intro を検証する。旧 C++ 同期パーサーは0019未対応。Coffee Break の全画素一致は別の比較項目とする。",
       "review_basis": {
         "source_sha256": "a3413daadde35543bfbafb648bc5556974ccd206a45b3816b66f4587981b7cb4",
         "comment_count": 1,
@@ -239,6 +276,16 @@
         "reason": "MDLV0019モデルの分離表示に再現素材とログがあり、現行PuppetParserも同形式を受理しない。#661を同形式の関連報告として統合する。",
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
+      },
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "partially_resolved",
+        "confirmed": "Coffee Break 2844426226 の MDLV0019 未対応と髪・顔の分離は、現在の通常 CLI で既存変更による解消確認済み。",
+        "evidence": [
+          "VALIDATION.md#coffee-break-の実素材検証2026-11-15",
+          "../../.cache/rewrite/p3-coffee-break/cli-id.log",
+          "../../crates/scene/tests/input_mdl.rs"
+        ]
       }
     },
     {
@@ -262,7 +309,7 @@
       "reproduction": "b016d7d1 と現行配布物で最小 Web を起動し、ELF の NEEDED 順と CEF 初期化結果を比較する。",
       "environment": "Arch glibc 2.43、Plasma 6.6.4 Wayland、CEF 135.0.17。追加は Mint 22.3/Cinnamon X11/GCC 13。",
       "upstream_findings": "両報告は共有ライブラリ化後の CEF/libc 順序と LD_PRELOAD による改善を示す。現行 CMake は libcef_lib を共有本体へリンクし、実行ファイルは本体 lib を直接リンクする。ローカル Xvfb の固定 Web 成功は別のリンク環境。",
-      "wait_reason": "報告環境の ELF 依存と P2 の CEF 専用プロセスの起動契約を確認する。",
+      "wait_reason": "報告された Arch/Ubuntu 配布ビルドの ELF 依存と起動条件を検証する。",
       "review_basis": {
         "source_sha256": "d3ff7b77ec9ae50c358820807489e474ce8c44ec3b6995f233f431e2ada78e59",
         "comment_count": 1,
@@ -280,6 +327,14 @@
         "reason": "指定CEF環境で起動SIGTRAPとLD_PRELOADによる改善の複数報告があり、現行のリンク構成とも整合する。",
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
+      },
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "partially_resolved",
+        "confirmed": "CEF を別 host へ分離し、Nix 固定 host は LD_PRELOAD・LD_LIBRARY_PATH を外して実描画・終了を検証済み。",
+        "evidence": [
+          "../../.cache/rewrite/p2-web-host-nix/RESULTS.md"
+        ]
       }
     },
     {
@@ -304,7 +359,7 @@
       "reproduction": "スペクトラム反応素材に急な音を入力し、同一時計で音の開始と輝度の30%閾値を測り、30/60fps で捕捉キューと描画時間を比較する。",
       "environment": "Arch/Omarchy 7.1.8、Hyprland Wayland、PipeWire 1.6.8、Focusrite Scarlett 18i16、r627。",
       "upstream_findings": "報告時のmainloop処理は描画フレームごとに非ブロッキングiterate 1回。現行Capture::updateは最大32回の非ブロッキング反復へ変更済み。fragsizeはpa_bytes_per_second / 10（100ms）、maxlengthはfragsize + pa_bytes_per_second * 750 / 100（合計7.6秒相当）のままで、10ms/750msの受け入れ条件は未達。報告の146ms、fragsizeのみ2287ms、両方30msは報告者の計測であり、現行実装の遅延・backlogは未検証。",
-      "wait_reason": "時刻同期で音声捕捉と per-frame 平滑化を分け、負荷と長時間の backlog を P2 で確認する。",
+      "wait_reason": "recorder の100ms・7.6秒設定が残る。10ms/750ms条件と長時間 backlog を測定・是正する。",
       "review_basis": {
         "source_sha256": "73d02d4c83bc66d05cb552ab7c1c4030aa7f377dff762f850ffd2526612ca1f9",
         "comment_count": 0,
@@ -321,6 +376,15 @@
         "reason": "録音バッファとmainloop処理を変えた上流の比較測定がある。現行ではmainloopは上限付き反復へ変更済みだが、fragsize/maxlengthの計算は未修正で、遅延の受け入れ証拠も未取得のため採用を維持する。",
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
+      },
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "unresolved",
+        "confirmed": "通常 CLI の音声反応とキャプチャの切替・解放は確認済みだが、報告された低遅延要件の解消ではない。",
+        "evidence": [
+          "../../src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp",
+          "../../tests/rewrite/test_scene_audio_capture.py"
+        ]
       }
     },
     {
@@ -346,7 +410,7 @@
       "reproduction": "Workshop 3113287126 を b016d7d1 と移行版で描画し、2つの MDLV0017 モデルをロードしたログと同時刻の描画を比較する。",
       "environment": "Arch Linux 7.2.2、Niri Wayland、Radeon 680M、Mesa 26.2.2。",
       "upstream_findings": "許可リスト追加で頂点数は得られたが描画は崩れた。未マージの #688 には MDLV 17 以降の mesh 読込分岐がある。未マージでクローズされた #625 と P0 のパッチは MDLV0017 を扱わない。",
-      "wait_reason": "元の2モデルのレイアウトとアニメーションを実素材で検証する必要がある。",
+      "wait_reason": "作品3113287126の骨付き2モデルを入手し、読込・評価・描画を検証する。",
       "related_issues": [
         626,
         661,
@@ -358,6 +422,15 @@
         "reason": "MDLV0017の具体的モデルと頂点/描画の試験結果があり、現行PuppetParserも同形式を受理しない。",
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
+      },
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "implemented_unverified",
+        "confirmed": "Rust は MDLV0017 の既知形式を受理する。合成入力と骨なしの実 camera を検証済み。",
+        "evidence": [
+          "../../crates/scene/src/input/mdl.rs",
+          "../../crates/scene/tests/input_mdl.rs"
+        ]
       }
     },
     {
@@ -384,7 +457,7 @@
       "reproduction": "CEF で Web 壁紙を起動し、5120×1440 で --fps 30 の描画・停止を反復する。CWAV Engine 1509243786 と Audio Visualizer 893418273 で画像ファイルのプロパティ、音声連動、通常撮影、停止後の一時プロファイルを確認する。",
       "environment": "b016d7d1／3c674782、CachyOS、Hyprland Wayland、RTX 3080／610.57.04、CEF 135.0.17。",
       "upstream_findings": "P0でWeb終了処理は変更済み。今回のローカル修正ではCEFのwindowless_frame_rateを1～60FPSへclampし、低FPS指定の60FPSへの引き上げを解消した。撮影はメインページのロード後に受け取った描画を待つ。旧停止クラッシュとfile://アクセスは今回の対象外。",
-      "wait_reason": "実GPUでの描画頻度・負荷比較は未検証。ロード後に実行される任意の非同期JavaScript処理の完了は撮影準備の保証に含めない。",
+      "wait_reason": "Rust 通常 CLI は30/60 FPSのみ。低 FPS 指定の製品接続と実 GPU 上の描画頻度・負荷を検証する。",
       "related_issues": [
         628,
         629,
@@ -401,6 +474,16 @@
         "excluded_symptoms": [
           "P0で変更済みの停止時クラッシュ",
           "file://アクセスの互換性・権限要件"
+        ]
+      },
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "partially_resolved",
+        "confirmed": "CEF host へ1〜60 FPSの範囲で指定し、旧製品の低 FPS fixture を検証済み。",
+        "evidence": [
+          "../../crates/media/src/web/session.rs",
+          "../../tests/rewrite/test_web_runtime.py",
+          "../../crates/app/src/render/scene_backend.rs"
         ]
       }
     },
@@ -430,13 +513,22 @@
       "reproduction": "Workshop 3627075303 の時計を同一時刻で scale 1.0／0.5 にして撮影し、3825275744 でも元の複数の縮小率とスクリプト変更を比較する。",
       "environment": "Omarchy 4.5.0、Hyprland 0.56.2 Wayland、RTX 4090／615.78.08。a0ddce5 と #716 ベースの報告画像。",
       "upstream_findings": "#720 は #716 の上に積まれた未マージの draft。#714 は y 方向の別件。",
-      "wait_reason": "時刻と解像度を固定した実素材の再計測が必要。",
+      "wait_reason": "スクリプトによる動的縮小と報告作品は未検証。原版との DPI・アンカーによる絶対寸法・配置差は別の残件。",
       "selection": {
         "status": "included",
         "category": "reproducible_bug",
-        "reason": "3825275744と3627075303でscale変更前後の撮影比較が報告されている。P0の親変換変更後もcomputeEffectivePixelSizeの逆数補正と同じscaleのモデル適用が残り、縮小相殺の条件が整合する。",
+        "reason": "3825275744と3627075303でscale変更前後の撮影比較が報告されている。選定時のP0親変換変更後もcomputeEffectivePixelSizeの逆数補正と同じscaleのモデル適用が残り、縮小相殺の条件が整合する。",
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
+      },
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "partially_resolved",
+        "confirmed": "親 scale 0.5 でも Text が縮まない症状は解消確認済み。逆数補正削除後、字形が16 pxから8 pxへ縮む。",
+        "evidence": [
+          "../../.cache/rewrite/p3-parented-text/original/geometry.log",
+          "../../tests/rewrite/test_scene_shader_timeline.py"
+        ]
       }
     },
     {
@@ -461,7 +553,7 @@
       "reproduction": "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/bus で任意の壁紙を --screen-root 起動し、到達可能な bus でも同じ壁紙を起動する。",
       "environment": "a0ddce5、Arch／Hyprland、または Ubuntu 24.04 コンテナーと headless Sway。",
       "upstream_findings": "修正前はDBusMediaSourceの接続失敗が起動全体へ伝播した。ローカルでは接続処理を専用スレッドへ移し、失敗を診断して空のメディア状態のまま描画を継続する。",
-      "wait_reason": "実デスクトップのMPRISプレーヤーとの連携は未検証。",
+      "wait_reason": "明示的なバス不在での製品描画を確認する。Rust 通常 CLI に MPRIS 取得・メディア更新と利用不可診断を接続し、実プレーヤーで確認する。",
       "related_issues": [
         737
       ],
@@ -472,7 +564,16 @@
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
       },
-      "local_validation": "専用CTestのbus不在・private busの2ケースが通過。統合バイナリでもDBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/wallpaperengine-test-busのまま動画撮影3ケースが通過し、期待画素・寸法と終了コード0を確認。"
+      "local_validation": "専用CTestのbus不在・private busの2ケースが通過。統合バイナリでもDBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/wallpaperengine-test-busのまま動画撮影3ケースが通過し、期待画素・寸法と終了コード0を確認。",
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "partially_resolved",
+        "confirmed": "旧 C++ の D-Bus 不在処理・非同期取得は実装済み。Rust 通常再生は D-Bus アドレス未設定の隔離環境で描画済みだが、バス接続先の不存在を検証した試験ではない。",
+        "evidence": [
+          "../../src/WallpaperEngine/Media/DBusMediaSource.cpp",
+          "../../src/WallpaperEngine/ABI/Scene.cpp"
+        ]
+      }
     },
     {
       "number": 727,
@@ -494,7 +595,7 @@
       "reproduction": "Web 壁紙2件以上で timer プレイリストを作り、delay:15／timeunit:seconds で開始する。window と --screen-root で2回以上切り替え、分・時間の単位も時刻を注入して確認する。",
       "environment": "Fedora 44、Plasma 6.8.2 Wayland、RTX 3060／615.78.08、2026-11-01 の配布バイナリ、GUI 0.4.12 が出力する config.json。",
       "upstream_findings": "現行はplaylistのtimeunitを読み取らず、切替時刻をstd::chrono::minutesで設定する。Web切替の解放処理はP0で変更済みで、当該クラッシュを現在も残ると判断しない。",
-      "wait_reason": "秒/分の設定を固定したplaylistで切替時刻を検証する。Web終了クラッシュは今回の採用対象に含めない。",
+      "wait_reason": "通常 CLI の desktop playlist は拒否される。再生・切替へ接続し、秒と分の切替時刻を検証する。",
       "related_issues": [
         680,
         468
@@ -508,6 +609,16 @@
         "local_reproduction": "not_run_in_this_selection",
         "excluded_symptoms": [
           "P0で変更済みのWeb切替時クラッシュ"
+        ]
+      },
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "partially_resolved",
+        "confirmed": "Rust の秒・分・時の単位変換と filesystem テストは実装済み。",
+        "evidence": [
+          "../../crates/app/src/playlist.rs",
+          "../../crates/app/tests/filesystem.rs",
+          "../../crates/app/src/cli.rs"
         ]
       }
     },
@@ -532,17 +643,26 @@
       "present_in_snapshot": true,
       "reproduction": "Workshop 3299228616 を起動し、clocklocation と言語を切り替える。親が非表示で自身は表示設定の画像・テキスト・パーティクルを持つ最小シーンも使う。",
       "environment": "a0ddce58、Omarchy／Hyprland 0.56.2 Wayland、Intel HD 530。",
-      "upstream_findings": "#688 の差分にグループ可視性を調べる処理があるが未マージ。現行の画像・テキスト・パーティクルは自身の visible を確認する。",
-      "wait_reason": "元素材の言語と位置の全組合せ、および複数階層の fixture が必要。",
+      "upstream_findings": "#688 の差分にグループ可視性を調べる処理があるが未マージ。選定時の旧C++の画像・テキスト・パーティクルは自身の visible を確認する。",
+      "wait_reason": "元作品3299228616の言語・位置の組合せによるグループ選択を検証する。",
       "related_issues": [
         735
       ],
       "selection": {
         "status": "included",
         "category": "reproducible_bug",
-        "reason": "3299228616の隠れた親の下にある子の重複描画が具体的に報告され、現行も各renderは自身のvisibleのみ確認する。P0のresolveTransformは変換のみで可視性の継承を実装していない。",
+        "reason": "3299228616の隠れた親の下にある子の重複描画が具体的に報告され、選定時の旧C++も各renderは自身のvisibleのみ確認する。P0のresolveTransformは変換のみで可視性の継承を実装していない。",
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
+      },
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "partially_resolved",
+        "confirmed": "祖先の非表示が子へ伝播しない症状は、Image/Text と Particle の通常再生で解消確認済み。複数階層と表示復帰も fixture で確認済み。",
+        "evidence": [
+          "../../crates/scene/tests/evaluation_hierarchy.rs",
+          "../../.cache/rewrite/p3-particle-hierarchy/cli.log"
+        ]
       }
     },
     {
@@ -568,7 +688,7 @@
       "reproduction": "Workshop 3651484075／3299228616 を起動する。Vec2/3/4 の add、copy、length、normalize と、型の異なる受け手・引数を SceneScript のテストで実行する。",
       "environment": "a0ddce58、Omarchy／Hyprland Wayland、QuickJS-NG。",
       "upstream_findings": "#688 の差分にはベクトルのプロトタイプ検索と一部の TypeError がある。未マージで、他のネイティブコールバックを含む全経路の修正証拠はない。",
-      "wait_reason": "QuickJS-NG ホストでの機能試験と実壁紙のスクリプトログ比較が必要。",
+      "wait_reason": "Vec メソッド取得と原因付き例外を JS 試験で再現・修正する。",
       "related_issues": [
         733
       ],
@@ -578,6 +698,14 @@
         "reason": "具体的壁紙ID・Vecメソッド・反復エラーと修正比較があり、現行VectorAdapterにもプロトタイプ検索を遮る経路が残る。",
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
+      },
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "unresolved",
+        "confirmed": "Vec のメソッド登録はあるが、exotic getter が非成分名で undefined を返す経路と、例外生成なしの JS_EXCEPTION が残る。",
+        "evidence": [
+          "../../src/WallpaperEngine/Scripting/Adapters/VectorAdapter.cpp"
+        ]
       }
     },
     {
@@ -602,16 +730,26 @@
       "reproduction": "Workshop 3651484075 の日付 scriptproperties.format を読み、{day}, {month} {date} に String.replace を適用する。1 0.5 0 などの数値ベクトルも同じ入口から読む。",
       "environment": "a0ddce58、Omarchy／Hyprland 0.56.2 Wayland。パーサー単体でも検証可能。",
       "upstream_findings": "報告者の手元修正に加え、未マージの #715 は数値トークンを検証する。#715 には数値だけの一般設定文字列をベクトルと推定する制約がある。",
-      "wait_reason": "元の scriptproperties と型が既知の文字列を Rust のパーサーで比較する必要がある。",
+      "wait_reason": "この型誤変換について追加修正待ちはない。元作品3651484075全体の表示は未検証。",
       "related_issues": [
         732
       ],
       "selection": {
         "status": "included",
         "category": "reproducible_bug",
-        "reason": "日付書式文字列という具体的入力とscriptの失敗があり、現行DynamicValueParserも空白数でベクトルへ変換する。",
+        "reason": "日付書式文字列という具体的入力とscriptの失敗があり、選定時の旧C++ DynamicValueParserも空白数でベクトルへ変換する。",
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
+      },
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "resolved",
+        "confirmed": "日付書式などの非数値文字列を Vec に誤変換する症状は、Text/Image の scriptproperties から JS・通常描画まで解消確認済み。完全な数値列は Vec として渡す。",
+        "evidence": [
+          "../../.cache/rewrite/p3-scriptproperties-string-fixture/green.log",
+          "../../tests/rewrite/test_scene_shader_timeline.py",
+          "../../.cache/rewrite/p3-typed-text/cli.log"
+        ]
       }
     },
     {
@@ -637,7 +775,7 @@
       "reproduction": "Position 読取回数を記録する MPRIS サービスを起動し、--fps 30 --window 0x0x320x180 で20秒描画する。返答停止・切断・遅れて起動するプレーヤーも試す。",
       "environment": "a0ddce5、Omarchy 4.5.0／Hyprland 0.56.2 Wayland、D-Bus セッションとテスト用 MPRIS サービス。",
       "upstream_findings": "上流の問い合わせ回数は572回から15回。ローカルでは描画側の同期問い合わせをなくし、専用スレッドでPositionを指定間隔（本番2秒）で取得する。各問い合わせは250ms上限とし、プレーヤーの追加・終了・再起動と不正な返信を扱う。",
-      "wait_reason": "実プレーヤーでの問い合わせ回数とフレーム時間を測定する。",
+      "wait_reason": "Rust 通常 CLI の MPRIS 更新接続と、実プレーヤーの問い合わせ回数・フレーム時間を検証する。",
       "related_issues": [
         725
       ],
@@ -648,7 +786,17 @@
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
       },
-      "local_validation": "private bus上の専用CTestで問い合わせ頻度、描画側updateの非待機、後発プレーヤーの検出、終了・再起動、不正なPosition返信、無応答時の最終値保持と終了待機を確認。実プレーヤーによる20秒の性能測定、session bus接続開始自体の無応答は未検証。"
+      "local_validation": "private bus上の専用CTestで問い合わせ頻度、描画側updateの非待機、後発プレーヤーの検出、終了・再起動、不正なPosition返信、無応答時の最終値保持と終了待機を確認。実プレーヤーによる20秒の性能測定、session bus接続開始自体の無応答は未検証。",
+      "local_verification": {
+        "date": "2026-11-15",
+        "status": "partially_resolved",
+        "confirmed": "旧 C++ の2秒間隔の別スレッド取得・250ms問い合わせ期限・fake player 試験は実装済み。",
+        "evidence": [
+          "../../src/WallpaperEngine/Media/DBusMediaSource.cpp",
+          "../../src/WallpaperEngine/Testing/MediaSource.cpp",
+          "../../src/WallpaperEngine/ABI/Scene.cpp"
+        ]
+      }
     }
   ],
   "source_fetched_at": "2026-11-12T08:13:14.151418+00:00",
