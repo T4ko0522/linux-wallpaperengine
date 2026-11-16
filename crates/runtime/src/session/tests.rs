@@ -781,6 +781,337 @@ fn snapshot(generation: u64, intent: PlaybackIntent) -> SavedPlayback {
 fn follow(generation: u64, intent: PlaybackIntent) -> Persistence {
     Persistence::Follow(Box::new(snapshot(generation, intent)))
 }
+
+#[test]
+fn failed_playlist_advance_keeps_the_old_display_saved() {
+    let (mut core, clock) = setup();
+    let old = running(&mut core, &clock, 1);
+    let actions = core
+        .replace(Request {
+            ticket: 2,
+            generation: AttemptGeneration(2),
+            persistence: Persistence::Advance(Box::new(snapshot(1, PlaybackIntent::Playing))),
+        })
+        .unwrap();
+    assert_eq!(core.saved_generation(), Some(AttemptGeneration(1)));
+    assert!(!core.unsaved());
+    let next = actions
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Prepare { lease, .. } => Some(lease),
+            _ => None,
+        })
+        .unwrap();
+    core.failed(&next);
+    let actions = core.released(next).unwrap();
+    assert!(has_terminal(&actions, 2, Outcome::Failed));
+    assert_eq!(core.mix(old.id()).unwrap().opacity, 1.0);
+    assert_eq!(core.saved_generation(), Some(AttemptGeneration(1)));
+    assert_eq!(core.displayed(), Some(AttemptGeneration(1)));
+    assert!(!core.unsaved());
+}
+
+fn prepare_playlist_advance(core: &mut Transition<u64, Clock>, n: u64) -> SessionLease {
+    core.replace(Request {
+        ticket: n,
+        generation: AttemptGeneration(n),
+        persistence: Persistence::Advance(Box::new(snapshot(1, PlaybackIntent::Playing))),
+    })
+    .unwrap()
+    .into_iter()
+    .find_map(|action| match action {
+        Action::Prepare { lease, .. } => Some(lease),
+        _ => None,
+    })
+    .unwrap()
+}
+
+#[test]
+fn volatile_initial_content_succeeds_only_after_final_presentation_without_save() {
+    let (mut core, clock) = setup();
+    let actions = core
+        .replace(Request {
+            ticket: 1,
+            generation: AttemptGeneration(1),
+            persistence: Persistence::Volatile,
+        })
+        .unwrap();
+    let lease = actions
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Prepare { lease, .. } => Some(lease),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(core.live_count(), 1);
+    assert!(!has_terminal(&core.tick(), 1, Outcome::Success));
+    assert!(core.first_frame(&lease));
+    assert!(!has_terminal(
+        &core.begin_fade(&lease, true),
+        1,
+        Outcome::Success
+    ));
+    clock.0.set(300);
+    assert!(!has_terminal(&core.tick(), 1, Outcome::Success));
+    let actions = core.presented(&lease);
+    assert!(has_terminal(&actions, 1, Outcome::Success));
+    assert!(
+        !actions
+            .iter()
+            .any(|action| matches!(action, Action::Persist { .. }))
+    );
+    assert_eq!(core.displayed(), Some(AttemptGeneration(1)));
+    assert_eq!(core.saved_generation(), None);
+}
+
+fn volatile_request(n: u64) -> Request<u64> {
+    Request {
+        ticket: n,
+        generation: AttemptGeneration(n),
+        persistence: Persistence::Volatile,
+    }
+}
+
+fn prepare_volatile(core: &mut Transition<u64, Clock>, n: u64) -> SessionLease {
+    core.replace(volatile_request(n))
+        .unwrap()
+        .into_iter()
+        .find_map(|action| match action {
+            Action::Prepare { lease, .. } => Some(lease),
+            _ => None,
+        })
+        .unwrap()
+}
+
+fn running_volatile(core: &mut Transition<u64, Clock>, clock: &Clock) -> SessionLease {
+    let lease = prepare_volatile(core, 1);
+    core.first_frame(&lease);
+    core.begin_fade(&lease, true);
+    clock.0.set(300);
+    core.tick();
+    assert!(has_terminal(&core.presented(&lease), 1, Outcome::Success));
+    lease
+}
+
+#[test]
+fn volatile_switch_waits_for_the_final_frame_and_old_content_release_without_saving() {
+    let (mut core, clock) = setup();
+    let old = running_volatile(&mut core, &clock);
+    let new = prepare_volatile(&mut core, 2);
+    assert_eq!(core.live_count(), 2);
+    core.first_frame(&new);
+    core.begin_fade(&new, true);
+    clock.0.set(450);
+    core.tick();
+    assert_eq!(core.mix(old.id()).unwrap().opacity, 0.5);
+    assert_eq!(core.mix(new.id()).unwrap().opacity, 0.5);
+    clock.0.set(600);
+    assert!(!has_terminal(&core.tick(), 2, Outcome::Success));
+    let actions = core.presented(&new);
+    assert!(!has_terminal(&actions, 2, Outcome::Success));
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Stop { session } if *session == old.id()))
+    );
+    let actions = core.released(old).unwrap();
+    assert!(has_terminal(&actions, 2, Outcome::Success));
+    assert!(!actions.iter().any(|a| matches!(a, Action::Persist { .. })));
+    assert_eq!(core.saved_generation(), None);
+    assert_eq!(core.live_count(), 1);
+}
+
+#[test]
+fn failed_or_cancelled_volatile_content_preserves_the_old_display() {
+    for cancel in [false, true] {
+        let (mut core, clock) = setup();
+        let old = running_volatile(&mut core, &clock);
+        let new = prepare_volatile(&mut core, 2);
+        if cancel {
+            core.cancel(AttemptGeneration(2)).unwrap();
+        } else {
+            core.first_frame(&new);
+            core.begin_fade(&new, true);
+            clock.0.set(450);
+            core.tick();
+            core.failed(&new);
+        }
+        let actions = core.released(new).unwrap();
+        assert!(has_terminal(
+            &actions,
+            2,
+            if cancel {
+                Outcome::Cancelled(CancellationReason::Requested)
+            } else {
+                Outcome::Failed
+            }
+        ));
+        assert_eq!(core.mix(old.id()).unwrap().opacity, 1.0);
+        assert_eq!(core.displayed(), Some(AttemptGeneration(1)));
+        assert_eq!(core.saved_generation(), None);
+        assert!(!actions.iter().any(|a| matches!(a, Action::Persist { .. })));
+    }
+}
+
+#[test]
+fn volatile_stop_reclaims_both_contents_before_success_without_persisting() {
+    let (mut core, clock) = setup();
+    let old = running_volatile(&mut core, &clock);
+    let new = prepare_volatile(&mut core, 2);
+    core.first_frame(&new);
+    core.begin_fade(&new, true);
+    clock.0.set(450);
+    core.tick();
+    let actions = core.stop(volatile_request(3)).unwrap();
+    assert!(!has_terminal(&actions, 3, Outcome::Success));
+    assert!(!has_terminal(
+        &core.released(old).unwrap(),
+        3,
+        Outcome::Success
+    ));
+    let actions = core.released(new).unwrap();
+    assert!(has_terminal(&actions, 3, Outcome::Success));
+    assert!(!actions.iter().any(|a| matches!(a, Action::Persist { .. })));
+    assert_eq!(core.live_count(), 0);
+}
+
+#[test]
+fn cancelled_playlist_advance_keeps_the_old_display_saved() {
+    let (mut core, clock) = setup();
+    let old = running(&mut core, &clock, 1);
+    let next = prepare_playlist_advance(&mut core, 2);
+    core.cancel(AttemptGeneration(2)).unwrap();
+    let actions = core.released(next).unwrap();
+    assert!(has_terminal(
+        &actions,
+        2,
+        Outcome::Cancelled(CancellationReason::Requested)
+    ));
+    assert!(!actions.iter().any(|a| matches!(a, Action::Persist { .. })));
+    assert_eq!(core.mix(old.id()).unwrap().opacity, 1.0);
+    assert_eq!(core.saved_generation(), Some(AttemptGeneration(1)));
+    assert!(!core.unsaved());
+}
+
+#[test]
+fn successful_playlist_advance_updates_saved_display_without_persistence() {
+    let (mut core, clock) = setup();
+    let old = running(&mut core, &clock, 1);
+    let next = prepare_playlist_advance(&mut core, 2);
+    assert!(core.first_frame(&next));
+    core.begin_fade(&next, true);
+    clock.0.set(600);
+    core.tick();
+    let actions = core.presented(&next);
+    assert!(
+        actions
+            .iter()
+            .any(|a| matches!(a, Action::Stop { session } if *session == old.id()))
+    );
+    assert!(!actions.iter().any(|a| matches!(a, Action::Persist { .. })));
+    let actions = core.released(old).unwrap();
+    assert!(has_terminal(&actions, 2, Outcome::Success));
+    assert!(!actions.iter().any(|a| matches!(a, Action::Persist { .. })));
+    assert_eq!(core.displayed(), Some(AttemptGeneration(2)));
+    assert_eq!(core.saved_generation(), Some(AttemptGeneration(2)));
+    assert!(!core.unsaved());
+}
+
+#[test]
+fn failed_playlist_fade_restores_the_saved_old_item() {
+    let (mut core, clock) = setup();
+    let old = running(&mut core, &clock, 1);
+    let next = prepare_playlist_advance(&mut core, 2);
+    assert!(core.first_frame(&next));
+    core.begin_fade(&next, true);
+    clock.0.set(450);
+    core.tick();
+    assert_eq!(core.mix(old.id()).unwrap().opacity, 0.5);
+    core.failed(&next);
+    let actions = core.released(next).unwrap();
+    assert!(has_terminal(&actions, 2, Outcome::Failed));
+    assert_eq!(core.mix(old.id()).unwrap().opacity, 1.0);
+    assert_eq!(core.displayed(), Some(AttemptGeneration(1)));
+    assert_eq!(core.saved_generation(), Some(AttemptGeneration(1)));
+    assert!(!core.unsaved());
+}
+
+#[test]
+fn playlist_advance_rejects_stale_snapshot_order_and_wrong_intent() {
+    let (mut core, clock) = setup();
+    let _old = running(&mut core, &clock, 1);
+    let result = core.replace(Request {
+        ticket: 1,
+        generation: AttemptGeneration(1),
+        persistence: Persistence::Advance(Box::new(snapshot(1, PlaybackIntent::Playing))),
+    });
+    assert_eq!(result.unwrap_err().0, Rejection::Stale);
+    let result = core.stop(Request {
+        ticket: 2,
+        generation: AttemptGeneration(2),
+        persistence: Persistence::Advance(Box::new(snapshot(1, PlaybackIntent::Playing))),
+    });
+    assert_eq!(result.unwrap_err().0, Rejection::Stale);
+    core.observe_saved_intent(&snapshot(2, PlaybackIntent::Stopped));
+    let result = core.replace(Request {
+        ticket: 2,
+        generation: AttemptGeneration(2),
+        persistence: Persistence::Advance(Box::new(snapshot(1, PlaybackIntent::Playing))),
+    });
+    assert_eq!(result.unwrap_err().0, Rejection::Stale);
+    let result = core.replace(Request {
+        ticket: 2,
+        generation: AttemptGeneration(2),
+        persistence: Persistence::Advance(Box::new(snapshot(2, PlaybackIntent::Stopped))),
+    });
+    assert_eq!(result.unwrap_err().0, Rejection::Stale);
+    assert_eq!(core.saved_generation(), Some(AttemptGeneration(1)));
+    assert!(!core.unsaved());
+}
+
+#[test]
+fn local_stop_supersedes_playlist_advance_and_preserves_stop_persistence() {
+    let (mut core, clock) = setup();
+    let old = running(&mut core, &clock, 1);
+    let next = prepare_playlist_advance(&mut core, 2);
+    core.stop(request(3)).unwrap();
+    let actions = core.released(next).unwrap();
+    assert!(has_terminal(
+        &actions,
+        2,
+        Outcome::Cancelled(CancellationReason::Stopped)
+    ));
+    assert!(!actions.iter().any(|a| matches!(a, Action::Persist { .. })));
+    let token = save_token(core.released(old).unwrap());
+    assert!(has_terminal(
+        &core.saved(token, SaveResult::Saved),
+        3,
+        Outcome::Success
+    ));
+    assert_eq!(core.displayed(), None);
+    assert_eq!(core.saved_generation(), None);
+    assert!(!core.unsaved());
+    assert_eq!(core.reconnect_intent(), PlaybackIntent::Stopped);
+}
+
+#[test]
+fn output_loss_cancels_playlist_advance_and_retains_playing_recovery() {
+    let (mut core, clock) = setup();
+    let old = running(&mut core, &clock, 1);
+    let next = prepare_playlist_advance(&mut core, 2);
+    core.outputs_lost();
+    assert!(!core.reconnect());
+    let actions = core.released(next).unwrap();
+    assert!(has_terminal(
+        &actions,
+        2,
+        Outcome::Cancelled(CancellationReason::Stopped)
+    ));
+    assert!(!actions.iter().any(|a| matches!(a, Action::Persist { .. })));
+    core.released(old).unwrap();
+    assert_eq!(core.saved_generation(), Some(AttemptGeneration(1)));
+    assert!(core.reconnect());
+}
 #[test]
 fn unrelated_config_change_does_not_undo_unsaved_local_stop() {
     let (mut core, _) = setup();

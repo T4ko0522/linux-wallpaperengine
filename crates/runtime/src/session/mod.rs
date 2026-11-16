@@ -37,6 +37,10 @@ pub struct SessionLease {
     id: SessionId,
 }
 impl SessionLease {
+    pub fn allocate() -> Result<Self, Rejection> {
+        next_id().map(|id| Self { id: SessionId(id) })
+    }
+
     pub fn id(&self) -> SessionId {
         self.id
     }
@@ -62,6 +66,11 @@ impl SavedPlayback {
 pub enum Persistence {
     Save,
     Follow(Box<SavedPlayback>),
+    /// Another item of the same durable assignment. Unlike an external follow,
+    /// admission does not invalidate the currently saved display on failure.
+    Advance(Box<SavedPlayback>),
+    /// Independent content without durable settings, such as a window playlist.
+    Volatile,
 }
 #[derive(Debug)]
 pub struct Request<T> {
@@ -359,7 +368,9 @@ impl<T, C: MonotonicClock> Transition<T, C> {
         if self.disconnected || !self.can_accept() {
             return Err((Rejection::Busy, request));
         }
-        if let Persistence::Follow(ref snapshot) = request.persistence {
+        if let Persistence::Follow(ref snapshot) | Persistence::Advance(ref snapshot) =
+            request.persistence
+        {
             if !self.can_observe(snapshot, PlaybackIntent::Playing) {
                 return Err((Rejection::Stale, request));
             }
@@ -371,6 +382,8 @@ impl<T, C: MonotonicClock> Transition<T, C> {
             self.observe_saved_intent(snapshot);
             self.saved = Some(request.generation);
             self.saved_order = Some(request.generation);
+        } else if let Persistence::Advance(ref snapshot) = request.persistence {
+            self.observe_saved_intent(snapshot);
         }
         let mut actions = Vec::new();
         if let Some(old) = self.stopping.take() {
@@ -477,7 +490,12 @@ impl<T, C: MonotonicClock> Transition<T, C> {
                 Outcome::Cancelled(CancellationReason::Superseded),
                 actions,
             );
-        } else if matches!(r.persistence, Persistence::Follow(_)) {
+        } else if matches!(r.persistence, Persistence::Volatile) {
+            Self::terminal(r, Outcome::Success, actions);
+        } else if matches!(
+            r.persistence,
+            Persistence::Follow(_) | Persistence::Advance(_)
+        ) {
             self.saved = self.displayed;
             self.saved_order = Some(r.generation);
             Self::terminal(r, Outcome::Success, actions);
@@ -733,7 +751,9 @@ impl<T, C: MonotonicClock> Transition<T, C> {
         if !self.can_accept() {
             return Err((Rejection::Busy, request));
         }
-        if let Persistence::Follow(ref snapshot) = request.persistence {
+        if let Persistence::Follow(ref snapshot) | Persistence::Advance(ref snapshot) =
+            request.persistence
+        {
             if !self.can_observe(snapshot, PlaybackIntent::Stopped) {
                 return Err((Rejection::Stale, request));
             }
@@ -745,6 +765,8 @@ impl<T, C: MonotonicClock> Transition<T, C> {
             self.observe_saved_intent(snapshot);
             self.saved = None;
             self.saved_order = Some(request.generation);
+        } else if let Persistence::Advance(ref snapshot) = request.persistence {
+            self.observe_saved_intent(snapshot);
         }
         let mut actions = Vec::new();
         self.applied_intent = PlaybackIntent::Stopped;
