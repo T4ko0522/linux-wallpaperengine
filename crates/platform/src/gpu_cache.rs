@@ -290,6 +290,27 @@ impl Default for CacheLimits {
         }
     }
 }
+
+/// The current generation can admit more work after a waiter is consumed or a job is reclaimed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProgramQueueFull {
+    Waiters,
+    Jobs,
+    ArtifactBytes,
+}
+
+impl std::fmt::Display for ProgramQueueFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Waiters => "GPU waiter/completion queue full",
+            Self::Jobs => "GPU job queue full",
+            Self::ArtifactBytes => "GPU artifact queue bytes exceeded",
+        })
+    }
+}
+
+impl std::error::Error for ProgramQueueFull {}
+
 #[derive(Debug, Default, Clone, Copy)]
 pub struct CacheStats {
     pub compile_jobs: u64,
@@ -661,8 +682,11 @@ impl ProgramCache {
         self.prune_requests();
         self.release_idle_reservations();
         let stats = self.stats();
+        if self.limits.requests == 0 {
+            return Err("GPU program admission disabled".into());
+        }
         if stats.retained_requests >= self.limits.requests {
-            return Err("GPU waiter/completion queue full".into());
+            return Err(ProgramQueueFull::Waiters.into());
         }
         let state = Rc::new(RequestState {
             cancelled: Cell::new(false),
@@ -715,18 +739,17 @@ impl ProgramCache {
                 return Err("GPU in-use budget exceeded".into());
             }
             if stats.pending_jobs >= self.limits.requests {
-                return Err("GPU job queue full".into());
+                return Err(ProgramQueueFull::Jobs.into());
             }
-            if stats
-                .queued_artifact_bytes
-                .saturating_add(artifact.retained_bytes())
-                > self.limits.queue_bytes
-            {
+            if artifact.retained_bytes() > self.limits.queue_bytes {
                 return Err("GPU artifact queue bytes exceeded".into());
             }
             let reserved = stats
                 .queued_artifact_bytes
                 .saturating_add(artifact.retained_bytes());
+            if reserved > self.limits.queue_bytes {
+                return Err(ProgramQueueFull::ArtifactBytes.into());
+            }
             let live_metadata: usize = self
                 .entries
                 .values()
@@ -1351,6 +1374,41 @@ mod tests {
         .join()
         .unwrap();
     }
+    #[test]
+    fn artifact_queue_saturation_retries_only_after_existing_work_is_reclaimed() -> Result<()> {
+        let first = artifact("first", 1);
+        let second = artifact("other", 1);
+        let queue_bytes = first.retained_bytes().max(second.retained_bytes());
+        let mut cache = ProgramCache::new(1, Arc::new(AtomicBool::new(false)), Budget::default());
+        cache.configure(CacheLimits {
+            queue_bytes,
+            ..Default::default()
+        })?;
+        let pending = cache.request(first)?;
+
+        let Err(error) = cache.request(second.clone()) else {
+            panic!("both artifacts must not fit");
+        };
+        assert!(error.is::<ProgramQueueFull>(), "{error}");
+        pending.cancel();
+        let retry = cache.request(second.clone())?;
+        assert!(pending.is_acknowledged());
+        assert_eq!(cache.stats().queued_artifact_bytes, second.retained_bytes());
+
+        cache.configure(CacheLimits {
+            queue_bytes: second.retained_bytes() - 1,
+            ..Default::default()
+        })?;
+        retry.cancel();
+        let Err(error) = cache.request(second) else {
+            panic!("one artifact alone must exceed this limit");
+        };
+        assert!(!error.is::<ProgramQueueFull>(), "{error}");
+        assert!(retry.is_acknowledged());
+        assert_eq!(cache.stats().queued_artifact_bytes, 0);
+        Ok(())
+    }
+
     #[test]
     fn cancelled_waiters_do_not_grow_admission_storage() {
         let mut cache = ProgramCache::new(
