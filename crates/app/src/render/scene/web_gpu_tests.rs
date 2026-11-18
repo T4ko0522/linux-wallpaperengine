@@ -103,7 +103,7 @@ fn web_gpu_preserves_orientation_and_premultiplied_alpha() -> Result<()> {
         Ok(host.snapshot(key).and_then(|output| output.size))
     })?;
     host.install_empty(key)?;
-    let program = host.request_compositor(super::super::compositor::artifact(&cpu)?)?;
+    let program = host.request_program(super::super::compositor::artifact(&cpu)?)?;
     let program = wait(|| {
         host.poll_program_cache()?;
         program.poll().transpose().map_err(Into::into)

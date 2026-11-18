@@ -128,6 +128,7 @@ impl PreparedEvaluation {
         common: &Path,
         name: AssetName,
         project: &wallpaperengine_scene::input::ProjectMetadata,
+        properties: &[wallpaperengine_protocol::RawProperty],
         generation: u64,
         budget: &Budget,
         cancel: &AtomicBool,
@@ -236,10 +237,16 @@ impl PreparedEvaluation {
                 &mut read,
             )
             .map_err(|error| io::Error::new(project_error(error.cause.clone()).kind(), error))?;
-        if project.properties.is_empty()
-            && !project.supports_audio_processing
+        if !project.supports_audio_processing
             && let Some(image) = super::static_image::PreparedImage::prepare(
-                &graph, &mut textures, &mut sources, &mut read, budget, cancel,
+                &graph,
+                &project.properties,
+                properties,
+                &mut textures,
+                &mut sources,
+                &mut read,
+                budget,
+                cancel,
             )?
         {
             return Ok(PreparedSceneInput::Image(Box::new(image)));

@@ -9,6 +9,7 @@ pub mod scene;
 pub mod scene_backend;
 pub mod scene_clock;
 
+mod image_passes;
 mod scene_audio;
 mod scene_evaluation;
 mod static_image;

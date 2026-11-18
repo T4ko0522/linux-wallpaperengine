@@ -315,7 +315,14 @@ impl ClassifiedProject {
                 reservation,
             } => {
                 let evaluation = PreparedEvaluation::load(
-                    &self.root, common, name, &metadata, generation, budget, cancel,
+                    &self.root,
+                    common,
+                    name,
+                    &metadata,
+                    &properties,
+                    generation,
+                    budget,
+                    cancel,
                 )?;
                 let supports_audio_processing = metadata.supports_audio_processing;
                 drop(metadata);

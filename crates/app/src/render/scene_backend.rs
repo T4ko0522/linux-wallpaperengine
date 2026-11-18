@@ -29,7 +29,7 @@ use wallpaperengine_media::{
 };
 use wallpaperengine_platform::Result;
 use wallpaperengine_platform::{
-    gpu_cache::{CacheLimits, ProgramRequest},
+    gpu_cache::{CacheLimits, ProgramLease, ProgramRequest},
     wayland::{BufferSize, ContextLost, OutputKey},
 };
 use wallpaperengine_protocol::*;
@@ -129,6 +129,7 @@ enum Phase<'a> {
     },
     StaticImage {
         image: Box<super::static_image::PreparedImage>,
+        leases: Vec<ProgramLease>,
         request: Option<ProgramRequest>,
     },
     ImageCleanup(ProgramRequest),
@@ -407,7 +408,7 @@ impl SharedSceneHost {
                 host.install_empty(key)?;
                 *compositor_generation = host.generation();
             }
-            *compositor = Some(host.request_compositor(compositor::artifact(cpu)?)?);
+            *compositor = Some(host.request_program(compositor::artifact(cpu)?)?);
         }
         host.poll_program_cache()?;
         if let Some(result) = compositor.as_ref().and_then(ProgramRequest::poll) {
@@ -1051,6 +1052,7 @@ impl<'a> SceneBackend<'a> {
                         Some(Ok(project)) => {
                             match project.kind {
                                 LoadedKind::StaticImage(image) => Phase::StaticImage {
+                                    leases: Vec::with_capacity(image.artifacts.len()),
                                     image,
                                     request: None,
                                 },
@@ -1433,11 +1435,15 @@ impl<'a> SceneBackend<'a> {
                     }
                 }
             }
-            Phase::StaticImage { image, request } => {
+            Phase::StaticImage {
+                image,
+                leases,
+                request,
+            } => {
                 if slot.stopping || self.key.is_none() {
                     Self::cancel_image_program(request)
                 } else {
-                    self.prepare_static_image(id, slot, image, request)
+                    self.prepare_static_image(id, slot, image, leases, request)
                 }
             }
             Phase::ImageCleanup(request) => {
@@ -1621,40 +1627,62 @@ impl<'a> SceneBackend<'a> {
         id: NativeId,
         slot: &mut Slot<'a>,
         image: Box<super::static_image::PreparedImage>,
+        mut leases: Vec<ProgramLease>,
         mut request: Option<ProgramRequest>,
     ) -> Phase<'a> {
         let shared = self.host.clone();
         let mut state = shared.0.borrow_mut();
         let host = &mut state.host;
-        let mut image = Some(image);
-        let result = (|| -> Result<bool> {
+        let ready = (|| -> Result<Option<_>> {
             host.poll_program_cache()?;
             if request.is_none() {
-                match host.request_compositor(image.as_ref().unwrap().artifact.clone()) {
+                let artifact = image
+                    .artifacts
+                    .get(leases.len())
+                    .ok_or("missing static Image shader artifact")?;
+                match host.request_program(artifact.clone()) {
                     Ok(new) => request = Some(new),
-                    Err(error) if error.is::<wallpaperengine_platform::gpu_cache::ProgramQueueFull>() => {
-                        return Ok(false);
+                    Err(error)
+                        if error.is::<wallpaperengine_platform::gpu_cache::ProgramQueueFull>() =>
+                    {
+                        return Ok(None);
                     }
                     Err(error) => return Err(error),
                 }
             }
-            let Some(lease) = request.as_ref().and_then(ProgramRequest::poll) else {
-                return Ok(false);
-            };
-            // Polling hands off the completed lease, so no GPU work remains for this waiter.
-            request.take();
-            host.attach_static_image(self.key.unwrap(), id, *image.take().unwrap(), lease?, self.canvas()?, &self.gpu)?;
-            Ok(true)
+            let ready = request.as_ref().and_then(ProgramRequest::poll);
+            if ready.is_some() {
+                request.take();
+            }
+            Ok(ready.transpose()?)
         })();
+        let result = ready.and_then(|lease| {
+            if let Some(lease) = lease {
+                leases.push(lease);
+            }
+            if leases.len() < image.artifacts.len() {
+                return Ok(Phase::StaticImage {
+                    image,
+                    leases,
+                    request: request.take(),
+                });
+            }
+            host.attach_static_image(
+                self.key.unwrap(),
+                id,
+                *image,
+                leases,
+                self.canvas()?,
+                &self.gpu,
+            )?;
+            let now = Instant::now();
+            slot.started = now;
+            slot.last = now;
+            Ok(self.scene_readiness(id, None))
+        });
         drop(state);
         match result {
-            Ok(true) => {
-                let now = Instant::now();
-                slot.started = now;
-                slot.last = now;
-                self.scene_readiness(id, None)
-            }
-            Ok(false) => Phase::StaticImage { image: image.unwrap(), request },
+            Ok(phase) => phase,
             Err(error) => {
                 if error.is::<ContextLost>() {
                     self.owner_lost();
@@ -2221,6 +2249,12 @@ impl<'a> SceneBackend<'a> {
                             Some(legacy_scene::ErrorKind::RepreparationRequired) => {
                                 ErrorCode::UnsupportedOperation
                             }
+                            _ if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                                error.kind() == std::io::ErrorKind::InvalidInput
+                            }) =>
+                            {
+                                ErrorCode::InvalidArgument
+                            }
                             _ => ErrorCode::Internal,
                         };
                         ProtocolError {
@@ -2475,7 +2509,11 @@ impl Drop for SceneBackend<'_> {
             match slot.phase {
                 Phase::Shaders(shaders) => scene_receipts.push(shaders.cancel()),
                 Phase::GpuCleanup(receipt) => scene_receipts.push(receipt),
-                Phase::StaticImage { request: Some(request), .. } | Phase::ImageCleanup(request) => {
+                Phase::StaticImage {
+                    request: Some(request),
+                    ..
+                }
+                | Phase::ImageCleanup(request) => {
                     request.cancel();
                     image_receipts.push(request);
                 }
@@ -2568,8 +2606,305 @@ fn wait_cleanup<E>(mut poll: impl FnMut() -> std::result::Result<bool, E>) -> bo
 }
 
 #[cfg(test)]
+#[path = "../../tests/support/mod.rs"]
+#[allow(dead_code)]
+mod fixture_support;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn static_image_capture_matches_authored_size_pixels() {
+        let project = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        let rgba = capture_static_image(&project, &project);
+        if let Some(path) = std::env::var_os("LWE_AUTHORED_SIZE_CPP_RGBA") {
+            let reference = std::fs::read(path).unwrap();
+            assert_eq!(rgba, reference);
+        }
+        for ([x, y], expected) in [
+            ([46, 48], [51, 102, 204, 255]),
+            ([49, 48], [224, 80, 32, 255]),
+            ([80, 31], [224, 80, 32, 255]),
+            ([80, 64], [224, 80, 32, 255]),
+            ([80, 28], [51, 102, 204, 255]),
+            ([80, 67], [51, 102, 204, 255]),
+            ([110, 48], [224, 80, 32, 255]),
+            ([113, 48], [51, 102, 204, 255]),
+        ] {
+            let offset = (y * 160 + x) * 4;
+            assert_eq!(rgba[offset..offset + 4], expected, "pixel ({x}, {y})");
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn static_image_capture_draws_material_passes_and_effect_targets() {
+        use serde_json::{Value, json};
+        use std::{fs, path::Path};
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/puppet-effects")
+            .canonicalize()
+            .unwrap();
+        let test = fixture_support::TempDir::new();
+        test.dir("models");
+        test.dir("materials");
+        test.dir("effects");
+        let project = &test.0;
+        let load = |file: &str| -> Value {
+            serde_json::from_slice(&fs::read(assets.join(file)).unwrap()).unwrap()
+        };
+        let write = |file: &str, value: &Value| {
+            fs::write(project.join(file), value.to_string()).unwrap();
+        };
+        let mut model = load("models/card.json");
+        model.as_object_mut().unwrap().remove("puppet");
+        write("models/card.json", &model);
+        write("project.json", &load("project.json"));
+        let mut scene = load("scene.json");
+        scene["objects"].as_array_mut().unwrap().truncate(1);
+        let object = scene["objects"][0].as_object_mut().unwrap();
+        object.remove("animationlayers");
+        object.insert("effects".into(), json!([]));
+        let base_material = load("materials/card.json");
+        let mut material = base_material.clone();
+        material["passes"]
+            .as_array_mut()
+            .unwrap()
+            .push(load("materials/mirror.json")["passes"][0].clone());
+        write("scene.json", &scene);
+        write("materials/card.json", &material);
+
+        let sample = |rgba: &[u8], x: usize| -> [u8; 4] {
+            let offset = (48 * 160 + x) * 4;
+            rgba[offset..offset + 4].try_into().unwrap()
+        };
+        let orange = [224, 80, 32, 255];
+        let teal = [32, 184, 144, 255];
+        let capture = |project: &Path| capture_static_image(project, &assets);
+        let multipass = capture(project);
+        assert_eq!(sample(&multipass, 90), orange);
+        assert_eq!(sample(&multipass, 70), teal);
+
+        write("materials/card.json", &base_material);
+        scene["objects"][0]["effects"] = json!([{"id": 1, "file": "effects/chain.json"}]);
+        write("scene.json", &scene);
+        let mut effect = json!({
+            "fbos": [{"name": "_rt_mirror"}, {"name": "_rt_half", "scale": 2}],
+            "passes": [
+                {"material": "materials/mirror.json", "target": "_rt_mirror"},
+                {"command": "copy", "source": "_rt_mirror", "target": "_rt_half"},
+                {"material": "materials/mirror.json"}
+            ]
+        });
+        write("effects/chain.json", &effect);
+        let copied = capture(project);
+        assert_eq!(sample(&copied, 70), orange);
+        assert_eq!(sample(&copied, 90), teal);
+        // Downsampling the named copy affects the outer seam.
+        assert_eq!(sample(&copied, 66), [212, 86, 39, 255]);
+
+        effect["passes"][2]["bind"] = json!([{"index": 0, "name": "previous"}]);
+        write("effects/chain.json", &effect);
+        assert_eq!(capture(project), multipass);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn image_effect_visibility_changes_in_the_same_session() {
+        use serde_json::json;
+        use std::fs;
+
+        let reference = std::env::var_os("LWE_EFFECT_COMPARISON_RGBA").map(PathBuf::from);
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/puppet-effects")
+            .canonicalize()
+            .unwrap();
+        let test = fixture_support::TempDir::new();
+        test.dir("models");
+        test.dir("effects");
+        let project = &test.0;
+        let mut scene: serde_json::Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        scene["objects"].as_array_mut().unwrap().truncate(1);
+        let image = scene["objects"][0].as_object_mut().unwrap();
+        image.remove("animationlayers");
+        image.insert("effects".into(), json!([
+            {"id": 1, "file": "effects/intermediate.json", "visible": {"value": false, "user": "mirror"}},
+            {"id": 2, "file": "effects/mirror.json", "visible": {"value": true, "user": "final"}},
+        ]));
+        for (name, value) in [
+            ("scene.json", scene),
+            (
+                "models/card.json",
+                json!({"material": "materials/card.json", "width": 32, "height": 32}),
+            ),
+            (
+                "effects/intermediate.json",
+                json!({
+                    "fbos": [{"name": "_rt_intermediate"}],
+                    "passes": [{"material": "materials/mirror.json", "target": "_rt_intermediate"}]
+                }),
+            ),
+            (
+                "project.json",
+                json!({
+                    "type": "scene", "title": "Static image dynamic effects", "file": "scene.json",
+                    "general": {"properties": {
+                        "mirror": {"type": "bool", "value": false},
+                        "final": {"type": "bool", "value": true}
+                    }}
+                }),
+            ),
+        ] {
+            fs::write(project.join(name), value.to_string()).unwrap();
+        }
+        with_static_image(project, &assets, |backend, id| {
+            for (index, state, edit) in [
+                (0, "01", None),
+                (1, "11", Some(("mirror", "true", true))),
+                (2, "11", Some(("final", "maybe", false))),
+                (3, "10", Some(("final", "0", true))),
+                (4, "00", Some(("mirror", "false", true))),
+            ] {
+                if let Some((name, value, valid)) = edit {
+                    let request = RequestKey {
+                        scope: ClientScope {
+                            boot_id: BootId::new("effect-test").unwrap(),
+                            client_id: ClientId::new("fixture").unwrap(),
+                        },
+                        request_id: RequestId::new(format!("effect-{index}")).unwrap(),
+                    };
+                    backend.command(BackendCommand::SetProperty {
+                        session: id,
+                        request: request.clone(),
+                        property: RawProperty {
+                            name: PropertyName::new(name).unwrap(),
+                            value: value.into(),
+                        },
+                    });
+                    let Some(BackendEvent::PropertyUpdated {
+                        request: reply,
+                        result,
+                    }) = backend.poll()
+                    else {
+                        panic!("property result missing");
+                    };
+                    assert_eq!(reply, request);
+                    if valid {
+                        result.unwrap();
+                    } else {
+                        assert_eq!(result.unwrap_err().code, ErrorCode::InvalidArgument);
+                    }
+                }
+                let rgba = read_static_image(backend, id);
+                if let Some(reference) = &reference {
+                    let expected = fs::read(reference.join(format!("{state}.rgba"))).unwrap();
+                    assert!(rgba == expected, "RGBA8 state {state} differs");
+                }
+                let sample = (48 * 160 + 70) * 4;
+                let expected = match state {
+                    "01" => [32, 184, 144, 255],
+                    "10" => [51, 102, 204, 255],
+                    _ => [224, 80, 32, 255],
+                };
+                assert_eq!(rgba[sample..sample + 4], expected, "state {state}");
+            }
+        });
+    }
+
+    fn capture_static_image(project: &std::path::Path, assets: &std::path::Path) -> Vec<u8> {
+        with_static_image(project, assets, read_static_image)
+    }
+
+    fn with_static_image<T>(
+        project: &std::path::Path,
+        assets: &std::path::Path,
+        run: impl FnOnce(&mut SceneBackend<'_>, NativeId) -> T,
+    ) -> T {
+        let path = FilePath::new(project.to_str().unwrap()).unwrap();
+        let mut wallpaper = Wallpaper::new(WallpaperSource::Path { path: path.clone() });
+        wallpaper.assets_override = Some(FilePath::new(assets.to_str().unwrap()).unwrap());
+        wallpaper.playback.layer = Layer::Background;
+        wallpaper.playback.pause_on_fullscreen = false;
+        wallpaper.playback.automute = false;
+        wallpaper.playback.mouse_enabled = false;
+        wallpaper.playback.audio_enabled = false;
+        wallpaper.playback.audio_processing = false;
+        wallpaper.presentation.scaling = Scaling::Stretch;
+        let cpu = Budget::default();
+        let gpu = Budget::default();
+        let service = Preparation::new(Default::default(), cpu.clone()).unwrap();
+        let host = SharedSceneHost::connect(60, gpu.clone(), Default::default()).unwrap();
+        let mut backend = SceneBackend::connect_offscreen(
+            &service,
+            cpu.clone(),
+            gpu.clone(),
+            host,
+            Dimensions {
+                width: 160.try_into().unwrap(),
+                height: 96.try_into().unwrap(),
+            },
+        )
+        .unwrap();
+        let lease = wallpaperengine_runtime::session::SessionLease::allocate().unwrap();
+        let id = lease.id();
+        backend.command(BackendCommand::Prepare {
+            session: id,
+            generation: RequestGeneration(1),
+            wallpaper: Box::new(wallpaper),
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        'ready: loop {
+            backend.tick();
+            while let Some(event) = backend.poll() {
+                match event {
+                    BackendEvent::Ready { session } if session == id => break 'ready,
+                    BackendEvent::Failed { .. } => panic!("{:?}", backend.take_diagnostics()),
+                    _ => {}
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{:?}",
+                backend.take_diagnostics()
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let result = run(&mut backend, id);
+        assert_eq!(
+            service.stats().conversions,
+            0,
+            "legacy Scene preparation ran"
+        );
+        drop(backend);
+        assert_eq!(cpu.used(), 0);
+        assert_eq!(gpu.used(), 0);
+        result
+    }
+
+    fn read_static_image(backend: &mut SceneBackend<'_>, id: NativeId) -> Vec<u8> {
+        let mut frame = backend
+            .capture_frame(id, Duration::ZERO, Duration::ZERO, true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (frame.width, frame.height, frame.rgba.len()),
+            (160, 96, 160 * 96 * 4)
+        );
+        let mut rgba = std::mem::take(&mut frame.rgba);
+        if !frame.top_left {
+            for y in 0..48 {
+                let (top, bottom) = rgba.split_at_mut((95 - y) * 640);
+                top[y * 640..(y + 1) * 640].swap_with_slice(&mut bottom[..640]);
+            }
+        }
+        rgba
+    }
 
     #[test]
     fn window_ack_cannot_complete_a_new_endpoint_with_an_old_submitted_frame() {

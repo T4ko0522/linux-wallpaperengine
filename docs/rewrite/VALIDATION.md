@@ -2,6 +2,22 @@
 
 2026-11-19 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
 
+## P4 — Effect の表示切替（2026-11-19）
+
+`puppet-effects` 由来の Image 1枚で、独立した真偽値プロパティ2件を同じセッションで変更した。基底だけ、最終 Effect だけ、両方、名前付き FBO へ描く前段だけの4状態を、C++ Scene と Rust で比較した。RTX 4070 と llvmpipe の両方で各15,360画素の RGBA8 が一致した。C++ Scene の生成・計画・描画禁止下で、無効な値が拒否されて同じ画素を維持することも確認した。起動時の `--property mirror=1` も両環境で画素が一致した。[比較素材と結果](../../.cache/rewrite/p4-effect-properties/)
+
+## P4 — Image の複数パスと Effect（2026-11-19）
+
+`puppet-effects` のストライプ TEX、シェーダー、Material を使い、Image 1枚からパペット参照とアニメーション層を外して比較した。反転なしの基準、基底 Material に反転を追加するケース、Effect の1段・2段反転、名前付き FBO、半解像度 FBO への `copy` の出力を後段が読むケース、名前付き `bind` と `previous` の8通りを使った。C++ Scene の生成・計画・描画を禁止した通常の Rust CLI で撮影し、C++ Scene の FBO から取得した RGBA8 と照合した。
+
+RTX 4070（NVIDIA 595.71.05）と llvmpipe（Mesa 26.1.8）の両方で、各素材の 160×96、再生時刻0の15,360画素が一致した。シーン全体を参照する FBO とパペットを含む描画の Rust 移行は残る。[比較素材・基準画像・ログ](../../.cache/rewrite/p4-image-effects/)
+
+## P4 — 静的 Image の画素照合（2026-11-19）
+
+単一 Material パス・静的な RGBA8 TEX 1枚の `authored-size` を通常の Rust CLI で 160×96、stretch、再生時刻 0 で撮影した。C++ の生成・計画・描画を禁止する検査では、従来経路がシーン計画で失敗し、Rust 描画経路は撮影に成功した。シェーダー変換には既存の変換器を使い、テクスチャ転送・Image パス・出力パスは Rust が実行する。
+
+Mesa 26.1.8 の llvmpipe を使い、C++ Scene が RGBA8 FBO に描いた結果と Rust CLI の PNG を上左原点の RGBA8 に揃えて比較した。15,360画素で差分ゼロ、最大チャンネル差ゼロ。旧版と同じ出力時の異方性フィルタリングを適用し、矩形の輪郭も一致した。RTX 4070（NVIDIA 595.71.05）でも、同じ方法で全画素が一致した。両環境の回帰試験で Scene 停止後の CPU／GPU 予算返却を確認した。[llvmpipe の比較](../../.cache/rewrite/p4-static-baseline/mesa/) · [RTX 4070 の比較](../../.cache/rewrite/p4-static-baseline/nvidia/)
+
 ## P3 — mipmap 合計 256 MiB 超の TEX（2026-11-19）
 
 準備ワーカーは読み込む mipmap と LZ4 展開に必要な領域を共有 CPU 予算に計上する。ネイティブ転送のコピーも同じ予算から確保する。単体の分割転送は合計 1 GiB までで、実際に受理できる容量は準備時に空いている予算で決まる。

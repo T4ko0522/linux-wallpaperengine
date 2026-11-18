@@ -726,6 +726,7 @@ struct SceneSlot {
 }
 struct StaticImageSlot {
     image: super::static_image::StaticImage,
+    dirty: bool,
     target: super::compositor::Target,
 }
 
@@ -738,6 +739,10 @@ impl StaticImageSlot {
         preserve_resize: bool,
     ) -> Result<bool> {
         if self.target.size() == size {
+            if self.dirty {
+                self.image.draw(proof, &self.target)?;
+                self.dirty = false;
+            }
             return Ok(true);
         }
         let next = match super::compositor::Target::new(proof, size, budget) {
@@ -756,6 +761,7 @@ impl StaticImageSlot {
             return Err(error);
         }
         std::mem::replace(&mut self.target, next).release(proof);
+        self.dirty = false;
         Ok(true)
     }
 }
@@ -1134,16 +1140,20 @@ impl SceneHost {
         property: &wallpaperengine_protocol::RawProperty,
     ) -> Result<()> {
         self.host.access_resources(key, |proof, collection| {
-            let Some(WallpaperSlot::Scene(slot)) =
-                collection.and_then(|collection| collection.slots.get_mut(&id))
-            else {
-                return Err("Scene slot absent".into());
-            };
-            slot.scene.set_property(
-                &proof,
-                Text::new(property.name.as_str())?,
-                Text::new(&property.value)?,
-            )
+            match collection.and_then(|collection| collection.slots.get_mut(&id)) {
+                Some(WallpaperSlot::Scene(slot)) => slot.scene.set_property(
+                    &proof,
+                    Text::new(property.name.as_str())?,
+                    Text::new(&property.value)?,
+                ),
+                Some(WallpaperSlot::StaticImage(slot)) => {
+                    slot.dirty |= slot
+                        .image
+                        .set_property(property.name.as_str(), &property.value)?;
+                    Ok(())
+                }
+                _ => Err("Scene slot absent".into()),
+            }
         })
     }
 
@@ -1439,7 +1449,7 @@ impl SceneHost {
         self.host
             .install_resources(key, |_| Ok(SceneCollection::new(Vec::new())))
     }
-    pub(super) fn request_compositor(
+    pub(super) fn request_program(
         &mut self,
         artifact: Arc<ProgramArtifact>,
     ) -> Result<ProgramRequest> {
@@ -1466,7 +1476,7 @@ impl SceneHost {
         key: OutputKey,
         id: SessionId,
         prepared: super::static_image::PreparedImage,
-        lease: ProgramLease,
+        leases: Vec<ProgramLease>,
         size: BufferSize,
         gpu: &Budget,
     ) -> Result<()> {
@@ -1479,7 +1489,7 @@ impl SceneHost {
             let context_lost = |error: &Box<dyn std::error::Error + Send + Sync>| {
                 error.is::<wallpaperengine_platform::wayland::ContextLost>()
             };
-            let image = match super::static_image::StaticImage::new(&proof, prepared, lease, gpu) {
+            let image = match super::static_image::StaticImage::new(&proof, prepared, leases, gpu) {
                 Ok(image) => image,
                 Err(error) => {
                     if context_lost(&error) {
@@ -1500,7 +1510,14 @@ impl SceneHost {
                 }
                 return Err(error);
             }
-            collection.slots.insert(id, WallpaperSlot::StaticImage(Box::new(StaticImageSlot { image, target })));
+            collection.slots.insert(
+                id,
+                WallpaperSlot::StaticImage(Box::new(StaticImageSlot {
+                    image,
+                    dirty: false,
+                    target,
+                })),
+            );
             Ok(())
         })
     }
