@@ -418,7 +418,7 @@ lwe_status lwe_scene_set_timeline_event_selector_v1 (
  * The callback must fill the output and may not retain pointers, unwind, or
  * reenter the session. Install once before the first render. The callback and
  * userdata must remain valid until stop/destroy. */
-#define LWE_SCENE_PARTICLE_EVALUATOR_VERSION 9u
+#define LWE_SCENE_PARTICLE_EVALUATOR_VERSION 10u
 typedef struct lwe_scene_particle_input {
     double carry;
     double rate;
@@ -576,13 +576,26 @@ typedef lwe_status (*lwe_scene_particle_follow_callback) (
     lwe_scene_particle_follow_row* rows, uint32_t count
 );
 /* The renderer supplies samples in authored order from its existing RNG.
- * Return the initialized attribute or the velocity contribution in value. */
+ * Return the initialized attribute, velocity contribution, or emitter-relative
+ * spawn position in value. */
 #define LWE_PARTICLE_INIT_PRODUCT 1u
 #define LWE_PARTICLE_INIT_VELOCITY 2u
 #define LWE_PARTICLE_INIT_SIZE 3u
 #define LWE_PARTICLE_INIT_ANGULAR 4u
 #define LWE_PARTICLE_INIT_SEQUENCE 5u
 #define LWE_PARTICLE_INIT_TURBULENT 6u
+/* BOX_POSITION uses unit samples, per-axis min/max distances, direction in
+ * multiplier, and unit sign draws in forward (< 0.5 selects negative). */
+#define LWE_PARTICLE_INIT_BOX_POSITION 7u
+/* DISK_POSITION uses unit angle/radius/depth samples, min[0]/max[0]
+ * radii, direction in multiplier and authored axis signs in right. */
+#define LWE_PARTICLE_INIT_DISK_POSITION 8u
+/* SPHERE_POSITION uses unit angle/cosine/radius samples and the same
+ * radius, direction and sign fields as DISK_POSITION. */
+#define LWE_PARTICLE_INIT_SPHERE_POSITION 9u
+/* RADIAL_VELOCITY uses the scaled spawn offset in position and the sampled
+ * speed in sample[0]. The origin uses the positive Y direction. */
+#define LWE_PARTICLE_INIT_RADIAL_VELOCITY 10u
 typedef struct lwe_scene_particle_initializer {
     uint32_t kind;
     float sample[3];

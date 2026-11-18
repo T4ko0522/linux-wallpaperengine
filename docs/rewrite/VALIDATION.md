@@ -1,6 +1,14 @@
 # Rust rewrite 検証記録
 
-2026-11-17 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
+2026-11-18 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
+
+## P3 — 入力上限と互換性の再検証（2026-11-18）
+
+- **P3-1** — Image の形式だけを渡す TEX と、非アニメーション Particle のグリッドだけを読む TEX にもファイルサイズ上限を適用した。変更前は上限超過の Image で別素材まで処理が進み、Particle では上限超過を受理した。修正後は入力を読む前に対象 TEX を `LimitExceeded` とし、resolver・TEX・メタデータ・Particle・メッシュパケットの限定91件が通過した。[試験ログ](../../.cache/rewrite/p3-tex-input-limits.log)
+- **P3-1／Particle** — 箱・円盤・球の発生位置と球の外向き初速を Rust に移した。C++ は乱数状態と抽選順を維持し、範囲内の単位乱数や速度を渡す。追加7件と既存 Particle 15件が通過した。Xvfb／llvmpipe の描画 ABI で各形状の callback、初速の配送、旧 v9 の登録拒否を確認した。[対象ビルドと Rust 試験](../../.cache/rewrite/p3-particle-spawn-final.log)
+- **P3-2／P3-3** — MDL 入力39件、パペット評価6件、タイムライン評価15件、既存 Steam 実素材を使う追加4件が通過した。報告素材 `3796026374` と `3113287126` はローカル未配置。既存スキャナーでローカルの `scene.pkg` 86件、66モデル・82クリップを確認し、作者指定の非空マーカーは見つからなかった。報告素材と作者指定イベントは実素材の入手後に再開する。
+- **P3-3／#731** — 原版 build `26168761` を隔離 Wine／Xvfb で動かし、英語の中央・右上とベトナム語・ロシア語の右上で AM/PM 表示を確認した。作品のコピーで時計色を赤・緑・青に設定すると原版の表示色が言語ごとに切り替わった。Linux 通常 CLI では各条件の右上に時刻数字が見えたが、原版の色付き AM/PM は画像で識別できなかった。解像度と撮影時刻が異なるため、時計全体の一致は未判定。[画像・比較条件・素材ハッシュ](../../.cache/rewrite/p3-731-original/RESULTS.md)
+- **P3-5** — 通常 Rust CLI の Scene 準備は型付きパケット付きの `submit_with_meshes` を使う。パケットなしの `Preparation::submit` はリポジトリ内ではテストが使用する。旧同期 C ABI は ABI 試験と比較用呼び出しが残り、Nix の既定パッケージも C++ CLI を提供している。既存の呼び出し元を同定し、旧処理の撤去は未完了。
 
 ## P2 — AV再測定と20msキューの通常／高負荷10分試験（2026-11-17）
 
@@ -598,7 +606,7 @@ LWMP v19 は、Rust 側で展開済み RGBA が転送枠を超える場合に、
 
 ### Particle、TEX、親付き Text と依存順（2026-11-14）
 
-原版 build `26168761` の `0x140237022–0x140237080` は、Sequence の位相を `age / lifetime × sequencemultiplier` から求める。シェーダーは位相の小数部分をフレーム数へ写す。通常 CLI では Rust がこの位置を評価する。寿命が同じ2粒子で異なる sidecar の `duration` を指定しても進行画素は一致し、ABI で半寿命の進行値が 0.5 になった。固定入力で倍率 0 と負の倍率も確認した。未加工の Workshop 2901706564 と 3003054952 は通常 CLI で再生・撮影・停止できた。原版との画素比較は未実施。`once` の末尾停止と Random frame の整数フレーム抽選には既存 Linux と原版の差がある。[公式のスプライトシート仕様](https://docs.wallpaperengine.io/en/scene/particles/tutorial/spritesheet.html) · [原版の実行式](../../.cache/rewrite/p3-particle-sequence/original.log) · [通常 CLI](../../.cache/rewrite/p3-particle-sequence/green-cli.log) · [ABI](../../.cache/rewrite/p3-particle-sequence/abi-final.log) · [実素材 2901706564](../../.cache/rewrite/p3-particle-sequence/workshop-2901706564.log) · [実素材 3003054952](../../.cache/rewrite/p3-particle-sequence/workshop-3003054952.log)
+原版 build `26168761` の `0x140237022–0x140237080` は、Sequence の位相を `age / lifetime × sequencemultiplier` から求める。シェーダーは位相の小数部分をフレーム数へ写す。通常 CLI では Rust がこの位置を評価する。寿命が同じ2粒子で異なる sidecar の `duration` を指定しても進行画素は一致し、ABI で半寿命の進行値が 0.5 になった。固定入力で倍率 0 と負の倍率も確認した。未加工の Workshop 2901706564 と 3003054952 は通常 CLI で再生・撮影・停止できた。原版との画素比較は未実施。`once` と Random frame は下記の追加検証で原版の挙動を確認した。[公式のスプライトシート仕様](https://docs.wallpaperengine.io/en/scene/particles/tutorial/spritesheet.html) · [原版の実行式](../../.cache/rewrite/p3-particle-sequence/original.log) · [通常 CLI](../../.cache/rewrite/p3-particle-sequence/green-cli.log) · [ABI](../../.cache/rewrite/p3-particle-sequence/abi-final.log) · [実素材 2901706564](../../.cache/rewrite/p3-particle-sequence/workshop-2901706564.log) · [実素材 3003054952](../../.cache/rewrite/p3-particle-sequence/workshop-3003054952.log)
 
 本体同梱の `.tex-json` 298件のうち、配列を持つ52件はいずれもシーケンスが1件だった。ローカル Workshop 84件では `.tex-json` がなく、Scene・Particle・Material の JSON 1,834件からシーケンス番号や名前の指定例は得られなかった。複数シーケンスの作者指定形式は未確認。[素材走査](../../.cache/rewrite/p3-particle-sequence/corpus.log)
 

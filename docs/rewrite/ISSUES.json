@@ -652,7 +652,7 @@
       "reproduction": "Workshop 3299228616 を起動し、clocklocation と言語を切り替える。親が非表示で自身は表示設定の画像・テキスト・パーティクルを持つ最小シーンも使う。",
       "environment": "a0ddce58、Omarchy／Hyprland 0.56.2 Wayland、Intel HD 530。",
       "upstream_findings": "#688 の差分にグループ可視性を調べる処理があるが未マージ。選定時の旧C++の画像・テキスト・パーティクルは自身の visible を確認する。",
-      "wait_reason": "時計の重複表示は未加工作品で解消を確認済み。原版との全体比較は別途行う。",
+      "wait_reason": "時計の重複表示は未加工作品で解消を確認済み。原版では表示位置の切替と3言語の色付き AM/PM 表示を確認した。Linux の色分け試験では時刻数字が見え、同じ AM/PM 表示は確認できなかった。時計全体の照合が残る。",
       "related_issues": [
         735
       ],

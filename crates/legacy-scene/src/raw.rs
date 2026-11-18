@@ -180,7 +180,7 @@ pub struct EvaluatorOptions {
     pub userdata: *mut c_void,
 }
 
-pub const PARTICLE_EVALUATOR_VERSION: u32 = 9;
+pub const PARTICLE_EVALUATOR_VERSION: u32 = 10;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -225,6 +225,10 @@ pub const PARTICLE_INIT_SIZE: u32 = 3;
 pub const PARTICLE_INIT_ANGULAR: u32 = 4;
 pub const PARTICLE_INIT_SEQUENCE: u32 = 5;
 pub const PARTICLE_INIT_TURBULENT: u32 = 6;
+pub const PARTICLE_INIT_BOX_POSITION: u32 = 7;
+pub const PARTICLE_INIT_DISK_POSITION: u32 = 8;
+pub const PARTICLE_INIT_SPHERE_POSITION: u32 = 9;
+pub const PARTICLE_INIT_RADIAL_VELOCITY: u32 = 10;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]

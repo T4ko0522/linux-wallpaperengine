@@ -196,6 +196,9 @@ void checkExternalParticleEvaluation (const Fixture& fixture, const lwe_scene_ta
 	lwe_scene* handle;
 	unsigned calls = 0;
 	unsigned initializerCalls = 0;
+	unsigned positionCalls = 0;
+	unsigned radialVelocityCalls = 0;
+	unsigned expectedPositionKind = LWE_PARTICLE_INIT_BOX_POSITION;
 	unsigned ageCalls = 0;
 	unsigned attractCalls = 0;
 	unsigned movementCalls = 0;
@@ -320,6 +323,29 @@ void checkExternalParticleEvaluation (const Fixture& fixture, const lwe_scene_ta
 	.initialize = [] (void* userdata, const lwe_scene_particle_initializer* input, float (*value)[3]) -> lwe_status {
 	    auto& state = *static_cast<State*> (userdata);
 	    assert (lwe_scene_resize (state.handle, width, height) == LWE_FAILED);
+	    if (input->kind == LWE_PARTICLE_INIT_RADIAL_VELOCITY) {
+		assert (input->sample[0] == 16);
+		for (int axis = 0; axis < 3; ++axis) {
+		    assert (input->position[axis] == 0);
+		    (*value)[axis] = axis == 1 ? 16 : 0;
+		}
+		++state.radialVelocityCalls;
+		return LWE_OK;
+	    }
+	    if (input->kind == LWE_PARTICLE_INIT_BOX_POSITION || input->kind == LWE_PARTICLE_INIT_DISK_POSITION
+		|| input->kind == LWE_PARTICLE_INIT_SPHERE_POSITION) {
+		assert (input->kind == state.expectedPositionKind);
+		for (int axis = 0; axis < 3; ++axis) {
+		    assert (input->sample[axis] >= 0 && input->sample[axis] < 1);
+		    if (input->kind == LWE_PARTICLE_INIT_BOX_POSITION) {
+			assert (input->forward[axis] >= 0 && input->forward[axis] < 1);
+		    }
+		    assert (input->min[axis] == 0 && input->max[axis] == 0);
+		    (*value)[axis] = 0;
+		}
+		++state.positionCalls;
+		return LWE_OK;
+	    }
 	    assert (input->kind == LWE_PARTICLE_INIT_SIZE && input->min[0] == 32 && input->max[0] == 32);
 	    assert (input->sample[0] >= 0 && input->sample[0] < 1 && input->multiplier[0] == 1);
 	    ++state.initializerCalls;
@@ -342,7 +368,7 @@ void checkExternalParticleEvaluation (const Fixture& fixture, const lwe_scene_ta
     assert (scene.draw (target, bands) == empty);
     assert (scene.draw (target, bands) == empty + 2);
     assert (state.calls == 2);
-    assert (state.initializerCalls == 1);
+    assert (state.initializerCalls == 1 && state.positionCalls == 1);
     assert (state.ageCalls == 1);
     assert (state.attractCalls == 1);
     assert (state.movementCalls == 1);
@@ -390,13 +416,39 @@ void checkExternalParticleEvaluation (const Fixture& fixture, const lwe_scene_ta
     continuous.draw (target, bands);
     assert (continuousState.initializerCalls == 1 && continuousState.turbulenceCalls == 2);
 
+    for (const unsigned flags : { 0u, 4u }) {
+	emitter["name"] = "sphererandom";
+	emitter["speedmin"] = 16;
+	emitter["speedmax"] = 16;
+	particle["flags"] = flags;
+	fixture.write (authored);
+	Scene sphere (fixture);
+	State sphereState { sphere.handle };
+	sphereState.expectedPositionKind = flags == 0 ? LWE_PARTICLE_INIT_DISK_POSITION : LWE_PARTICLE_INIT_SPHERE_POSITION;
+	evaluator.userdata = &sphereState;
+	ok (lwe_scene_set_particle_evaluator_v1 (sphere.handle, &evaluator));
+	sphere.draw (target, bands);
+	sphere.draw (target, bands);
+	sphere.draw (target, bands);
+	assert (sphereState.positionCalls == 1 && sphereState.initializerCalls == 1
+	    && sphereState.radialVelocityCalls == 1);
+    }
+    emitter["name"] = "boxrandom";
+    emitter.erase ("speedmin");
+    emitter.erase ("speedmax");
+    particle.erase ("flags");
+
     emitter["instantaneous"] = 2;
     particle.erase ("operator");
     fixture.write (authored);
     Scene rejected (fixture);
     State rejectedState { rejected.handle };
     evaluator.userdata = &rejectedState;
-    evaluator.initialize = [] (void* userdata, const lwe_scene_particle_initializer*, float (*value)[3]) -> lwe_status {
+    evaluator.initialize = [] (void* userdata, const lwe_scene_particle_initializer* input, float (*value)[3]) -> lwe_status {
+	if (input->kind == LWE_PARTICLE_INIT_BOX_POSITION) {
+	    std::fill_n (*value, 3, 0.0f);
+	    return LWE_OK;
+	}
 	auto& state = *static_cast<State*> (userdata);
 	if (++state.initializerCalls == 2) {
 	    return LWE_FAILED;

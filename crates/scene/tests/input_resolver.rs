@@ -1614,6 +1614,26 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
         textures.keys().map(String::as_str).collect::<Vec<_>>(),
         ["png", "raw"]
     );
+
+    // RGB888 sends only the format to native, but it still has the same input limit.
+    let mut header_only = raw.to_vec();
+    header_only[18..22].copy_from_slice(&(TextureFormat::Rgb888 as u32).to_le_bytes());
+    fs::write(fixture.0.join("project/materials/raw.tex"), header_only).unwrap();
+    let error = graph
+        .load_image_textures(
+            &mut sources,
+            TexLimits {
+                max_input_bytes: raw.len() as u64 - 1,
+                ..native_limits
+            },
+            16,
+            usize::MAX,
+            &mut budget,
+        )
+        .unwrap_err();
+    assert_eq!(error.location, ResolveLocation::ImageTexture { object: 0 });
+    assert_eq!(error.reference, b"materials/raw.tex");
+    assert_eq!(error.cause.kind, ErrorKind::LimitExceeded);
 }
 
 #[test]
@@ -1915,6 +1935,19 @@ fn resolves_the_first_particle_material_texture_and_uses_its_overlay_sidecar() {
     )
     .unwrap();
     let before_headers = budget.remaining();
+    let error = graph
+        .load_particle_sheets(
+            &mut sources,
+            InputLimits {
+                max_asset_bytes: tex.len() as u64 - 1,
+                ..limits()
+            },
+            &mut budget,
+        )
+        .unwrap_err();
+    assert_eq!(error.reference, b"materials/sheet.tex");
+    assert_eq!(error.cause.kind, ErrorKind::LimitExceeded);
+    assert_eq!(before_headers, budget.remaining());
     let sheets = graph
         .load_particle_sheets(&mut sources, limits(), &mut budget)
         .unwrap();

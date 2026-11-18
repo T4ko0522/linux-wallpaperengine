@@ -766,21 +766,29 @@ EmitterFunc CParticle::createBoxEmitter (const ParticleEmitter& emitter) {
 		    spawnOrigin += m_controlPoints[controlPointIndex].position;
 		}
 
-		// Generate random position within box volume centered on origin
-		// This creates a centered box (or hollow box if distanceMin > 0)
-		glm::vec3 randomPos;
-		for (int axis = 0; axis < 3; axis++) {
-		    float minDist = emitter.distanceMin[axis];
-		    float maxDist = emitter.distanceMax[axis];
-		    // Generate value in [minDist, maxDist]
-		    float dist = WallpaperEngine::Maths::randomFloat (m_rng, minDist, maxDist);
-		    // Randomly flip sign to center the distribution
-		    if (WallpaperEngine::Maths::randomFloat (m_rng, 0.0f, 1.0f) < 0.5f) {
-			dist = -dist;
-		    }
-		    randomPos[axis] = dist;
+		glm::vec3 samples, signs;
+		for (int axis = 0; axis < 3; ++axis) {
+		    samples[axis] = WallpaperEngine::Maths::randomFloat (m_rng, 0.0f, 1.0f);
+		    signs[axis] = WallpaperEngine::Maths::randomFloat (m_rng, 0.0f, 1.0f);
 		}
-		randomPos *= flippedDirections;
+		const auto randomPos = evaluateInitializer (
+		    { .kind = LWE_PARTICLE_INIT_BOX_POSITION,
+		      .sample = { samples.x, samples.y, samples.z },
+		      .min = { emitter.distanceMin.x, emitter.distanceMin.y, emitter.distanceMin.z },
+		      .max = { emitter.distanceMax.x, emitter.distanceMax.y, emitter.distanceMax.z },
+		      .multiplier = { flippedDirections.x, flippedDirections.y, flippedDirections.z },
+		      .forward = { signs.x, signs.y, signs.z } },
+		    [&] {
+			glm::vec3 position;
+			for (int axis = 0; axis < 3; ++axis) {
+			    const auto low = std::min (emitter.distanceMin[axis], emitter.distanceMax[axis]);
+			    const auto high = std::max (emitter.distanceMin[axis], emitter.distanceMax[axis]);
+			    const auto distance = low + samples[axis] * (high - low);
+			    position[axis] = (signs[axis] < 0.5f ? -distance : distance) * flippedDirections[axis];
+			}
+			return position;
+		    }
+		);
 
 		p.position = spawnOrigin + randomPos;
 
@@ -870,66 +878,90 @@ EmitterFunc CParticle::createSphereEmitter (const ParticleEmitter& emitter) {
 		spawnOrigin += m_controlPoints[controlPointIndex].position;
 	    }
 
-	    // Spawn at random position on ellipsoid surface
-	    glm::vec3 randomPos;
+	    const glm::vec3 samples { WallpaperEngine::Maths::randomFloat (m_rng, 0.0f, 1.0f),
+				      WallpaperEngine::Maths::randomFloat (m_rng, 0.0f, 1.0f),
+				      WallpaperEngine::Maths::randomFloat (m_rng, 0.0f, 1.0f) };
+	    const auto randomPos = evaluateInitializer (
+		{ .kind
+		  = (m_particle.flags & 4) == 0 ? LWE_PARTICLE_INIT_DISK_POSITION : LWE_PARTICLE_INIT_SPHERE_POSITION,
+		  .sample = { samples.x, samples.y, samples.z },
+		  .min = { emitter.distanceMin.x },
+		  .max = { emitter.distanceMax.x },
+		  .multiplier = { emitter.directions.x, emitter.directions.y, emitter.directions.z },
+		  .right = { float (emitter.sign.x), float (emitter.sign.y), float (emitter.sign.z) } },
+		[&] {
+		    const auto sampleRange = [] (float sample, float min, float max) {
+			const auto low = std::min (min, max);
+			return low + sample * (std::max (min, max) - low);
+		    };
+		    glm::vec3 randomPos;
 
-	    // Orthographic particles (flags & 4 == 0): use 2D disk distribution in X/Y plane
-	    // Perspective particles (flags & 4 != 0): use 3D spherical shell distribution
-	    if ((m_particle.flags & 4) == 0) {
-		// 2D disk distribution with random Z offset
-		float angle = WallpaperEngine::Maths::randomFloat (m_rng, 0.0f, glm::two_pi<float> ());
-		float minRadius = emitter.distanceMin.x;
-		float maxRadius = emitter.distanceMax.x;
+		    // Orthographic particles (flags & 4 == 0): use 2D disk distribution in X/Y plane
+		    // Perspective particles (flags & 4 != 0): use 3D spherical shell distribution
+		    if ((m_particle.flags & 4) == 0) {
+			// 2D disk distribution with random Z offset
+			float angle = samples[0] * glm::two_pi<float> ();
+			float minRadius = emitter.distanceMin.x;
+			float maxRadius = emitter.distanceMax.x;
 
-		// Use sqrt for uniform area distribution in annulus
-		float minRadiusSq = minRadius * minRadius;
-		float maxRadiusSq = maxRadius * maxRadius;
-		float radiusXY = std::sqrt (WallpaperEngine::Maths::randomFloat (m_rng, minRadiusSq, maxRadiusSq));
+			// Use sqrt for uniform area distribution in annulus
+			float minRadiusSq = minRadius * minRadius;
+			float maxRadiusSq = maxRadius * maxRadius;
+			float radiusXY = std::sqrt (sampleRange (samples[1], minRadiusSq, maxRadiusSq));
 
-		randomPos = glm::vec3 (
-		    radiusXY * std::cos (angle), radiusXY * std::sin (angle),
-		    WallpaperEngine::Maths::randomFloat (m_rng, -maxRadius, maxRadius)
-		);
+			randomPos = glm::vec3 (
+			    radiusXY * std::cos (angle), radiusXY * std::sin (angle),
+			    sampleRange (samples[2], -maxRadius, maxRadius)
+			);
 
-		randomPos *= emitter.directions;
-	    } else {
-		// 3D spherical shell distribution
-		float theta = WallpaperEngine::Maths::randomFloat (m_rng, 0.0f, glm::two_pi<float> ());
-		float cosTheta = WallpaperEngine::Maths::randomFloat (m_rng, -1.0f, 1.0f);
-		float sinTheta = std::sqrt (1.0f - cosTheta * cosTheta);
+			randomPos *= emitter.directions;
+		    } else {
+			// 3D spherical shell distribution
+			float theta = samples[0] * glm::two_pi<float> ();
+			float cosTheta = -1.0f + 2.0f * samples[1];
+			float sinTheta = std::sqrt (1.0f - cosTheta * cosTheta);
 
-		randomPos = glm::vec3 (sinTheta * std::cos (theta), sinTheta * std::sin (theta), cosTheta);
+			randomPos = glm::vec3 (sinTheta * std::cos (theta), sinTheta * std::sin (theta), cosTheta);
 
-		// Use cubic root for uniform volume distribution
-		float minRadius = emitter.distanceMin.x;
-		float maxRadius = emitter.distanceMax.x;
-		float minRadiusCubed = minRadius * minRadius * minRadius;
-		float maxRadiusCubed = maxRadius * maxRadius * maxRadius;
-		float radius = std::cbrt (WallpaperEngine::Maths::randomFloat (m_rng, minRadiusCubed, maxRadiusCubed));
+			// Use cubic root for uniform volume distribution
+			float minRadius = emitter.distanceMin.x;
+			float maxRadius = emitter.distanceMax.x;
+			float minRadiusCubed = minRadius * minRadius * minRadius;
+			float maxRadiusCubed = maxRadius * maxRadius * maxRadius;
+			float radius = std::cbrt (sampleRange (samples[2], minRadiusCubed, maxRadiusCubed));
 
-		randomPos *= radius;
-		randomPos *= emitter.directions;
-	    }
+			randomPos *= radius;
+			randomPos *= emitter.directions;
+		    }
 
-	    // Apply sign property to force positive/negative values per axis
-	    // 0 = both, 1 = positive only, -1 = negative only
-	    for (int i = 0; i < 3; i++) {
-		if (emitter.sign[i] == 1) {
-		    randomPos[i] = std::abs (randomPos[i]); // Force positive
-		} else if (emitter.sign[i] == -1) {
-		    randomPos[i] = -std::abs (randomPos[i]); // Force negative
+		    // Apply sign property to force positive/negative values per axis
+		    // 0 = both, 1 = positive only, -1 = negative only
+		    for (int i = 0; i < 3; i++) {
+			if (emitter.sign[i] == 1) {
+			    randomPos[i] = std::abs (randomPos[i]); // Force positive
+			} else if (emitter.sign[i] == -1) {
+			    randomPos[i] = -std::abs (randomPos[i]); // Force negative
+			}
+			// If sign[i] == 0, leave as-is (both positive and negative possible)
+		    }
+		    return randomPos;
 		}
-		// If sign[i] == 0, leave as-is (both positive and negative possible)
-	    }
+	    );
 	    p.position = spawnOrigin + randomPos;
 
 	    // Set velocity only if emitter specifies speed (otherwise use initializers)
 	    if (emitter.speedMax > 0.0f || emitter.speedMin != 0.0f) {
-		// Velocity pointing outward from ellipsoid (randomPos already includes directions scaling)
-		glm::vec3 direction
-		    = glm::length (randomPos) > 0.0f ? glm::normalize (randomPos) : glm::vec3 (0.0f, 1.0f, 0.0f);
-		float speed = WallpaperEngine::Maths::randomFloat (m_rng, emitter.speedMin, emitter.speedMax);
-		p.velocity = direction * speed;
+		const float speed = WallpaperEngine::Maths::randomFloat (m_rng, emitter.speedMin, emitter.speedMax);
+		p.velocity = evaluateInitializer (
+		    { .kind = LWE_PARTICLE_INIT_RADIAL_VELOCITY,
+		      .sample = { speed },
+		      .position = { randomPos.x, randomPos.y, randomPos.z } },
+		    [&] {
+			const auto direction = glm::length (randomPos) > 0.0f
+			    ? glm::normalize (randomPos) : glm::vec3 (0.0f, 1.0f, 0.0f);
+			return direction * speed;
+		    }
+		);
 	    } else {
 		// No emitter speed specified, velocity will be set by initializers
 		p.velocity = glm::vec3 (0.0f);

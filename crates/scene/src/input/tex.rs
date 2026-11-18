@@ -312,7 +312,7 @@ pub(super) fn read_particle_sheet<R: Read + Seek>(
     reader: &mut CheckedReader<'_, '_, R>,
     limits: TexLimits,
 ) -> Result<(TextureFormat, [u32; 2], Option<TexSpritesheet>), ParseError> {
-    let offset = reader.position();
+    let offset = bounded_tex_start(reader, limits)?;
     let header = read_tex_header(reader)?;
     let format = TextureFormat::from_raw(header.format, offset + 18)?;
     let [_, _, width, height] = header.dimensions;
@@ -326,6 +326,17 @@ pub(super) fn read_particle_sheet<R: Read + Seek>(
         None
     };
     Ok((format, [width, height], compiled))
+}
+
+fn bounded_tex_start<R: Read + Seek>(
+    reader: &CheckedReader<'_, '_, R>,
+    limits: TexLimits,
+) -> Result<u64, ParseError> {
+    let offset = reader.position();
+    if reader.length() - offset > limits.max_input_bytes {
+        return Err(limit(offset));
+    }
+    Ok(offset)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -343,7 +354,7 @@ impl RawTex {
     ) -> Result<(TextureFormat, Option<Self>), ParseError> {
         use TextureFormat::*;
 
-        let offset = r.position();
+        let offset = bounded_tex_start(r, limits)?;
         let header = read_tex_header(r)?;
         let format = TextureFormat::from_raw(header.format, offset + 18)?;
         let container = read_container_header(r)?;
@@ -388,10 +399,7 @@ impl RawTex {
         r: &mut CheckedReader<'_, '_, R>,
         limits: TexLimits,
     ) -> Result<Self, ParseError> {
-        let offset = r.position();
-        if r.length() - offset > limits.max_input_bytes {
-            return Err(limit(offset));
-        }
+        let offset = bounded_tex_start(r, limits)?;
         let header = read_tex_header(r)?;
         Self::parse_body(r, limits, offset, header, true)
     }
@@ -420,9 +428,6 @@ impl RawTex {
         container_header: ContainerHeader,
         payload: MipmapPayload,
     ) -> Result<Self, ParseError> {
-        if r.length() - offset > limits.max_input_bytes {
-            return Err(limit(offset));
-        }
         let TexHeader {
             format,
             flags,
