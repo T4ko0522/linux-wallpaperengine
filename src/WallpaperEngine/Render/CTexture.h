@@ -75,7 +75,6 @@ private:
     /**
      * Determines the texture's internal storage format
      */
-    GLint setupInternalFormat () const;
     /**
      * Prepares openGL parameters for loading texture data
      */

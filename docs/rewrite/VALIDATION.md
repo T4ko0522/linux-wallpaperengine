@@ -1,6 +1,48 @@
 # Rust rewrite 検証記録
 
-2026-11-18 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
+2026-11-19 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
+
+## P3 — mipmap 合計 256 MiB 超の TEX（2026-11-19）
+
+準備ワーカーは読み込む mipmap と LZ4 展開に必要な領域を共有 CPU 予算に計上する。ネイティブ転送のコピーも同じ予算から確保する。単体の分割転送は合計 1 GiB までで、実際に受理できる容量は準備時に空いている予算で決まる。
+
+隔離 niri で、RGBA8 の 8192×8192 と 4096×4096 の mipmap を持つ 320 MiB の TEX を、768 MiB の共有 CPU 予算で描画した。シェーダーで両レベルの期待色を確認し、描画側の TEX 再オープンは0回、停止後の CPU／GPU 予算は0だった。LZ4 展開と転送コピーは、それぞれ共有予算が足りない場合に拒否され、予算返却後の再試行で成功した。既存の動画 TEX 試験は一括再実行で期待する色が1つ欠け、隔離 niri の単独再試験で通過した。[描画試験](../../.cache/rewrite/p3-tex-over-256/draw.log) · [動画の再試験](../../.cache/rewrite/p3-tex-over-256/video-retry.log) · [Rust 試験](../../.cache/rewrite/p3-tex-over-256/rust.log) · [ABI 試験](../../.cache/rewrite/p3-tex-over-256/native.log)
+
+## P3 — 非動画 B4 の静止 WebP（2026-11-19）
+
+準備ワーカーは静止 WebP を Rust の別プロセスで復号する。Linux の `RLIMIT_AS` でアドレス空間を 128 MiB に制限し、子プロセスと受け渡し用メモリを共有 CPU 予算に計上する。圧縮入力は mipmap ごとに 16 MiB、RGBA 出力は TEX 全体で 16 MiB まで。復号の待機は mipmap ごとに 5 秒までで、中止時は子プロセスを終了して回収する。[Linux のリソース上限](https://man7.org/linux/man-pages/man2/getrlimit.2.html)
+
+隔離 niri で非動画 B4 の合成 WebP を描画し、期待した色とアルファ、準備側の open 2回、停止後の CPU／GPU 予算返却を確認した。既存の B4 PNG と動画 TEX も通過した。単体では VP8 と VP8L の 2048×2048 合成画像を上限内で復号できた。原版の静止 WebP 実素材は未照合。[対象試験](../../.cache/rewrite/p3-webp/rust.log) · [描画試験](../../.cache/rewrite/p3-webp/draw-final.log) · [上限試験](../../.cache/rewrite/p3-webp/limits.log)
+
+## P3 — BC7・RGBa1010102 と非動画 B4（2026-11-19）
+
+BC7 と RGBa1010102 を Rust の準備経路に追加した。BC7 は OpenGL の BPTC 対応を確認して圧縮ブロックをそのまま渡す。RGBa1010102 は DXGI の R10G10B10A2 と同じく赤を下位10ビットに置く前提で、各チャネルが異なる合成素材を確認した。原版の TEX 実素材でのビット配置は未照合。[OpenGL BPTC](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_texture_compression_bptc.txt) · [DXGI のビット配置](https://learn.microsoft.com/en-us/windows/win32/api/dxgiformat/ne-dxgiformat-dxgi_format#byte-order-lsbmsb)
+
+B4 の FIF 35 は動画フラグの有無でメタデータ上の動画と静止画像を区別する。B4 PNG は従来の Rust 経路で期待画素を確認した。走査した公式素材311件と Workshop の scene.pkg 86件では FIF 35 の静止画像は見つからなかった。この時点では、静止 WebP はデコーダー内部の作業領域を制限できず保留していた。[対象試験](../../.cache/rewrite/p3-tex-packed-final.log)
+
+Rust の対象80件、C++ 契約2件、隔離 niri の描画3件が通過した。BC7・RGBa1010102・B4 PNG は期待画素と各素材の open 1回、停止後の CPU／GPU 予算0を確認した。既存の動画 TEX 描画試験も通過した。
+
+## P3 — RGB と半精度浮動小数点の TEX（2026-11-19）
+
+RGB888・RGB565・R16F・RG16F・RGB16F・RGBA16F の生 mipmap を Rust の準備経路に追加した。従来の OpenGL アップローダーは、この6形式を描画できなかった。Rust とネイティブ ABI で mipmap のバイト数を照合し、アップロードでは形式ごとのチャネルと型を指定して行を詰めて読む。実作品との互換性は未検証。
+
+隔離 niri で全6形式の 3×3 合成素材を描画した。期待色との差は各チャンネルで1階調以内、素材の open は各1回、停止後の CPU／GPU 予算は0だった。既存のシェーダー既定 TEX と 130 MiB の TEX も再試験した。Rust の限定80件、C++ 契約2件、描画3件が通過した。[Rust・C++ 試験](../../.cache/rewrite/p3-tex-formats-final.log) · [最終描画試験](../../.cache/rewrite/p3-tex-formats/draw.log)
+
+## P3 — 単体 128 MiB 超の TEX（2026-11-19）
+
+初回の枠を超えた TEX は Rust の準備ワーカーが読み、128 MiB 上限の LWMP にメタデータを置き、既存の mipmap バッファを別スライスで渡す。当時は単体のスライス合計を 256 MiB に制限し、入力サイズと共有 CPU 予算も適用した。
+
+隔離 niri の描画試験で、従来は容量超過になった非圧縮 RGBA 130 MiB の期待画素と停止後の CPU／GPU 予算返却を確認した。通常 CLI では展開後 256 MiB の埋め込み PNG の期待画素を確認し、ファイルの open は Rust の準備ワーカーで2回、描画側で0回だった。Rust と C のレイアウトおよび対象試験82件、描画試験3件、C++ 契約試験2件が通過した。[描画・Rust 試験](../../.cache/rewrite/p3-tex-segments-green.log) · [PNG の通常 CLI 試験](../../.cache/rewrite/p3-tex-segments-png/run.log) · [C++ 契約試験](../../.cache/rewrite/p3-tex-segments-native/final.log)
+
+## P3 — 転送枠外 TEX の Rust 読込（2026-11-19）
+
+初回の読込・展開・転送枠から外れた TEX を記録し、Rust の準備ワーカーが1件ずつ読んで追加パケットで渡す。共有 CPU 予算を使い、単体のパケット上限は 128 MiB。対応形式で容量を超えた場合は準備エラーを返す。既存の Rust アップロードパーサーが扱わない形式は C++ に残る。
+
+隔離 niri の通常 CLI で非圧縮 RGBA 100 MiB と埋め込み PNG の展開後 72.25 MiB の画素を確認した。TEX は各試験で Rust の準備ワーカーが2回開き、描画側での open は0回。描画回帰試験で停止後の予算返却、CPU 準備試験で従来の合計枠を超える2件の保持、ABI 試験で v2・v15・v19 の複数追加と重複拒否後の再試行を確認した。[非圧縮 TEX](../../.cache/rewrite/p3-large-raw-tex/thread-verified.log) · [埋め込み PNG](../../.cache/rewrite/p3-large-image-tex/thread-verified.log) · [ABI 試験](../../.cache/rewrite/p3-tex-batches-native/green.log)
+
+## P3 — パペットの再生速度変更とイベント配送（2026-11-19）
+
+速度 0 から 1 に変える描画試験で、画像デコードを 350 ms 遅らせると、1 フレームで開始と表示の両マーカーを通過し、MDL の記述順で表示・開始が届いた。試験は停止中の背景画素を検査し、再開後の両マーカーを確認する。別フレームなら開始・表示の順、同じフレームなら記述順の表示・開始も受理する。隔離 niri の通常条件と 350 ms 遅延条件、既存のイベント配送契約試験が通過した。[描画試験ログ](../../.cache/rewrite/p3-event-debug/final.log)
 
 ## P3 — 入力上限と互換性の再検証（2026-11-18）
 

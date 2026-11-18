@@ -22,6 +22,7 @@ SIGNATURE(lwe_scene_plan_create, lwe_status (*)(const lwe_scene_plan_options*, l
 SIGNATURE(lwe_scene_plan_count, lwe_status (*)(const lwe_scene_plan*, uint32_t*));
 SIGNATURE(lwe_scene_plan_copy_variant, lwe_status (*)(const lwe_scene_plan*, uint32_t, char*, size_t, size_t*));
 SIGNATURE(lwe_scene_plan_add_textures_v1, lwe_status (*)(lwe_scene_plan*, const uint8_t*, size_t));
+SIGNATURE(lwe_scene_plan_add_texture_segments_v1, lwe_status (*)(lwe_scene_plan*, const uint8_t*, size_t, const lwe_byte_slice*, size_t));
 SIGNATURE(lwe_scene_plan_destroy, lwe_status (*)(lwe_scene_plan**));
 SIGNATURE(lwe_scene_plan_convert, lwe_status (*)(const lwe_scene_plan*, uint32_t, lwe_shader_conversion**));
 SIGNATURE(lwe_shader_conversion_copy, lwe_status (*)(const lwe_shader_conversion*, char*, size_t, size_t*));
@@ -193,6 +194,9 @@ printf("LWE_SCENE_AUDIO_F32_NATIVE value %zu\n", (size_t)LWE_SCENE_AUDIO_F32_NAT
 TYPE(lwe_string);
 FIELD(lwe_string, data, const char**);
 FIELD(lwe_string, size, size_t*);
+TYPE(lwe_byte_slice);
+FIELD(lwe_byte_slice, data, const uint8_t**);
+FIELD(lwe_byte_slice, size, size_t*);
 TYPE(lwe_scene_options);
 FIELD(lwe_scene_options, struct_size, uint32_t*);
 FIELD(lwe_scene_options, abi_version, uint32_t*);

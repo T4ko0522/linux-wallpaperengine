@@ -8,7 +8,7 @@ pub use mesh_packet::{
     MeshPacketError, MeshPacketPlan, prepare_mesh_packet, prepare_project_asset_packet,
     prepare_scene_asset_packet,
 };
-pub(crate) use mesh_packet::{encode_texture_packet, measure_textures};
+pub(crate) use mesh_packet::{encode_texture_metadata, measure_textures};
 
 mod particle;
 mod particle_force;

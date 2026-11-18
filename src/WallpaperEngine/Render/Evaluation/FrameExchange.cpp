@@ -946,7 +946,10 @@ Data::Model::ShaderConstantMap decodeMaterialConstants (
     return constants;
 }
 
-ImportedSceneAssets decodePuppetMeshes (std::span<const uint8_t> packet, uint64_t expectedGeneration) {
+ImportedSceneAssets decodePuppetMeshes (
+    std::span<const uint8_t> packet, uint64_t expectedGeneration,
+    std::span<const std::span<const uint8_t>> textureSegments
+) {
     if (packet.size () > 128 * 1024 * 1024) {
 	throw std::runtime_error ("imported puppet mesh packet exceeds byte limit");
     }
@@ -1509,6 +1512,7 @@ ImportedSceneAssets decodePuppetMeshes (std::span<const uint8_t> packet, uint64_
 	}
     }
 
+    const bool segmentedTextures = !textureSegments.empty ();
     if (flags & 256) {
 	using namespace Data::Assets;
 	const auto dimensions = [&reader] {
@@ -1519,9 +1523,21 @@ ImportedSceneAssets decodePuppetMeshes (std::span<const uint8_t> packet, uint64_
 	    return value;
 	};
 	const auto textureCount = reader.unsignedValue<uint32_t> ();
-	if (textureCount == 0 || textureCount > maxMeshRows || textureCount > reader.remaining () / 44) {
+	if (textureCount == 0 || (segmentedTextures && textureCount != 1)
+	    || textureCount > maxMeshRows || textureCount > reader.remaining () / 44) {
 	    throw std::runtime_error ("invalid imported TEX count");
 	}
+	const auto mipData = [&reader, &textureSegments, segmentedTextures] (size_t bytes) {
+	    if (!segmentedTextures) {
+		return reader.take (bytes);
+	    }
+	    if (textureSegments.empty () || textureSegments.front ().size () != bytes) {
+		throw std::runtime_error ("wrong imported TEX segment size or count");
+	    }
+	    const auto data = textureSegments.front ();
+	    textureSegments = textureSegments.subspan (1);
+	    return data;
+	};
 	size_t remainingMips = 16384;
 	for (uint32_t index = 0; index < textureCount; ++index) {
 	    auto key = readName (reader.unsignedValue<uint32_t> (), true);
@@ -1603,18 +1619,26 @@ ImportedSceneAssets decodePuppetMeshes (std::span<const uint8_t> packet, uint64_
 			    case TextureFormat_ARGB8888:
 				expected = (decoded ? static_cast<uint64_t> (decodedWidth) * decodedHeight : pixels) * 4;
 				break;
-			    case TextureFormat_RG88: expected = pixels * 2; break;
+			    case TextureFormat_RG88:
+			    case TextureFormat_RGB565:
+			    case TextureFormat_R16f: expected = pixels * 2; break;
+			    case TextureFormat_RGB888: expected = pixels * 3; break;
+			    case TextureFormat_RG1616f:
+			    case TextureFormat_RGBa1010102: expected = pixels * 4; break;
+			    case TextureFormat_RGB161616f: expected = pixels * 6; break;
+			    case TextureFormat_RGBA16161616f: expected = pixels * 8; break;
 			    case TextureFormat_R8: expected = pixels; break;
 			    case TextureFormat_DXT1: expected = blocks * 8; break;
 			    case TextureFormat_DXT3:
-			    case TextureFormat_DXT5: expected = blocks * 16; break;
+			    case TextureFormat_DXT5:
+			    case TextureFormat_BC7: expected = blocks * 16; break;
 			    default: throw std::runtime_error ("unknown imported TEX format");
 			}
 			if (bytes != expected) {
 			    throw std::runtime_error ("invalid imported TEX mip size");
 			}
 		    }
-		    const auto data = reader.take (bytes);
+		    const auto data = mipData (bytes);
 		    auto mip = std::make_shared<Mipmap> ();
 		    mip->width = width;
 		    mip->height = height;
@@ -1781,6 +1805,9 @@ ImportedSceneAssets decodePuppetMeshes (std::span<const uint8_t> packet, uint64_
 		throw std::runtime_error ("invalid or duplicate imported native TEX format");
 	    }
 	}
+    }
+    if (!textureSegments.empty ()) {
+	throw std::runtime_error ("imported TEX has trailing segments");
     }
     if (reader.remaining () != 0) {
 	throw std::runtime_error ("imported puppet mesh packet has trailing bytes");

@@ -1578,7 +1578,7 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
         tex.images[0][0].data,
         (0..8).cycle().take(32).collect::<Vec<u8>>()
     );
-    let error = graph
+    let textures = graph
         .load_image_textures(
             &mut sources,
             TexLimits {
@@ -1589,9 +1589,12 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
             usize::MAX,
             &mut budget,
         )
-        .unwrap_err();
-    assert_eq!(error.location, ResolveLocation::ImageTexture { object: 0 });
-    assert_eq!(error.cause.kind, ErrorKind::LimitExceeded);
+        .unwrap();
+    assert_eq!(textures.deferred_textures.get("raw"), Some(&true));
+    assert_eq!(
+        textures.native_upload_formats.get("raw"),
+        Some(&TextureFormat::R8)
+    );
     let textures = graph
         .load_image_textures(&mut sources, native_limits, 15, usize::MAX, &mut budget)
         .unwrap();
@@ -1604,26 +1607,44 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
         textures.keys().map(String::as_str).collect::<Vec<_>>(),
         ["extra", "override", "raw"]
     );
-    // Exactly enough space for both primaries. The optional maps may still be
-    // used by native upload when they do not fit in the preparation packet.
+    // Exactly enough space for both primaries. The optional textures can be
+    // staged individually later.
     let textures = graph
         .load_image_textures(&mut sources, native_limits, 16, 158, &mut budget)
-        .unwrap()
-        .textures;
+        .unwrap();
     assert_eq!(
-        textures.keys().map(String::as_str).collect::<Vec<_>>(),
+        textures
+            .textures
+            .keys()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
         ["png", "raw"]
     );
+    assert_eq!(
+        textures
+            .deferred_textures
+            .iter()
+            .map(|(name, &primary)| (name.as_str(), primary))
+            .collect::<Vec<_>>(),
+        [("extra", false), ("override", false)]
+    );
 
-    // RGB888 sends only the format to native, but it still has the same input limit.
-    let mut header_only = raw.to_vec();
-    header_only[18..22].copy_from_slice(&(TextureFormat::Rgb888 as u32).to_le_bytes());
-    fs::write(fixture.0.join("project/materials/raw.tex"), header_only).unwrap();
+    // 8 × 4 RGB888 pixels use 96 bytes.
+    let mut rgb = raw[..75].to_vec();
+    rgb[18..22].copy_from_slice(&(TextureFormat::Rgb888 as u32).to_le_bytes());
+    rgb[71..75].copy_from_slice(&96u32.to_le_bytes());
+    let pixels = [224, 80, 32].repeat(32);
+    rgb.extend_from_slice(&pixels);
+    fs::write(fixture.0.join("project/materials/raw.tex"), &rgb).unwrap();
+    let prepared = graph
+        .load_image_textures(&mut sources, native_limits, 16, usize::MAX, &mut budget)
+        .unwrap();
+    assert_eq!(prepared.textures["raw"].images[0][0].data, pixels);
     let error = graph
         .load_image_textures(
             &mut sources,
             TexLimits {
-                max_input_bytes: raw.len() as u64 - 1,
+                max_input_bytes: rgb.len() as u64 - 1,
                 ..native_limits
             },
             16,
@@ -1634,6 +1655,29 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
     assert_eq!(error.location, ResolveLocation::ImageTexture { object: 0 });
     assert_eq!(error.reference, b"materials/raw.tex");
     assert_eq!(error.cause.kind, ErrorKind::LimitExceeded);
+
+    for (format, pixels) in [
+        (TextureFormat::Bc7, vec![0x40; 32]),
+        (TextureFormat::Rgba1010102, vec![0; 128]),
+    ] {
+        let mut encoded = raw[..75].to_vec();
+        encoded[18..22].copy_from_slice(&(format as u32).to_le_bytes());
+        encoded[71..75].copy_from_slice(&(pixels.len() as u32).to_le_bytes());
+        encoded.extend_from_slice(&pixels);
+        fs::write(fixture.0.join("project/materials/raw.tex"), encoded).unwrap();
+        let prepared = graph
+            .load_image_textures(
+                &mut sources,
+                TexLimits::default(),
+                16,
+                usize::MAX,
+                &mut budget,
+            )
+            .unwrap();
+        let texture = &prepared.textures["raw"];
+        assert_eq!(texture.format, format);
+        assert_eq!(texture.images[0][0].data, pixels);
+    }
 }
 
 #[test]
@@ -1718,10 +1762,11 @@ fn stages_the_encoded_video_tex_payload_without_decoding_it_as_pixels() {
             textures.native_upload_formats.get("video"),
             Some(&video.format)
         );
+        assert_eq!(textures.deferred_textures.get("video"), Some(&true));
         let textures = textures.textures;
         assert!(
             textures.is_empty(),
-            "video outside the staging budget stays file-backed"
+            "video outside the first packet is staged later"
         );
     }
 }

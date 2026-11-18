@@ -77,7 +77,8 @@ fn b2_b3_b4_raw_payload_and_video_metadata_follow_cpp_layout() {
         (3, 13, 0, TexContainer::B3, TexEmbeddedFormat::FreeImage(13)),
         (4, 13, 1, TexContainer::B3, TexEmbeddedFormat::FreeImage(13)),
         (4, u32::MAX, 1, TexContainer::B4, TexEmbeddedFormat::Mp4),
-        (4, 35, 0, TexContainer::B4, TexEmbeddedFormat::Mp4),
+        (4, 35, 0, TexContainer::B4, TexEmbeddedFormat::FreeImage(35)),
+        (4, 35, 1, TexContainer::B4, TexEmbeddedFormat::Mp4),
         (3, 35, 0, TexContainer::B3, TexEmbeddedFormat::FreeImage(35)),
     ] {
         let tex = parse(&fixture(version, fif, video, 0, 99, b"payload"));

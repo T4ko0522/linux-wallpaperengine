@@ -8,7 +8,7 @@ use crate::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeSet, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex, Weak,
@@ -99,6 +99,7 @@ pub struct MeshPlanInput {
 struct PlanSources {
     assets: SceneAssetSources,
     packages: PreparedPackages,
+    deferred_textures: BTreeMap<String, bool>,
     storage: Reservation,
 }
 impl MeshPlanInput {
@@ -125,19 +126,25 @@ impl MeshPlanInput {
     pub fn with_asset_sources(
         mut self,
         sources: SceneAssetSources,
+        deferred_textures: BTreeMap<String, bool>,
         preparation: &mut Reservation,
     ) -> Result<Self, Error> {
         let packages = sources
             .share_packages()
             .map_err(|error| Error::Native(error.to_string()))?;
         let package_storage = preparation.split_off(packages.retained_bytes())?;
-        let storage = preparation.split_off(sources.preparation_bytes())?;
+        let deferred_bytes = deferred_textures
+            .keys()
+            .map(|name| name.len() + 128)
+            .sum::<usize>();
+        let storage = preparation.split_off(sources.preparation_bytes() + deferred_bytes)?;
         self.sources = Some(PlanSources {
             assets: sources,
             packages: PreparedPackages {
                 packages,
                 storage: package_storage,
             },
+            deferred_textures,
             storage,
         });
         Ok(self)
@@ -1375,15 +1382,18 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
     let mut meshes = job.input.meshes.take();
     let mut asset_storage = None;
     let mut asset_sources = None;
+    let mut deferred_textures = BTreeMap::new();
     let input = meshes.as_mut().map(|meshes| {
         let packages = meshes.sources.take().map(
             |PlanSources {
                  assets,
                  packages,
+                 deferred_textures: textures,
                  storage,
              }| {
                 asset_storage = Some(storage);
                 asset_sources = Some(assets);
+                deferred_textures = textures;
                 packages
             },
         );
@@ -1416,7 +1426,6 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
             .ok_or(Error::InvalidMetadata)?,
     )?;
     let mut shaders = Vec::with_capacity(count);
-    let mut default_textures = BTreeSet::new();
     let mut default_names = core.budget.reserve(0)?;
     for index in 0..count as u32 {
         if core
@@ -1445,9 +1454,9 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
         let variant_id = metadata.variant_id;
         let pass_id = metadata.pass_id;
         for name in metadata.default_texture_files {
-            if !default_textures.contains(&name) {
+            if !deferred_textures.contains_key(&name) {
                 default_names.resize(default_names.bytes() + name.len() + 128)?;
-                default_textures.insert(name);
+                deferred_textures.insert(name, false);
             }
         }
         let key = content_key(&compiler, variant_id);
@@ -1541,12 +1550,12 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
             _metadata: metadata_bytes,
         });
     }
-    if !default_textures.is_empty() {
-        prepare_default_textures(
+    if !deferred_textures.is_empty() {
+        prepare_deferred_textures(
             core,
             job,
             &mut plan,
-            &default_textures,
+            deferred_textures,
             asset_sources.take(),
         )?;
     }
@@ -1580,98 +1589,123 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
     });
     Ok(PreparedScene { data, plan: token })
 }
-fn prepare_default_textures(
+fn prepare_deferred_textures(
     core: &Core,
     job: &Job,
     plan: &mut NativePlan,
-    names: &BTreeSet<String>,
+    names: BTreeMap<String, bool>,
     sources: Option<SceneAssetSources>,
 ) -> Result<(), Error> {
     use crate::{
-        evaluation::{encode_texture_packet, measure_textures},
-        input::{
-            InputLimits, ReadBudget, SceneAssetSources, TexLimits, load_shader_default_textures,
-        },
+        evaluation::{encode_texture_metadata, measure_textures},
+        input::{ErrorKind, InputLimits, ReadBudget, TexLimits, load_deferred_texture},
     };
 
     const MIB: usize = 1 << 20;
-    const READ_BYTES: usize = 24 * MIB;
-    const RAW_BYTES: usize = 16 * MIB;
-    const EMBEDDED_BYTES: usize = 8 * MIB;
     const INDEX_BYTES: usize = 16 * MIB;
-    let index_work = if sources.is_some() {
-        0
-    } else {
-        3 * INDEX_BYTES
-    };
-    let Ok(_working) = core
-        .budget
-        .reserve(READ_BYTES + RAW_BYTES + EMBEDDED_BYTES + index_work)
-    else {
-        return Ok(());
-    };
-    if let Some(error) = job.slot.obsolete() {
-        return Err(error);
-    }
+    const METADATA_BYTES: usize = 8 * MIB;
+    const LEGACY_DECODE_LIMIT: usize = 256 * MIB;
     let cancel = &job.slot.cancel;
-    let limits = InputLimits {
-        max_entries: 128 * 1024,
-        max_string_bytes: MIB as u32,
-        max_table_bytes: 8 * MIB as u64,
-        max_index_bytes: INDEX_BYTES as u64,
-        max_asset_bytes: u64::MAX,
+    let _index_storage = if sources.is_none() {
+        Some(core.budget.reserve(3 * INDEX_BYTES)?)
+    } else {
+        None
     };
-    let mut read = ReadBudget::new(READ_BYTES as u64, cancel);
     let mut sources = match sources {
         Some(sources) => sources,
         None => {
+            let limits = InputLimits {
+                max_entries: 128 * 1024,
+                max_string_bytes: MIB as u32,
+                max_table_bytes: 8 * MIB as u64,
+                max_index_bytes: INDEX_BYTES as u64,
+                max_asset_bytes: u64::MAX,
+            };
+            let mut read = ReadBudget::new((3 * INDEX_BYTES) as u64, cancel);
             let caller = std::env::current_dir().ok();
-            match SceneAssetSources::open(
+            SceneAssetSources::open(
                 Path::new(&job.input.project),
                 Path::new(&job.input.assets),
                 caller.as_deref(),
                 limits,
                 &mut read,
-            ) {
-                Ok(sources) => sources,
-                Err(_) => return job.slot.obsolete().map_or(Ok(()), Err),
-            }
+            )
+            .map_err(|error| {
+                job.slot
+                    .obsolete()
+                    .unwrap_or_else(|| Error::Native(error.to_string()))
+            })?
         }
     };
-    let textures = load_shader_default_textures(
-        &mut sources,
-        names,
-        TexLimits {
-            max_stored_bytes: READ_BYTES as u64,
-            max_expanded_bytes: RAW_BYTES as u64,
-            ..TexLimits::default()
-        },
-        EMBEDDED_BYTES as u64,
-        READ_BYTES,
-        &mut read,
-    );
-    if let Some(error) = job.slot.obsolete() {
-        return Err(error);
-    }
-    let textures = textures.map_err(|error| Error::Native(error.to_string()))?;
-    if textures.is_empty() {
-        return Ok(());
-    }
-    let packet_error = |error: crate::evaluation::MeshPacketError| {
-        job.slot
-            .obsolete()
-            .unwrap_or_else(|| Error::Native(error.to_string()))
-    };
-    let (table_bytes, native_bytes) = measure_textures(&textures, cancel).map_err(packet_error)?;
-    let Ok(_packet_storage) = core.budget.reserve(table_bytes + 32) else {
-        return Ok(());
-    };
-    let Ok(native_storage) = core.budget.reserve(native_bytes) else {
-        return Ok(());
-    };
-    let packet = encode_texture_packet(&textures, job.slot.expected, table_bytes, cancel)
+    for (name, required) in names {
+        if let Some(error) = job.slot.obsolete() {
+            return Err(error);
+        }
+        let mut working = core.budget.reserve(METADATA_BYTES)?;
+        let available = core.budget.limit().saturating_sub(core.budget.used());
+        // Preserve the eager decoding envelope for formats using the legacy image decoder.
+        let eager_bytes = LEGACY_DECODE_LIMIT.min(available / 6);
+        let mut read = ReadBudget::new(TexLimits::MAX_UPLOAD_INPUT_BYTES + MIB as u64, cancel);
+        let loaded = load_deferred_texture(
+            &mut sources,
+            &name,
+            TexLimits {
+                max_input_bytes: TexLimits::MAX_UPLOAD_INPUT_BYTES,
+                max_stored_bytes: TexLimits::MAX_UPLOAD_BYTES as u64,
+                max_expanded_bytes: TexLimits::MAX_UPLOAD_BYTES as u64,
+                ..TexLimits::default()
+            },
+            eager_bytes as u64,
+            &mut read,
+            &mut working,
+        );
+        if let Some(error) = job.slot.obsolete() {
+            return Err(error);
+        }
+        let texture = match loaded {
+            Ok(Some(texture)) => texture,
+            // Shader defaults can be absent, and the uploader still handles
+            // encodings outside the Rust upload parser's supported set.
+            Ok(None) => continue,
+            Err(error)
+                if !required
+                    && matches!(
+                        error.cause.kind,
+                        ErrorKind::NotFound | ErrorKind::InvalidHeader
+                    ) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(Error::Native(error.to_string())),
+        };
+        let textures = BTreeMap::from([(name, texture)]);
+        let packet_error = |error: crate::evaluation::MeshPacketError| {
+            job.slot
+                .obsolete()
+                .unwrap_or_else(|| Error::Native(error.to_string()))
+        };
+        let (table_bytes, native_bytes) =
+            measure_textures(&textures, cancel).map_err(packet_error)?;
+        // The work charge now covers the loaded texture, metadata and FFI slice descriptors.
+        working.resize(table_bytes + METADATA_BYTES)?;
+        let native_storage = core.budget.reserve(native_bytes)?;
+        let mipmaps: Vec<_> = textures
+            .values()
+            .flat_map(|tex| tex.images.iter().flatten())
+            .map(|mip| mip.data.as_slice())
+            .collect();
+        let payload_bytes = mipmaps.iter().map(|mip| mip.len()).sum();
+        let packet = encode_texture_metadata(
+            &textures,
+            job.slot.expected,
+            table_bytes,
+            payload_bytes,
+            cancel,
+        )
         .map_err(packet_error)?;
-    plan.add_textures(&packet, native_storage)
+        plan.add_texture_segments(&packet, &mipmaps, native_storage)?;
+    }
+    Ok(())
 }
 
 /// Versioned, length-delimited identity. The native variant already digests

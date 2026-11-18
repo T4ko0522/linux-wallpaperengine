@@ -152,6 +152,112 @@ fn copy_fixture(source: &Path, destination: &Path) {
 }
 
 #[test]
+fn retains_shader_textures_beyond_the_initial_transfer_budget() {
+    use std::io::Write;
+
+    let directory = TempDir::new();
+    let project = directory.0.join("fixture");
+    copy_fixture(&authored_size(), &project);
+    fs::write(
+        project.join("shaders/rectangle.frag"),
+        r#"uniform sampler2D g_Texture1; // {"default":"large_a"}
+uniform sampler2D g_Texture2; // {"default":"large_b"}
+void main() {
+    gl_FragColor = (texSample2D(g_Texture1, vec2(0.5)) + texSample2D(g_Texture2, vec2(0.5))) * 0.5;
+}
+"#,
+    )
+    .unwrap();
+    let original = fs::read(project.join("materials/rectangle.tex")).unwrap();
+    let mut header = original[..75].to_vec();
+    let side = 1536u32;
+    let payload = 4 * side * side;
+    for offset in [26, 30, 34, 38, 63, 67] {
+        header[offset..offset + 4].copy_from_slice(&side.to_le_bytes());
+    }
+    header[71..75].copy_from_slice(&payload.to_le_bytes());
+    for name in ["large_a", "large_b"] {
+        let mut file = fs::File::create(project.join(format!("materials/{name}.tex"))).unwrap();
+        file.write_all(&header).unwrap();
+        file.set_len(header.len() as u64 + u64::from(payload))
+            .unwrap();
+    }
+
+    let cpu = budget();
+    let generation = Generation::new(1);
+    let scheduler = Preparation::new(Config::default(), cpu.clone()).unwrap();
+    let prepared = prepare(&scheduler, &project, &generation);
+    assert!(
+        cpu.used() >= 2 * payload as usize,
+        "texture bytes retained: {}",
+        cpu.used()
+    );
+    drop(prepared);
+    drop(scheduler);
+    assert_eq!(cpu.used(), 0);
+}
+
+#[test]
+fn deferred_texture_expansion_and_copy_must_fit_the_shared_cpu_budget() {
+    use std::io::Write;
+
+    let temp = TempDir::new();
+    let project = temp.0.join("budgeted-texture");
+    copy_fixture(&authored_size(), &project);
+    fs::write(
+        project.join("shaders/rectangle.frag"),
+        "uniform sampler2D g_Texture1; // {\"default\":\"large\"}\nvoid main(){gl_FragColor=texSample2D(g_Texture1,vec2(0.5));}\n",
+    )
+    .unwrap();
+
+    let mut header = fs::read(project.join("materials/rectangle.tex")).unwrap();
+    header.truncate(71);
+    assert_eq!(&header[46..55], b"TEXB0001\0");
+    header[53] = b'2';
+    for offset in [26, 30, 34, 38, 63, 67] {
+        header[offset..offset + 4].copy_from_slice(&4096u32.to_le_bytes());
+    }
+    let payload = 64u32 << 20;
+    let encoded = lz4_flex::block::compress(&vec![0; payload as usize]);
+    for word in [1u32, payload, encoded.len() as u32] {
+        header.extend(word.to_le_bytes());
+    }
+    let mut file = fs::File::create(project.join("materials/large.tex")).unwrap();
+    file.write_all(&header).unwrap();
+    file.write_all(&encoded).unwrap();
+    drop(file);
+
+    let cpu = Budget::new(256 << 20).unwrap();
+    let scheduler = Preparation::new(Config::default(), cpu.clone()).unwrap();
+    let generation = Generation::new(1);
+
+    let competing = cpu.reserve(160 << 20).unwrap();
+    let ticket = submit(&scheduler, &project, &generation).unwrap();
+    assert!(matches!(
+        prepared(&ticket),
+        Err(Error::Native(message)) if message.contains("materials/large.tex")
+            && message.contains("LimitExceeded")
+    ));
+    drop(ticket);
+    drop(competing);
+
+    let competing = cpu.reserve(96 << 20).unwrap();
+    let ticket = submit(&scheduler, &project, &generation).unwrap();
+    assert!(matches!(
+        prepared(&ticket),
+        Err(Error::Budget(BudgetError::Capacity))
+    ));
+    drop(ticket);
+    drop(competing);
+
+    let scene = prepare(&scheduler, &project, &generation);
+    assert!(cpu.used() >= payload as usize);
+    drop(scene);
+    drop(scheduler);
+    assert_eq!(cpu.used(), 0);
+}
+
+#[test]
 fn editing_source_reconverts_only_changed_variants() {
     let directory = TempDir::new();
     let project = directory.0.join("fixture");

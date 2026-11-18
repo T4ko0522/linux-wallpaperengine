@@ -217,20 +217,30 @@ impl PreparedEvaluation {
         let texture_capacity = mesh_plan
             .image_texture_capacity(cancel)
             .map_err(|error| preparation_error(error, cancel))?;
+        let tex_limits = TexLimits {
+            max_input_bytes: TexLimits::MAX_UPLOAD_INPUT_BYTES,
+            max_expanded_bytes: MAX_TEXTURE_PAYLOAD as u64,
+            ..TexLimits::default()
+        };
         let textures = graph
             .load_image_textures(
                 &mut sources,
-                TexLimits {
-                    max_expanded_bytes: MAX_TEXTURE_PAYLOAD as u64,
-                    ..TexLimits::default()
-                },
+                tex_limits,
                 MAX_EMBEDDED_TEXTURE_PAYLOAD as u64,
                 texture_capacity,
                 &mut read,
             )
             .map_err(|error| io::Error::new(project_error(error.cause.clone()).kind(), error))?;
         let sheets = graph
-            .resolve_particle_sheets(&mut sources, INPUT, &textures.textures, &mut read)
+            .resolve_particle_sheets(
+                &mut sources,
+                InputLimits {
+                    max_asset_bytes: tex_limits.max_input_bytes,
+                    ..INPUT
+                },
+                &textures.textures,
+                &mut read,
+            )
             .map_err(|error| io::Error::new(project_error(error.cause.clone()).kind(), error))?;
         let mesh_plan = mesh_plan
             .with_native_upload_formats(&textures.native_upload_formats, cancel)
@@ -239,10 +249,12 @@ impl PreparedEvaluation {
             .map_err(|error| preparation_error(error, cancel))?;
         let mesh_plan = MeshPlanInput::encode(mesh_plan, budget, cancel)
             .map_err(|error| preparation_error(error, cancel))?;
-        drop(textures);
+        let deferred_textures = textures.deferred_textures;
+        drop(textures.textures);
+        drop(textures.native_upload_formats);
         drop(graph);
         let mesh_plan = mesh_plan
-            .with_asset_sources(sources, &mut reservation)
+            .with_asset_sources(sources, deferred_textures, &mut reservation)
             .map_err(|error| preparation_error(error, cancel))?;
         reservation.resize(retained).map_err(io::Error::other)?;
         read.checkpoint(0).map_err(project_error)?;

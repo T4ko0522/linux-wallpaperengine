@@ -13,6 +13,42 @@
 using namespace WallpaperEngine::Render;
 using WallpaperEngine::Data::Utils::ScopeGuard;
 
+namespace {
+struct PixelUpload {
+    GLint storage;
+    GLenum channels = 0;
+    GLenum type = GL_UNSIGNED_BYTE;
+    unsigned rawBytesPerPixel = 0;
+};
+
+PixelUpload pixelUpload (const Texture& texture) {
+    if (texture.freeImageFormat != FIF_UNKNOWN) {
+	return { GL_RGBA8, GL_RGBA };
+    }
+    switch (texture.format) {
+	case TextureFormat_DXT1: return { GL_COMPRESSED_RGBA_S3TC_DXT1_EXT };
+	case TextureFormat_DXT3: return { GL_COMPRESSED_RGBA_S3TC_DXT3_EXT };
+	case TextureFormat_DXT5: return { GL_COMPRESSED_RGBA_S3TC_DXT5_EXT };
+	case TextureFormat_BC7:
+	    if (!GLEW_VERSION_4_2 && !GLEW_ARB_texture_compression_bptc) {
+		sLog.exception ("BC7 textures require OpenGL BPTC support");
+	    }
+	    return { GL_COMPRESSED_RGBA_BPTC_UNORM };
+	case TextureFormat_ARGB8888: return { GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4 };
+	case TextureFormat_RGB888: return { GL_RGB8, GL_RGB, GL_UNSIGNED_BYTE, 3 };
+	case TextureFormat_RGB565: return { GL_RGB8, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, 2 };
+	case TextureFormat_RGBa1010102: return { GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, 4 };
+	case TextureFormat_R8: return { GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1 };
+	case TextureFormat_RG88: return { GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2 };
+	case TextureFormat_R16f: return { GL_R16F, GL_RED, GL_HALF_FLOAT, 2 };
+	case TextureFormat_RG1616f: return { GL_RG16F, GL_RG, GL_HALF_FLOAT, 4 };
+	case TextureFormat_RGB161616f: return { GL_RGB16F, GL_RGB, GL_HALF_FLOAT, 6 };
+	case TextureFormat_RGBA16161616f: return { GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8 };
+	default: sLog.exception ("Cannot determine texture format");
+    }
+}
+}
+
 CTexture::CTexture (RenderContext& context, TextureUniquePtr header, std::function<void (Texture&)> loadSpritesheet) :
     Helpers::ContextAware (context), m_header (std::move (header)), m_loadSpritesheet (std::move (loadSpritesheet)) {
     // ensure the header is parsed
@@ -49,24 +85,16 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header, std::functi
 	return;
     }
 
-    const GLint internalFormat = this->setupInternalFormat ();
+    const auto upload = pixelUpload (*this->m_header);
     // allocate texture ids list
     this->m_textureID.resize (this->m_header->imageCount);
     // ask opengl for the correct amount of textures and framebuffers
     glGenTextures (this->m_textureID.size (), this->m_textureID.data ());
 
-    const bool tightlyPacked = this->m_header->freeImageFormat == FIF_UNKNOWN
-	&& (this->m_header->format == TextureFormat_R8 || this->m_header->format == TextureFormat_RG88);
     GLint previousAlignment = 0;
-    if (tightlyPacked) {
-	glGetIntegerv (GL_UNPACK_ALIGNMENT, &previousAlignment);
-	glPixelStorei (GL_UNPACK_ALIGNMENT, 1);
-    }
-    ScopeGuard restoreAlignment ([&] {
-	if (tightlyPacked) {
-	    glPixelStorei (GL_UNPACK_ALIGNMENT, previousAlignment);
-	}
-    });
+    glGetIntegerv (GL_UNPACK_ALIGNMENT, &previousAlignment);
+    glPixelStorei (GL_UNPACK_ALIGNMENT, 1);
+    ScopeGuard restoreAlignment ([&] { glPixelStorei (GL_UNPACK_ALIGNMENT, previousAlignment); });
 
     for (const auto& [index, mipmaps] : this->m_header->images) {
 	this->setupOpenGLParameters (index);
@@ -80,7 +108,6 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header, std::functi
 	    int width = mipmap->width;
 	    int height = mipmap->height;
 	    const uint32_t bufferSize = mipmap->uncompressedSize;
-	    GLenum textureFormat = GL_RGBA;
 
 	    if (mipmap->decodedWidth != 0 && !this->m_header->deferredImageDecode) {
 		width = mipmap->decodedWidth;
@@ -102,31 +129,18 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header, std::functi
 		if (this->m_header->deferredImageDecode && (!handle || !matchesInspectedSize ())) {
 		    sLog.exception ("Cannot decode imported TEX image");
 		}
-	    } else {
-		if (this->m_header->format == TextureFormat_R8) {
-		    textureFormat = GL_RED;
-		} else if (this->m_header->format == TextureFormat_RG88) {
-		    textureFormat = GL_RG;
-		}
 	    }
 
-	    switch (internalFormat) {
-		case GL_RGBA8:
-		case GL_RG8:
-		case GL_R8:
-		    glTexImage2D (
-			GL_TEXTURE_2D, level, internalFormat, width, height, 0, textureFormat, GL_UNSIGNED_BYTE, dataptr
-		    );
-		    break;
-		case GL_COMPRESSED_RGBA_S3TC_DXT1_EXT:
-		case GL_COMPRESSED_RGBA_S3TC_DXT3_EXT:
-		case GL_COMPRESSED_RGBA_S3TC_DXT5_EXT:
-		    glCompressedTexImage2D (
-			GL_TEXTURE_2D, level, internalFormat, width, height, 0, bufferSize, dataptr
-		    );
-		    break;
-		default:
-		    sLog.exception ("Cannot load texture, unknown format", this->m_header->format);
+	    if (upload.rawBytesPerPixel && (width <= 0 || height <= 0
+		|| static_cast<uint64_t> (width) * height * upload.rawBytesPerPixel != bufferSize)) {
+		sLog.exception ("Invalid raw TEX pixel size");
+	    }
+	    if (upload.channels != 0) {
+		glTexImage2D (
+		    GL_TEXTURE_2D, level, upload.storage, width, height, 0, upload.channels, upload.type, dataptr
+		);
+	    } else {
+		glCompressedTexImage2D (GL_TEXTURE_2D, level, upload.storage, width, height, 0, bufferSize, dataptr);
 	    }
 
 	    level++;
@@ -160,30 +174,6 @@ void CTexture::setupResolution () {
 	    this->m_resolution = { this->m_header->textureWidth, this->m_header->textureHeight, this->m_header->width,
 				   this->m_header->height };
 	}
-    }
-}
-
-GLint CTexture::setupInternalFormat () const {
-    if (this->m_header->freeImageFormat != FIF_UNKNOWN) {
-	return GL_RGBA8;
-    }
-
-    // detect the image format and hand it to openGL to be used
-    switch (this->m_header->format) {
-	case TextureFormat_DXT5:
-	    return GL_COMPRESSED_RGBA_S3TC_DXT5_EXT;
-	case TextureFormat_DXT3:
-	    return GL_COMPRESSED_RGBA_S3TC_DXT3_EXT;
-	case TextureFormat_DXT1:
-	    return GL_COMPRESSED_RGBA_S3TC_DXT1_EXT;
-	case TextureFormat_ARGB8888:
-	    return GL_RGBA8;
-	case TextureFormat_R8:
-	    return GL_R8;
-	case TextureFormat_RG88:
-	    return GL_RG8;
-	default:
-	    sLog.exception ("Cannot determine texture format");
     }
 }
 

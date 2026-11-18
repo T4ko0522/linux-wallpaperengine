@@ -443,6 +443,309 @@ fn scene_backend_draws_a_shader_default_texture() {
     assert_particle_sheet_grid(ParticleGrid::ShaderDefault, None, [224, 80, 32]);
 }
 
+#[test]
+#[ignore = "explicit nested Niri test of a TEX beyond the initial packet payload"]
+fn scene_backend_draws_an_image_beyond_the_initial_tex_payload() {
+    assert_large_image_texture(4096, 6160);
+}
+
+#[test]
+#[ignore = "explicit nested Niri test of one TEX larger than an inline LWMP packet"]
+fn scene_backend_draws_a_single_tex_larger_than_an_inline_packet() {
+    assert_large_image_texture(8192, 4160);
+}
+
+#[test]
+#[ignore = "explicit nested Niri test of a 320 MiB TEX with two mipmaps"]
+fn scene_backend_draws_a_tex_with_over_256_mib_of_mipmaps() {
+    use std::io::Write;
+
+    let temp = support::TempDir::new();
+    let project = temp.0.join("large-mipmaps");
+    copy_fixture(&project, "1.0,0.0,0.0");
+    std::fs::write(
+        project.join("shaders/rectangle.frag"),
+        "uniform sampler2D g_Texture0;\nvoid main(){vec4 a=texSample2DLod(g_Texture0,vec2(0.5),0.0);vec4 b=texSample2DLod(g_Texture0,vec2(0.5),1.0);gl_FragColor=vec4(a.r,b.gb,1.0);}\n",
+    )
+    .unwrap();
+
+    let file = project.join("materials/rectangle.tex");
+    let mut header = std::fs::read(&file).unwrap();
+    header.truncate(63);
+    for offset in [26, 30, 34, 38] {
+        header[offset..offset + 4].copy_from_slice(&8192u32.to_le_bytes());
+    }
+    header[59..63].copy_from_slice(&2u32.to_le_bytes());
+    let mut file = std::fs::File::create(file).unwrap();
+    file.write_all(&header).unwrap();
+    for (side, pixel) in [(8192u32, [224, 80, 32, 255]), (4096, [30, 90, 180, 255])] {
+        for word in [side, side, side * side * 4] {
+            file.write_all(&word.to_le_bytes()).unwrap();
+        }
+        let row = pixel.repeat(side as usize);
+        for _ in 0..side {
+            file.write_all(&row).unwrap();
+        }
+    }
+    drop(file);
+
+    let cpu = Budget::new(768 << 20).unwrap();
+    assert_prepared_image_texture(&project, 0, 320 << 20, [224, 90, 180], 2, cpu);
+}
+
+#[test]
+#[ignore = "explicit nested Niri test of raw TEX pixel formats"]
+fn scene_backend_draws_rust_rgb_and_half_float_textures() {
+    use wallpaperengine_scene::input::TextureFormat;
+
+    let cases = [
+        (TextureFormat::Rgb888, vec![224, 80, 32], [224, 80, 32]),
+        (
+            TextureFormat::Rgb565,
+            0xf81fu16.to_le_bytes().to_vec(),
+            [255, 0, 255],
+        ),
+        (TextureFormat::R16f, vec![0x00, 0x38], [128, 0, 0]),
+        (
+            TextureFormat::Rg1616f,
+            vec![0x00, 0x38, 0x00, 0x34],
+            [128, 64, 0],
+        ),
+        (
+            TextureFormat::Rgb161616f,
+            vec![0x00, 0x38, 0x00, 0x34, 0x00, 0x30],
+            [128, 64, 32],
+        ),
+        (
+            TextureFormat::Rgba16161616f,
+            vec![0x00, 0x38, 0x00, 0x34, 0x00, 0x30, 0x00, 0x3c],
+            [128, 64, 32],
+        ),
+    ];
+    for (format, texel, expected) in cases {
+        // Three texels per row also cover uploads whose rows aren't four-byte aligned.
+        assert_image_texture(3, 3, format as u32, &texel, expected, 1);
+    }
+}
+
+#[test]
+#[ignore = "explicit nested Niri test of BC7 and packed RGBA TEX"]
+fn scene_backend_draws_rust_bc7_and_rgb10_a2_textures() {
+    use wallpaperengine_scene::input::TextureFormat;
+
+    // Mode 6 with identical endpoints, p-bits and all indices zero.
+    let block = [64, 56, 28, 133, 130, 64, 254, 127, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_image_texture_blocks(4, 4, TextureFormat::Bc7 as u32, &block, [224, 80, 32]);
+    let rgba = (3u32 << 30) | (128 << 20) | (320 << 10) | 900;
+    assert_image_texture(
+        3,
+        3,
+        TextureFormat::Rgba1010102 as u32,
+        &rgba.to_le_bytes(),
+        [224, 80, 32],
+        1,
+    );
+}
+
+#[test]
+#[ignore = "explicit nested Niri test of a non-video B4 PNG TEX"]
+fn scene_backend_draws_rust_non_video_b4_png() {
+    let temp = support::TempDir::new();
+    let project = temp.0.join("b4-png");
+    copy_fixture(&project, "1.0,0.0,0.0");
+    std::fs::write(
+        project.join("materials/rectangle.tex"),
+        include_bytes!("../../scene/tests/fixtures/input_tex/b4-png.tex"),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("shaders/rectangle.frag"),
+        "uniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,vec2(0.25));}\n",
+    )
+    .unwrap();
+    assert_prepared_image_texture(&project, u32::MAX, 16, [21, 21, 21], 1, Budget::default());
+}
+
+#[test]
+#[ignore = "explicit nested Niri test of a non-video B4 WebP TEX"]
+fn scene_backend_draws_rust_non_video_b4_webp() {
+    let temp = support::TempDir::new();
+    let project = temp.0.join("b4-webp");
+    copy_fixture(&project, "1.0,0.0,0.0");
+    // Lossless WebP with pixels [11, 42, 201, 33] and [120, 75, 7, 129].
+    let webp = [
+        82, 73, 70, 70, 36, 0, 0, 0, 87, 69, 66, 80, 86, 80, 56, 76, 23, 0, 0, 0, 47, 1, 0, 0, 16,
+        15, 240, 16, 149, 47, 180, 221, 39, 249, 33, 96, 81, 138, 10, 68, 244, 63, 0, 0,
+    ];
+    let mut tex = b"TEXV0005\0TEXI0001\0".to_vec();
+    for word in [u32::MAX, 0, 2, 1, 2, 1, 0] {
+        tex.extend(word.to_le_bytes());
+    }
+    tex.extend(b"TEXB0004\0");
+    for word in [1u32, 35, 0, 1, 0, 0] {
+        tex.extend(word.to_le_bytes());
+    }
+    tex.extend(b"{}\0");
+    for word in [0u32, 2, 1, 0, 0, webp.len() as u32] {
+        tex.extend(word.to_le_bytes());
+    }
+    tex.extend(webp);
+    std::fs::write(project.join("materials/rectangle.tex"), tex).unwrap();
+    std::fs::write(
+        project.join("shaders/rectangle.frag"),
+        "uniform sampler2D g_Texture0;\nvoid main(){vec4 p=texSample2D(g_Texture0,vec2(0.25,0.5));gl_FragColor=vec4(p.rg,p.a,1.0);}\n",
+    )
+    .unwrap();
+    assert_prepared_image_texture(&project, u32::MAX, 8, [11, 42, 33], 2, Budget::default());
+}
+
+fn assert_image_texture_blocks(
+    width: u32,
+    height: u32,
+    format: u32,
+    block: &[u8; 16],
+    expected: [u8; 3],
+) {
+    let bytes = width.div_ceil(4) * height.div_ceil(4) * 16;
+    assert_image_texture_payload(width, height, format, bytes, expected, 1, |file| {
+        use std::io::Write;
+        for _ in 0..bytes / 16 {
+            file.write_all(block).unwrap();
+        }
+    });
+}
+
+fn assert_large_image_texture(width: u32, height: u32) {
+    assert_image_texture(width, height, 0, &[224, 80, 32, 255], [224, 80, 32], 2);
+}
+
+fn assert_image_texture(
+    width: u32,
+    height: u32,
+    format: u32,
+    texel: &[u8],
+    expected: [u8; 3],
+    opens: usize,
+) {
+    let bytes = width * height * u32::try_from(texel.len()).unwrap();
+    assert_image_texture_payload(width, height, format, bytes, expected, opens, |file| {
+        use std::io::Write;
+        let row = texel.repeat(width as usize);
+        for _ in 0..height {
+            file.write_all(&row).unwrap();
+        }
+    });
+}
+
+fn assert_image_texture_payload(
+    width: u32,
+    height: u32,
+    format: u32,
+    bytes: u32,
+    expected: [u8; 3],
+    opens: usize,
+    write_pixels: impl FnOnce(&mut std::fs::File),
+) {
+    use std::io::Write;
+
+    let temp = support::TempDir::new();
+    let project = temp.0.join("image-texture");
+    copy_fixture(&project, "1.0,0.0,0.0");
+    std::fs::write(
+        project.join("shaders/rectangle.frag"),
+        "uniform sampler2D g_Texture0;\nvoid main(){gl_FragColor=texSample2D(g_Texture0,vec2(0.5));}\n",
+    )
+    .unwrap();
+
+    let texture = project.join("materials/rectangle.tex");
+    let mut header = std::fs::read(&texture).unwrap();
+    header.truncate(75);
+    header[18..22].copy_from_slice(&format.to_le_bytes());
+    for offset in [26, 34, 63] {
+        header[offset..offset + 4].copy_from_slice(&width.to_le_bytes());
+    }
+    for offset in [30, 38, 67] {
+        header[offset..offset + 4].copy_from_slice(&height.to_le_bytes());
+    }
+    header[71..75].copy_from_slice(&bytes.to_le_bytes());
+    let mut file = std::fs::File::create(&texture).unwrap();
+    file.write_all(&header).unwrap();
+    write_pixels(&mut file);
+    drop(file);
+
+    assert_prepared_image_texture(&project, format, bytes, expected, opens, Budget::default());
+}
+
+fn assert_prepared_image_texture(
+    project: &Path,
+    format: u32,
+    bytes: u32,
+    expected: [u8; 3],
+    opens: usize,
+    cpu: Budget,
+) {
+    let reads = watch_reads(&project.join("materials/rectangle.tex"));
+    let gpu = Budget::default();
+    let service = Preparation::new(Default::default(), cpu.clone()).unwrap();
+    let catalog = SceneCatalog::load(vec![(project.to_owned(), project.to_owned())], 60).unwrap();
+    let (mut backend, monitor) = SceneBackend::connect(
+        &service,
+        catalog,
+        nested_scene_output(),
+        cpu.clone(),
+        gpu.clone(),
+        Some((160, 96)),
+    )
+    .unwrap();
+    monitor.enable_pixel_readback(true);
+    let session = lease();
+    let id = session.id();
+    backend.command(BackendCommand::Prepare {
+        session: id,
+        generation: RequestGeneration(102),
+        wallpaper: Box::new(wallpaper(project)),
+    });
+    wait_event(
+        &mut backend,
+        &monitor,
+        |event| matches!(event, BackendEvent::Ready { session } if *session == id),
+    );
+    assert!(cpu.used() >= bytes as usize, "imported TEX must be charged");
+    backend.command(BackendCommand::Mix {
+        session: id,
+        mix: Mix {
+            opacity: 1.,
+            gain: 1.,
+        },
+    });
+    backend.command(BackendCommand::Present { session: id });
+    wait_event(
+        &mut backend,
+        &monitor,
+        |event| matches!(event, BackendEvent::Presented { session } if *session == id),
+    );
+    let pixel = monitor.take_frames().last().unwrap().pixel.unwrap();
+    assert!(
+        pixel[..3]
+            .iter()
+            .zip(expected)
+            .all(|(&actual, expected)| actual.abs_diff(expected) <= 1),
+        "TEX format {format}: got {pixel:?}, expected {expected:?}"
+    );
+    assert_eq!(count_opens(&reads), opens, "TEX format {format}");
+    backend.command(BackendCommand::Stop { session: id });
+    wait_event(
+        &mut backend,
+        &monitor,
+        |event| matches!(event, BackendEvent::Released { session } if *session == id),
+    );
+    assert!(monitor.take_errors().is_empty());
+    drop(backend);
+    drop(service);
+    assert_eq!(cpu.used(), 0);
+    assert_eq!(gpu.used(), 0);
+}
+
 #[derive(Clone, Copy)]
 enum ParticleGrid {
     Sidecar,
@@ -1791,11 +2094,16 @@ fn scene_backend_applies_effect_before_puppet_skin() {
         serde_json::json!({"value": 0, "user": "rate"});
     input["objects"][0]["visible"]["script"] = serde_json::json!(r#"
         let trace = '';
+        let revealBeforeStart = false;
         export function animationEvent(event) {
             if (event?.name === 'reveal') trace += 'P';
             if (event?.name === 'start') trace += 'S';
         }
-        export function update() { return trace === 'SP'; }
+        export function update() {
+            if (trace === 'P') revealBeforeStart = true;
+            // Markers crossed in one frame arrive in MDL order.
+            return !revealBeforeStart && (trace === 'SP' || trace === 'PS');
+        }
     "#);
     fs::write(scene, serde_json::to_vec(&input).unwrap()).unwrap();
     let path = with_rate_change.join("project.json");
@@ -1870,6 +2178,9 @@ fn scene_backend_applies_effect_before_puppet_skin() {
                 backend.tick();
                 std::thread::sleep(Duration::from_millis(5));
             }
+            let paused = capture_nested_scene(&temp.0.join("paused.png"));
+            let start = 3 * (48 * 160 + 119);
+            assert_eq!(&paused[start..start + 3], &[51, 102, 204]);
             let request = RequestKey {
                 scope: ClientScope {
                     boot_id: BootId::new("puppet-test").unwrap(),

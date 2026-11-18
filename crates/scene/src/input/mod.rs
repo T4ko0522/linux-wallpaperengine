@@ -13,6 +13,7 @@ pub use project::{ProjectKind, ProjectMetadata, RawProject};
 mod property;
 pub use property::{ComboOption, ComboValue, PropertyDefinition, PropertyKind, RawProperty};
 mod tex;
+mod webp;
 pub use tex::{
     RawTex, Tex, TexAnimation, TexAnimationVersion, TexContainer, TexEmbeddedFormat, TexFrame,
     TexLimits, TexMipmap, TexSpriteSample, TexSpritesheet, TextureFormat,
@@ -20,7 +21,7 @@ pub use tex::{
 mod tex_metadata;
 mod texture_resolve;
 pub use tex_metadata::{RawTexMetadata, TexMetadata, TexSpritesheetSequence};
-pub(crate) use texture_resolve::load_shader_default_textures;
+pub(crate) use texture_resolve::load_deferred_texture;
 pub use texture_resolve::{
     ParticleSheet, PreparedImageTextures, ResolvedTexture, TextureResolveLimits,
 };

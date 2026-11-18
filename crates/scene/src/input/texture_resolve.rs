@@ -1,4 +1,5 @@
 //! Resolve primary material textures and Particle animation grids.
+use super::tex::MipmapRead;
 use super::{
     AssetDocument, AssetName, CheckedReader, EffectCommand, EffectPassRoute, ErrorKind,
     InputLimits, MaterialMetadata, MaterialPass, ObjectAssetLinks, ParseError, RawTex,
@@ -40,8 +41,10 @@ pub struct ResolvedTexture {
 #[derive(Debug, Default)]
 pub struct PreparedImageTextures {
     pub textures: BTreeMap<String, Tex>,
-    /// Image primaries whose pixel upload still uses the source file.
+    /// Image primaries with format metadata but no pixels in the first packet.
     pub native_upload_formats: BTreeMap<String, TextureFormat>,
+    /// Textures that exceed first-packet capacity. The value marks a required Image primary.
+    pub deferred_textures: BTreeMap<String, bool>,
 }
 
 impl ResolvedTexture {
@@ -333,27 +336,68 @@ impl SceneAssetGraph {
     }
 }
 
-pub(crate) fn load_shader_default_textures(
+/// Read one supplemental TEX using the same upload formats as the first packet.
+pub(crate) fn load_deferred_texture(
     sources: &mut SceneAssetSources,
-    names: &BTreeSet<String>,
+    name: &str,
     limits: TexLimits,
     embedded_bytes: u64,
-    wire_bytes: usize,
     budget: &mut ReadBudget<'_>,
-) -> Result<BTreeMap<String, Tex>, SceneResolveError> {
-    let candidates = names
+    working: &mut crate::Reservation,
+) -> Result<Option<Tex>, SceneResolveError> {
+    let path = format!("materials/{name}.tex");
+    let error = |cause| {
+        diagnostic(
+            ResolveLocation::ImageTexture { object: 0 },
+            path.as_bytes(),
+            cause,
+        )
+    };
+    let asset = AssetName::new(path.as_bytes()).map_err(error)?;
+    let metadata_bytes = working.bytes();
+    let raw = match sources.inspect(&asset, budget, |reader| {
+        RawTex::parse_upload(reader, limits, Some(working))
+    }) {
+        Ok((_, Some(MipmapRead::Loaded(raw)))) => raw,
+        Ok((_, None)) => return Ok(None),
+        Ok((_, Some(MipmapRead::PayloadLimit(cause)))) => return Err(error(cause)),
+        Err(cause) => return Err(error(cause)),
+    };
+    let mut texture = raw.validate(budget).map_err(error)?;
+    let encoded = texture
+        .images
         .iter()
-        .filter_map(|name| file_texture(name))
-        .map(|name| (0, name, false));
-    load_texture_candidates(
-        sources,
-        candidates,
-        limits,
-        embedded_bytes,
-        wire_bytes,
-        budget,
-    )
-    .map(|prepared| prepared.textures)
+        .flatten()
+        .map(|mip| mip.data.len())
+        .sum::<usize>();
+    working
+        .resize(metadata_bytes + encoded)
+        .map_err(|_| error(ParseError::new(0, ErrorKind::Allocation)))?;
+    if texture.is_static_webp() {
+        super::webp::decode_texture(&mut texture, limits, embedded_bytes, budget, working)
+            .map_err(error)?;
+        return Ok(Some(texture));
+    }
+    if !texture.is_video()
+        && !texture
+            .prepare_embedded_image(
+                embedded_bytes,
+                limits.max_dimension,
+                limits.max_pixels,
+                budget,
+                |rgba| {
+                    // Keep decoded mipmaps and the native decoder's intermediate
+                    // buffers alongside the existing encoded data.
+                    working
+                        .resize(metadata_bytes + encoded + 5 * rgba as usize)
+                        .map_err(|_| ParseError::new(0, ErrorKind::Allocation))
+                },
+            )
+            .map_err(error)?
+    {
+        return Err(error(ParseError::new(0, ErrorKind::LimitExceeded)));
+    }
+    Ok(Some(texture))
 }
 
 fn load_texture_candidates<'a>(
@@ -367,6 +411,7 @@ fn load_texture_candidates<'a>(
     let mut seen = BTreeSet::new();
     let mut textures = BTreeMap::new();
     let mut native_upload_formats = BTreeMap::new();
+    let mut deferred_textures = BTreeMap::new();
     let mut format_bytes = 0;
     let mut remaining_mips = 16_384usize;
     let mut explicit_counts = false;
@@ -392,7 +437,7 @@ fn load_texture_candidates<'a>(
         };
         let raw = AssetName::new(path.as_bytes()).and_then(|asset| {
             sources.inspect(&asset, budget, |reader| {
-                RawTex::parse_upload(reader, limits)
+                RawTex::parse_upload(reader, limits, None)
             })
         });
         let (format, raw) = match raw {
@@ -406,11 +451,16 @@ fn load_texture_candidates<'a>(
                 native_upload_formats.insert(name.to_owned(), format);
             }
         };
-        if let Some(raw) = raw {
+        if let Some(MipmapRead::Loaded(raw)) = raw {
             let mut texture = match raw.validate(budget) {
                 Err(cause) if !required && cause.kind != ErrorKind::Cancelled => continue,
                 result => result.map_err(&error)?,
             };
+            if texture.is_static_webp() {
+                deferred_textures.insert(name.to_owned(), required);
+                keep_format();
+                continue;
+            }
             let video = texture.is_video();
             let embedded = !video
                 && matches!(
@@ -428,14 +478,16 @@ fn load_texture_candidates<'a>(
                     limits.max_dimension,
                     limits.max_pixels,
                     budget,
+                    |_| Ok(()),
                 ) {
-                    // Images outside the deferred decode limit stay file-backed.
-                    Err(cause) if embedded && cause.kind == ErrorKind::LimitExceeded => {
+                    Ok(false) => {
+                        deferred_textures.insert(name.to_owned(), required);
                         keep_format();
                         continue;
                     }
                     Err(cause) if !required && cause.kind != ErrorKind::Cancelled => continue,
-                    result => result.map_err(&error)?,
+                    Err(cause) => return Err(error(cause)),
+                    Ok(true) => {}
                 }
             }
             let payload: usize = texture
@@ -461,11 +513,9 @@ fn load_texture_candidates<'a>(
                 || textures.len() == 16_384
                 || payload as u64 > *available
             {
-                if !required || video || texture.deferred_image_decode {
-                    keep_format();
-                    continue;
-                }
-                return Err(error(ParseError::new(0, ErrorKind::LimitExceeded)));
+                deferred_textures.insert(name.to_owned(), required);
+                keep_format();
+                continue;
             }
             remaining_mips -= mips;
             wire_bytes -= payload + metadata;
@@ -474,6 +524,9 @@ fn load_texture_candidates<'a>(
             static_textures += usize::from(texture.animation.is_none());
             textures.insert(name.to_owned(), texture);
         } else {
+            if matches!(raw, Some(MipmapRead::PayloadLimit(_))) {
+                deferred_textures.insert(name.to_owned(), required);
+            }
             keep_format();
         }
     }
@@ -485,6 +538,7 @@ fn load_texture_candidates<'a>(
     Ok(PreparedImageTextures {
         textures,
         native_upload_formats,
+        deferred_textures,
     })
 }
 
@@ -521,8 +575,14 @@ impl SheetLoader<'_, '_> {
             ))
         } else {
             let asset = AssetName::new(reference.as_bytes()).map_err(&error)?;
+            let payload_limit = self
+                .input
+                .max_asset_bytes
+                .min(TexLimits::MAX_UPLOAD_BYTES as u64);
             let limits = TexLimits {
                 max_input_bytes: self.input.max_asset_bytes,
+                max_stored_bytes: payload_limit,
+                max_expanded_bytes: payload_limit,
                 ..TexLimits::default()
             };
             self.sources.inspect(&asset, self.budget, |reader| {

@@ -166,10 +166,10 @@ impl SceneAssetSources {
         &mut self,
         name: &AssetName,
         budget: &mut ReadBudget<'_>,
-        read: impl Fn(&mut CheckedReader<'_, '_, &mut File>) -> Result<T, ParseError>,
+        mut read: impl FnMut(&mut CheckedReader<'_, '_, &mut File>) -> Result<T, ParseError>,
     ) -> Result<T, ParseError> {
         for (_, mount) in &mut self.mounts {
-            match mount.inspect(name, budget, &read) {
+            match mount.inspect(name, budget, &mut read) {
                 Err(error) if error.kind == ErrorKind::NotFound => {}
                 result => return result,
             }

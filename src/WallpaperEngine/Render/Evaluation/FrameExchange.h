@@ -156,7 +156,10 @@ struct ImportedSceneAssets {
     std::map<std::string, Data::Assets::TextureFormat> nativeUploadFormats;
 };
 
-[[nodiscard]] ImportedSceneAssets decodePuppetMeshes (std::span<const uint8_t> packet, uint64_t expectedGeneration);
+[[nodiscard]] ImportedSceneAssets decodePuppetMeshes (
+    std::span<const uint8_t> packet, uint64_t expectedGeneration,
+    std::span<const std::span<const uint8_t>> textureSegments = {}
+);
 struct ImportedParticleBehaviors {
     std::vector<Data::Model::ParticleInitializerUniquePtr> initializers;
     std::vector<Data::Model::ParticleOperatorUniquePtr> operators;

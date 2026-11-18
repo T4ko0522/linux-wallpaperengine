@@ -85,12 +85,15 @@ impl NativePlan {
         self.0.retain_mesh_storage(storage);
     }
 
-    pub(crate) fn add_textures(
+    pub(crate) fn add_texture_segments(
         &mut self,
         packet: &[u8],
+        mipmaps: &[&[u8]],
         storage: Reservation,
     ) -> Result<(), Error> {
-        self.0.add_textures(packet).map_err(native_error)?;
+        self.0
+            .add_texture_segments(packet, mipmaps)
+            .map_err(native_error)?;
         self.0.retain_texture_storage(storage);
         Ok(())
     }

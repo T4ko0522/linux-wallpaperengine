@@ -171,7 +171,6 @@ struct lwe_scene_plan {
     Data::Model::ProjectUniquePtr project;
     std::unique_ptr<Render::Planning::ScenePlan> prepared;
     std::vector<std::string> variants;
-    bool addedTextures = false;
 };
 
 struct lwe_scene {
@@ -910,21 +909,42 @@ extern "C" lwe_status lwe_scene_plan_destroy (lwe_scene_plan** plan) {
 	*plan = nullptr;
     });
 }
+namespace {
+void checkTexturePacket (const lwe_scene_plan* plan, const uint8_t* packet, size_t packetSize) {
+    require (plan && plan->prepared && packet && packetSize >= 32, "invalid plan TEX packet");
+    // The shared decoder checks the magic, length, generation and TEX table.
+    require ((packet[4] == 2 || packet[4] == 15 || packet[4] == 19) && packet[5] == 0
+	     && packet[6] == 0 && packet[7] == 1
+	     && std::all_of (packet + 24, packet + 32, [] (uint8_t byte) { return byte == 0; }),
+	     "expected TEX-only LWMP packet");
+}
+}
 extern "C" lwe_status lwe_scene_plan_add_textures_v1 (
     lwe_scene_plan* plan, const uint8_t* packet, size_t packet_size
 ) {
     return boundary ([&] {
-	require (plan && plan->prepared && packet && packet_size >= 32, "invalid plan TEX packet");
-	require (!plan->addedTextures, "supplemental TEX packet already added");
-	// The shared decoder checks the magic, length, generation and TEX table.
-	// Only the TEX table is allowed.
-	require ((packet[4] == 2 || packet[4] == 15 || packet[4] == 19) && packet[5] == 0
-		     && packet[6] == 0 && packet[7] == 1
-		     && std::all_of (packet + 24, packet + 32, [] (uint8_t byte) { return byte == 0; }),
-		 "expected TEX-only LWMP packet");
+	checkTexturePacket (plan, packet, packet_size);
 	auto imported = Render::Evaluation::decodePuppetMeshes ({ packet, packet_size }, plan->generation);
 	plan->prepared->addTextures (std::move (imported.textures));
-	plan->addedTextures = true;
+    });
+}
+extern "C" lwe_status lwe_scene_plan_add_texture_segments_v1 (
+    lwe_scene_plan* plan, const uint8_t* packet, size_t packet_size, const lwe_byte_slice* segments, size_t segment_count
+) {
+    return boundary ([&] {
+	checkTexturePacket (plan, packet, packet_size);
+	require (segments && segment_count > 0 && segment_count <= 16384, "invalid plan TEX segment count");
+	size_t remaining = 1u << 30;
+	std::vector<std::span<const uint8_t>> payloads;
+	payloads.reserve (segment_count);
+	for (const auto& segment : std::span (segments, segment_count)) {
+	    require (segment.data || segment.size == 0, "null plan TEX segment data");
+	    require (segment.size <= remaining, "plan TEX segments exceed byte limit");
+	    remaining -= segment.size;
+	    payloads.emplace_back (segment.data, segment.size);
+	}
+	auto imported = Render::Evaluation::decodePuppetMeshes ({ packet, packet_size }, plan->generation, payloads);
+	plan->prepared->addTextures (std::move (imported.textures));
     });
 }
 

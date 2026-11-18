@@ -58,6 +58,12 @@ pub struct StringSlice {
     pub size: usize,
 }
 
+#[repr(C)]
+pub struct ByteSlice {
+    pub data: *const u8,
+    pub size: usize,
+}
+
 pub type UniformCallback =
     unsafe extern "C" fn(*mut c_void, i32, StringSlice, StringSlice, f32, *mut f32, *mut u8) -> i32;
 pub type EffectVisibilityCallback =
@@ -572,6 +578,13 @@ unsafe extern "C" {
         plan: *mut Plan,
         packet: *const u8,
         packet_size: usize,
+    ) -> i32;
+    pub fn lwe_scene_plan_add_texture_segments_v1(
+        plan: *mut Plan,
+        packet: *const u8,
+        packet_size: usize,
+        segments: *const ByteSlice,
+        segment_count: usize,
     ) -> i32;
     pub fn lwe_scene_plan_copy_variant(
         plan: *const Plan,

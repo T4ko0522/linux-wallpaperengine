@@ -189,6 +189,10 @@ fn rust_layout_matches_the_c_header() {
         "LWE_SCENE_AUDIO_F32_NATIVE value".to_owned(),
         raw::AUDIO_F32_NATIVE as usize,
     );
+    layout!(ByteSlice, "lwe_byte_slice", {
+        data: *const u8,
+        size: usize,
+    });
     layout!(StringSlice, "lwe_string", {
     data: *const std::ffi::c_char,
     size: usize,
@@ -344,6 +348,13 @@ fn rust_function_signatures_match_the_c_oracle() {
     let _: unsafe extern "C" fn(*const raw::Plan, *mut u32) -> i32 = raw::lwe_scene_plan_count;
     let _: unsafe extern "C" fn(*mut raw::Plan, *const u8, usize) -> i32 =
         raw::lwe_scene_plan_add_textures_v1;
+    let _: unsafe extern "C" fn(
+        *mut raw::Plan,
+        *const u8,
+        usize,
+        *const raw::ByteSlice,
+        usize,
+    ) -> i32 = raw::lwe_scene_plan_add_texture_segments_v1;
     let _: unsafe extern "C" fn(*const raw::Plan, u32, *mut c_char, usize, *mut usize) -> i32 =
         raw::lwe_scene_plan_copy_variant;
     let _: unsafe extern "C" fn(*mut *mut raw::Plan) -> i32 = raw::lwe_scene_plan_destroy;

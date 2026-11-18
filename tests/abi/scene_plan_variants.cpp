@@ -1,4 +1,5 @@
 #include "wallpaperengine/scene.h"
+#include <array>
 #include <cassert>
 #include <cstring>
 #include <filesystem>
@@ -84,7 +85,122 @@ static void addTextures (const fs::path& path, uint8_t version) {
     packet[16] = 5;
     assert (lwe_scene_plan_add_textures_v1 (value, packet.data (), packet.size () - 1) != LWE_OK);
     assert (lwe_scene_plan_add_textures_v1 (value, packet.data (), packet.size ()) == LWE_OK);
+
+    // The new row sorts before the duplicate. A failed merge must leave both the old
+    // row and the new name available in their original states.
+    const auto rowStart = 36;
+    const auto nameStart = rowStart + 4;
+    const auto replaceName = [&] (std::vector<uint8_t>& bytes, const std::string& replacement) {
+	assert (replacement.size () == name.size ());
+	std::memcpy (bytes.data () + nameStart, replacement.data (), replacement.size ());
+    };
+    auto newPacket = packet;
+    replaceName (newPacket, "fallback/first_");
+    auto duplicateBatch = newPacket;
+    duplicateBatch.insert (duplicateBatch.end (), packet.begin () + rowStart, packet.end ());
+    duplicateBatch[32] = 2;
+    for (size_t i = 0; i < 8; ++i) {
+	duplicateBatch[8 + i] = static_cast<uint8_t> (static_cast<uint64_t> (duplicateBatch.size ()) >> (i * 8));
+    }
+    assert (lwe_scene_plan_add_textures_v1 (value, duplicateBatch.data (), duplicateBatch.size ()) != LWE_OK);
+    char error[128];
+    lwe_scene_error (error, sizeof (error));
+    assert (std::strstr (error, "duplicate imported TEX: fallback/second"));
     assert (lwe_scene_plan_add_textures_v1 (value, packet.data (), packet.size ()) != LWE_OK);
+    assert (lwe_scene_plan_add_textures_v1 (value, newPacket.data (), newPacket.size ()) == LWE_OK);
+    assert (lwe_scene_plan_add_textures_v1 (value, newPacket.data (), newPacket.size ()) != LWE_OK);
+    replaceName (newPacket, "fallback/third_");
+    assert (lwe_scene_plan_add_textures_v1 (value, newPacket.data (), newPacket.size ()) == LWE_OK);
+    assert (lwe_scene_plan_destroy (&value) == LWE_OK);
+}
+static void addTextureSegments (const fs::path& path) {
+    const auto directory = path.string ();
+    lwe_scene_plan_options options {};
+    options.struct_size = sizeof (options);
+    options.abi_version = LWE_SCENE_PLAN_VERSION;
+    options.generation = 5;
+    options.project_directory = slice (directory);
+    options.assets_directory = slice (directory);
+    lwe_scene_plan* value = nullptr;
+    assert (lwe_scene_plan_create (&options, &value) == LWE_OK);
+
+    const auto metadata = [] (
+	const std::string& name, uint32_t width, uint32_t height, uint32_t mipCount = 1,
+	uint32_t format = 0, uint32_t pixelBytes = 4
+    ) {
+	std::vector<uint8_t> packet { 'L', 'W', 'M', 'P', 2, 0, 0, 1 };
+	const auto append = [&packet] (uint64_t word, size_t length = 4) {
+	    for (size_t byte = 0; byte < length; ++byte) {
+		packet.push_back (static_cast<uint8_t> (word >> (byte * 8)));
+	    }
+	};
+	const auto packetSize = 72 + name.size () + 12 * mipCount;
+	append (packetSize, 8);
+	append (5, 8);
+	for (const auto word : { 0u, 0u, 1u, static_cast<uint32_t> (name.size ()) }) {
+	    append (word);
+	}
+	packet.insert (packet.end (), name.begin (), name.end ());
+	for (const auto word : { format, 0u, width, height, width, height, UINT32_MAX, mipCount }) {
+	    append (word);
+	}
+	for (uint32_t mip = 0; mip < mipCount; ++mip) {
+	    append (width);
+	    append (height);
+	    append (width * height * pixelBytes);
+	}
+	assert (packet.size () == packetSize);
+	return packet;
+    };
+    auto small = metadata ("fallback/small", 1, 1);
+    const std::array<uint8_t, 4> pixel { 128, 64, 32, 255 };
+    const lwe_byte_slice mip { pixel.data (), pixel.size () };
+    const auto addSmall = [&] (const lwe_byte_slice* segments, size_t count) {
+	return lwe_scene_plan_add_texture_segments_v1 (value, small.data (), small.size (), segments, count);
+    };
+    const lwe_byte_slice tooShort { pixel.data (), pixel.size () - 1 };
+    const lwe_byte_slice nullData { nullptr, pixel.size () };
+    const lwe_byte_slice extra[] { mip, mip };
+    assert (addSmall (&tooShort, 1) != LWE_OK);
+    assert (addSmall (&nullData, 1) != LWE_OK);
+    assert (addSmall (extra, 2) != LWE_OK);
+    assert (addSmall (nullptr, 0) != LWE_OK);
+    small[16] = 6;
+    assert (addSmall (&mip, 1) != LWE_OK);
+    small[16] = 5;
+    assert (lwe_scene_plan_add_textures_v1 (value, small.data (), small.size ()) != LWE_OK);
+    assert (addSmall (&mip, 1) == LWE_OK);
+    assert (addSmall (&mip, 1) != LWE_OK);
+
+    const auto twoMips = metadata ("fallback/two-mips", 1, 1, 2);
+    assert (lwe_scene_plan_add_texture_segments_v1 (value, twoMips.data (), twoMips.size (), &mip, 1) != LWE_OK);
+    assert (lwe_scene_plan_add_texture_segments_v1 (value, twoMips.data (), twoMips.size (), extra, 2) == LWE_OK);
+
+    const std::array<uint8_t, 24> rawPixels {};
+    for (const auto& [format, pixelBytes] : {
+	std::pair { 1u, 3u }, { 2u, 2u }, { 10u, 4u }, { 11u, 2u }, { 14u, 8u }, { 15u, 6u }
+    }) {
+	const auto raw = metadata ("raw/" + std::to_string (format), 3, 1, 1, format, pixelBytes);
+	const lwe_byte_slice mip { rawPixels.data (), 3u * pixelBytes };
+	const auto invalid = metadata ("raw/" + std::to_string (format), 3, 1, 1, format, pixelBytes - 1);
+	const lwe_byte_slice shortMip { rawPixels.data (), 3u * (pixelBytes - 1) };
+	assert (lwe_scene_plan_add_texture_segments_v1 (value, invalid.data (), invalid.size (), &shortMip, 1) != LWE_OK);
+	assert (lwe_scene_plan_add_texture_segments_v1 (value, raw.data (), raw.size (), &mip, 1) == LWE_OK);
+    }
+
+    constexpr uint32_t width = 8192;
+    constexpr uint32_t height = 4097;
+    const auto large = metadata ("fallback/large", width, height);
+    const std::vector<uint8_t> pixels (width * height * 4, 0xff);
+    const lwe_byte_slice largeSlice { pixels.data (), pixels.size () };
+    const auto oversized = metadata ("fallback/oversized", width, height, 8);
+    const std::vector<lwe_byte_slice> overLimit (8, largeSlice);
+    assert (lwe_scene_plan_add_texture_segments_v1 (
+        value, oversized.data (), oversized.size (), overLimit.data (), overLimit.size ()) == LWE_INVALID_ARGUMENT);
+    const auto largeMips = metadata ("fallback/large-mips", width, height, 2);
+    const lwe_byte_slice both[] { largeSlice, largeSlice };
+    assert (lwe_scene_plan_add_texture_segments_v1 (value, largeMips.data (), largeMips.size (), both, 2) == LWE_OK);
+    assert (lwe_scene_plan_add_texture_segments_v1 (value, large.data (), large.size (), &largeSlice, 1) == LWE_OK);
     assert (lwe_scene_plan_destroy (&value) == LWE_OK);
 }
 static json plan (const fs::path& path, const std::vector<std::pair<std::string, std::string>>& properties = {}) {
@@ -168,6 +284,7 @@ int main (int argc, char** argv) {
     addTextures (directory, 2);
     addTextures (directory, 15);
     addTextures (directory, 19);
+    addTextureSegments (directory);
     std::ofstream (fragmentPath) << fragmentSource;
     std::ofstream (vertexPath) << vertexSource;
     auto scene = read (directory / "scene.json");

@@ -57,7 +57,9 @@ LWMP v14〜v22 の型付き情報は `lwe_scene_plan_create_with_meshes_v1` で�
 
 `lwe_scene_plan_count` で件数を取得し、`lwe_scene_plan_copy_variant` で世代・pass ID・variant ID・補正済みvertex／fragment・変換条件・接続宣言をUTF-8 JSONとして呼出側へコピーする。`default_texture_files` には両ステージのプリプロセス後の既定 TEX 論理名が入る。NULL／容量0で必要長（NUL込み）を問い合わせ、容量不足はバッファを変更せず `LWE_BUFFER_TOO_SMALL` を返す。エラーは `lwe_scene_error` で取得する。接続宣言はactive reflectionではなく、variant IDだけではcompiler／toolchain版を含むcache keyにならない。
 
-`lwe_scene_plan_add_textures_v1` は attach 前の plan を排他的に借用し、同世代の TEX 専用 LWMP v2 または v15 を一度取り込む。bit 8 だけを立て、オブジェクトとメッシュの件数をともに0にする。既存 TEX と名前が重複する場合はパケットを拒否する。variant の既定 TEX 名からは、最初のパケットで取り込み済みの名前を除く。
+`lwe_scene_plan_add_textures_v1` と `lwe_scene_plan_add_texture_segments_v1` は attach 前の plan を排他的に借用し、同世代の TEX 専用 LWMP v2・v15・v19 を取り込む。パケットは 128 MiB までで、bit 8 だけを立て、オブジェクトとメッシュの件数をともに0にする。既存 TEX と名前が重複する場合は追加を拒否する。
+
+通常 Rust 経路では、初回の枠を超えた TEX とシェーダー既定 TEX を準備ワーカーが個別に読み、`lwe_scene_plan_add_texture_segments_v1` で渡す。パケットには単体 TEX のメタデータを置き、長さ0を含めて mipmap ごとに記述順でスライスを渡す。スライスの合計は 1 GiB まで。Rust は読込・展開に必要な領域と、転送時に重なるコピーを共有 CPU 予算に計上する。native は各スライスの長さ・件数を照合し、呼出中に内容をコピーする。コピーの予約は Scene の破棄まで保持する。
 
 入力は1文字列1MiB・property4096件・文字列総量8MiB、出力はvariant4096件・source各stage4MiB／総量64MiB・JSON総量256MiBを上限とする。展開行・token・宣言数の詳細上限はヘッダーを正本とする。入力総量は読込前に検査するが、source上限は読込後の検査であり、既存asset全量読込・TEX全mipmap decodeを含む処理全体の容量保証ではない。
 

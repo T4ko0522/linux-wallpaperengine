@@ -88,7 +88,7 @@ unsafe extern "C" fn package_lookup<P: PackageSource>(
 pub struct Plan {
     pub(crate) handle: *mut raw::Plan,
     mesh_storage: Option<Box<dyn Send + Sync>>,
-    texture_storage: Option<Box<dyn Send + Sync>>,
+    texture_storage: Vec<Box<dyn Send + Sync>>,
     package_source: Option<Arc<dyn PackageSource>>,
 }
 impl std::fmt::Debug for Plan {
@@ -158,7 +158,7 @@ impl Plan {
         let mut plan = Self {
             handle: ptr::null_mut(),
             mesh_storage: None,
-            texture_storage: None,
+            texture_storage: Vec::new(),
             package_source,
         };
         Error::from_status(unsafe {
@@ -198,9 +198,27 @@ impl Plan {
             raw::lwe_scene_plan_add_textures_v1(self.handle, packet.as_ptr(), packet.len())
         })
     }
+    /// Add one TEX using borrowed mipmap buffers. Native copies them before returning.
+    pub fn add_texture_segments(&mut self, packet: &[u8], mipmaps: &[&[u8]]) -> Result<(), Error> {
+        let segments: Vec<_> = mipmaps
+            .iter()
+            .map(|mip| raw::ByteSlice {
+                data: mip.as_ptr(),
+                size: mip.len(),
+            })
+            .collect();
+        Error::from_status(unsafe {
+            raw::lwe_scene_plan_add_texture_segments_v1(
+                self.handle,
+                packet.as_ptr(),
+                packet.len(),
+                segments.as_ptr(),
+                segments.len(),
+            )
+        })
+    }
     pub fn retain_texture_storage(&mut self, storage: impl Send + Sync + 'static) {
-        assert!(self.texture_storage.is_none());
-        self.texture_storage = Some(Box::new(storage));
+        self.texture_storage.push(Box::new(storage));
     }
     pub fn variant(&self, index: u32) -> Result<String, Error> {
         copy_string(self.variant_size(index)?, |buffer| {
@@ -683,9 +701,13 @@ impl Plan {
             scene.destroy_after_failed_attach();
             return Err(error);
         }
-        scene.mesh_storage = match self.texture_storage.take() {
-            Some(textures) => Some(Box::new((self.mesh_storage.take(), textures))),
-            None => self.mesh_storage.take(),
+        scene.mesh_storage = if self.texture_storage.is_empty() {
+            self.mesh_storage.take()
+        } else {
+            Some(Box::new((
+                self.mesh_storage.take(),
+                std::mem::take(&mut self.texture_storage),
+            )))
         };
         scene.package_source = self.package_source.take();
         Ok(scene)

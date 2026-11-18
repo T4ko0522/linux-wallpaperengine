@@ -19,6 +19,12 @@ pub struct TexLimits {
     pub max_json_bytes: u64,
     pub max_frames: u32,
 }
+impl TexLimits {
+    /// Aggregate limit for the native segmented TEX import.
+    pub const MAX_UPLOAD_BYTES: usize = 1 << 30;
+    /// Leave room for the TEX container, mip headers and animation metadata.
+    pub const MAX_UPLOAD_INPUT_BYTES: u64 = Self::MAX_UPLOAD_BYTES as u64 + (8 << 20);
+}
 impl Default for TexLimits {
     fn default() -> Self {
         Self {
@@ -209,6 +215,10 @@ impl Tex {
     pub fn is_video(&self) -> bool {
         self.video_flag || self.flags & VIDEO_FLAG != 0
     }
+
+    pub(super) fn is_static_webp(&self) -> bool {
+        !self.is_video() && self.embedded_format == TexEmbeddedFormat::FreeImage(35)
+    }
 }
 /// Bounded on-disk representation. Numeric tags are validated by `validate`.
 #[derive(Debug)]
@@ -346,12 +356,19 @@ enum MipmapPayload {
     FirstVideoStream,
 }
 
+pub(super) enum MipmapRead {
+    Loaded(RawTex),
+    PayloadLimit(ParseError),
+}
+
 impl RawTex {
-    /// Read TEX for the native pixel uploader or video player.
+    /// Read TEX for the native pixel uploader or video player. A supported
+    /// container can exceed the staging payload limit after its format is known.
     pub(super) fn parse_upload<R: Read + Seek>(
         r: &mut CheckedReader<'_, '_, R>,
         limits: TexLimits,
-    ) -> Result<(TextureFormat, Option<Self>), ParseError> {
+        working: Option<&mut crate::Reservation>,
+    ) -> Result<(TextureFormat, Option<MipmapRead>), ParseError> {
         use TextureFormat::*;
 
         let offset = bounded_tex_start(r, limits)?;
@@ -359,28 +376,29 @@ impl RawTex {
         let format = TextureFormat::from_raw(header.format, offset + 18)?;
         let container = read_container_header(r)?;
         let video = container.video || header.flags & VIDEO_FLAG != 0;
-        if video {
-            // Video playback uses the first mipmap as its encoded stream.
-            return match Self::parse_mipmaps(
-                r,
-                limits,
-                offset,
-                header,
-                container,
-                MipmapPayload::FirstVideoStream,
-            ) {
-                Err(error) if error.kind == ErrorKind::LimitExceeded => Ok((format, None)),
-                result => result.map(|raw| (format, Some(raw))),
-            };
-        }
-        if container.container == TexContainer::B4 {
-            return Ok((format, None));
-        }
-        if container.fif == u32::MAX && !matches!(format, Argb8888 | Rg88 | R8 | Dxt1 | Dxt3 | Dxt5)
+        if !video
+            && container.fif == u32::MAX
+            && !matches!(
+                format,
+                Argb8888
+                    | Rgb888
+                    | Rgb565
+                    | Rgba1010102
+                    | Rg88
+                    | R8
+                    | R16f
+                    | Rg1616f
+                    | Rgb161616f
+                    | Rgba16161616f
+                    | Dxt1
+                    | Dxt3
+                    | Dxt5
+                    | Bc7
+            )
         {
             return Ok((format, None));
         }
-        let limits = if container.fif == u32::MAX {
+        let limits = if video || container.fif == u32::MAX {
             limits
         } else {
             TexLimits {
@@ -388,7 +406,12 @@ impl RawTex {
                 ..limits
             }
         };
-        Self::parse_mipmaps(r, limits, offset, header, container, MipmapPayload::All)
+        let payload = if video {
+            MipmapPayload::FirstVideoStream
+        } else {
+            MipmapPayload::All
+        };
+        Self::parse_mipmaps(r, limits, offset, header, container, payload, working)
             .map(|raw| (format, Some(raw)))
     }
 
@@ -417,7 +440,10 @@ impl RawTex {
         } else {
             MipmapPayload::None
         };
-        Self::parse_mipmaps(r, limits, offset, header, container, payload)
+        match Self::parse_mipmaps(r, limits, offset, header, container, payload, None)? {
+            MipmapRead::Loaded(raw) => Ok(raw),
+            MipmapRead::PayloadLimit(error) => Err(error),
+        }
     }
 
     fn parse_mipmaps<R: Read + Seek>(
@@ -427,7 +453,8 @@ impl RawTex {
         header: TexHeader,
         container_header: ContainerHeader,
         payload: MipmapPayload,
-    ) -> Result<Self, ParseError> {
+        mut working: Option<&mut crate::Reservation>,
+    ) -> Result<MipmapRead, ParseError> {
         let TexHeader {
             format,
             flags,
@@ -458,6 +485,10 @@ impl RawTex {
         let mut mip_total = 0u64;
         let mut bytes_total = 0u64;
         let mut expanded_total = 0u64;
+        let mut compressed_total = 0u64;
+        let metadata_bytes = working
+            .as_ref()
+            .map_or(0, |reservation| reservation.bytes());
         let mut json_total = 0u64;
         for image in 0..count {
             let count = r.u32()?;
@@ -549,11 +580,31 @@ impl RawTex {
                     if bytes_total > limits.max_stored_bytes
                         || expanded_total > limits.max_expanded_bytes
                     {
-                        return Err(limit(r.position() - 4));
+                        // Keep malformed file ranges as ordinary parse errors.
+                        super::checked_range(r.position(), u64::from(size), r.length())?;
+                        return Ok(MipmapRead::PayloadLimit(limit(r.position() - 4)));
                     }
                 }
                 if keep_pixels {
-                    let data = r.bytes(u64::from(size), limits.max_stored_bytes)?;
+                    if let Some(working) = working.as_deref_mut() {
+                        // Uncompressed mipmaps move into the validated TEX. LZ4
+                        // inputs can coexist with the full expanded payload.
+                        if compression == 1 {
+                            compressed_total += u64::from(size);
+                        }
+                        let payload = usize::try_from(expanded_total + compressed_total)
+                            .map_err(|_| limit(mip_offset))?;
+                        let peak = metadata_bytes
+                            .checked_add(payload)
+                            .ok_or_else(|| limit(mip_offset))?;
+                        working.resize(peak).map_err(|_| limit(mip_offset))?;
+                    }
+                    let data = match r.bytes(u64::from(size), limits.max_stored_bytes) {
+                        Err(error) if error.kind == ErrorKind::LimitExceeded => {
+                            return Ok(MipmapRead::PayloadLimit(error));
+                        }
+                        result => result?,
+                    };
                     mipmaps.push(RawMipmap {
                         width,
                         height,
@@ -592,7 +643,7 @@ impl RawTex {
         } else {
             None
         };
-        Ok(Self {
+        Ok(MipmapRead::Loaded(Self {
             offset,
             format,
             flags,
@@ -602,7 +653,7 @@ impl RawTex {
             fif,
             video,
             animation,
-        })
+        }))
     }
     /// Validate tags and expand raw LZ4 blocks. No further input bytes are charged.
     /// Cancellation is checked between mipmaps and around each bounded decode;
@@ -616,7 +667,11 @@ impl RawTex {
         let embedded_format = match self.fif {
             u32::MAX if self.container == TexContainer::B4 && self.video => TexEmbeddedFormat::Mp4,
             u32::MAX => TexEmbeddedFormat::Unknown,
-            35 if self.container == TexContainer::B4 => TexEmbeddedFormat::Mp4,
+            35 if self.container == TexContainer::B4
+                && (self.video || self.flags & VIDEO_FLAG != 0) =>
+            {
+                TexEmbeddedFormat::Mp4
+            }
             0..=36 => TexEmbeddedFormat::FreeImage(self.fif as u8),
             _ => return Err(invalid(self.offset + 59)),
         };
@@ -833,13 +888,15 @@ fn pixel_bytes(
         .ok_or_else(|| ParseError::new(offset, ErrorKind::Overflow))
 }
 impl Tex {
+    /// Returns false when neither eager decode nor the encoded transfer fits.
     pub(super) fn prepare_embedded_image(
         &mut self,
         eager_bytes: u64,
         max_dimension: u32,
         max_pixels: u64,
         budget: &ReadBudget<'_>,
-    ) -> Result<(), ParseError> {
+        reserve_decode: impl FnOnce(u64) -> Result<(), ParseError>,
+    ) -> Result<bool, ParseError> {
         use std::ffi::c_int;
 
         unsafe extern "C" {
@@ -858,7 +915,7 @@ impl Tex {
             ) -> c_int;
         }
         if !matches!(self.embedded_format, TexEmbeddedFormat::FreeImage(_)) {
-            return Ok(());
+            return Ok(true);
         }
         let mut decoded_bytes = 0u64;
         for mip in self.images.iter_mut().flatten() {
@@ -875,10 +932,7 @@ impl Tex {
             }
             let dimensions = [width as u32, height as u32];
             let pixels = u64::from(dimensions[0]) * u64::from(dimensions[1]);
-            if dimensions.into_iter().any(|side| side > max_dimension)
-                || pixels > max_pixels
-                || pixels > MAX_DEFERRED_IMAGE_BYTES / 4
-            {
+            if dimensions.into_iter().any(|side| side > max_dimension) || pixels > max_pixels {
                 return Err(limit(0));
             }
             decoded_bytes += pixels * 4;
@@ -886,15 +940,18 @@ impl Tex {
         }
         if decoded_bytes > eager_bytes {
             if decoded_bytes > MAX_DEFERRED_IMAGE_BYTES {
-                return Err(limit(0));
+                return Ok(false);
             }
             self.deferred_image_decode = true;
-            return budget.checkpoint(0);
+            budget.checkpoint(0)?;
+            return Ok(true);
         }
+        reserve_decode(decoded_bytes)?;
         for mip in self.images.iter_mut().flatten() {
             budget.checkpoint(0)?;
             let [width, height] = mip.decoded_size.ok_or_else(|| invalid(0))?;
-            let length = width as usize * height as usize * 4;
+            let length =
+                usize::try_from(u64::from(width) * u64::from(height) * 4).map_err(|_| limit(0))?;
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(length)
                 .map_err(|_| ParseError::new(0, ErrorKind::Allocation))?;
@@ -914,7 +971,8 @@ impl Tex {
             }
             mip.data = rgba;
         }
-        budget.checkpoint(0)
+        budget.checkpoint(0)?;
+        Ok(true)
     }
 
     /// Resolve the legacy frame number without using an unchecked array index.

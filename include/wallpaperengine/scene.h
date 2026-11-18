@@ -25,6 +25,11 @@ typedef struct lwe_string {
     size_t size;
 } lwe_string;
 
+typedef struct lwe_byte_slice {
+    const uint8_t* data;
+    size_t size;
+} lwe_byte_slice;
+
 typedef struct lwe_scene_options {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -201,11 +206,20 @@ lwe_status lwe_scene_plan_count (const lwe_scene_plan* plan, uint32_t* count);
 lwe_status lwe_scene_plan_copy_variant (
     const lwe_scene_plan* plan, uint32_t index, char* buffer, size_t capacity, size_t* required
 );
-/* Before attachment, add TEX rows from a LWMP v2 or v15 packet with only flag 256
+/* Before attachment, add TEX rows from a LWMP v2, v15 or v19 packet with only flag 256
  * and zero object and mesh counts. The generation must match the plan.
- * The call takes exclusive access and may succeed once. Rows are copied, and duplicate names
+ * Each call takes exclusive access. Rows are copied, and duplicate names
  * already present in the plan reject the entire packet. */
 lwe_status lwe_scene_plan_add_textures_v1 (lwe_scene_plan* plan, const uint8_t* packet, size_t packet_size);
+/* Same TEX-only LWMP packet with one texture. Omit the inline mip bytes, set the
+ * header length to the metadata packet size, and pass one slice per mip in wire
+ * order, including empty mips. The sizes must agree with the metadata. The
+ * metadata packet is limited to 128 MiB, and the 1..16384 slices total at most
+ * 1 GiB. The plan takes exclusive access and copies the borrowed slices on
+ * success. Rejected calls leave the plan unchanged. */
+lwe_status lwe_scene_plan_add_texture_segments_v1 (
+    lwe_scene_plan* plan, const uint8_t* packet, size_t packet_size, const lwe_byte_slice* segments, size_t segment_count
+);
 /* NULL handle is accepted, pointer is nulled; no GL context required. */
 lwe_status lwe_scene_plan_destroy (lwe_scene_plan** plan);
 

@@ -1,11 +1,13 @@
 [package]
 name = "wallpaperengine-app"
 version = "0.1.0"
+default-run = "wallpaperengine-app"
 edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
 glow = "=0.16.0"
+image-webp = "=0.2.4"
 serde.workspace = true
 serde_json.workspace = true
 wallpaperengine-protocol = { path = "../protocol" }

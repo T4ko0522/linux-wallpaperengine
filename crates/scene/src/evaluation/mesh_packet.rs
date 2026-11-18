@@ -309,6 +309,7 @@ impl MeshPacketPlan<'_> {
                 &mut packet,
                 textures,
                 version >= MULTI_IMAGE_TEXTURE_VERSION,
+                true,
                 cancel,
             )?;
         }
@@ -2234,14 +2235,21 @@ fn measure_texture_table(
     Ok((wire, checked_size(native, [decode_workspace])?))
 }
 
-pub(crate) fn encode_texture_packet(
+pub(crate) fn encode_texture_metadata(
     textures: &BTreeMap<String, Tex>,
     generation: u64,
     table_bytes: usize,
+    payload_bytes: usize,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, MeshPacketError> {
-    let size = checked_size(HEADER, [table_bytes])?;
-    if size > MAX_BYTES_WITH_TEXTURES || textures.is_empty() {
+    let metadata = table_bytes
+        .checked_sub(payload_bytes)
+        .ok_or(MeshPacketError::InvalidImageTexture)?;
+    let size = checked_size(HEADER, [metadata])?;
+    if size > MAX_BYTES_WITH_TEXTURES
+        || payload_bytes > crate::input::TexLimits::MAX_UPLOAD_BYTES
+        || textures.len() != 1
+    {
         return Err(MeshPacketError::LimitExceeded);
     }
     let mut packet = Vec::new();
@@ -2265,6 +2273,7 @@ pub(crate) fn encode_texture_packet(
         &mut packet,
         textures,
         version >= MULTI_IMAGE_TEXTURE_VERSION,
+        false,
         cancel,
     )?;
     debug_assert_eq!(packet.len(), size);
@@ -2275,6 +2284,7 @@ fn encode_textures(
     packet: &mut Vec<u8>,
     textures: &BTreeMap<String, Tex>,
     explicit_counts: bool,
+    inline_mips: bool,
     cancel: &AtomicBool,
 ) -> Result<(), MeshPacketError> {
     packet.extend_from_slice(&(textures.len() as u32).to_le_bytes());
@@ -2299,6 +2309,7 @@ fn encode_textures(
         for mips in &tex.images {
             packet.extend_from_slice(&(mips.len() as u32).to_le_bytes());
             for mip in mips {
+                checkpoint(cancel)?;
                 packet.extend_from_slice(&mip.width.to_le_bytes());
                 packet.extend_from_slice(&mip.height.to_le_bytes());
                 if let Some([width, height]) = mip.decoded_size {
@@ -2306,9 +2317,11 @@ fn encode_textures(
                     packet.extend_from_slice(&height.to_le_bytes());
                 }
                 packet.extend_from_slice(&(mip.data.len() as u32).to_le_bytes());
-                for chunk in mip.data.chunks(64 << 10) {
-                    checkpoint(cancel)?;
-                    packet.extend_from_slice(chunk);
+                if inline_mips {
+                    for chunk in mip.data.chunks(64 << 10) {
+                        checkpoint(cancel)?;
+                        packet.extend_from_slice(chunk);
+                    }
                 }
             }
         }
