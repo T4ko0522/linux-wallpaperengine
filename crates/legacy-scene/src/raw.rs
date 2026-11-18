@@ -595,6 +595,11 @@ unsafe extern "C" {
     ) -> i32;
     pub fn lwe_scene_plan_destroy(plan: *mut *mut Plan) -> i32;
     pub fn lwe_scene_plan_convert(plan: *const Plan, index: u32, out: *mut *mut Conversion) -> i32;
+    pub fn lwe_shader_convert_standalone_v1(
+        vertex: StringSlice,
+        fragment: StringSlice,
+        out: *mut *mut Conversion,
+    ) -> i32;
     pub fn lwe_shader_conversion_copy(
         conversion: *const Conversion,
         buffer: *mut c_char,

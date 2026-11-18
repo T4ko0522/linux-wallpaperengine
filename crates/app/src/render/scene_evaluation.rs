@@ -96,6 +96,11 @@ pub(super) const PREPARATION_RESERVATION: usize = MAX_READ_BYTES
     + 3 * INPUT.max_index_bytes as usize
     + 16 * MIB;
 
+pub(super) enum PreparedSceneInput {
+    Image(Box<super::static_image::PreparedImage>),
+    Evaluation(Box<PreparedEvaluation>),
+}
+
 pub(super) struct PreparedEvaluation {
     evaluator: SceneFrameEvaluator<'static>,
     layout: Vec<u8>,
@@ -126,7 +131,7 @@ impl PreparedEvaluation {
         generation: u64,
         budget: &Budget,
         cancel: &AtomicBool,
-    ) -> io::Result<Self> {
+    ) -> io::Result<PreparedSceneInput> {
         static NEXT_SCENE: AtomicU64 = AtomicU64::new(1);
         let mut read = ReadBudget::new(MAX_READ_BYTES as u64, cancel);
         read.checkpoint(0).map_err(project_error)?;
@@ -222,7 +227,7 @@ impl PreparedEvaluation {
             max_expanded_bytes: MAX_TEXTURE_PAYLOAD as u64,
             ..TexLimits::default()
         };
-        let textures = graph
+        let mut textures = graph
             .load_image_textures(
                 &mut sources,
                 tex_limits,
@@ -231,6 +236,14 @@ impl PreparedEvaluation {
                 &mut read,
             )
             .map_err(|error| io::Error::new(project_error(error.cause.clone()).kind(), error))?;
+        if project.properties.is_empty()
+            && !project.supports_audio_processing
+            && let Some(image) = super::static_image::PreparedImage::prepare(
+                &graph, &mut textures, &mut sources, &mut read, budget, cancel,
+            )?
+        {
+            return Ok(PreparedSceneInput::Image(Box::new(image)));
+        }
         let sheets = graph
             .resolve_particle_sheets(
                 &mut sources,
@@ -258,13 +271,13 @@ impl PreparedEvaluation {
             .map_err(|error| preparation_error(error, cancel))?;
         reservation.resize(retained).map_err(io::Error::other)?;
         read.checkpoint(0).map_err(project_error)?;
-        Ok(Self {
+        Ok(PreparedSceneInput::Evaluation(Box::new(Self {
             evaluator,
             layout,
             reservation,
             mesh_plan: Some(mesh_plan),
             uniforms,
-        })
+        })))
     }
 
     pub(super) fn take_mesh_plan(&mut self) -> MeshPlanInput {

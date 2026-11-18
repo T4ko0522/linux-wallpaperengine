@@ -5,6 +5,7 @@
 #include "WallpaperEngine/Render/Planning/ConvertedShader.h"
 #include "WallpaperEngine/Render/Planning/ScenePlan.h"
 #include "WallpaperEngine/Render/Planning/VariantId.h"
+#include "WallpaperEngine/Render/Shaders/ShaderUnit.h"
 
 #include "WallpaperEngine/Assets/SceneAssets.h"
 #include "WallpaperEngine/Audio/Drivers/ManagedAudioDriver.h"
@@ -964,6 +965,26 @@ void copyResult (const std::string& value, char* buffer, size_t capacity, size_t
 struct lwe_shader_conversion {
     std::string json;
 };
+namespace {
+std::unique_ptr<lwe_shader_conversion>
+convertShaderPair (const std::string& vertex, const std::string& fragment, bool roundtrip) {
+    auto converted = Render::Planning::convertShader (vertex, fragment, roundtrip);
+    auto result = std::make_unique<lwe_shader_conversion> ();
+    result->json = nlohmann::json {
+	{ "version", 1 },
+	{ "variant_id", Render::Planning::variantId (vertex, fragment, roundtrip) },
+	{ "compiler_identity", Render::Planning::shaderCompilerIdentity () },
+	{ "vertex", std::move (converted.vertex) },
+	{ "fragment", std::move (converted.fragment) },
+	{ "source_id", std::move (converted.sourceId) },
+	{ "connection_id", std::move (converted.connectionId) },
+	{ "connections", std::move (converted.connections) },
+	{ "output", { { "language", "GLSL" }, { "version", 330 }, { "profile", "core" } } }
+    }.dump ();
+    require (result->json.size () <= 32 * 1024 * 1024, "conversion metadata exceeds 32 MiB");
+    return result;
+}
+}
 extern "C" lwe_status lwe_scene_plan_convert (const lwe_scene_plan* plan, uint32_t index, lwe_shader_conversion** out) {
     if (out) {
 	*out = nullptr;
@@ -971,21 +992,32 @@ extern "C" lwe_status lwe_scene_plan_convert (const lwe_scene_plan* plan, uint32
     return boundary ([&] {
 	require (plan && out && index < plan->prepared->variants.size (), "invalid conversion argument");
 	const auto& v = plan->prepared->variants[index];
-	auto converted = Render::Planning::convertShader (v.vertex, v.fragment, v.roundtrip);
-	auto result = std::make_unique<lwe_shader_conversion> ();
-	result->json = nlohmann::json {
-	    { "version", 1 },
-	    { "variant_id", Render::Planning::variantId (v.vertex, v.fragment, v.roundtrip) },
-	    { "compiler_identity", Render::Planning::shaderCompilerIdentity () },
-	    { "vertex", converted.vertex },
-	    { "fragment", converted.fragment },
-	    { "source_id", converted.sourceId },
-	    { "connection_id", converted.connectionId },
-	    { "connections", converted.connections },
-	    { "output", { { "language", "GLSL" }, { "version", 330 }, { "profile", "core" } } }
-	}.dump ();
-	require (result->json.size () <= 32 * 1024 * 1024, "conversion metadata exceeds 32 MiB");
-	*out = result.release ();
+	*out = convertShaderPair (v.vertex, v.fragment, v.roundtrip).release ();
+    });
+}
+extern "C" lwe_status
+lwe_shader_convert_standalone_v1 (lwe_string vertex, lwe_string fragment, lwe_shader_conversion** out) {
+    if (out) {
+	*out = nullptr;
+    }
+    return boundary ([&] {
+	require (out, "null conversion output");
+	const auto copySource = [] (lwe_string input) {
+	    auto source = copyString (input);
+	    require (!source.empty (), "empty shader source");
+	    require (source.find ("#include") == std::string::npos && source.find ("#require") == std::string::npos,
+		     "standalone shaders cannot include or require modules");
+	    return source;
+	};
+	using namespace Render::Shaders;
+	const Assets::AssetLocator assets (std::make_unique<FileSystem::Container> ());
+	const ShaderUnit vert (
+	    GLSLContext::UnitType_Vertex, "standalone.vert", copySource (vertex), assets, {}, {}, {}, {}, {}
+	);
+	const ShaderUnit frag (
+	    GLSLContext::UnitType_Fragment, "standalone.frag", copySource (fragment), assets, {}, {}, {}, {}, {}
+	);
+	*out = convertShaderPair (vert.prepareSource (frag, {}, {}), frag.prepareSource (vert, {}, {}), true).release ();
     });
 }
 extern "C" lwe_status

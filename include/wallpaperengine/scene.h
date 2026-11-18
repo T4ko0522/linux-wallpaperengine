@@ -242,6 +242,10 @@ lwe_status lwe_scene_plan_destroy (lwe_scene_plan** plan);
 #define LWE_REPREPARATION_REQUIRED 8
 typedef struct lwe_shader_conversion lwe_shader_conversion;
 lwe_status lwe_scene_plan_convert (const lwe_scene_plan* plan, uint32_t index, lwe_shader_conversion** out);
+/* Preprocess and convert a self-contained Wallpaper Engine shader pair without
+ * a Scene or Plan. Inputs are NUL-free and limited to 1 MiB per stage.
+ * The preprocessor has no asset mounts and rejects #include and #require. */
+lwe_status lwe_shader_convert_standalone_v1 (lwe_string vertex, lwe_string fragment, lwe_shader_conversion** out);
 lwe_status
 lwe_shader_conversion_copy (const lwe_shader_conversion* conversion, char* buffer, size_t capacity, size_t* required);
 lwe_status lwe_shader_conversion_destroy (lwe_shader_conversion** conversion);

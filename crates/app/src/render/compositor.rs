@@ -76,6 +76,12 @@ fn reserve_target(budget: &Budget, pixels: (i32, i32)) -> Result<Reservation> {
     Ok(budget.reserve(texture_bytes(pixels)?)?)
 }
 
+enum TextureSource<'a> {
+    Empty,
+    Bgra(&'a [u8]),
+    Rgba(&'a [u8]),
+}
+
 pub(super) struct Texture {
     binding: RenderBinding,
     pixels: (i32, i32),
@@ -88,7 +94,7 @@ impl Texture {
     fn new(
         proof: &RenderContext<'_>,
         pixels: (i32, i32),
-        bgra: Option<&[u8]>,
+        source: TextureSource<'_>,
         budget: &Budget,
     ) -> Result<Self> {
         let binding = proof.binding();
@@ -96,6 +102,11 @@ impl Texture {
         let charge = reserve_target(budget, pixels)?;
         let gl = proof.gl();
         let (width, height) = pixels;
+        let (format, data, wrap, top_left) = match source {
+            TextureSource::Empty => (glow::RGBA, None, glow::CLAMP_TO_EDGE, false),
+            TextureSource::Bgra(data) => (glow::BGRA, Some(data), glow::CLAMP_TO_EDGE, true),
+            TextureSource::Rgba(data) => (glow::RGBA, Some(data), glow::REPEAT, false),
+        };
         check_gl(gl, "before texture allocation")?;
         let name = unsafe { gl.create_texture() };
         if let Err(error) = check_gl(gl, "create texture") {
@@ -106,7 +117,7 @@ impl Texture {
         }
         let name = name?;
         // The proof supplies the current context. The validated extent and
-        // tight BGRA slice determine the upload length, without unpack offsets.
+        // tight pixel slice determine the upload length, without unpack offsets.
         unsafe {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(name));
@@ -114,8 +125,8 @@ impl Texture {
             for (parameter, value) in [
                 (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
                 (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
-                (glow::TEXTURE_WRAP_S, glow::CLAMP_TO_EDGE),
-                (glow::TEXTURE_WRAP_T, glow::CLAMP_TO_EDGE),
+                (glow::TEXTURE_WRAP_S, wrap),
+                (glow::TEXTURE_WRAP_T, wrap),
             ] {
                 gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
             }
@@ -126,13 +137,9 @@ impl Texture {
                 width,
                 height,
                 0,
-                if bgra.is_some() {
-                    glow::BGRA
-                } else {
-                    glow::RGBA
-                },
+                format,
                 glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(bgra),
+                glow::PixelUnpackData::Slice(data),
             );
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
@@ -144,7 +151,7 @@ impl Texture {
             binding,
             pixels,
             name: Some(name),
-            top_left: bgra.is_some(),
+            top_left,
             _charge: charge,
         })
     }
@@ -155,7 +162,23 @@ impl Texture {
         budget: &Budget,
     ) -> Result<Self> {
         let (pixels, bytes) = web_pixels(frame)?;
-        Self::new(proof, pixels, Some(bytes), budget)
+        Self::new(proof, pixels, TextureSource::Bgra(bytes), budget)
+    }
+
+    pub(super) fn image_rgba(
+        proof: &RenderContext<'_>,
+        pixels: (i32, i32),
+        bytes: &[u8],
+        budget: &Budget,
+    ) -> Result<Self> {
+        if bytes.len() != texture_bytes(pixels)? {
+            return Err("incorrect RGBA byte count".into());
+        }
+        Self::new(proof, pixels, TextureSource::Rgba(bytes), budget)
+    }
+
+    pub(super) fn name(&self) -> Option<NativeTexture> {
+        self.name
     }
 
     pub(super) fn read_rgba(
@@ -292,7 +315,7 @@ impl Target {
         size: BufferSize,
         budget: &Budget,
     ) -> Result<Self> {
-        let texture = Texture::new(proof, size.pixels, None, budget)?;
+        let texture = Texture::new(proof, size.pixels, TextureSource::Empty, budget)?;
         let gl = proof.gl();
         let result = (|| {
             let framebuffer = unsafe { gl.create_framebuffer() };
@@ -344,6 +367,15 @@ impl Target {
 
     pub(super) fn size(&self) -> BufferSize {
         self.size
+    }
+
+    pub(super) fn name(&self) -> NativeFramebuffer {
+        self.framebuffer.unwrap()
+    }
+
+    pub(super) fn abandon(mut self) {
+        self.framebuffer.take();
+        self.texture.abandon();
     }
 
     pub(super) fn framebuffer(&self) -> u32 {
@@ -591,7 +623,7 @@ fn reset_raster_state(proof: &RenderContext<'_>) {
     }
 }
 
-fn check_gl(gl: &glow::Context, operation: &str) -> Result<()> {
+pub(super) fn check_gl(gl: &glow::Context, operation: &str) -> Result<()> {
     let mut first = None;
     loop {
         match unsafe { gl.get_error() } {

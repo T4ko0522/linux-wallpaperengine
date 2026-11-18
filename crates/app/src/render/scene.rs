@@ -77,7 +77,7 @@ struct Shader {
     variant: String,
     artifact: Arc<ProgramArtifact>,
 }
-fn make_artifact(
+pub(super) fn make_artifact(
     json: &str,
     budget: &Budget,
 ) -> std::result::Result<Arc<ProgramArtifact>, CpuError> {
@@ -716,6 +716,7 @@ struct SceneCollection {
 }
 enum WallpaperSlot {
     Scene(Box<SceneSlot>),
+    StaticImage(Box<StaticImageSlot>),
     Web(super::compositor::Texture),
     Video(Box<super::video_session::VideoSlot>),
 }
@@ -723,6 +724,42 @@ struct SceneSlot {
     scene: OwnedScene,
     target: super::compositor::Target,
 }
+struct StaticImageSlot {
+    image: super::static_image::StaticImage,
+    target: super::compositor::Target,
+}
+
+impl StaticImageSlot {
+    fn render(
+        &mut self,
+        proof: &RenderContext<'_>,
+        size: BufferSize,
+        budget: &Budget,
+        preserve_resize: bool,
+    ) -> Result<bool> {
+        if self.target.size() == size {
+            return Ok(true);
+        }
+        let next = match super::compositor::Target::new(proof, size, budget) {
+            Ok(next) => next,
+            Err(error) if preserve_resize && error.is::<wallpaperengine_scene::BudgetError>() => {
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+        if let Err(error) = self.image.draw(proof, &next) {
+            if error.is::<wallpaperengine_platform::wayland::ContextLost>() {
+                next.abandon();
+            } else {
+                next.release(proof);
+            }
+            return Err(error);
+        }
+        std::mem::replace(&mut self.target, next).release(proof);
+        Ok(true)
+    }
+}
+
 pub(crate) struct CapturePixels {
     pub(crate) rgba: Vec<u8>,
     pub(crate) width: i32,
@@ -784,6 +821,7 @@ impl WallpaperSlot {
     fn texture(&self) -> Option<&super::compositor::Texture> {
         match self {
             Self::Scene(slot) => Some(slot.target.texture()),
+            Self::StaticImage(slot) => Some(slot.target.texture()),
             Self::Web(texture) => Some(texture),
             Self::Video(slot) => slot.texture(),
         }
@@ -794,6 +832,10 @@ impl WallpaperSlot {
                 if slot.scene.stop(proof).is_err() {
                     fatal_scene();
                 }
+                slot.target.release(proof);
+            }
+            Self::StaticImage(slot) => {
+                slot.image.release(proof);
                 slot.target.release(proof);
             }
             Self::Web(texture) => texture.release(proof),
@@ -887,6 +929,10 @@ impl GpuResources for SceneCollection {
         for (_, slot) in self.slots {
             match slot {
                 WallpaperSlot::Scene(_) => fatal_scene(),
+                WallpaperSlot::StaticImage(slot) => {
+                    slot.image.abandon();
+                    slot.target.abandon();
+                }
                 WallpaperSlot::Web(texture) => texture.abandon(),
                 WallpaperSlot::Video(_) => fatal_scene(),
             }
@@ -983,8 +1029,10 @@ impl SceneHost {
     ) -> Result<()> {
         let trace = &mut self.av_trace;
         self.host.access_resources(key, |proof, collection| {
-            let Some(WallpaperSlot::Scene(slot)) = collection.and_then(|c| c.slots.get_mut(&id)) else {
-                return Err("Scene audio slot absent".into());
+            let slot = match collection.and_then(|c| c.slots.get_mut(&id)) {
+                Some(WallpaperSlot::Scene(slot)) => slot,
+                Some(WallpaperSlot::StaticImage(_)) => return Ok(()),
+                _ => return Err("Scene audio slot absent".into()),
             };
             let result = slot.scene.set_gain(&proof, gain);
             if let Some(trace) = trace {
@@ -1200,6 +1248,9 @@ impl SceneHost {
                 }
                 let result = match slot {
                     WallpaperSlot::Scene(slot) => slot.render(&proof, size, frame, budget),
+                    WallpaperSlot::StaticImage(slot) => {
+                        slot.render(&proof, size, budget, frame.preserve_resize)
+                    }
                     WallpaperSlot::Web(texture) => Ok(texture.pixels() == size.pixels),
                     WallpaperSlot::Video(video) => Ok(video.current_size(size)),
                 };
@@ -1410,6 +1461,50 @@ impl SceneHost {
             Ok(())
         })
     }
+    pub(super) fn attach_static_image(
+        &mut self,
+        key: OutputKey,
+        id: SessionId,
+        prepared: super::static_image::PreparedImage,
+        lease: ProgramLease,
+        size: BufferSize,
+        gpu: &Budget,
+    ) -> Result<()> {
+        self.host.access_resources(key, |proof, collection| {
+            let collection = collection.ok_or("Scene collection absent")?;
+            if collection.slots.contains_key(&id) {
+                return Err("wallpaper slot is already occupied".into());
+            }
+            let target = super::compositor::Target::new(&proof, size, gpu)?;
+            let context_lost = |error: &Box<dyn std::error::Error + Send + Sync>| {
+                error.is::<wallpaperengine_platform::wayland::ContextLost>()
+            };
+            let image = match super::static_image::StaticImage::new(&proof, prepared, lease, gpu) {
+                Ok(image) => image,
+                Err(error) => {
+                    if context_lost(&error) {
+                        target.abandon();
+                    } else {
+                        target.release(&proof);
+                    }
+                    return Err(error);
+                }
+            };
+            if let Err(error) = image.draw(&proof, &target) {
+                if context_lost(&error) {
+                    image.abandon();
+                    target.abandon();
+                } else {
+                    image.release(&proof);
+                    target.release(&proof);
+                }
+                return Err(error);
+            }
+            collection.slots.insert(id, WallpaperSlot::StaticImage(Box::new(StaticImageSlot { image, target })));
+            Ok(())
+        })
+    }
+
     pub(super) fn attach_session(
         &mut self,
         key: OutputKey,

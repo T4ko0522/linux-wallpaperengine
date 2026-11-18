@@ -1,5 +1,8 @@
 //! Classifies directory projects before the render thread chooses a backend.
-use super::scene_evaluation::PreparedEvaluation;
+use super::{
+    scene_evaluation::{PreparedEvaluation, PreparedSceneInput},
+    static_image::PreparedImage,
+};
 use std::{
     io,
     os::unix::ffi::OsStrExt,
@@ -46,6 +49,7 @@ pub struct LoadedProject {
 
 #[derive(Debug)]
 pub enum LoadedKind {
+    StaticImage(Box<PreparedImage>),
     Scene {
         evaluation: Box<PreparedEvaluation>,
         properties: Vec<RawProperty>,
@@ -316,10 +320,13 @@ impl ClassifiedProject {
                 let supports_audio_processing = metadata.supports_audio_processing;
                 drop(metadata);
                 drop(reservation);
-                LoadedKind::Scene {
-                    evaluation: Box::new(evaluation),
-                    properties,
-                    supports_audio_processing,
+                match evaluation {
+                    PreparedSceneInput::Image(image) => LoadedKind::StaticImage(image),
+                    PreparedSceneInput::Evaluation(evaluation) => LoadedKind::Scene {
+                        evaluation,
+                        properties,
+                        supports_audio_processing,
+                    },
                 }
             }
             ClassifiedKind::Web { entry, host } => LoadedKind::Web { entry, host },

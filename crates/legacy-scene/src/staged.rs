@@ -289,6 +289,19 @@ impl Drop for Conversion {
         }
     }
 }
+/// Convert a self-contained Wallpaper Engine shader pair on a CPU worker.
+pub fn convert_standalone_shader(vertex: &str, fragment: &str) -> Result<String, Error> {
+    let vertex = Text::new(vertex)?;
+    let fragment = Text::new(fragment)?;
+    let mut conversion = Conversion {
+        handle: ptr::null_mut(),
+    };
+    Error::from_status(unsafe {
+        raw::lwe_shader_convert_standalone_v1(vertex.raw(), fragment.raw(), &mut conversion.handle)
+    })?;
+    conversion.copy()
+}
+
 pub fn compiler_identity() -> Result<String, Error> {
     copy_string(compiler_identity_size()?, compiler_identity_into)
 }

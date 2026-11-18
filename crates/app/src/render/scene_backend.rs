@@ -127,6 +127,11 @@ enum Phase<'a> {
         receipt: PlaybackReceipt,
         gpu_released: bool,
     },
+    StaticImage {
+        image: Box<super::static_image::PreparedImage>,
+        request: Option<ProgramRequest>,
+    },
+    ImageCleanup(ProgramRequest),
     Cpu(Ticket),
     Prepared(PreparedScene),
     Convert(Continuation<'a, scene::SceneArtifacts>),
@@ -1045,6 +1050,10 @@ impl<'a> SceneBackend<'a> {
                         }
                         Some(Ok(project)) => {
                             match project.kind {
+                                LoadedKind::StaticImage(image) => Phase::StaticImage {
+                                    image,
+                                    request: None,
+                                },
                                 LoadedKind::Scene {
                                     mut evaluation,
                                     properties,
@@ -1424,6 +1433,20 @@ impl<'a> SceneBackend<'a> {
                     }
                 }
             }
+            Phase::StaticImage { image, request } => {
+                if slot.stopping || self.key.is_none() {
+                    Self::cancel_image_program(request)
+                } else {
+                    self.prepare_static_image(id, slot, image, request)
+                }
+            }
+            Phase::ImageCleanup(request) => {
+                if request.is_acknowledged() {
+                    Phase::Cleanup(None)
+                } else {
+                    Phase::ImageCleanup(request)
+                }
+            }
             Phase::Prepared(prepared) => {
                 if slot.stopping {
                     Phase::Cleanup(Some(prepared.discard()))
@@ -1583,6 +1606,65 @@ impl<'a> SceneBackend<'a> {
         };
         false
     }
+    fn cancel_image_program(request: Option<ProgramRequest>) -> Phase<'a> {
+        match request {
+            Some(request) => {
+                request.cancel();
+                Phase::ImageCleanup(request)
+            }
+            None => Phase::Cleanup(None),
+        }
+    }
+
+    fn prepare_static_image(
+        &mut self,
+        id: NativeId,
+        slot: &mut Slot<'a>,
+        image: Box<super::static_image::PreparedImage>,
+        mut request: Option<ProgramRequest>,
+    ) -> Phase<'a> {
+        let shared = self.host.clone();
+        let mut state = shared.0.borrow_mut();
+        let host = &mut state.host;
+        let mut image = Some(image);
+        let result = (|| -> Result<bool> {
+            host.poll_program_cache()?;
+            if request.is_none() {
+                match host.request_compositor(image.as_ref().unwrap().artifact.clone()) {
+                    Ok(new) => request = Some(new),
+                    Err(error) if error.is::<wallpaperengine_platform::gpu_cache::ProgramQueueFull>() => {
+                        return Ok(false);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            let Some(lease) = request.as_ref().and_then(ProgramRequest::poll) else {
+                return Ok(false);
+            };
+            // Polling hands off the completed lease, so no GPU work remains for this waiter.
+            request.take();
+            host.attach_static_image(self.key.unwrap(), id, *image.take().unwrap(), lease?, self.canvas()?, &self.gpu)?;
+            Ok(true)
+        })();
+        drop(state);
+        match result {
+            Ok(true) => {
+                let now = Instant::now();
+                slot.started = now;
+                slot.last = now;
+                self.scene_readiness(id, None)
+            }
+            Ok(false) => Phase::StaticImage { image: image.unwrap(), request },
+            Err(error) => {
+                if error.is::<ContextLost>() {
+                    self.owner_lost();
+                }
+                self.failed(id, slot, error);
+                Self::cancel_image_program(request)
+            }
+        }
+    }
+
     fn scene_readiness(
         &mut self,
         id: NativeId,
@@ -2385,6 +2467,7 @@ impl Drop for SceneBackend<'_> {
         let mut video_receipts = Vec::new();
         let mut unattached = Vec::new();
         let mut scene_receipts = Vec::new();
+        let mut image_receipts = Vec::new();
         let mut unverified = false;
         let shared = self.host.clone();
         for (id, slot) in std::mem::take(&mut self.slots) {
@@ -2392,6 +2475,10 @@ impl Drop for SceneBackend<'_> {
             match slot.phase {
                 Phase::Shaders(shaders) => scene_receipts.push(shaders.cancel()),
                 Phase::GpuCleanup(receipt) => scene_receipts.push(receipt),
+                Phase::StaticImage { request: Some(request), .. } | Phase::ImageCleanup(request) => {
+                    request.cancel();
+                    image_receipts.push(request);
+                }
                 Phase::Web(web) => receipts.push((id, web.stop())),
                 Phase::WebCleanup { receipt, .. } => receipts.push((id, receipt)),
                 Phase::VideoPreparing(ticket) => video_preparations.push(ticket),
@@ -2407,6 +2494,12 @@ impl Drop for SceneBackend<'_> {
         }
         let retired = self.retire_surface().is_ok() && self.lost_group_released;
         unverified |= !retired;
+        for request in image_receipts {
+            unverified |= !wait_cleanup(|| {
+                shared.0.borrow_mut().host.poll_program_cache()?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(request.is_acknowledged())
+            });
+        }
         for receipt in scene_receipts {
             unverified |= !wait_cleanup(|| -> Result<bool> {
                 let mut shared = shared.0.borrow_mut();

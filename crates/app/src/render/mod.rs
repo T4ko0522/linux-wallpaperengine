@@ -11,6 +11,7 @@ pub mod scene_clock;
 
 mod scene_audio;
 mod scene_evaluation;
+mod static_image;
 
 mod presentation_trace;
 mod project;
