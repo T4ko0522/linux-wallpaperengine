@@ -716,7 +716,7 @@ struct SceneCollection {
 }
 enum WallpaperSlot {
     Scene(Box<SceneSlot>),
-    StaticImage(Box<StaticImageSlot>),
+    RustScene(Box<RustSceneSlot>),
     Web(super::compositor::Texture),
     Video(Box<super::video_session::VideoSlot>),
 }
@@ -724,20 +724,21 @@ struct SceneSlot {
     scene: OwnedScene,
     target: super::compositor::Target,
 }
-struct StaticImageSlot {
-    image: super::static_image::StaticImage,
+struct RustSceneSlot {
+    image: super::rust_scene::RustScene,
     dirty: bool,
     target: super::compositor::Target,
 }
 
-impl StaticImageSlot {
+impl RustSceneSlot {
     fn render(
         &mut self,
         proof: &RenderContext<'_>,
         size: BufferSize,
         budget: &Budget,
-        preserve_resize: bool,
+        frame: &SceneFrame,
     ) -> Result<bool> {
+        self.dirty |= self.image.advance(proof, frame.time)?;
         if self.target.size() == size {
             if self.dirty {
                 self.image.draw(proof, &self.target)?;
@@ -747,7 +748,9 @@ impl StaticImageSlot {
         }
         let next = match super::compositor::Target::new(proof, size, budget) {
             Ok(next) => next,
-            Err(error) if preserve_resize && error.is::<wallpaperengine_scene::BudgetError>() => {
+            Err(error)
+                if frame.preserve_resize && error.is::<wallpaperengine_scene::BudgetError>() =>
+            {
                 return Ok(false);
             }
             Err(error) => return Err(error),
@@ -827,7 +830,7 @@ impl WallpaperSlot {
     fn texture(&self) -> Option<&super::compositor::Texture> {
         match self {
             Self::Scene(slot) => Some(slot.target.texture()),
-            Self::StaticImage(slot) => Some(slot.target.texture()),
+            Self::RustScene(slot) => Some(slot.target.texture()),
             Self::Web(texture) => Some(texture),
             Self::Video(slot) => slot.texture(),
         }
@@ -840,7 +843,7 @@ impl WallpaperSlot {
                 }
                 slot.target.release(proof);
             }
-            Self::StaticImage(slot) => {
+            Self::RustScene(slot) => {
                 slot.image.release(proof);
                 slot.target.release(proof);
             }
@@ -935,7 +938,7 @@ impl GpuResources for SceneCollection {
         for (_, slot) in self.slots {
             match slot {
                 WallpaperSlot::Scene(_) => fatal_scene(),
-                WallpaperSlot::StaticImage(slot) => {
+                WallpaperSlot::RustScene(slot) => {
                     slot.image.abandon();
                     slot.target.abandon();
                 }
@@ -1037,7 +1040,7 @@ impl SceneHost {
         self.host.access_resources(key, |proof, collection| {
             let slot = match collection.and_then(|c| c.slots.get_mut(&id)) {
                 Some(WallpaperSlot::Scene(slot)) => slot,
-                Some(WallpaperSlot::StaticImage(_)) => return Ok(()),
+                Some(WallpaperSlot::RustScene(_)) => return Ok(()),
                 _ => return Err("Scene audio slot absent".into()),
             };
             let result = slot.scene.set_gain(&proof, gain);
@@ -1146,7 +1149,7 @@ impl SceneHost {
                     Text::new(property.name.as_str())?,
                     Text::new(&property.value)?,
                 ),
-                Some(WallpaperSlot::StaticImage(slot)) => {
+                Some(WallpaperSlot::RustScene(slot)) => {
                     slot.dirty |= slot
                         .image
                         .set_property(property.name.as_str(), &property.value)?;
@@ -1258,9 +1261,7 @@ impl SceneHost {
                 }
                 let result = match slot {
                     WallpaperSlot::Scene(slot) => slot.render(&proof, size, frame, budget),
-                    WallpaperSlot::StaticImage(slot) => {
-                        slot.render(&proof, size, budget, frame.preserve_resize)
-                    }
+                    WallpaperSlot::RustScene(slot) => slot.render(&proof, size, budget, frame),
                     WallpaperSlot::Web(texture) => Ok(texture.pixels() == size.pixels),
                     WallpaperSlot::Video(video) => Ok(video.current_size(size)),
                 };
@@ -1471,11 +1472,11 @@ impl SceneHost {
             Ok(())
         })
     }
-    pub(super) fn attach_static_image(
+    pub(super) fn attach_rust_scene(
         &mut self,
         key: OutputKey,
         id: SessionId,
-        prepared: super::static_image::PreparedImage,
+        prepared: super::rust_scene::PreparedRustScene,
         leases: Vec<ProgramLease>,
         size: BufferSize,
         gpu: &Budget,
@@ -1489,7 +1490,7 @@ impl SceneHost {
             let context_lost = |error: &Box<dyn std::error::Error + Send + Sync>| {
                 error.is::<wallpaperengine_platform::wayland::ContextLost>()
             };
-            let image = match super::static_image::StaticImage::new(&proof, prepared, leases, gpu) {
+            let image = match super::rust_scene::RustScene::new(&proof, prepared, leases, gpu) {
                 Ok(image) => image,
                 Err(error) => {
                     if context_lost(&error) {
@@ -1512,7 +1513,7 @@ impl SceneHost {
             }
             collection.slots.insert(
                 id,
-                WallpaperSlot::StaticImage(Box::new(StaticImageSlot {
+                WallpaperSlot::RustScene(Box::new(RustSceneSlot {
                     image,
                     dirty: false,
                     target,

@@ -97,7 +97,7 @@ pub(super) const PREPARATION_RESERVATION: usize = MAX_READ_BYTES
     + 16 * MIB;
 
 pub(super) enum PreparedSceneInput {
-    Image(Box<super::static_image::PreparedImage>),
+    Rust(Box<super::rust_scene::PreparedRustScene>),
     Evaluation(Box<PreparedEvaluation>),
 }
 
@@ -238,8 +238,9 @@ impl PreparedEvaluation {
             )
             .map_err(|error| io::Error::new(project_error(error.cause.clone()).kind(), error))?;
         if !project.supports_audio_processing
-            && let Some(image) = super::static_image::PreparedImage::prepare(
+            && let Some(mut image) = super::rust_scene::PreparedRustScene::prepare(
                 &graph,
+                &evaluator,
                 &project.properties,
                 properties,
                 &mut textures,
@@ -249,7 +250,11 @@ impl PreparedEvaluation {
                 cancel,
             )?
         {
-            return Ok(PreparedSceneInput::Image(Box::new(image)));
+            if image.needs_evaluator() {
+                reservation.resize(retained).map_err(io::Error::other)?;
+                image.retain_evaluator(evaluator, reservation);
+            }
+            return Ok(PreparedSceneInput::Rust(Box::new(image)));
         }
         let sheets = graph
             .resolve_particle_sheets(

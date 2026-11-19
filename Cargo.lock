@@ -508,6 +508,7 @@ name = "wallpaperengine-app"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "glam",
  "glow",
  "image-webp",
  "libc",

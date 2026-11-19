@@ -80,6 +80,7 @@ enum TextureSource<'a> {
     Empty,
     Bgra(&'a [u8]),
     Rgba(&'a [u8]),
+    Mask(&'a [u8]),
 }
 
 pub(super) struct Texture {
@@ -99,13 +100,19 @@ impl Texture {
     ) -> Result<Self> {
         let binding = proof.binding();
         binding.validate(proof)?;
-        let charge = reserve_target(budget, pixels)?;
+        let mask = matches!(source, TextureSource::Mask(_));
+        let charge = if mask {
+            budget.reserve(texture_bytes(pixels)? / 4)?
+        } else {
+            reserve_target(budget, pixels)?
+        };
         let gl = proof.gl();
         let (width, height) = pixels;
         let (format, data, wrap, top_left) = match source {
             TextureSource::Empty => (glow::RGBA, None, glow::CLAMP_TO_EDGE, false),
             TextureSource::Bgra(data) => (glow::BGRA, Some(data), glow::CLAMP_TO_EDGE, true),
             TextureSource::Rgba(data) => (glow::RGBA, Some(data), glow::REPEAT, false),
+            TextureSource::Mask(data) => (glow::RED, Some(data), glow::CLAMP_TO_EDGE, false),
         };
         check_gl(gl, "before texture allocation")?;
         let name = unsafe { gl.create_texture() };
@@ -122,6 +129,9 @@ impl Texture {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, Some(name));
             unpack_tight(gl);
+            if mask {
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 1);
+            }
             for (parameter, value) in [
                 (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
                 (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
@@ -133,7 +143,7 @@ impl Texture {
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGBA8 as i32,
+                if mask { glow::R8 } else { glow::RGBA8 } as i32,
                 width,
                 height,
                 0,
@@ -141,6 +151,9 @@ impl Texture {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(data),
             );
+            if mask {
+                gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
+            }
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
         if let Err(error) = check_gl(gl, "texture allocation") {
@@ -175,6 +188,18 @@ impl Texture {
             return Err("incorrect RGBA byte count".into());
         }
         Self::new(proof, pixels, TextureSource::Rgba(bytes), budget)
+    }
+
+    pub(super) fn glyph_mask(
+        proof: &RenderContext<'_>,
+        pixels: (i32, i32),
+        bytes: &[u8],
+        budget: &Budget,
+    ) -> Result<Self> {
+        if bytes.len() != texture_bytes(pixels)? / 4 {
+            return Err("incorrect glyph mask byte count".into());
+        }
+        Self::new(proof, pixels, TextureSource::Mask(bytes), budget)
     }
 
     pub(super) fn name(&self) -> Option<NativeTexture> {

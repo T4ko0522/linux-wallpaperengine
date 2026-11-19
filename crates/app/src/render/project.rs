@@ -1,7 +1,7 @@
 //! Classifies directory projects before the render thread chooses a backend.
 use super::{
+    rust_scene::PreparedRustScene,
     scene_evaluation::{PreparedEvaluation, PreparedSceneInput},
-    static_image::PreparedImage,
 };
 use std::{
     io,
@@ -49,7 +49,7 @@ pub struct LoadedProject {
 
 #[derive(Debug)]
 pub enum LoadedKind {
-    StaticImage(Box<PreparedImage>),
+    RustScene(Box<PreparedRustScene>),
     Scene {
         evaluation: Box<PreparedEvaluation>,
         properties: Vec<RawProperty>,
@@ -328,7 +328,7 @@ impl ClassifiedProject {
                 drop(metadata);
                 drop(reservation);
                 match evaluation {
-                    PreparedSceneInput::Image(image) => LoadedKind::StaticImage(image),
+                    PreparedSceneInput::Rust(image) => LoadedKind::RustScene(image),
                     PreparedSceneInput::Evaluation(evaluation) => LoadedKind::Scene {
                         evaluation,
                         properties,

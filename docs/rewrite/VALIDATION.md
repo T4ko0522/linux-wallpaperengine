@@ -1,6 +1,54 @@
 # Rust rewrite 検証記録
 
-2026-11-19 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
+2026-11-20 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
+
+## P4 — Particle の比較基準（2026-11-20）
+
+`tests/abi/fixtures/particle` に `authored-size` の TEX を加え、旧製品の通常 CLI で固定の粒子1個を撮影した。160×96 の RGBA8 は 0 ms が背景、250 ms が白い粒子、1500 ms が消滅後の背景だった。RTX 4070 と llvmpipe の基準を保存した。C++ Scene 禁止下ではシーン計画で失敗し、Particle 描画の Rust 移行は残る。[比較素材と結果](../../.cache/rewrite/p4-particle-rust/)
+
+## P4 — Text のフォント・合成・不透明度（2026-11-20）
+
+C++ Scene の生成・計画・描画を禁止し、埋め込みフォントの Text 1件、`parented-text` の回転・非一様スケール、Image 上に半透明色の Text を重ねるケースを Rust で描画した。単独の alpha トラックが 0.25・0.5・0.75 を取る各描画と巻き戻しも照合した。同期 C++ 描画と 160×96 RGBA8 が RTX 4070 と llvmpipe の各環境で全画素一致した。通常 CLI の PNG では親付き素材の輪郭の alpha が 255 になるため、GPU 回帰試験は同期 C++ の RGBA を使う。[単独 Text とログ](../../.cache/rewrite/p4-text-baseline/) · [親付き・Image との合成](../../.cache/rewrite/p4-text-extended/) · [alpha の比較](../../.cache/rewrite/p4-text-alpha/)
+
+既存の固定 Fontconfig 設定を使い、`systemfont_arial` と埋め込みフォントが同じ F を描く通常 CLI の試験を両環境で確認した。TTC の face index と日本語グリフは Rust の単体試験で検証した。配置指定と文字列・フォントサイズ・色の動的変更は Rust 描画への移行が残る。
+
+## P4 — Effect 合成後の Puppet 描画（2026-11-20）
+
+`puppet-effects` を使い、Material と Effect を四角形へ合成し、最後のパスで共通評価器が更新したメッシュに描いた。Effect の有無、複数 animation layer の合成と非表示の layer、非ループ clip の開始・終了・巻き戻しを試験した。C++ Scene の生成・計画・描画を禁止した Rust 描画と、共通評価器を使う従来 C++ 描画で、RTX 4070 と llvmpipe の各基準の 160×96 RGBA8 が全画素一致した。プロパティ・スクリプト付きの animation layer とイベント付き clip は Rust 描画への移行が残る。[比較素材と結果](../../.cache/rewrite/p4-puppet-rust/)
+
+## P4 — Image の色・明るさ・不透明度（2026-11-20）
+
+`authored-size` のシェーダーに Image の色、明るさ、alpha の uniform を加え、単独 alpha トラックを同じセッションで 0・500・1500 ms と巻き戻し後に描いた。C++ Scene を禁止した Rust 描画で、対応する C++ 定数状態の RGBA8 と RTX 4070、llvmpipe の両環境で全画素一致した。[比較素材と結果](../../.cache/rewrite/p4-image-style/)
+
+## P4 — Image の配置とサイズ（2026-11-20）
+
+`authored-size` で、作者サイズを保った `topleft` の回転・非一様スケールと、サイズ省略時に TEX の寸法を使う `bottomright` を確認した。シーン FBO の端を従来経路と同じ反復サンプリングに揃え、C++ Scene を禁止した Rust 描画を RTX 4070 と llvmpipe の同期 C++ 描画と照合した。160×96 RGBA8 は両環境で全画素一致した。[比較素材と結果](../../.cache/rewrite/p4-image-geometry/)
+
+## P4 — Image Effect からのシーン FBO 出力（2026-11-20）
+
+先行 Image と後段の Effect を持つ比較素材で、名前付きローカル FBO から `_rt_FullFrameBuffer` または別名 `_rt_MipMappedFrameBuffer` へ `copy` した。C++ Scene を禁止した Rust 描画と同期 C++ 描画の 160×96 RGBA8 は RTX 4070 と llvmpipe の両方で全画素一致した。同一パスの読み書き先が同じシーン FBO になる経路は準備時に検出する。[比較素材と結果](../../.cache/rewrite/p4-image-scene-output/)
+
+## P4 — Image Effect からのシーン FBO 読み取り（2026-11-19）
+
+`authored-size` と `puppet-effects` の素材で、先の Image を含むシーン FBO を後段の Effect が名前付きローカル FBO へ取り込む。取り込みは `copy`、`bind`、Material の `textures` で確認した。`_rt_MipMappedFrameBuffer` は `_rt_FullFrameBuffer` と同じ入力を参照する。シェーダーの `g_Texture0Resolution` には、そのパスが読むシーン FBO の 160×96 とローカル FBO の 64×64 がそれぞれ渡ることを確認した。
+
+C++ Scene の生成・計画・描画を禁止した通常の Rust CLI と同期 C++ 描画で、160×96 RGBA8 が RTX 4070 と llvmpipe の両方で一致した。シェーダーの既定テクスチャと縮小シーン FBO は未移行。[比較素材と結果](../../.cache/rewrite/p4-image-scene-fbo/)
+
+## P4 — 親レイヤーの表示プロパティ（2026-11-19）
+
+`authored-size` の Image を親グループに入れ、親の真偽値プロパティを再生時刻を固定したまま false → true → false と更新した。C++ Scene の生成・計画・描画を禁止した Rust 描画を、共通評価器を使う従来の C++ 描画と比較し、各状態の 160×96 RGBA8 が RTX 4070 と llvmpipe の両方で全画素一致した。通常 CLI でも実行中の `--set-property` が子の表示に反映された。[比較素材と結果](../../.cache/rewrite/p4-image-visibility-property/)
+
+## P4 — Image と Effect のタイムライン（2026-11-19）
+
+`authored-size` 由来の Image の位置と可視性を単独トラックで動かし、0・250・500・1500 ms と巻き戻し後を同じセッションで撮影した。トラックを親に移した場合も子の画素は同じだった。回転と非一様スケールのトラックは 0・500 ms と巻き戻し後を照合した。`puppet-effects` 由来の単独 Effect 可視性トラックは 0・250・750・1500 ms と巻き戻し後を確認した。
+
+C++ Scene の生成・計画・描画を禁止した Rust 描画で、対応する C++ の静的状態の 160×96 RGBA8 と全画素が一致した。RTX 4070 と llvmpipe の両方で確認した。名前付き・リンク付き・停止開始・イベント付きのトラックは C++ 経路が担当する。[比較素材と結果](../../.cache/rewrite/p4-image-timeline/)
+
+## P4 — 親子 Image の変換と可視性（2026-11-19）
+
+`authored-size` の矩形と `puppet-effects` のストライプ TEX を使い、親子 Image に非一様スケールと Z 回転を設定した。C++ Scene の生成・計画・描画を禁止して Rust CLI で撮影し、親子が表示される場合は同期 C++ 版と 160×96 の RGBA8 全画素が RTX 4070 と llvmpipe の両方で一致した。
+
+親が非表示の場合は、共通 Rust 評価器を接続した従来の C++ 描画と全画素が一致し、子まで非表示になった。同期 C++ 版は子を表示する。Rust の回帰試験には同じ TEX を共有する親子も加えた。[比較素材と結果](../../.cache/rewrite/p4-image-hierarchy/)
 
 ## P4 — Effect の表示切替（2026-11-19）
 
@@ -10,7 +58,7 @@
 
 `puppet-effects` のストライプ TEX、シェーダー、Material を使い、Image 1枚からパペット参照とアニメーション層を外して比較した。反転なしの基準、基底 Material に反転を追加するケース、Effect の1段・2段反転、名前付き FBO、半解像度 FBO への `copy` の出力を後段が読むケース、名前付き `bind` と `previous` の8通りを使った。C++ Scene の生成・計画・描画を禁止した通常の Rust CLI で撮影し、C++ Scene の FBO から取得した RGBA8 と照合した。
 
-RTX 4070（NVIDIA 595.71.05）と llvmpipe（Mesa 26.1.8）の両方で、各素材の 160×96、再生時刻0の15,360画素が一致した。シーン全体を参照する FBO とパペットを含む描画の Rust 移行は残る。[比較素材・基準画像・ログ](../../.cache/rewrite/p4-image-effects/)
+RTX 4070（NVIDIA 595.71.05）と llvmpipe（Mesa 26.1.8）の両方で、各素材の 160×96、再生時刻0の15,360画素が一致した。シーン FBO の対応範囲は[読み取りの検証](#p4--image-effect-からのシーン-fbo-読み取り2026-11-19)を参照する。Puppet は[Effect 合成後の描画](#p4--effect-合成後の-puppet-描画2026-11-20)を参照する。[比較素材・基準画像・ログ](../../.cache/rewrite/p4-image-effects/)
 
 ## P4 — 静的 Image の画素照合（2026-11-19）
 

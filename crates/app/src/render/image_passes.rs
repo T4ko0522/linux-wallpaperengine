@@ -1,4 +1,4 @@
-//! Resolve the static subset of authored Image passes into GPU resource indices.
+//! Resolve supported Image passes into GPU resource indices.
 use super::{project::project_error, scene::make_artifact};
 use std::{collections::BTreeMap, io, sync::Arc};
 use wallpaperengine_platform::{gpu_cache::ProgramArtifact, wayland::BufferSize};
@@ -18,13 +18,39 @@ pub(super) const TEXTURE_UNITS: usize = 8;
 pub(super) enum TextureInput {
     Asset(usize),
     Layer(usize),
+    Scene,
     Current,
     Previous,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum VisibilityBinding {
+    Property(usize),
+    Timeline(usize),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum PassTarget {
+    Layer(usize),
+    Scene,
+}
+
+impl PassTarget {
+    fn texture(self) -> TextureInput {
+        match self {
+            Self::Layer(index) => TextureInput::Layer(index),
+            Self::Scene => TextureInput::Scene,
+        }
+    }
+}
+
+fn scene_fbo(name: &str) -> bool {
+    matches!(name, "_rt_FullFrameBuffer" | "_rt_MipMappedFrameBuffer")
+}
+
 pub(super) struct Pass {
-    pub target: Option<usize>,
-    pub enabled_by: Option<usize>,
+    pub target: Option<PassTarget>,
+    pub enabled_by: Option<VisibilityBinding>,
     pub inputs: [Option<TextureInput>; TEXTURE_UNITS],
     pub blending: BlendingMode,
 }
@@ -36,11 +62,16 @@ pub(super) struct PreparedPasses {
     pub assets: Vec<String>,
 }
 
+pub(super) struct PassGeometry {
+    pub size: [f32; 2],
+    pub skinned: bool,
+}
+
 impl PreparedPasses {
     pub(super) fn prepare(
         plan: &ImagePassPlan<'_>,
-        size: [f32; 2],
-        effect_properties: &[Option<usize>],
+        geometry: PassGeometry,
+        effect_visibility: &[Option<VisibilityBinding>],
         textures: &PreparedImageTextures,
         sources: &mut SceneAssetSources,
         read: &mut ReadBudget<'_>,
@@ -58,8 +89,8 @@ impl PreparedPasses {
             layers: Vec::new(),
             assets: vec![primary.to_owned()],
         };
-        if plan.passes.len() > 1 {
-            let Some(extent) = layer_size(size, 1.0) else {
+        if plan.passes.len() > 1 || geometry.skinned {
+            let Some(extent) = layer_size(geometry.size, 1.0) else {
                 return Ok(None);
             };
             prepared.layers.extend([extent; 2]);
@@ -75,9 +106,9 @@ impl PreparedPasses {
             {
                 let group = groups.next().unwrap();
                 named_layers.clear();
-                enabled_by = effect_properties[group.effect_index];
+                enabled_by = effect_visibility[group.effect_index];
                 for fbo in group.fbos {
-                    let Some(extent) = layer_size(size, fbo.scale) else {
+                    let Some(extent) = layer_size(geometry.size, fbo.scale) else {
                         return Ok(None);
                     };
                     named_layers.insert(fbo.name.as_str(), prepared.layers.len());
@@ -86,23 +117,32 @@ impl PreparedPasses {
             }
             let target = match pass.target {
                 Some(name) => {
-                    let Some(&target) = named_layers.get(name) else {
+                    if let Some(&target) = named_layers.get(name) {
+                        Some(PassTarget::Layer(target))
+                    } else if scene_fbo(name) {
+                        Some(PassTarget::Scene)
+                    } else {
                         return Ok(None);
-                    };
-                    Some(target)
+                    }
                 }
                 None => None,
             };
 
+            let resolve_fbo = |name: &str| {
+                let local = named_layers.get(name).copied().map(TextureInput::Layer);
+                // Read the scene only when the pass writes a separate local target.
+                local.or_else(|| {
+                    (matches!(target, Some(PassTarget::Layer(_))) && scene_fbo(name))
+                        .then_some(TextureInput::Scene)
+                })
+            };
             let mut inputs = [None; TEXTURE_UNITS];
             inputs[0] = Some(TextureInput::Current);
             let mut resolve = |name: &str| {
                 if name.starts_with("_rt_") || name.starts_with("_alias_") {
-                    named_layers.get(name).copied().map(TextureInput::Layer)
+                    resolve_fbo(name)
                 } else {
-                    if mipmap(textures, name).is_none() {
-                        return None;
-                    }
+                    mipmap(textures, name)?;
                     let index = prepared
                         .assets
                         .iter()
@@ -183,10 +223,7 @@ impl PreparedPasses {
                     *slot = if name == "previous" {
                         Some(TextureInput::Previous)
                     } else {
-                        named_layers
-                            .get(name.as_str())
-                            .copied()
-                            .map(TextureInput::Layer)
+                        resolve_fbo(name)
                     };
                     if slot.is_none() {
                         return Ok(None);
@@ -214,13 +251,33 @@ impl PreparedPasses {
                 blending,
             });
         }
+        if geometry.skinned {
+            // Finish the authored passes on the unskinned card, then sample
+            // their composite once with the deformed mesh and its original UVs.
+            let combos = BTreeMap::from([("TRANSFORM".to_string(), 1)]);
+            let Some(program) = prepare_program("passthrough", &combos, sources, read, cpu)? else {
+                return Ok(None);
+            };
+            let mut inputs = [None; TEXTURE_UNITS];
+            inputs[0] = Some(TextureInput::Current);
+            if program.samplers[1..].contains(&true) {
+                return Ok(None);
+            }
+            prepared.programs.push(program.artifact);
+            prepared.passes.push(Pass {
+                target: None,
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            });
+        }
         Ok(Some(prepared))
     }
 }
 
 pub(super) struct RoutedPass {
     pub program: usize,
-    pub target: Option<usize>,
+    pub target: Option<PassTarget>,
     pub inputs: [Option<TextureInput>; TEXTURE_UNITS],
     pub blending: BlendingMode,
     pub last: bool,
@@ -228,7 +285,7 @@ pub(super) struct RoutedPass {
 
 pub(super) fn route_passes<'a>(
     passes: impl Iterator<Item = &'a Pass> + 'a,
-    enabled: impl Fn(usize) -> bool + 'a,
+    enabled: impl Fn(VisibilityBinding) -> bool + 'a,
 ) -> impl Iterator<Item = Result<RoutedPass, &'static str>> + 'a {
     let mut active = passes
         .enumerate()
@@ -250,7 +307,7 @@ pub(super) fn route_passes<'a>(
                 Some(target)
             }
             None if last => None,
-            None => Some(scratch),
+            None => Some(PassTarget::Layer(scratch)),
         };
         let inputs = pass.inputs.map(|input| {
             input.map(|source| match source {
@@ -259,7 +316,8 @@ pub(super) fn route_passes<'a>(
                 source => source,
             })
         });
-        if target.is_some_and(|target| inputs.contains(&Some(TextureInput::Layer(target)))) {
+        let destination = target.map_or(TextureInput::Scene, PassTarget::texture);
+        if inputs.contains(&Some(destination)) {
             return Some(Err("Image pass samples its render target"));
         }
         let blending = if last {
@@ -267,11 +325,11 @@ pub(super) fn route_passes<'a>(
         } else {
             BlendingMode::Normal
         };
-        if target.is_some() && blending != BlendingMode::Normal {
+        if matches!(target, Some(PassTarget::Layer(_))) && blending != BlendingMode::Normal {
             return Some(Err("Image pass blends into an intermediate target"));
         }
-        if let Some(layer) = target {
-            current = TextureInput::Layer(layer);
+        if target.is_some() {
+            current = destination;
         }
         if pass.target.is_none() {
             scratch ^= 1;
@@ -326,6 +384,34 @@ pub(super) fn texture_unit(name: &str) -> Option<usize> {
     };
     let unit = usize::from(digit.checked_sub(b'0')?);
     (unit < TEXTURE_UNITS).then_some(unit)
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum StyleUniform {
+    Opacity,
+    Brightness,
+    Color,
+    Color4,
+}
+
+impl StyleUniform {
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "g_Alpha" | "g_UserAlpha" => Some(Self::Opacity),
+            "g_Brightness" => Some(Self::Brightness),
+            "g_Color" => Some(Self::Color),
+            "g_Color4" => Some(Self::Color4),
+            _ => None,
+        }
+    }
+
+    fn gl_type(self) -> u32 {
+        match self {
+            Self::Opacity | Self::Brightness => glow::FLOAT,
+            Self::Color => glow::FLOAT_VEC3,
+            Self::Color4 => glow::FLOAT_VEC4,
+        }
+    }
 }
 
 struct CompiledShader {
@@ -417,12 +503,16 @@ fn compile(
                 glow::FLOAT_VEC2
             }
             (Some("uniform"), "g_ModelViewProjectionMatrix") => glow::FLOAT_MAT4,
+            (Some("uniform"), "g_Texture0Resolution") => glow::FLOAT_VEC4,
             (Some("uniform"), name) => {
-                let Some(unit) = texture_unit(name) else {
+                if let Some(style) = StyleUniform::from_name(name) {
+                    style.gl_type()
+                } else if let Some(unit) = texture_unit(name) {
+                    samplers[unit] = true;
+                    glow::SAMPLER_2D
+                } else {
                     return Ok(None);
-                };
-                samplers[unit] = true;
-                glow::SAMPLER_2D
+                }
             }
             (Some("fragment_output"), _) => {
                 outputs += 1;
@@ -450,3 +540,34 @@ void main() { gl_Position = vec4(a_Position, 1.0); v_TexCoord = a_TexCoord; }";
 const COPY_FRAGMENT: &str = "uniform sampler2D g_Texture0;
 in vec2 v_TexCoord;
 void main() { gl_FragColor = texture(g_Texture0, v_TexCoord); }";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scene_output_cannot_feed_another_pass_that_writes_the_scene() {
+        let mut inputs = [None; TEXTURE_UNITS];
+        inputs[0] = Some(TextureInput::Current);
+        let passes = [
+            Pass {
+                target: Some(PassTarget::Scene),
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            },
+            Pass {
+                target: None,
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            },
+        ];
+        let mut routed = route_passes(passes.iter(), |_| true);
+        assert!(matches!(routed.next(), Some(Ok(_))));
+        assert!(matches!(
+            routed.next(),
+            Some(Err("Image pass samples its render target"))
+        ));
+    }
+}
