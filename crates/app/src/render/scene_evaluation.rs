@@ -238,8 +238,9 @@ impl PreparedEvaluation {
             )
             .map_err(|error| io::Error::new(project_error(error.cause.clone()).kind(), error))?;
         if !project.supports_audio_processing
-            && let Some(image) = super::static_image::PreparedImage::prepare(
+            && let Some((mut image, hierarchy)) = super::static_image::PreparedImage::prepare(
                 &graph,
+                &evaluator,
                 &project.properties,
                 properties,
                 &mut textures,
@@ -249,6 +250,8 @@ impl PreparedEvaluation {
                 cancel,
             )?
         {
+            reservation.resize(retained).map_err(io::Error::other)?;
+            image.attach_evaluation(hierarchy, evaluator, reservation);
             return Ok(PreparedSceneInput::Image(Box::new(image)));
         }
         let sheets = graph

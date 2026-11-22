@@ -80,6 +80,7 @@ enum TextureSource<'a> {
     Empty,
     Bgra(&'a [u8]),
     Rgba(&'a [u8]),
+    Coverage(&'a [u8]),
 }
 
 pub(super) struct Texture {
@@ -99,13 +100,25 @@ impl Texture {
     ) -> Result<Self> {
         let binding = proof.binding();
         binding.validate(proof)?;
-        let charge = reserve_target(budget, pixels)?;
+        let charge = match source {
+            TextureSource::Coverage(data) => budget.reserve(data.len())?,
+            _ => reserve_target(budget, pixels)?,
+        };
         let gl = proof.gl();
         let (width, height) = pixels;
-        let (format, data, wrap, top_left) = match source {
-            TextureSource::Empty => (glow::RGBA, None, glow::CLAMP_TO_EDGE, false),
-            TextureSource::Bgra(data) => (glow::BGRA, Some(data), glow::CLAMP_TO_EDGE, true),
-            TextureSource::Rgba(data) => (glow::RGBA, Some(data), glow::REPEAT, false),
+        let (internal, format, data, wrap, top_left) = match source {
+            TextureSource::Empty => (glow::RGBA8, glow::RGBA, None, glow::CLAMP_TO_EDGE, false),
+            TextureSource::Bgra(data) => (
+                glow::RGBA8,
+                glow::BGRA,
+                Some(data),
+                glow::CLAMP_TO_EDGE,
+                true,
+            ),
+            TextureSource::Rgba(data) => (glow::RGBA8, glow::RGBA, Some(data), glow::REPEAT, false),
+            TextureSource::Coverage(data) => {
+                (glow::R8, glow::RED, Some(data), glow::CLAMP_TO_EDGE, true)
+            }
         };
         check_gl(gl, "before texture allocation")?;
         let name = unsafe { gl.create_texture() };
@@ -133,7 +146,7 @@ impl Texture {
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
-                glow::RGBA8 as i32,
+                internal as i32,
                 width,
                 height,
                 0,
@@ -175,6 +188,23 @@ impl Texture {
             return Err("incorrect RGBA byte count".into());
         }
         Self::new(proof, pixels, TextureSource::Rgba(bytes), budget)
+    }
+
+    pub(super) fn text_coverage(
+        proof: &RenderContext<'_>,
+        bitmap: &super::text_raster::Bitmap,
+        budget: &Budget,
+    ) -> Result<Self> {
+        let pixels = (i32::try_from(bitmap.width)?, i32::try_from(bitmap.height)?);
+        if bitmap.pixels.len() != texture_bytes(pixels)? / 4 {
+            return Err("incorrect coverage byte count".into());
+        }
+        Self::new(
+            proof,
+            pixels,
+            TextureSource::Coverage(&bitmap.pixels),
+            budget,
+        )
     }
 
     pub(super) fn name(&self) -> Option<NativeTexture> {

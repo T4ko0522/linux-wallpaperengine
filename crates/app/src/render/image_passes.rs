@@ -18,6 +18,7 @@ pub(super) const TEXTURE_UNITS: usize = 8;
 pub(super) enum TextureInput {
     Asset(usize),
     Layer(usize),
+    Canvas,
     Current,
     Previous,
 }
@@ -45,6 +46,7 @@ impl PreparedPasses {
         sources: &mut SceneAssetSources,
         read: &mut ReadBudget<'_>,
         cpu: &Budget,
+        puppet_final: bool,
     ) -> io::Result<Option<Self>> {
         let Some(first) = plan.passes.first() else {
             return Ok(None);
@@ -58,7 +60,7 @@ impl PreparedPasses {
             layers: Vec::new(),
             assets: vec![primary.to_owned()],
         };
-        if plan.passes.len() > 1 {
+        if plan.passes.len() > 1 || puppet_final {
             let Some(extent) = layer_size(size, 1.0) else {
                 return Ok(None);
             };
@@ -96,9 +98,19 @@ impl PreparedPasses {
 
             let mut inputs = [None; TEXTURE_UNITS];
             inputs[0] = Some(TextureInput::Current);
+            let framebuffer_input = |name: &str| {
+                named_layers
+                    .get(name)
+                    .copied()
+                    .map(TextureInput::Layer)
+                    .or(
+                        matches!(name, "_rt_FullFrameBuffer" | "_rt_MipMappedFrameBuffer")
+                            .then_some(TextureInput::Canvas),
+                    )
+            };
             let mut resolve = |name: &str| {
                 if name.starts_with("_rt_") || name.starts_with("_alias_") {
-                    named_layers.get(name).copied().map(TextureInput::Layer)
+                    framebuffer_input(name)
                 } else {
                     if mipmap(textures, name).is_none() {
                         return None;
@@ -183,10 +195,7 @@ impl PreparedPasses {
                     *slot = if name == "previous" {
                         Some(TextureInput::Previous)
                     } else {
-                        named_layers
-                            .get(name.as_str())
-                            .copied()
-                            .map(TextureInput::Layer)
+                        framebuffer_input(name)
                     };
                     if slot.is_none() {
                         return Ok(None);
@@ -212,6 +221,24 @@ impl PreparedPasses {
                 enabled_by,
                 inputs,
                 blending,
+            });
+        }
+        if puppet_final {
+            let combos = BTreeMap::from([("TRANSFORM".into(), 1)]);
+            let Some(program) = prepare_program("passthrough", &combos, sources, read, cpu)? else {
+                return Ok(None);
+            };
+            if program.samplers[1..].iter().any(|&used| used) {
+                return Ok(None);
+            }
+            let mut inputs = [None; TEXTURE_UNITS];
+            inputs[0] = Some(TextureInput::Current);
+            prepared.programs.push(program.artifact);
+            prepared.passes.push(Pass {
+                target: None,
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
             });
         }
         Ok(Some(prepared))
@@ -259,7 +286,8 @@ pub(super) fn route_passes<'a>(
                 source => source,
             })
         });
-        if target.is_some_and(|target| inputs.contains(&Some(TextureInput::Layer(target)))) {
+        let destination = target.map_or(TextureInput::Canvas, TextureInput::Layer);
+        if inputs.contains(&Some(destination)) {
             return Some(Err("Image pass samples its render target"));
         }
         let blending = if last {
