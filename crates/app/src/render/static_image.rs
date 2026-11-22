@@ -707,7 +707,6 @@ impl LayerPlan {
         .into_iter()
         .any(|setting| !plain(setting))
             || puppet_document.is_none() && !image.animation_layers.is_empty()
-            || image.instance_texture_patch.is_some()
             || image.alignment != "center"
             || model.solidlayer
             || model.fullscreen

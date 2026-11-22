@@ -144,6 +144,7 @@ impl PreparedPasses {
                 ImagePassKind::Material {
                     material,
                     effect_override,
+                    instance_patch,
                     ..
                 } => {
                     if material.cull_mode != CullingMode::Disabled
@@ -154,21 +155,33 @@ impl PreparedPasses {
                     {
                         return Ok(None);
                     }
-                    let mut apply = |values: &BTreeMap<usize, String>| {
-                        for (slot, name) in values {
-                            let target = inputs.get_mut(*slot)?;
-                            *target = Some(resolve(name)?);
+                    let mut apply =
+                        |values: &BTreeMap<usize, String>,
+                         occupied: Option<&BTreeMap<usize, String>>| {
+                            for (slot, name) in values {
+                                if occupied.is_some_and(|authored| authored.contains_key(slot)) {
+                                    continue;
+                                }
+                                let target = inputs.get_mut(*slot)?;
+                                *target = Some(resolve(name)?);
+                            }
+                            Some(())
+                        };
+                    let ordinary_patch = instance_patch.map(|patch| &patch.textures);
+                    let user_patch = instance_patch.map(|patch| &patch.user_textures);
+                    for (authored, patch) in [
+                        (&material.textures, ordinary_patch),
+                        (&material.user_textures, user_patch),
+                    ] {
+                        if apply(authored, None).is_none()
+                            || patch.is_some_and(|patch| apply(patch, Some(authored)).is_none())
+                        {
+                            return Ok(None);
                         }
-                        Some(())
-                    };
-                    if apply(&material.textures).is_none()
-                        || apply(&material.user_textures).is_none()
-                    {
-                        return Ok(None);
                     }
                     if let Some(overrides) = effect_override
-                        && (apply(&overrides.textures).is_none()
-                            || apply(&overrides.user_textures).is_none())
+                        && (apply(&overrides.textures, None).is_none()
+                            || apply(&overrides.user_textures, None).is_none())
                     {
                         return Ok(None);
                     }

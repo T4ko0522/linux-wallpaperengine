@@ -2,6 +2,12 @@
 
 2026-11-23 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
 
+## P4 — Image ごとのテクスチャ指定（2026-11-23）
+
+`instance.textures` と `instance.usertextures` を、その Image の最初の基底 Material パスに適用する。同じ種類・スロットに Material の指定があればそちらを優先し、通常テクスチャとユーザーテクスチャが同じスロットにある場合はユーザーテクスチャを描画に使う。
+
+同じモデルの2枚で、通常テクスチャの競合と、ユーザーテクスチャによる切り替えを確認した。ヘッドレス Sway と Mesa 26.1.8 で 160×96 の RGBA8 が C++ Scene と全画素一致した。**未検証** — 実 GPU と実作品。
+
 ## P4 — Effect のシーン FBO 書き込み（2026-11-23）
 
 Image の Effect は `_rt_FullFrameBuffer` と `_rt_MipMappedFrameBuffer` を描画先に指定できる。明示した描画先には Effect 用の頂点を使う。同じパスがシーン FBO を読みながら書き込む構成は Rust 経路の準備時に検出する。

@@ -3122,6 +3122,54 @@ mod tests {
 
     #[test]
     #[ignore = "requires an isolated Wayland display with EGL"]
+    fn rust_images_apply_instance_texture_insertions_per_object() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        project.dir("materials");
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        fs::copy(
+            assets
+                .parent()
+                .unwrap()
+                .join("puppet-effects/materials/stripes.tex"),
+            project.0.join("materials/stripes.tex"),
+        )
+        .unwrap();
+        let mut scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        scene["objects"][0]["origin"] = json!("40 48 0");
+        scene["objects"][0]["size"] = json!("32 32");
+        scene["objects"][0]["instance"] = json!({"textures":["stripes"]});
+        scene["objects"].as_array_mut().unwrap().push(json!({
+            "id": 2, "image": "models/rectangle.json", "origin": "110 48 0", "size": "32 32",
+            "instance": {"usertextures": ["stripes"]}
+        }));
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        let rust = capture_static_image(&project.0, &assets);
+        for (x, expected) in [(49, [224, 80, 32, 255]), (119, [32, 184, 144, 255])] {
+            let offset = (48 * 160 + x) * 4;
+            assert_eq!(rust[offset..offset + 4], expected);
+        }
+
+        scene["objects"][0]["brightness"] = json!({
+            "value": 1, "script": "export function update(value) { return value; }"
+        });
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        let native = with_image_backend(&project.0, &assets, false, read_static_image);
+        assert!(
+            rust == native,
+            "Rust and C++ RGBA8 frames differ for instance textures"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
     fn rust_text_draws_embedded_font_with_parent_transform() {
         use serde_json::{Value, json};
         use std::fs;
