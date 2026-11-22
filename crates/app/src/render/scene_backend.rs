@@ -3170,6 +3170,77 @@ mod tests {
 
     #[test]
     #[ignore = "requires an isolated Wayland display with EGL"]
+    fn rust_image_combo_metadata_matches_current_scene_behavior() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        project.dir("materials");
+        project.dir("shaders");
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        let vertex = fs::read_to_string(assets.join("shaders/rectangle.vert")).unwrap();
+        fs::write(
+            project.0.join("shaders/rectangle.vert"),
+            format!(
+                r#"// [COMBO] {{"combo":"GATE","default":2}}
+{vertex}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            project.0.join("shaders/rectangle.frag"),
+            r#"// [COMBO] {"combo":"SWIZZLE","default":1,"requires":["DISABLED"]}
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 pixel = texSample2D(g_Texture0, v_TexCoord);
+#if SWIZZLE && GATE == 2
+    pixel = pixel.bgra;
+#endif
+    gl_FragColor = pixel;
+}
+"#,
+        )
+        .unwrap();
+        let scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        let mut material: Value =
+            serde_json::from_slice(&fs::read(assets.join("materials/rectangle.json")).unwrap())
+                .unwrap();
+        for (combos, expected) in [
+            (json!({}), [32, 80, 224, 255]),
+            (json!({"SWIZZLE":0}), [224, 80, 32, 255]),
+        ] {
+            material["passes"][0]["combos"] = combos;
+            fs::write(
+                project.0.join("materials/rectangle.json"),
+                material.to_string(),
+            )
+            .unwrap();
+            fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+            let rust = capture_static_image(&project.0, &assets);
+            let offset = (48 * 160 + 80) * 4;
+            assert_eq!(rust[offset..offset + 4], expected);
+
+            let mut native = scene.clone();
+            native["objects"][0]["brightness"] = json!({
+                "value": 1, "script": "export function update(value) { return value; }"
+            });
+            fs::write(project.0.join("scene.json"), native.to_string()).unwrap();
+            let native = with_image_backend(&project.0, &assets, false, read_static_image);
+            assert!(
+                rust == native,
+                "Rust and C++ RGBA8 frames differ for shader combos"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
     fn rust_text_draws_embedded_font_with_parent_transform() {
         use serde_json::{Value, json};
         use std::fs;

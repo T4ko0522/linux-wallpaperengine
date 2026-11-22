@@ -432,38 +432,12 @@ fn prepare_program(
     read: &mut ReadBudget<'_>,
     cpu: &Budget,
 ) -> io::Result<Option<CompiledShader>> {
-    let mut prefix = String::new();
-    for (name, value) in combos {
-        if !name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
-            || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
-        {
-            return Ok(None);
-        }
-        use std::fmt::Write;
-        writeln!(prefix, "#undef {name}\n#define {name} {value}").expect("write String");
-    }
     let mut stage = |extension: &str| {
         let Ok(path) = AssetName::new(format!("shaders/{shader}.{extension}")) else {
             return Ok(None);
         };
         match sources.read_bounded(&path, MAX_SHADER_BYTES, read) {
-            Ok(asset) => Ok(String::from_utf8(asset.bytes).ok().and_then(|text| {
-                // This path supports self-contained authored shaders and combos.
-                // Asset-backed includes and default textures still need their resolver.
-                let unsupported = text.lines().any(|line| {
-                    line.trim_start()
-                        .strip_prefix('#')
-                        .is_some_and(|directive| {
-                            let directive = directive.trim_start();
-                            directive.starts_with("include")
-                                || directive.starts_with("require")
-                                || directive.starts_with("version")
-                        })
-                        || line.contains("[COMBO]")
-                        || line.contains("\"default\"")
-                });
-                (!unsupported).then(|| prefix.clone() + &text)
-            })),
+            Ok(asset) => Ok(String::from_utf8(asset.bytes).ok()),
             Err(error) if matches!(error.kind, ErrorKind::NotFound | ErrorKind::LimitExceeded) => {
                 Ok(None)
             }
@@ -473,7 +447,74 @@ fn prepare_program(
     let (Some(vertex), Some(fragment)) = (stage("vert")?, stage("frag")?) else {
         return Ok(None);
     };
+    let (Some(vertex_defaults), Some(fragment_defaults)) =
+        (combo_defaults(&vertex), combo_defaults(&fragment))
+    else {
+        return Ok(None);
+    };
+    let source = |body: &str, local: &BTreeMap<String, i32>, linked: &BTreeMap<String, i32>| {
+        use std::collections::BTreeSet;
+        use std::fmt::Write;
+        let mut names = BTreeSet::new();
+        let mut prefix = String::new();
+        for (name, value) in combos.iter().chain(local).chain(linked) {
+            if !name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+                || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+            {
+                return None;
+            }
+            let name = name.to_ascii_uppercase();
+            if names.insert(name.clone()) {
+                writeln!(prefix, "#undef {name}\n#define {name} {value}").expect("write String");
+            }
+        }
+        prefix.push_str(body);
+        Some(prefix)
+    };
+    let (Some(vertex), Some(fragment)) = (
+        source(&vertex, &vertex_defaults, &fragment_defaults),
+        source(&fragment, &fragment_defaults, &vertex_defaults),
+    ) else {
+        return Ok(None);
+    };
     compile(&vertex, &fragment, read, cpu)
+}
+
+fn combo_defaults(source: &str) -> Option<BTreeMap<String, i32>> {
+    #[derive(serde::Deserialize)]
+    struct Combo {
+        combo: String,
+        #[serde(default)]
+        default: i32,
+    }
+
+    let mut defaults = BTreeMap::new();
+    for line in source.split_inclusive('\n') {
+        if line
+            .trim_start()
+            .strip_prefix('#')
+            .is_some_and(|directive| {
+                let directive = directive.trim_start();
+                ["include", "require", "version"]
+                    .iter()
+                    .any(|prefix| directive.starts_with(prefix))
+            })
+        {
+            return None;
+        }
+        if let Some((_, metadata)) = line.split_once("// [COMBO] ") {
+            if line.ends_with('\n') {
+                // The native combo parser reads integer defaults and leaves
+                // the dependency metadata uninterpreted.
+                let Combo { combo, default } = serde_json::from_str(metadata).ok()?;
+                defaults.entry(combo).or_insert(default);
+            }
+        } else if line.contains("[COMBO]") || line.contains("\"default\"") {
+            // Asset-backed defaults still need their resolver.
+            return None;
+        }
+    }
+    Some(defaults)
 }
 
 fn compile(
