@@ -1,7 +1,7 @@
 //! Draw supported scene layers into a shared Rust-owned canvas.
 use super::{
     compositor,
-    image_passes::{self, Pass, PreparedPasses, TextureInput},
+    image_passes::{self, Framebuffer, Pass, PreparedPasses, TextureInput},
     particle_layer::{self, ParticleClock},
     puppet_layer::{self, PuppetPlayback},
     text_raster::{self, Bitmap},
@@ -1300,7 +1300,10 @@ impl StaticImage {
                 ) {
                     let route = route.expect("validated Image route");
                     let pass = &image.passes[route.program];
-                    let destination = route.target.map_or(canvas, |layer| &layers[layer]);
+                    let destination = match route.target {
+                        Some(Framebuffer::Layer(index)) => &layers[index],
+                        Some(Framebuffer::Canvas) | None => canvas,
+                    };
                     let (width, height) = destination.size().pixels;
                     gl.bind_framebuffer(glow::FRAMEBUFFER, Some(destination.name()));
                     gl.viewport(0, 0, width, height);

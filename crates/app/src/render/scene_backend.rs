@@ -3073,6 +3073,55 @@ mod tests {
 
     #[test]
     #[ignore = "requires an isolated Wayland display with EGL"]
+    fn rust_image_effect_writes_the_scene_framebuffer() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        project.dir("effects");
+        project.dir("materials");
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        let mut scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        scene["objects"][0]["effects"] = json!([{"id": 1, "file": "effects/output.json"}]);
+        fs::write(
+            project.0.join("materials/output.json"),
+            r#"{"passes":[{"shader":"rectangle"}]}"#,
+        )
+        .unwrap();
+
+        for target in ["_rt_FullFrameBuffer", "_rt_MipMappedFrameBuffer"] {
+            fs::write(
+                project.0.join("effects/output.json"),
+                json!({
+                    "passes": [{"material": "materials/output.json", "target": target}]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+            let rust = capture_static_image(&project.0, &assets);
+            assert_eq!(rust[..4], [224, 80, 32, 255], "{target}");
+
+            let mut native_scene = scene.clone();
+            native_scene["objects"][0]["brightness"] = json!({
+                "value": 1, "script": "export function update(value) { return value; }"
+            });
+            fs::write(project.0.join("scene.json"), native_scene.to_string()).unwrap();
+            let native = with_image_backend(&project.0, &assets, false, read_static_image);
+            assert!(
+                rust == native,
+                "Rust and C++ RGBA8 frames differ for {target}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
     fn rust_text_draws_embedded_font_with_parent_transform() {
         use serde_json::{Value, json};
         use std::fs;

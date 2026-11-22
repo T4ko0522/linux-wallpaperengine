@@ -2,6 +2,12 @@
 
 2026-11-23 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
 
+## P4 — Effect のシーン FBO 書き込み（2026-11-23）
+
+Image の Effect は `_rt_FullFrameBuffer` と `_rt_MipMappedFrameBuffer` を描画先に指定できる。明示した描画先には Effect 用の頂点を使う。同じパスがシーン FBO を読みながら書き込む構成は Rust 経路の準備時に検出する。
+
+ヘッドレス Sway と Mesa 26.1.8 で、Image の出力をシーン全体に書く Effect を両方の名前で撮影し、160×96 の RGBA8 が C++ Scene と全画素一致した。**未検証** — 実 GPU と実作品、シーン全体を参照する名前付き FBO の残り。
+
 ## P4 — 基本 Particle と Puppet の描画（2026-11-23）
 
 単一 Material パスと距離0の `boxrandom` による一回発生の sprite を Rust へ移した。対象シェーダーはテクスチャを参照しないもの。Linux VM の撮影で、発生前、最初の正の時間差での発生、ステップを100 msに制限した寿命経過、寿命切れの4フレームが C++ Scene と全画素一致した。
@@ -20,7 +26,7 @@ Linux aarch64 VM のヘッドレス Sway と Mesa 26.1.8 で、多段階層・�
 
 **画素差を解消** — 48×48 の Image に 2×1.5 の拡縮と90度回転を設定し、キャンバス端で切れる形で半透明 Text を重ねると、15,360画素中64画素が C++ Scene と異なった。最大チャンネル差は14だった。Rust のキャンバスを C++ Scene ABI と同じ `GL_REPEAT` に揃え、ヘッドレス Sway と Mesa 26.1.8 で再試験した結果、48×48 とキャンバス内に収まる32×32 の両方で RGBA8 が全画素一致した。この再試験の実 GPU での結果は未検証。
 
-**未検証** — 実 GPU・物理出力での通常再生と実作品、シーン全体を参照する FBO の残りの名前・書き込み経路。対象試験は Linux／Wayland・EGL で `cargo test -p wallpaperengine-app --lib -- --ignored --test-threads=1 rust_image rust_text static_image_capture image_effect_visibility_changes_in_the_same_session` を実行する。
+**未検証** — 実 GPU・物理出力での通常再生と実作品、シーン全体を参照する FBO の残りの名前。対象試験は Linux／Wayland・EGL で `cargo test -p wallpaperengine-app --lib -- --ignored --test-threads=1 rust_image rust_text static_image_capture image_effect_visibility_changes_in_the_same_session` を実行する。
 
 ## P4 — 親子階層とタイムラインの描画接続（2026-11-23）
 

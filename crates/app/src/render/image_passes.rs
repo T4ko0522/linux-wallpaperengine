@@ -23,8 +23,23 @@ pub(super) enum TextureInput {
     Previous,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Framebuffer {
+    Layer(usize),
+    Canvas,
+}
+
+impl Framebuffer {
+    fn texture(self) -> TextureInput {
+        match self {
+            Self::Layer(index) => TextureInput::Layer(index),
+            Self::Canvas => TextureInput::Canvas,
+        }
+    }
+}
+
 pub(super) struct Pass {
-    pub target: Option<usize>,
+    pub target: Option<Framebuffer>,
     pub enabled_by: Option<usize>,
     pub inputs: [Option<TextureInput>; TEXTURE_UNITS],
     pub blending: BlendingMode,
@@ -86,31 +101,30 @@ impl PreparedPasses {
                     prepared.layers.push(extent);
                 }
             }
-            let target = match pass.target {
-                Some(name) => {
-                    let Some(&target) = named_layers.get(name) else {
-                        return Ok(None);
-                    };
-                    Some(target)
-                }
-                None => None,
+            let framebuffer = |name: &str| {
+                named_layers
+                    .get(name)
+                    .copied()
+                    .map(Framebuffer::Layer)
+                    .or(
+                        matches!(name, "_rt_FullFrameBuffer" | "_rt_MipMappedFrameBuffer")
+                            .then_some(Framebuffer::Canvas),
+                    )
+            };
+            let target = if let Some(name) = pass.target {
+                let Some(target) = framebuffer(name) else {
+                    return Ok(None);
+                };
+                Some(target)
+            } else {
+                None
             };
 
             let mut inputs = [None; TEXTURE_UNITS];
             inputs[0] = Some(TextureInput::Current);
-            let framebuffer_input = |name: &str| {
-                named_layers
-                    .get(name)
-                    .copied()
-                    .map(TextureInput::Layer)
-                    .or(
-                        matches!(name, "_rt_FullFrameBuffer" | "_rt_MipMappedFrameBuffer")
-                            .then_some(TextureInput::Canvas),
-                    )
-            };
             let mut resolve = |name: &str| {
                 if name.starts_with("_rt_") || name.starts_with("_alias_") {
-                    framebuffer_input(name)
+                    framebuffer(name).map(Framebuffer::texture)
                 } else {
                     if mipmap(textures, name).is_none() {
                         return None;
@@ -195,7 +209,7 @@ impl PreparedPasses {
                     *slot = if name == "previous" {
                         Some(TextureInput::Previous)
                     } else {
-                        framebuffer_input(name)
+                        framebuffer(name).map(Framebuffer::texture)
                     };
                     if slot.is_none() {
                         return Ok(None);
@@ -247,7 +261,7 @@ impl PreparedPasses {
 
 pub(super) struct RoutedPass {
     pub program: usize,
-    pub target: Option<usize>,
+    pub target: Option<Framebuffer>,
     pub inputs: [Option<TextureInput>; TEXTURE_UNITS],
     pub blending: BlendingMode,
     pub last: bool,
@@ -277,7 +291,7 @@ pub(super) fn route_passes<'a>(
                 Some(target)
             }
             None if last => None,
-            None => Some(scratch),
+            None => Some(Framebuffer::Layer(scratch)),
         };
         let inputs = pass.inputs.map(|input| {
             input.map(|source| match source {
@@ -286,7 +300,7 @@ pub(super) fn route_passes<'a>(
                 source => source,
             })
         });
-        let destination = target.map_or(TextureInput::Canvas, TextureInput::Layer);
+        let destination = target.unwrap_or(Framebuffer::Canvas).texture();
         if inputs.contains(&Some(destination)) {
             return Some(Err("Image pass samples its render target"));
         }
@@ -295,11 +309,11 @@ pub(super) fn route_passes<'a>(
         } else {
             BlendingMode::Normal
         };
-        if target.is_some() && blending != BlendingMode::Normal {
+        if matches!(target, Some(Framebuffer::Layer(_))) && blending != BlendingMode::Normal {
             return Some(Err("Image pass blends into an intermediate target"));
         }
-        if let Some(layer) = target {
-            current = TextureInput::Layer(layer);
+        if let Some(target) = target {
+            current = target.texture();
         }
         if pass.target.is_none() {
             scratch ^= 1;
@@ -324,6 +338,43 @@ fn layer_size(size: [f32; 2], scale: f32) -> Option<BufferSize> {
         return None;
     }
     BufferSize::new((w as u32, h as u32), 1).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_route_rejects_sampling_canvas_after_explicit_canvas_write() {
+        let mut inputs = [None; TEXTURE_UNITS];
+        inputs[0] = Some(TextureInput::Current);
+        let passes = [
+            Pass {
+                target: Some(Framebuffer::Canvas),
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            },
+            Pass {
+                target: None,
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            },
+        ];
+        let mut routed = route_passes(passes.iter(), |_| true);
+        assert!(matches!(
+            routed.next(),
+            Some(Ok(RoutedPass {
+                target: Some(Framebuffer::Canvas),
+                ..
+            }))
+        ));
+        assert!(matches!(
+            routed.next(),
+            Some(Err("Image pass samples its render target"))
+        ));
+    }
 }
 
 pub(super) fn mipmap<'a>(textures: &'a PreparedImageTextures, name: &str) -> Option<&'a TexMipmap> {
