@@ -2733,6 +2733,7 @@ mod tests {
         scene["objects"].as_array_mut().unwrap().truncate(1);
         let image = scene["objects"][0].as_object_mut().unwrap();
         image.remove("animationlayers");
+        image.insert("visible".into(), json!({"value": true, "user": "image"}));
         image.insert("effects".into(), json!([
             {"id": 1, "file": "effects/intermediate.json", "visible": {"value": false, "user": "mirror"}},
             {"id": 2, "file": "effects/mirror.json", "visible": {"value": true, "user": "final"}},
@@ -2756,7 +2757,8 @@ mod tests {
                     "type": "scene", "title": "Static image dynamic effects", "file": "scene.json",
                     "general": {"properties": {
                         "mirror": {"type": "bool", "value": false},
-                        "final": {"type": "bool", "value": true}
+                        "final": {"type": "bool", "value": true},
+                        "image": {"type": "bool", "value": false}
                     }}
                 }),
             ),
@@ -2765,11 +2767,14 @@ mod tests {
         }
         with_static_image(project, &assets, |backend, id| {
             for (index, state, edit) in [
-                (0, "01", None),
-                (1, "11", Some(("mirror", "true", true))),
-                (2, "11", Some(("final", "maybe", false))),
-                (3, "10", Some(("final", "0", true))),
-                (4, "00", Some(("mirror", "false", true))),
+                (0, "hidden", None),
+                (1, "01", Some(("image", "true", true))),
+                (2, "11", Some(("mirror", "true", true))),
+                (3, "11", Some(("final", "maybe", false))),
+                (4, "10", Some(("final", "0", true))),
+                (5, "00", Some(("mirror", "false", true))),
+                (6, "hidden", Some(("image", "false", true))),
+                (7, "00", Some(("image", "true", true))),
             ] {
                 if let Some((name, value, valid)) = edit {
                     let request = RequestKey {
@@ -2802,6 +2807,13 @@ mod tests {
                     }
                 }
                 let rgba = read_static_image(backend, id);
+                if state == "hidden" {
+                    assert!(
+                        rgba.chunks_exact(4)
+                            .all(|pixel| pixel == [51, 102, 204, 255])
+                    );
+                    continue;
+                }
                 if let Some(reference) = &reference {
                     let expected = fs::read(reference.join(format!("{state}.rgba"))).unwrap();
                     assert!(rgba == expected, "RGBA8 state {state} differs");
@@ -2817,6 +2829,638 @@ mod tests {
         });
     }
 
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn rust_image_draws_parent_timeline_at_capture_time() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        let mut scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        scene["objects"][0]["parent"] = json!(2);
+        scene["objects"][0]["origin"] = json!("10 0 0");
+        scene["objects"][0]["size"] = json!("16 16");
+        scene["objects"].as_array_mut().unwrap().push(json!({
+            "id": 2, "scale": "2 1 1",
+            "origin": {"value": "40 48 0", "animation": {
+                "options": {"fps": 30, "length": 30, "mode": "single"},
+                "c0": [{"frame": 0, "value": 40}, {"frame": 30, "value": 100}]
+            }}
+        }));
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        let check_positions = |backend: &mut SceneBackend<'_>, id| {
+            for (second, x, empty_x) in [(0, 72, 132), (1, 132, 72), (0, 72, 132)] {
+                let rgba = read_static_image_at(backend, id, Duration::from_secs(second));
+                let sample = |x: usize| {
+                    let offset = (48 * 160 + x) * 4;
+                    &rgba[offset..offset + 4]
+                };
+                assert_eq!(sample(x), [224, 80, 32, 255]);
+                assert_eq!(sample(empty_x), [51, 102, 204, 255]);
+            }
+        };
+        with_static_image(&project.0, &assets, check_positions);
+
+        let objects = scene["objects"].as_array_mut().unwrap();
+        // A second ancestor supplies the scale previously authored on the
+        // immediate parent. The moving parent's local X coordinates halve.
+        objects[1]["parent"] = json!(3);
+        objects[1]["scale"] = json!("1 1 1");
+        objects[1]["origin"]["value"] = json!("20 48 0");
+        objects[1]["origin"]["animation"]["c0"][0]["value"] = json!(20);
+        objects[1]["origin"]["animation"]["c0"][1]["value"] = json!(50);
+        objects.push(json!({"id": 3, "scale": "2 1 1"}));
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        with_static_image(&project.0, &assets, check_positions);
+
+        let objects = scene["objects"].as_array_mut().unwrap();
+        objects[0]["origin"] = json!({"value": "10 0 0", "animation": {
+            "options": {"fps": 30, "length": 30, "mode": "single"},
+            "c0": [{"frame": 0, "value": 10}, {"frame": 30, "value": 5}]
+        }});
+        objects[1]["origin"]["animation"]["c0"][1]["value"] = json!(55);
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        with_static_image(&project.0, &assets, |backend, id| {
+            let rgba = read_static_image_at(backend, id, Duration::from_secs(1));
+            let offset = (48 * 160 + 107) * 4;
+            assert_eq!(rgba[offset..offset + 4], [224, 80, 32, 255]);
+        });
+
+        let objects = scene["objects"].as_array_mut().unwrap();
+        objects[0]["scale"] = json!({"value": "1 1 1", "animation": {
+            "options": {"fps": 30, "length": 30, "mode": "single"},
+            "c0": [{"frame": 0, "value": 1}, {"frame": 30, "value": 2}]
+        }});
+        objects[0]["angles"] = json!({"value": "0 0 0", "animation": {
+            "options": {"fps": 30, "length": 30, "mode": "single"},
+            "c2": [{"frame": 0, "value": 0}, {"frame": 30, "value": std::f32::consts::FRAC_PI_2}]
+        }});
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        with_static_image(&project.0, &assets, |backend, id| {
+            let rgba = read_static_image_at(backend, id, Duration::from_secs(1));
+            let offset = (70 * 160 + 120) * 4;
+            assert_eq!(rgba[offset..offset + 4], [224, 80, 32, 255]);
+            let offset = (48 * 160 + 132) * 4;
+            assert_eq!(rgba[offset..offset + 4], [51, 102, 204, 255]);
+        });
+
+        let objects = scene["objects"].as_array_mut().unwrap();
+        objects[2]["visible"] = json!({"value": true, "animation": {
+            "options": {"fps": 30, "length": 30, "mode": "single"},
+            "c0": [{"frame": 0, "value": 1}, {"frame": 30, "value": 0}]
+        }});
+        objects.swap(0, 2);
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        with_static_image(&project.0, &assets, |backend, id| {
+            let first = read_static_image_at(backend, id, Duration::ZERO);
+            let offset = (48 * 160 + 72) * 4;
+            assert_eq!(first[offset..offset + 4], [224, 80, 32, 255]);
+            let rgba = read_static_image_at(backend, id, Duration::from_secs(1));
+            assert!(
+                rgba.chunks_exact(4)
+                    .all(|pixel| pixel == [51, 102, 204, 255])
+            );
+        });
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn rust_images_share_the_canvas_and_draw_in_authored_order() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        for directory in ["models", "materials", "shaders"] {
+            project.dir(directory);
+        }
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        let mut scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        scene["objects"].as_array_mut().unwrap().push(json!({
+            "id": 2, "image": "models/blue.json", "origin": "100 48 0", "size": "48 36"
+        }));
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        fs::write(
+            project.0.join("models/blue.json"),
+            r#"{"material":"materials/blue.json","width":24,"height":16}"#,
+        )
+        .unwrap();
+        let mut material: Value =
+            serde_json::from_slice(&fs::read(assets.join("materials/rectangle.json")).unwrap())
+                .unwrap();
+        material["passes"][0]["shader"] = json!("blue");
+        fs::write(project.0.join("materials/blue.json"), material.to_string()).unwrap();
+        fs::copy(
+            assets.join("shaders/rectangle.vert"),
+            project.0.join("shaders/blue.vert"),
+        )
+        .unwrap();
+        fs::write(
+            project.0.join("shaders/blue.frag"),
+            fs::read_to_string(assets.join("shaders/rectangle.frag"))
+                .unwrap()
+                .replace("v_TexCoord);", "v_TexCoord).bgra;"),
+        )
+        .unwrap();
+
+        let rgba = capture_static_image(&project.0, &assets);
+        for (x, expected) in [
+            (60, [224, 80, 32, 255]),
+            (90, [32, 80, 224, 255]),
+            (140, [51, 102, 204, 255]),
+        ] {
+            let offset = (48 * 160 + x) * 4;
+            assert_eq!(rgba[offset..offset + 4], expected);
+        }
+        let mut native = scene.clone();
+        native["objects"][0]["brightness"] = json!({
+            "value": 1, "script": "export function update(value) { return value; }"
+        });
+        fs::write(project.0.join("scene.json"), native.to_string()).unwrap();
+        let native = with_image_backend(&project.0, &assets, false, read_static_image);
+        assert!(rgba == native, "Rust and C++ RGBA8 frames differ");
+
+        scene["objects"][0]["dependencies"] = json!([2]);
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        let rgba = capture_static_image(&project.0, &assets);
+        let overlap = (48 * 160 + 90) * 4;
+        assert_eq!(rgba[overlap..overlap + 4], [224, 80, 32, 255]);
+
+        scene["objects"][0]["dependencies"] = json!([]);
+        scene["objects"][0]["visible"] = json!(false);
+        scene["objects"][1]["parent"] = json!(1);
+        scene["objects"][1]["origin"] = json!("20 0 0");
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        let rgba = capture_static_image(&project.0, &assets);
+        assert!(
+            rgba.chunks_exact(4)
+                .all(|pixel| pixel == [51, 102, 204, 255])
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn rust_image_effect_reads_the_scene_framebuffer() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        project.dir("effects");
+        project.dir("materials");
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        let mut scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        scene["objects"][0]["size"] = json!("40 36");
+        scene["objects"].as_array_mut().unwrap().push(json!({
+            "id": 2, "image": "models/rectangle.json", "origin": "120 48 0", "size": "32 36",
+            "effects": [{"id": 1, "file": "effects/scene-copy.json"}]
+        }));
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        fs::write(
+            project.0.join("materials/sample.json"),
+            r#"{"passes":[{"shader":"rectangle"}]}"#,
+        )
+        .unwrap();
+        for source in ["_rt_FullFrameBuffer", "_rt_MipMappedFrameBuffer"] {
+            fs::write(
+                project.0.join("effects/scene-copy.json"),
+                json!({
+                    "fbos": [{"name": "_rt_capture"}],
+                    "passes": [
+                        {"command": "copy", "source": source, "target": "_rt_capture"},
+                        {"material": "materials/sample.json"}
+                    ]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let rgba = capture_static_image(&project.0, &assets);
+            for (x, expected) in [
+                (80, [224, 80, 32, 255]),
+                (120, [224, 80, 32, 255]),
+                (131, [51, 102, 204, 255]),
+            ] {
+                let offset = (48 * 160 + x) * 4;
+                assert_eq!(rgba[offset..offset + 4], expected, "{source} at x={x}");
+            }
+            let mut native_scene = scene.clone();
+            native_scene["objects"][0]["brightness"] = json!({
+                "value": 1, "script": "export function update(value) { return value; }"
+            });
+            fs::write(project.0.join("scene.json"), native_scene.to_string()).unwrap();
+            let native = with_image_backend(&project.0, &assets, false, read_static_image);
+            assert!(
+                rgba == native,
+                "Rust and C++ RGBA8 frames differ for {source}"
+            );
+            fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn rust_image_effect_writes_the_scene_framebuffer() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        project.dir("effects");
+        project.dir("materials");
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        let mut scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        scene["objects"][0]["effects"] = json!([{"id": 1, "file": "effects/output.json"}]);
+        fs::write(
+            project.0.join("materials/output.json"),
+            r#"{"passes":[{"shader":"rectangle"}]}"#,
+        )
+        .unwrap();
+
+        for target in ["_rt_FullFrameBuffer", "_rt_MipMappedFrameBuffer"] {
+            fs::write(
+                project.0.join("effects/output.json"),
+                json!({
+                    "passes": [{"material": "materials/output.json", "target": target}]
+                })
+                .to_string(),
+            )
+            .unwrap();
+            fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+            let rust = capture_static_image(&project.0, &assets);
+            assert_eq!(rust[..4], [224, 80, 32, 255], "{target}");
+
+            let mut native_scene = scene.clone();
+            native_scene["objects"][0]["brightness"] = json!({
+                "value": 1, "script": "export function update(value) { return value; }"
+            });
+            fs::write(project.0.join("scene.json"), native_scene.to_string()).unwrap();
+            let native = with_image_backend(&project.0, &assets, false, read_static_image);
+            assert!(
+                rust == native,
+                "Rust and C++ RGBA8 frames differ for {target}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn rust_images_apply_instance_texture_insertions_per_object() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        project.dir("materials");
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        fs::copy(
+            assets
+                .parent()
+                .unwrap()
+                .join("puppet-effects/materials/stripes.tex"),
+            project.0.join("materials/stripes.tex"),
+        )
+        .unwrap();
+        let mut scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        scene["objects"][0]["origin"] = json!("40 48 0");
+        scene["objects"][0]["size"] = json!("32 32");
+        scene["objects"][0]["instance"] = json!({"textures":["stripes"]});
+        scene["objects"].as_array_mut().unwrap().push(json!({
+            "id": 2, "image": "models/rectangle.json", "origin": "110 48 0", "size": "32 32",
+            "instance": {"usertextures": ["stripes"]}
+        }));
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        let rust = capture_static_image(&project.0, &assets);
+        for (x, expected) in [(49, [224, 80, 32, 255]), (119, [32, 184, 144, 255])] {
+            let offset = (48 * 160 + x) * 4;
+            assert_eq!(rust[offset..offset + 4], expected);
+        }
+
+        scene["objects"][0]["brightness"] = json!({
+            "value": 1, "script": "export function update(value) { return value; }"
+        });
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        let native = with_image_backend(&project.0, &assets, false, read_static_image);
+        assert!(
+            rust == native,
+            "Rust and C++ RGBA8 frames differ for instance textures"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn rust_image_combo_metadata_matches_current_scene_behavior() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        project.dir("materials");
+        project.dir("shaders");
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        let vertex = fs::read_to_string(assets.join("shaders/rectangle.vert")).unwrap();
+        fs::write(
+            project.0.join("shaders/rectangle.vert"),
+            format!(
+                r#"// [COMBO] {{"combo":"GATE","default":2}}
+{vertex}"#
+            ),
+        )
+        .unwrap();
+        fs::write(
+            project.0.join("shaders/rectangle.frag"),
+            r#"// [COMBO] {"combo":"SWIZZLE","default":1,"requires":["DISABLED"]}
+uniform sampler2D g_Texture0;
+varying vec2 v_TexCoord;
+void main() {
+    vec4 pixel = texSample2D(g_Texture0, v_TexCoord);
+#if SWIZZLE && GATE == 2
+    pixel = pixel.bgra;
+#endif
+    gl_FragColor = pixel;
+}
+"#,
+        )
+        .unwrap();
+        let scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        let mut material: Value =
+            serde_json::from_slice(&fs::read(assets.join("materials/rectangle.json")).unwrap())
+                .unwrap();
+        for (combos, expected) in [
+            (json!({}), [32, 80, 224, 255]),
+            (json!({"SWIZZLE":0}), [224, 80, 32, 255]),
+        ] {
+            material["passes"][0]["combos"] = combos;
+            fs::write(
+                project.0.join("materials/rectangle.json"),
+                material.to_string(),
+            )
+            .unwrap();
+            fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+            let rust = capture_static_image(&project.0, &assets);
+            let offset = (48 * 160 + 80) * 4;
+            assert_eq!(rust[offset..offset + 4], expected);
+
+            let mut native = scene.clone();
+            native["objects"][0]["brightness"] = json!({
+                "value": 1, "script": "export function update(value) { return value; }"
+            });
+            fs::write(project.0.join("scene.json"), native.to_string()).unwrap();
+            let native = with_image_backend(&project.0, &assets, false, read_static_image);
+            assert!(
+                rust == native,
+                "Rust and C++ RGBA8 frames differ for shader combos"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn rust_text_draws_embedded_font_with_parent_transform() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/parented-text")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        let mut scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        let rgba = capture_static_image(&project.0, &assets);
+        assert!(
+            rgba.chunks_exact(4)
+                .any(|pixel| pixel == [255, 255, 255, 255])
+        );
+        scene["objects"][1]["alpha"] = json!({
+            "value": 1, "script": "export function update(value) { return value; }"
+        });
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+        let native = with_image_backend(&project.0, &assets, false, read_static_image);
+        assert!(rgba == native, "Rust and C++ text frames differ");
+
+        let image_assets = assets.parent().unwrap().join("authored-size");
+        for (directory, files) in [
+            ("models", &["rectangle.json"][..]),
+            ("materials", &["rectangle.json", "rectangle.tex"][..]),
+            ("shaders", &["rectangle.vert", "rectangle.frag"][..]),
+        ] {
+            project.dir(directory);
+            for file in files {
+                let relative = PathBuf::from(directory).join(file);
+                fs::copy(image_assets.join(&relative), project.0.join(relative)).unwrap();
+            }
+        }
+        scene["objects"][0]["image"] = json!("models/rectangle.json");
+        for size in ["32 32", "48 48"] {
+            scene["objects"][0]["size"] = json!(size);
+            scene["objects"][1]["alpha"] = json!(0.5);
+            scene["objects"][1]["color"] = json!("#33cc66");
+            fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+            let rgba = capture_static_image(&project.0, &assets);
+            assert!(
+                rgba.chunks_exact(4)
+                    .any(|pixel| pixel[1] > 116 && pixel[0] > 100 && pixel[0] < 170)
+            );
+            scene["objects"][1]["alpha"] = json!({
+                "value": 0.5, "script": "export function update(value) { return value; }"
+            });
+            fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+            let native = with_image_backend(&project.0, &assets, false, read_static_image);
+            let differences: Vec<_> = rgba
+                .chunks_exact(4)
+                .zip(native.chunks_exact(4))
+                .enumerate()
+                .filter(|(_, (rust, cpp))| rust != cpp)
+                .collect();
+            assert!(
+                differences.is_empty(),
+                "{size}: {} different pixels, first: {:?}",
+                differences.len(),
+                differences.first()
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn rust_particle_spawns_on_the_first_positive_step_and_expires() {
+        use std::fs;
+
+        let fixture =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/abi/fixtures/particle");
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        project.dir("materials");
+        project.dir("shaders");
+        for file in [
+            "project.json",
+            "scene.json",
+            "materials/particle.json",
+            "shaders/particle.vert",
+            "shaders/particle.frag",
+        ] {
+            fs::copy(fixture.join(file), project.0.join(file)).unwrap();
+        }
+        let capture_sequence = |backend: &mut SceneBackend<'_>, id| {
+            let offset = (48 * 160 + 80) * 4;
+            let mut frames = Vec::new();
+            for (ms, expected) in [
+                (0, [51, 102, 204, 255]),
+                (16, [255, 255, 255, 255]),
+                // A long gap contributes at most 100 ms toward lifetime.
+                (1000, [255, 255, 255, 255]),
+            ] {
+                let rgba = read_static_image_at(backend, id, Duration::from_millis(ms));
+                assert_eq!(rgba[offset..offset + 4], expected, "at {ms} ms");
+                frames.push(rgba);
+            }
+            for ms in (1100..=2000).step_by(100) {
+                read_static_image_at(backend, id, Duration::from_millis(ms));
+            }
+            let rgba = read_static_image_at(backend, id, Duration::from_millis(2100));
+            assert_eq!(rgba[offset..offset + 4], [51, 102, 204, 255]);
+            frames.push(rgba);
+            frames
+        };
+        let rust = with_static_image(&project.0, &assets, capture_sequence);
+        let scene_path = project.0.join("scene.json");
+        let mut scene: serde_json::Value =
+            serde_json::from_slice(&fs::read(&scene_path).unwrap()).unwrap();
+        scene["objects"][0]["origin"] = serde_json::json!({
+            "value": "80 48 0", "script": "export function update(value) { return value; }"
+        });
+        fs::write(scene_path, scene.to_string()).unwrap();
+        let native = with_image_backend(&project.0, &assets, false, capture_sequence);
+        assert!(rust == native, "Rust and C++ particle frames differ");
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn rust_puppet_deforms_the_composited_effect() {
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/puppet-effects")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        let scene_path = project.0.join("scene.json");
+        fs::copy(assets.join("scene.json"), &scene_path).unwrap();
+        let capture = |backend: &mut SceneBackend<'_>, id| {
+            let first = read_static_image_at(backend, id, Duration::ZERO);
+            let offset = (48 * 160 + 104) * 4;
+            assert_eq!(first[offset..offset + 4], [32, 184, 144, 255]);
+            let frame = backend
+                .capture_frame(
+                    id,
+                    Duration::from_millis(500),
+                    Duration::from_millis(500),
+                    true,
+                )
+                .unwrap()
+                .unwrap();
+            (first, normalize_scene_image(frame))
+        };
+        let rust = with_static_image(&project.0, &assets, capture);
+        let mut scene: serde_json::Value =
+            serde_json::from_slice(&fs::read(&scene_path).unwrap()).unwrap();
+        scene["objects"][0]["brightness"] = serde_json::json!({
+            "value": 1, "script": "export function update(value) { return value; }"
+        });
+        fs::write(scene_path, scene.to_string()).unwrap();
+        let native = with_image_backend(&project.0, &assets, false, capture);
+        assert!(rust == native, "Rust and C++ Puppet effect frames differ");
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn rust_puppet_plays_the_first_clip_without_authored_layers() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/puppet-effects")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        project.dir("models");
+        let mut mdl = fs::read(assets.join("models/card.mdl")).unwrap();
+        // The first clip has two identical keys. Move the second key back to the origin.
+        let key = [40.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0].map(f32::to_le_bytes);
+        let key = key.as_flattened();
+        let pair = [key, key].concat();
+        let second = mdl
+            .windows(pair.len())
+            .position(|bytes| bytes == pair)
+            .unwrap()
+            + key.len();
+        mdl[second..second + size_of::<f32>()].copy_from_slice(&0.0_f32.to_le_bytes());
+        fs::write(project.0.join("models/card.mdl"), mdl).unwrap();
+
+        let scene_path = project.0.join("scene.json");
+        let mut scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        let objects = scene["objects"].as_array_mut().unwrap();
+        objects.truncate(1);
+        objects[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("animationlayers");
+        fs::write(&scene_path, scene.to_string()).unwrap();
+        let capture = |backend: &mut SceneBackend<'_>, id| {
+            let first = read_static_image_at(backend, id, Duration::ZERO);
+            let midpoint = read_static_image_at(backend, id, Duration::from_millis(250));
+            (first, midpoint)
+        };
+        let rust = with_static_image(&project.0, &assets, capture);
+        scene["objects"][0]["brightness"] = json!({
+            "value": 1, "script": "export function update(value) { return value; }"
+        });
+        fs::write(scene_path, scene.to_string()).unwrap();
+        let native = with_image_backend(&project.0, &assets, false, capture);
+        assert!(
+            native.0 != native.1,
+            "the native Puppet must move between keys"
+        );
+        assert!(
+            rust == native,
+            "Rust and C++ Puppet default clip frames differ"
+        );
+    }
+
     fn capture_static_image(project: &std::path::Path, assets: &std::path::Path) -> Vec<u8> {
         with_static_image(project, assets, read_static_image)
     }
@@ -2824,6 +3468,15 @@ mod tests {
     fn with_static_image<T>(
         project: &std::path::Path,
         assets: &std::path::Path,
+        run: impl FnOnce(&mut SceneBackend<'_>, NativeId) -> T,
+    ) -> T {
+        with_image_backend(project, assets, true, run)
+    }
+
+    fn with_image_backend<T>(
+        project: &std::path::Path,
+        assets: &std::path::Path,
+        rust: bool,
         run: impl FnOnce(&mut SceneBackend<'_>, NativeId) -> T,
     ) -> T {
         let path = FilePath::new(project.to_str().unwrap()).unwrap();
@@ -2877,9 +3530,9 @@ mod tests {
         }
         let result = run(&mut backend, id);
         assert_eq!(
-            service.stats().conversions,
-            0,
-            "legacy Scene preparation ran"
+            service.stats().conversions == 0,
+            rust,
+            "unexpected Scene preparation path"
         );
         drop(backend);
         assert_eq!(cpu.used(), 0);
@@ -2888,10 +3541,22 @@ mod tests {
     }
 
     fn read_static_image(backend: &mut SceneBackend<'_>, id: NativeId) -> Vec<u8> {
-        let mut frame = backend
-            .capture_frame(id, Duration::ZERO, Duration::ZERO, true)
+        read_static_image_at(backend, id, Duration::ZERO)
+    }
+
+    fn read_static_image_at(
+        backend: &mut SceneBackend<'_>,
+        id: NativeId,
+        time: Duration,
+    ) -> Vec<u8> {
+        let frame = backend
+            .capture_frame(id, time, Duration::ZERO, true)
             .unwrap()
             .unwrap();
+        normalize_scene_image(frame)
+    }
+
+    fn normalize_scene_image(mut frame: scene::CapturePixels) -> Vec<u8> {
         assert_eq!(
             (frame.width, frame.height, frame.rgba.len()),
             (160, 96, 160 * 96 * 4)

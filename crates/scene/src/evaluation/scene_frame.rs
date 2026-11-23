@@ -543,6 +543,21 @@ impl<'a> SceneFrameEvaluator<'a> {
         &self.assets
     }
 
+    /// Whether a timeline was compiled for origin, scale, and angles, respectively.
+    pub fn transform_timelines(&self, slot: usize) -> [bool; 3] {
+        self.object_timelines
+            .get(slot)
+            .map_or([false; 3], |tracks| {
+                tracks.transforms.each_ref().map(Option::is_some)
+            })
+    }
+
+    pub fn has_visibility_timeline(&self, slot: usize) -> bool {
+        self.object_timelines
+            .get(slot)
+            .is_some_and(|tracks| tracks.visibility.is_some())
+    }
+
     pub fn has_effect_visibility_timelines(&self) -> bool {
         !self.effect_visibility.is_empty()
     }

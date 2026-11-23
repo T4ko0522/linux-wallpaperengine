@@ -10,9 +10,12 @@ pub mod scene_backend;
 pub mod scene_clock;
 
 mod image_passes;
+mod particle_layer;
+mod puppet_layer;
 mod scene_audio;
 mod scene_evaluation;
 mod static_image;
+mod text_raster;
 
 mod presentation_trace;
 mod project;

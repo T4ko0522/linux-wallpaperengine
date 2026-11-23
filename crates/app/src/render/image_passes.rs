@@ -18,12 +18,28 @@ pub(super) const TEXTURE_UNITS: usize = 8;
 pub(super) enum TextureInput {
     Asset(usize),
     Layer(usize),
+    Canvas,
     Current,
     Previous,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Framebuffer {
+    Layer(usize),
+    Canvas,
+}
+
+impl Framebuffer {
+    fn texture(self) -> TextureInput {
+        match self {
+            Self::Layer(index) => TextureInput::Layer(index),
+            Self::Canvas => TextureInput::Canvas,
+        }
+    }
+}
+
 pub(super) struct Pass {
-    pub target: Option<usize>,
+    pub target: Option<Framebuffer>,
     pub enabled_by: Option<usize>,
     pub inputs: [Option<TextureInput>; TEXTURE_UNITS],
     pub blending: BlendingMode,
@@ -45,6 +61,7 @@ impl PreparedPasses {
         sources: &mut SceneAssetSources,
         read: &mut ReadBudget<'_>,
         cpu: &Budget,
+        puppet_final: bool,
     ) -> io::Result<Option<Self>> {
         let Some(first) = plan.passes.first() else {
             return Ok(None);
@@ -58,7 +75,7 @@ impl PreparedPasses {
             layers: Vec::new(),
             assets: vec![primary.to_owned()],
         };
-        if plan.passes.len() > 1 {
+        if plan.passes.len() > 1 || puppet_final {
             let Some(extent) = layer_size(size, 1.0) else {
                 return Ok(None);
             };
@@ -84,21 +101,30 @@ impl PreparedPasses {
                     prepared.layers.push(extent);
                 }
             }
-            let target = match pass.target {
-                Some(name) => {
-                    let Some(&target) = named_layers.get(name) else {
-                        return Ok(None);
-                    };
-                    Some(target)
-                }
-                None => None,
+            let framebuffer = |name: &str| {
+                named_layers
+                    .get(name)
+                    .copied()
+                    .map(Framebuffer::Layer)
+                    .or(
+                        matches!(name, "_rt_FullFrameBuffer" | "_rt_MipMappedFrameBuffer")
+                            .then_some(Framebuffer::Canvas),
+                    )
+            };
+            let target = if let Some(name) = pass.target {
+                let Some(target) = framebuffer(name) else {
+                    return Ok(None);
+                };
+                Some(target)
+            } else {
+                None
             };
 
             let mut inputs = [None; TEXTURE_UNITS];
             inputs[0] = Some(TextureInput::Current);
             let mut resolve = |name: &str| {
                 if name.starts_with("_rt_") || name.starts_with("_alias_") {
-                    named_layers.get(name).copied().map(TextureInput::Layer)
+                    framebuffer(name).map(Framebuffer::texture)
                 } else {
                     if mipmap(textures, name).is_none() {
                         return None;
@@ -118,6 +144,7 @@ impl PreparedPasses {
                 ImagePassKind::Material {
                     material,
                     effect_override,
+                    instance_patch,
                     ..
                 } => {
                     if material.cull_mode != CullingMode::Disabled
@@ -128,21 +155,33 @@ impl PreparedPasses {
                     {
                         return Ok(None);
                     }
-                    let mut apply = |values: &BTreeMap<usize, String>| {
-                        for (slot, name) in values {
-                            let target = inputs.get_mut(*slot)?;
-                            *target = Some(resolve(name)?);
+                    let mut apply =
+                        |values: &BTreeMap<usize, String>,
+                         occupied: Option<&BTreeMap<usize, String>>| {
+                            for (slot, name) in values {
+                                if occupied.is_some_and(|authored| authored.contains_key(slot)) {
+                                    continue;
+                                }
+                                let target = inputs.get_mut(*slot)?;
+                                *target = Some(resolve(name)?);
+                            }
+                            Some(())
+                        };
+                    let ordinary_patch = instance_patch.map(|patch| &patch.textures);
+                    let user_patch = instance_patch.map(|patch| &patch.user_textures);
+                    for (authored, patch) in [
+                        (&material.textures, ordinary_patch),
+                        (&material.user_textures, user_patch),
+                    ] {
+                        if apply(authored, None).is_none()
+                            || patch.is_some_and(|patch| apply(patch, Some(authored)).is_none())
+                        {
+                            return Ok(None);
                         }
-                        Some(())
-                    };
-                    if apply(&material.textures).is_none()
-                        || apply(&material.user_textures).is_none()
-                    {
-                        return Ok(None);
                     }
                     if let Some(overrides) = effect_override
-                        && (apply(&overrides.textures).is_none()
-                            || apply(&overrides.user_textures).is_none())
+                        && (apply(&overrides.textures, None).is_none()
+                            || apply(&overrides.user_textures, None).is_none())
                     {
                         return Ok(None);
                     }
@@ -183,10 +222,7 @@ impl PreparedPasses {
                     *slot = if name == "previous" {
                         Some(TextureInput::Previous)
                     } else {
-                        named_layers
-                            .get(name.as_str())
-                            .copied()
-                            .map(TextureInput::Layer)
+                        framebuffer(name).map(Framebuffer::texture)
                     };
                     if slot.is_none() {
                         return Ok(None);
@@ -214,13 +250,31 @@ impl PreparedPasses {
                 blending,
             });
         }
+        if puppet_final {
+            let combos = BTreeMap::from([("TRANSFORM".into(), 1)]);
+            let Some(program) = prepare_program("passthrough", &combos, sources, read, cpu)? else {
+                return Ok(None);
+            };
+            if program.samplers[1..].iter().any(|&used| used) {
+                return Ok(None);
+            }
+            let mut inputs = [None; TEXTURE_UNITS];
+            inputs[0] = Some(TextureInput::Current);
+            prepared.programs.push(program.artifact);
+            prepared.passes.push(Pass {
+                target: None,
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            });
+        }
         Ok(Some(prepared))
     }
 }
 
 pub(super) struct RoutedPass {
     pub program: usize,
-    pub target: Option<usize>,
+    pub target: Option<Framebuffer>,
     pub inputs: [Option<TextureInput>; TEXTURE_UNITS],
     pub blending: BlendingMode,
     pub last: bool,
@@ -250,7 +304,7 @@ pub(super) fn route_passes<'a>(
                 Some(target)
             }
             None if last => None,
-            None => Some(scratch),
+            None => Some(Framebuffer::Layer(scratch)),
         };
         let inputs = pass.inputs.map(|input| {
             input.map(|source| match source {
@@ -259,7 +313,8 @@ pub(super) fn route_passes<'a>(
                 source => source,
             })
         });
-        if target.is_some_and(|target| inputs.contains(&Some(TextureInput::Layer(target)))) {
+        let destination = target.unwrap_or(Framebuffer::Canvas).texture();
+        if inputs.contains(&Some(destination)) {
             return Some(Err("Image pass samples its render target"));
         }
         let blending = if last {
@@ -267,11 +322,11 @@ pub(super) fn route_passes<'a>(
         } else {
             BlendingMode::Normal
         };
-        if target.is_some() && blending != BlendingMode::Normal {
+        if matches!(target, Some(Framebuffer::Layer(_))) && blending != BlendingMode::Normal {
             return Some(Err("Image pass blends into an intermediate target"));
         }
-        if let Some(layer) = target {
-            current = TextureInput::Layer(layer);
+        if let Some(target) = target {
+            current = target.texture();
         }
         if pass.target.is_none() {
             scratch ^= 1;
@@ -296,6 +351,43 @@ fn layer_size(size: [f32; 2], scale: f32) -> Option<BufferSize> {
         return None;
     }
     BufferSize::new((w as u32, h as u32), 1).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_route_rejects_sampling_canvas_after_explicit_canvas_write() {
+        let mut inputs = [None; TEXTURE_UNITS];
+        inputs[0] = Some(TextureInput::Current);
+        let passes = [
+            Pass {
+                target: Some(Framebuffer::Canvas),
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            },
+            Pass {
+                target: None,
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            },
+        ];
+        let mut routed = route_passes(passes.iter(), |_| true);
+        assert!(matches!(
+            routed.next(),
+            Some(Ok(RoutedPass {
+                target: Some(Framebuffer::Canvas),
+                ..
+            }))
+        ));
+        assert!(matches!(
+            routed.next(),
+            Some(Err("Image pass samples its render target"))
+        ));
+    }
 }
 
 pub(super) fn mipmap<'a>(textures: &'a PreparedImageTextures, name: &str) -> Option<&'a TexMipmap> {
@@ -340,38 +432,12 @@ fn prepare_program(
     read: &mut ReadBudget<'_>,
     cpu: &Budget,
 ) -> io::Result<Option<CompiledShader>> {
-    let mut prefix = String::new();
-    for (name, value) in combos {
-        if !name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
-            || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
-        {
-            return Ok(None);
-        }
-        use std::fmt::Write;
-        writeln!(prefix, "#undef {name}\n#define {name} {value}").expect("write String");
-    }
     let mut stage = |extension: &str| {
         let Ok(path) = AssetName::new(format!("shaders/{shader}.{extension}")) else {
             return Ok(None);
         };
         match sources.read_bounded(&path, MAX_SHADER_BYTES, read) {
-            Ok(asset) => Ok(String::from_utf8(asset.bytes).ok().and_then(|text| {
-                // This path supports self-contained authored shaders and combos.
-                // Asset-backed includes and default textures still need their resolver.
-                let unsupported = text.lines().any(|line| {
-                    line.trim_start()
-                        .strip_prefix('#')
-                        .is_some_and(|directive| {
-                            let directive = directive.trim_start();
-                            directive.starts_with("include")
-                                || directive.starts_with("require")
-                                || directive.starts_with("version")
-                        })
-                        || line.contains("[COMBO]")
-                        || line.contains("\"default\"")
-                });
-                (!unsupported).then(|| prefix.clone() + &text)
-            })),
+            Ok(asset) => Ok(String::from_utf8(asset.bytes).ok()),
             Err(error) if matches!(error.kind, ErrorKind::NotFound | ErrorKind::LimitExceeded) => {
                 Ok(None)
             }
@@ -381,7 +447,74 @@ fn prepare_program(
     let (Some(vertex), Some(fragment)) = (stage("vert")?, stage("frag")?) else {
         return Ok(None);
     };
+    let (Some(vertex_defaults), Some(fragment_defaults)) =
+        (combo_defaults(&vertex), combo_defaults(&fragment))
+    else {
+        return Ok(None);
+    };
+    let source = |body: &str, local: &BTreeMap<String, i32>, linked: &BTreeMap<String, i32>| {
+        use std::collections::BTreeSet;
+        use std::fmt::Write;
+        let mut names = BTreeSet::new();
+        let mut prefix = String::new();
+        for (name, value) in combos.iter().chain(local).chain(linked) {
+            if !name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())
+                || !name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
+            {
+                return None;
+            }
+            let name = name.to_ascii_uppercase();
+            if names.insert(name.clone()) {
+                writeln!(prefix, "#undef {name}\n#define {name} {value}").expect("write String");
+            }
+        }
+        prefix.push_str(body);
+        Some(prefix)
+    };
+    let (Some(vertex), Some(fragment)) = (
+        source(&vertex, &vertex_defaults, &fragment_defaults),
+        source(&fragment, &fragment_defaults, &vertex_defaults),
+    ) else {
+        return Ok(None);
+    };
     compile(&vertex, &fragment, read, cpu)
+}
+
+fn combo_defaults(source: &str) -> Option<BTreeMap<String, i32>> {
+    #[derive(serde::Deserialize)]
+    struct Combo {
+        combo: String,
+        #[serde(default)]
+        default: i32,
+    }
+
+    let mut defaults = BTreeMap::new();
+    for line in source.split_inclusive('\n') {
+        if line
+            .trim_start()
+            .strip_prefix('#')
+            .is_some_and(|directive| {
+                let directive = directive.trim_start();
+                ["include", "require", "version"]
+                    .iter()
+                    .any(|prefix| directive.starts_with(prefix))
+            })
+        {
+            return None;
+        }
+        if let Some((_, metadata)) = line.split_once("// [COMBO] ") {
+            if line.ends_with('\n') {
+                // The native combo parser reads integer defaults and leaves
+                // the dependency metadata uninterpreted.
+                let Combo { combo, default } = serde_json::from_str(metadata).ok()?;
+                defaults.entry(combo).or_insert(default);
+            }
+        } else if line.contains("[COMBO]") || line.contains("\"default\"") {
+            // Asset-backed defaults still need their resolver.
+            return None;
+        }
+    }
+    Some(defaults)
 }
 
 fn compile(

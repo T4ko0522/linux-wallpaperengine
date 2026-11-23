@@ -1,4 +1,15 @@
 fn main() {
+    let freetype = pkg_config::Config::new()
+        .cargo_metadata(false)
+        .probe("freetype2")
+        .expect("FreeType is required for Text rasterization");
+    println!("cargo:rerun-if-changed=src/render/text_freetype.c");
+    cc::Build::new()
+        .includes(freetype.include_paths)
+        .file("src/render/text_freetype.c")
+        .std("c11")
+        .compile("lwe_text_freetype");
+    pkg_config::probe_library("freetype2").expect("FreeType is required for Text rasterization");
     let stb = "../../src/External/stb";
     let png = pkg_config::Config::new()
         .cargo_metadata(false)

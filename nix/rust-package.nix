@@ -25,6 +25,9 @@ pkgs.rustPlatform.buildRustPackage {
         relative = lib.removePrefix (toString root + "/") (toString path);
         parts = lib.splitString "/" relative;
         sceneFixture = "tests/rewrite/fixtures/authored-size";
+        textFixture = "tests/rewrite/fixtures/parented-text";
+        puppetFixture = "tests/rewrite/fixtures/puppet-effects";
+        particleFixture = "tests/abi/fixtures/particle";
         bloomAssets = "src/WallpaperEngine/Assets/resources";
       in
       (
@@ -47,11 +50,19 @@ pkgs.rustPlatform.buildRustPackage {
           "${bloomAssets}/bloom_material.json"
           "${bloomAssets}/bloom_model.json"
           "tests"
+          "tests/abi"
+          "tests/abi/fixtures"
+          particleFixture
           "tests/rewrite"
           "tests/rewrite/fixtures"
           sceneFixture
+          textFixture
+          puppetFixture
         ]
         || lib.hasPrefix (sceneFixture + "/") relative
+        || lib.hasPrefix (textFixture + "/") relative
+        || lib.hasPrefix (puppetFixture + "/") relative
+        || lib.hasPrefix (particleFixture + "/") relative
       )
       && !(lib.any (
         part:
@@ -74,6 +85,7 @@ pkgs.rustPlatform.buildRustPackage {
     pkgs.libX11
     pkgs.libglvnd
     pkgs.libpng
+    pkgs.freetype
   ];
   # Platform loads EGL and GBM dynamically from compile-time trusted paths.
   LWE_EGL_LIBRARY = "${lib.getLib pkgs.libglvnd}/lib/libEGL.so.1";

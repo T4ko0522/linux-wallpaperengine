@@ -187,6 +187,36 @@ class DaemonCaptureTest(unittest.TestCase):
         self.assertEqual(self.status(), before)
         self.capture("./scene", 0, "next.png")
 
+    def test_parent_origin_timeline_moves_scaled_child_image(self):
+        project = self.root / "scene"
+        shutil.copytree(FIXTURES / "authored-size", project)
+        scene_path = project / "scene.json"
+        scene = json.loads(scene_path.read_text())
+        child = scene["objects"][0]
+        child.update(parent=2, origin="10 0 0", size="16 16")
+        scene["objects"].append({
+            "id": 2,
+            "name": "Moving parent",
+            "scale": "2 1 1",
+            "origin": {
+                "value": "40 48 0",
+                "animation": {
+                    "options": {"fps": 30, "length": 30, "mode": "single"},
+                    "c0": [{"frame": 0, "value": 40}, {"frame": 30, "value": 100}],
+                },
+            },
+        })
+        scene_path.write_text(json.dumps(scene))
+
+        orange = (224, 80, 32)
+        background = (51, 102, 204)
+        self.capture("./scene", 0, "child-start.png")
+        self.assertEqual(self.pixel("child-start.png", x=72), orange)
+        self.assertEqual(self.pixel("child-start.png", x=132), background)
+        self.capture("./scene", 1000, "child-end.png")
+        self.assertEqual(self.pixel("child-end.png", x=72), background)
+        self.assertEqual(self.pixel("child-end.png", x=132), orange)
+
     @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_MEDIA"), "enable patched mpv and CEF")
     def test_video_first_frame_and_timed_capture(self):
         project = self.root / "video"

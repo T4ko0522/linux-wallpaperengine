@@ -727,6 +727,7 @@ struct SceneSlot {
 struct StaticImageSlot {
     image: super::static_image::StaticImage,
     dirty: bool,
+    last_time: f32,
     target: super::compositor::Target,
 }
 
@@ -736,23 +737,34 @@ impl StaticImageSlot {
         proof: &RenderContext<'_>,
         size: BufferSize,
         budget: &Budget,
-        preserve_resize: bool,
+        frame: &SceneFrame,
     ) -> Result<bool> {
+        let time = if self.image.animated() {
+            frame.time
+        } else {
+            0.0
+        };
         if self.target.size() == size {
-            if self.dirty {
-                self.image.draw(proof, &self.target)?;
+            if self.dirty
+                || self.last_time != time
+                || self.image.puppet_animation() && frame.delta > 0.0
+            {
+                self.image.draw(proof, &self.target, time, frame.delta)?;
                 self.dirty = false;
+                self.last_time = time;
             }
             return Ok(true);
         }
         let next = match super::compositor::Target::new(proof, size, budget) {
             Ok(next) => next,
-            Err(error) if preserve_resize && error.is::<wallpaperengine_scene::BudgetError>() => {
+            Err(error)
+                if frame.preserve_resize && error.is::<wallpaperengine_scene::BudgetError>() =>
+            {
                 return Ok(false);
             }
             Err(error) => return Err(error),
         };
-        if let Err(error) = self.image.draw(proof, &next) {
+        if let Err(error) = self.image.draw(proof, &next, time, frame.delta) {
             if error.is::<wallpaperengine_platform::wayland::ContextLost>() {
                 next.abandon();
             } else {
@@ -762,6 +774,7 @@ impl StaticImageSlot {
         }
         std::mem::replace(&mut self.target, next).release(proof);
         self.dirty = false;
+        self.last_time = time;
         Ok(true)
     }
 }
@@ -1258,9 +1271,7 @@ impl SceneHost {
                 }
                 let result = match slot {
                     WallpaperSlot::Scene(slot) => slot.render(&proof, size, frame, budget),
-                    WallpaperSlot::StaticImage(slot) => {
-                        slot.render(&proof, size, budget, frame.preserve_resize)
-                    }
+                    WallpaperSlot::StaticImage(slot) => slot.render(&proof, size, budget, frame),
                     WallpaperSlot::Web(texture) => Ok(texture.pixels() == size.pixels),
                     WallpaperSlot::Video(video) => Ok(video.current_size(size)),
                 };
@@ -1489,18 +1500,19 @@ impl SceneHost {
             let context_lost = |error: &Box<dyn std::error::Error + Send + Sync>| {
                 error.is::<wallpaperengine_platform::wayland::ContextLost>()
             };
-            let image = match super::static_image::StaticImage::new(&proof, prepared, leases, gpu) {
-                Ok(image) => image,
-                Err(error) => {
-                    if context_lost(&error) {
-                        target.abandon();
-                    } else {
-                        target.release(&proof);
+            let mut image =
+                match super::static_image::StaticImage::new(&proof, prepared, leases, gpu) {
+                    Ok(image) => image,
+                    Err(error) => {
+                        if context_lost(&error) {
+                            target.abandon();
+                        } else {
+                            target.release(&proof);
+                        }
+                        return Err(error);
                     }
-                    return Err(error);
-                }
-            };
-            if let Err(error) = image.draw(&proof, &target) {
+                };
+            if let Err(error) = image.draw(&proof, &target, 0.0, 0.0) {
                 if context_lost(&error) {
                     image.abandon();
                     target.abandon();
@@ -1515,6 +1527,7 @@ impl SceneHost {
                 WallpaperSlot::StaticImage(Box::new(StaticImageSlot {
                     image,
                     dirty: false,
+                    last_time: 0.0,
                     target,
                 })),
             );
