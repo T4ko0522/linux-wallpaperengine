@@ -3404,6 +3404,63 @@ void main() {
         assert!(rust == native, "Rust and C++ Puppet effect frames differ");
     }
 
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn rust_puppet_plays_the_first_clip_without_authored_layers() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/puppet-effects")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        project.dir("models");
+        let mut mdl = fs::read(assets.join("models/card.mdl")).unwrap();
+        // The first clip has two identical keys. Move the second key back to the origin.
+        let key = [40.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0].map(f32::to_le_bytes);
+        let key = key.as_flattened();
+        let pair = [key, key].concat();
+        let second = mdl
+            .windows(pair.len())
+            .position(|bytes| bytes == pair)
+            .unwrap()
+            + key.len();
+        mdl[second..second + size_of::<f32>()].copy_from_slice(&0.0_f32.to_le_bytes());
+        fs::write(project.0.join("models/card.mdl"), mdl).unwrap();
+
+        let scene_path = project.0.join("scene.json");
+        let mut scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        let objects = scene["objects"].as_array_mut().unwrap();
+        objects.truncate(1);
+        objects[0]
+            .as_object_mut()
+            .unwrap()
+            .remove("animationlayers");
+        fs::write(&scene_path, scene.to_string()).unwrap();
+        let capture = |backend: &mut SceneBackend<'_>, id| {
+            let first = read_static_image_at(backend, id, Duration::ZERO);
+            let midpoint = read_static_image_at(backend, id, Duration::from_millis(250));
+            (first, midpoint)
+        };
+        let rust = with_static_image(&project.0, &assets, capture);
+        scene["objects"][0]["brightness"] = json!({
+            "value": 1, "script": "export function update(value) { return value; }"
+        });
+        fs::write(scene_path, scene.to_string()).unwrap();
+        let native = with_image_backend(&project.0, &assets, false, capture);
+        assert!(
+            native.0 != native.1,
+            "the native Puppet must move between keys"
+        );
+        assert!(
+            rust == native,
+            "Rust and C++ Puppet default clip frames differ"
+        );
+    }
+
     fn capture_static_image(project: &std::path::Path, assets: &std::path::Path) -> Vec<u8> {
         with_static_image(project, assets, read_static_image)
     }

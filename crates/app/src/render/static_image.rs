@@ -406,7 +406,7 @@ impl PreparedImage {
         let SettingValue::Vec3(clear) = &general.clearcolor.value else {
             return Ok(None);
         };
-        let Some(hierarchy) = HierarchyInput::prepare(graph, evaluator) else {
+        let Some(mut hierarchy) = HierarchyInput::prepare(graph, evaluator) else {
             return Ok(None);
         };
         let mut properties = Vec::with_capacity(definitions.len());
@@ -524,6 +524,10 @@ impl PreparedImage {
             else {
                 return Ok(None);
             };
+            // Without authored layers, the evaluator samples the first clip at scene time.
+            hierarchy.animated |= puppet.as_ref().is_some_and(|mesh| {
+                mesh.playback.layers().is_empty() && !mesh.model.input.clips.is_empty()
+            });
             let framebuffers = layers.len()..layers.len() + prepared.layers.len();
             layers.extend(prepared.layers);
             programs.extend(prepared.programs);
