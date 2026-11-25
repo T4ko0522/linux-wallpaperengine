@@ -1,7 +1,7 @@
 //! Classifies directory projects before the render thread chooses a backend.
 use super::{
     rust_scene::PreparedRustScene,
-    scene_evaluation::{PreparedEvaluation, PreparedSceneInput},
+    scene_evaluation::{PreparedEvaluation, PreparedSceneInput, SceneLoadInput},
 };
 use std::{
     io,
@@ -315,11 +315,13 @@ impl ClassifiedProject {
                 reservation,
             } => {
                 let evaluation = PreparedEvaluation::load(
-                    &self.root,
-                    common,
-                    name,
-                    &metadata,
-                    &properties,
+                    SceneLoadInput {
+                        root: &self.root,
+                        common,
+                        name,
+                        project: &metadata,
+                        properties: &properties,
+                    },
                     generation,
                     budget,
                     cancel,

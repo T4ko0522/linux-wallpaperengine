@@ -71,9 +71,8 @@ pub fn evaluate_particle_curve(curve: ParticleCurve, particles: &mut [ParticleCu
                     curve.start[axis] + t * (curve.end[axis] - curve.start[axis])
                 })
             };
-            for (value, initial) in particle.value.iter_mut().zip(particle.initial) {
-                *value = initial * *value;
-            }
+            particle.value =
+                std::array::from_fn(|axis| particle.initial[axis] * particle.value[axis]);
         }
     }
     true
@@ -269,7 +268,12 @@ fn audio_response(input: &ParticleEvaluationInput) -> f32 {
     if !lower.is_finite() || !upper.is_finite() || !input.exponent.is_finite() {
         return 0.0;
     }
-    let normalized = ((amplitude - lower) / (upper - lower)).min(1.0).max(0.0);
+    let normalized = (amplitude - lower) / (upper - lower);
+    let normalized = if normalized.is_nan() {
+        1.0
+    } else {
+        normalized.clamp(0.0, 1.0)
+    };
     let smoothed = normalized * normalized * (3.0 - 2.0 * normalized);
-    smoothed.powf(input.exponent).min(1.0).max(0.0)
+    smoothed.powf(input.exponent).clamp(0.0, 1.0)
 }

@@ -998,7 +998,7 @@ fn decodes_installed_yuuka_auxiliary_tracks() {
     );
     assert_eq!(
         &mdl.auxiliary_elements[0].bind_local[12..15],
-        &[586.463928, -699.84424, 0.0]
+        &[586.463_9, -699.84424, 0.0]
     );
     assert_eq!(
         &mdl.auxiliary_elements[1].bind_local[12..15],

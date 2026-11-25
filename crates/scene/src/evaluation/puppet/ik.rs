@@ -198,7 +198,7 @@ impl PreparedIk {
             let on_chain = owners[index] == Some(self.root);
             let follows_chain = bone.parent >= 0 && affected[bone.parent as usize];
             if follows_chain && !on_chain {
-                if bone.flags & 2 != 0 && !owners[index].is_some_and(|root| root > self.root) {
+                if bone.flags & 2 != 0 && owners[index].is_none_or(|root| root <= self.root) {
                     return Ok(false);
                 }
                 self.descendants

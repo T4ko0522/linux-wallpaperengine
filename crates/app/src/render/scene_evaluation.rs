@@ -96,6 +96,14 @@ pub(super) const PREPARATION_RESERVATION: usize = MAX_READ_BYTES
     + 3 * INPUT.max_index_bytes as usize
     + 16 * MIB;
 
+pub(super) struct SceneLoadInput<'a> {
+    pub root: &'a Path,
+    pub common: &'a Path,
+    pub name: AssetName,
+    pub project: &'a wallpaperengine_scene::input::ProjectMetadata,
+    pub properties: &'a [wallpaperengine_protocol::RawProperty],
+}
+
 pub(super) enum PreparedSceneInput {
     Rust(Box<super::rust_scene::PreparedRustScene>),
     Evaluation(Box<PreparedEvaluation>),
@@ -124,15 +132,18 @@ impl std::fmt::Debug for PreparedEvaluation {
 
 impl PreparedEvaluation {
     pub(super) fn load(
-        root: &Path,
-        common: &Path,
-        name: AssetName,
-        project: &wallpaperengine_scene::input::ProjectMetadata,
-        properties: &[wallpaperengine_protocol::RawProperty],
+        input: SceneLoadInput<'_>,
         generation: u64,
         budget: &Budget,
         cancel: &AtomicBool,
     ) -> io::Result<PreparedSceneInput> {
+        let SceneLoadInput {
+            root,
+            common,
+            name,
+            project,
+            properties,
+        } = input;
         static NEXT_SCENE: AtomicU64 = AtomicU64::new(1);
         let mut read = ReadBudget::new(MAX_READ_BYTES as u64, cancel);
         read.checkpoint(0).map_err(project_error)?;
@@ -243,9 +254,11 @@ impl PreparedEvaluation {
                 &evaluator,
                 &project.properties,
                 properties,
-                &mut textures,
-                &mut sources,
-                &mut read,
+                super::rust_scene::ImagePreparationAssets {
+                    textures: &mut textures,
+                    sources: &mut sources,
+                    read: &mut read,
+                },
                 budget,
                 cancel,
             )?

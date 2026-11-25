@@ -130,6 +130,25 @@ fn audio_response_smooths_the_peak_before_applying_the_authored_exponent() {
 }
 
 #[test]
+fn coincident_audio_thresholds_saturate_at_the_threshold() {
+    let mut input = ParticleEvaluationInput {
+        audio_mode: 3,
+        lower_bound: 0.5,
+        upper_bound: 0.5,
+        exponent: 2.0,
+        ..Default::default()
+    };
+    input.bands[0] = 0.5;
+    assert_eq!(evaluate_particle(input).response, 1.0);
+
+    input.bands[0] = 0.25;
+    assert_eq!(evaluate_particle(input).response, 0.0);
+
+    input.exponent = -2.0;
+    assert_eq!(evaluate_particle(input).response, 1.0);
+}
+
+#[test]
 fn audio_thresholds_gate_emission_and_preserve_fractional_carry() {
     let mut input = ParticleEvaluationInput {
         carry: 0.75,

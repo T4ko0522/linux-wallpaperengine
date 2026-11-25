@@ -9,4 +9,4 @@ actionlint
 zizmor --offline .github/workflows
 cargo deny --locked --all-features check
 cargo machete
-cargo clippy --locked --workspace --all-targets --all-features
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings

@@ -890,13 +890,13 @@ impl PlanHandoff {
         context: &'context legacy_scene::CurrentContext<'host>,
         options: &legacy_scene::Options<'_>,
         programs: legacy_scene::ProgramSet<'context>,
-    ) -> Result<legacy_scene::Scene<'context, 'host>, HandoffAttachError<'context>> {
+    ) -> Result<legacy_scene::Scene<'context, 'host>, Box<HandoffAttachError<'context>>> {
         if self.generation.current() != self.expected {
-            return Err(HandoffAttachError {
+            return Err(Box::new(HandoffAttachError {
                 error: Error::StaleGeneration,
                 plan: Some(self),
                 programs,
-            });
+            }));
         }
         let Self {
             plan,
@@ -906,7 +906,7 @@ impl PlanHandoff {
         } = self;
         match plan.attach(context, options, programs) {
             Ok(scene) => Ok(scene),
-            Err(error) => Err(HandoffAttachError {
+            Err(error) => Err(Box::new(HandoffAttachError {
                 error: native_error(error.error),
                 plan: error.plan.map(|plan| Self {
                     plan,
@@ -915,7 +915,7 @@ impl PlanHandoff {
                     _permit,
                 }),
                 programs: error.programs,
-            }),
+            })),
         }
     }
 }
@@ -1454,9 +1454,10 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
         let variant_id = metadata.variant_id;
         let pass_id = metadata.pass_id;
         for name in metadata.default_texture_files {
-            if !deferred_textures.contains_key(&name) {
-                default_names.resize(default_names.bytes() + name.len() + 128)?;
-                deferred_textures.insert(name, false);
+            if let std::collections::btree_map::Entry::Vacant(entry) = deferred_textures.entry(name)
+            {
+                default_names.resize(default_names.bytes() + entry.key().len() + 128)?;
+                entry.insert(false);
             }
         }
         let key = content_key(&compiler, variant_id);

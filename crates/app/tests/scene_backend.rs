@@ -1198,7 +1198,7 @@ fn scene_backend_draws_rust_puppet_mesh_and_pose() {
 fn write_video_texture_fixture(project: &Path) -> std::path::PathBuf {
     use std::{fs, process::Command};
 
-    copy_fixture(&project, "1.0,0.0,0.0");
+    copy_fixture(project, "1.0,0.0,0.0");
     let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/rewrite/fixtures/authored-size");
     fs::copy(

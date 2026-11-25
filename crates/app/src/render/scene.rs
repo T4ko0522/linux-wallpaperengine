@@ -1491,13 +1491,13 @@ impl SceneHost {
                 return Err("wallpaper slot is already occupied".into());
             }
             let target = super::compositor::Target::new(&proof, size, gpu)?;
-            let context_lost = |error: &Box<dyn std::error::Error + Send + Sync>| {
+            let context_lost = |error: &(dyn std::error::Error + Send + Sync + 'static)| {
                 error.is::<wallpaperengine_platform::wayland::ContextLost>()
             };
             let image = match super::rust_scene::RustScene::new(&proof, prepared, leases, gpu) {
                 Ok(image) => image,
                 Err(error) => {
-                    if context_lost(&error) {
+                    if context_lost(error.as_ref()) {
                         target.abandon();
                     } else {
                         target.release(&proof);
@@ -1506,7 +1506,7 @@ impl SceneHost {
                 }
             };
             if let Err(error) = image.draw(&proof, &target) {
-                if context_lost(&error) {
+                if context_lost(error.as_ref()) {
                     image.abandon();
                     target.abandon();
                 } else {

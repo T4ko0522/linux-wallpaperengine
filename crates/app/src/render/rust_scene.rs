@@ -270,6 +270,12 @@ fn animation_layer(layer: &ImageAnimationLayer) -> Option<AnimationLayerSnapshot
     })
 }
 
+pub(super) struct ImagePreparationAssets<'a, 'cancel> {
+    pub textures: &'a mut PreparedImageTextures,
+    pub sources: &'a mut SceneAssetSources,
+    pub read: &'a mut ReadBudget<'cancel>,
+}
+
 impl PreparedRustScene {
     pub(super) fn needs_evaluator(&self) -> bool {
         self.frame_inputs.is_some()
@@ -293,12 +299,15 @@ impl PreparedRustScene {
         evaluator: &SceneFrameEvaluator<'_>,
         definitions: &[PropertyDefinition],
         overrides: &[wallpaperengine_protocol::RawProperty],
-        textures: &mut PreparedImageTextures,
-        sources: &mut SceneAssetSources,
-        read: &mut ReadBudget<'_>,
+        assets: ImagePreparationAssets<'_, '_>,
         cpu: &Budget,
         cancel: &AtomicBool,
     ) -> io::Result<Option<Self>> {
+        let ImagePreparationAssets {
+            textures,
+            sources,
+            read,
+        } = assets;
         let settings = &graph.input().settings;
         let general = &settings.general;
         let camera = &settings.camera;

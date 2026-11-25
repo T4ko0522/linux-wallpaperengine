@@ -724,7 +724,7 @@ fn load_sidecar(
                 })),
                 // Native keeps the embedded grid if the optional JSON is malformed.
                 Err(cause) if cause.kind == ErrorKind::InvalidHeader => Ok(None),
-                Err(cause) => return Err(error(cause)),
+                Err(cause) => Err(error(cause)),
             }
         }
         Err(cause)
@@ -735,7 +735,7 @@ fn load_sidecar(
         {
             Ok(None)
         }
-        Err(cause) => return Err(error(cause)),
+        Err(cause) => Err(error(cause)),
     }
 }
 

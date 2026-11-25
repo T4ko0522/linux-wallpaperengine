@@ -846,9 +846,8 @@ fn compile_track(
         };
     Ok(timeline
         .filter(PreparedTimeline::values_fit_f32)
-        .map(|timeline| {
+        .inspect(|timeline| {
             *remaining_keys -= timeline.key_count();
-            timeline
         }))
 }
 
