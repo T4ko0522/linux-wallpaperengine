@@ -56,7 +56,7 @@ GUI／CLI は共通の操作契約を使う。
 | `--screenshot <ms>` | 非負整数のミリ秒を指定。読込・シェーダー準備を除いた再生開始から指定時間を進め、その時刻以降の最初のフレームを撮影する。0 は最初の描画可能なフレーム。音声を出さず、画像保存・撮影用セッション回収後に結果を返す |
 | `--list-properties` | 描画・音声を起動せず指定壁紙のプロパティを取得し、CLI の標準出力へ一覧を出して終了する |
 
-独立ウィンドウと受付済み撮影は CLI 切断後も継続する。保存先は `--screenshot-output <path>` で明示する。現行の `--screenshot <path>` とフレーム数の `--screenshot-delay` は、このミリ秒指定へ置き換える。旧引数の解釈を推測せず、不正な組合せは新しい指定方法を示して拒否する。
+独立ウィンドウと受付済み撮影は CLI 切断後も継続する。保存先は `--screenshot-output <path>` で明示する。Rust CLI は旧 C++ CLI のフレーム数指定 `--screenshot-delay` を拒否し、経過時間と保存先の指定方法を表示する。[引数の検証](../crates/app/src/cli.rs)
 
 ## 設定・セッション・出力の所有権
 
@@ -177,7 +177,7 @@ CEF 画像は実行側で GPU へ転送して合成し、プレビューは描�
 
 残る実証は、非同期準備中の本番フレーム時間、CEF の正式AVクロスフェード・統合時の二重出力防止、共有メモリのプロセス間転送と GPUI 表示を含む統合負荷、実際のモニター切断と耐久試験。限定試験の条件と結果は[検証記録](rewrite/VALIDATION.md)に記録する。
 
-現行 C ABIにはGL不要のplan／CPU変換・program-set検証と、描画context上で完成programを借用するnative attachを追加した。RustのCPU worker・有界scheduler・CPU／disk cache・typed PlanHandoffは実装済み。GPU program cacheと共通予算型も単位実装済みで、無音owned Scene adapterまでの接続と、artifact／reflectionの共有CPU予約・programの共有GPU台帳は限定検証済み。Sceneのsession gain APIとplayback契約の型・保存単位は実装済み。通常CLI mappingと単一出力のmanaged音声Scene backend、Scene準備・描画の共有CPU／GPU予算注入まで接続した。製品の通し受け入れ、開始済みownerへの予算動的更新・disk cache設定、runtime全体への予算注入・動画TEX供給は未完了。Videoは単一出力の通常CLIへ接続し、音声ゲインはlibmpvで適用する。隔離sinkでVideo単独の音声出力と停止後の回収を確認した。音声付きScene／Video／Webの切替と線形PCMフェードは隔離sinkで限定検証済み。VideoはPulse要求キューを20msへ縮めて音源間の遅れを低減した。長時間試験ではWebの短無音とVideoループ境界の無音を検出し、正式AV受け入れは未完了。CPU payload予算はnative asset heap全体の容量保証ではない。旧同期createは比較・旧CLI用に維持する。C++ セッションを同一描画コンテキストに限定する制約の撤廃は必須としない。現行契約は[シーン C ABI](SCENE_ABI.md)を参照する。
+現行 C ABIにはGL不要のplan／CPU変換・program-set検証と、描画context上で完成programを借用するnative attachを追加した。RustのCPU worker・有界scheduler・CPU／disk cache・typed PlanHandoffは実装済み。GPU program cacheと共通予算型も単位実装済みで、無音owned Scene adapterまでの接続と、artifact／reflectionの共有CPU予約・programの共有GPU台帳は限定検証済み。Sceneのsession gain APIとplayback契約の型・保存単位は実装済み。通常CLI mappingと単一出力のmanaged音声Scene backend、Scene準備・描画の共有CPU／GPU予算注入まで接続した。製品の通し受け入れ、開始済みownerへの予算動的更新・disk cache設定、runtime全体への予算注入・動画TEX供給は未完了。Videoは単一出力の通常CLIへ接続し、音声ゲインはlibmpvで適用する。隔離sinkでVideo単独の音声出力と停止後の回収を確認した。音声付きScene／Video／Webの切替と線形PCMフェードは隔離sinkで限定検証済み。VideoはPulse要求キューを20msへ縮めて音源間の遅れを低減した。修正前の長時間試験では Web の短無音と Video ループ境界の無音を検出した。[修正後の録音](rewrite/VALIDATION.md#p2--音切れ対策後の録音)まで実施し、正式 AV の受け入れは未完了。CPU payload予算はnative asset heap全体の容量保証ではない。旧同期createは比較・旧CLI用に維持する。C++ セッションを同一描画コンテキストに限定する制約の撤廃は必須としない。現行契約は[シーン C ABI](SCENE_ABI.md)を参照する。
 
 Image は Rust が共通評価器で親子の変換・可視性と単独タイムラインを評価し、依存順に共通のシーン FBO へ描く。テクスチャはシーン内で共有し、Material パスと Effect の中間 FBO は Image ごとに持つ。Effect は描画途中のシーン FBO と名前付きローカル FBO の間で描画結果を受け渡せる。真偽値プロパティや単独タイムラインで有効な Effect が変わると、準備済みパスの出力先と入力を組み直す。既存のシェーダー変換器と共有 GPU キャッシュを再利用する。[画素照合](rewrite/VALIDATION.md#p4--image-の複数パスと-effect2026-11-19)
 

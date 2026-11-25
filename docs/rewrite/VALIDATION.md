@@ -156,6 +156,12 @@ RGB888・RGB565・R16F・RG16F・RGB16F・RGBA16F の生 mipmap を Rust の準�
 - **P3-3／#731** — 原版 build `26168761` を隔離 Wine／Xvfb で動かし、英語の中央・右上とベトナム語・ロシア語の右上で AM/PM 表示を確認した。作品のコピーで時計色を赤・緑・青に設定すると原版の表示色が言語ごとに切り替わった。Linux 通常 CLI では各条件の右上に時刻数字が見えたが、原版の色付き AM/PM は画像で識別できなかった。解像度と撮影時刻が異なるため、時計全体の一致は未判定。[画像・比較条件・素材ハッシュ](../../.cache/rewrite/p3-731-original/RESULTS.md)
 - **P3-5** — 通常 Rust CLI の Scene 準備は型付きパケット付きの `submit_with_meshes` を使う。パケットなしの `Preparation::submit` はリポジトリ内ではテストが使用する。旧同期 C ABI は ABI 試験と比較用呼び出しが残り、Nix の既定パッケージも C++ CLI を提供している。既存の呼び出し元を同定し、旧処理の撤去は未完了。
 
+## P2 — 音切れ対策後の録音
+
+Web の PCM 開始・再充填（`9e5c91b`）と Video の連続ループ（`af0663c`）を適用後、private Pulse で3音源を45秒ごとに切り替え、通常負荷・高負荷で各10分録音した。時計校正前の解析では、測定区間内の両チャンネルで2サンプル以上連続する無音を候補とした。候補の前後とも Video の 800 Hz が優勢なものは両条件で0件、Web の 1200 Hz が優勢なものは通常4件（各22 ms）、高負荷17件だった。近接する音源の識別だけでは途切れの原因は確定できない。
+
+製品に近い出力構成で、試験用 null sink の時計は約 +251 ppm 速く、分数時間を繰り越す補正後は約 −0.18 ppm だった。補正後の各10分の再収録では入力ハッシュと生録音の有効性を確認した。音源別の判定と物理出力の AV 同期は未確認。測定ホストには `.cache/rewrite/p2-loop-gap/` 配下の `{normal,stress}-10min/integrity-summary.json`、`pulse-clock/README.md`、`calibrated/{normal,stress}-10min/measurement-complete.json` が残る。[Web の実装・回帰試験](../../crates/media/src/web/audio_output.rs)・[Video の周回試験](../../native/mpv/tests/loop.py)
+
 ## P2 — AV再測定と20msキューの通常／高負荷10分試験（2026-11-17）
 
 30秒warmup後60秒×3回のソフトウェア観測を実施し、区間内の39切替のdrawable変色区間は284.161〜316.548msだった。録音と診断ログの欠落はなかったが、Web音声に32frame（0.667ms）の無音を検出した。Pulseモデル時刻の非単調と物理表示・音響出力の未校正も残るため、正式AV合格にはしない。[条件・一次記録・除外試行](../../.cache/rewrite/p2-av-soak/RESULTS.md)
