@@ -142,7 +142,6 @@ fn rust_layout_matches_the_c_header() {
         forward: [f32; 3],
         right: [f32; 3],
         exponent: f32,
-        phase: f32,
         time_offset: f32,
         scale: f32,
         angle: f32,

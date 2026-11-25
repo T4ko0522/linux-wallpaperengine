@@ -450,7 +450,7 @@ lwe_status lwe_scene_set_timeline_event_selector_v1 (
  * The callback must fill the output and may not retain pointers, unwind, or
  * reenter the session. Install once before the first render. The callback and
  * userdata must remain valid until stop/destroy. */
-#define LWE_SCENE_PARTICLE_EVALUATOR_VERSION 10u
+#define LWE_SCENE_PARTICLE_EVALUATOR_VERSION 11u
 typedef struct lwe_scene_particle_input {
     double carry;
     double rate;
@@ -610,11 +610,13 @@ typedef lwe_status (*lwe_scene_particle_follow_callback) (
 /* The renderer supplies samples in authored order from its existing RNG.
  * Return the initialized attribute, velocity contribution, or emitter-relative
  * spawn position in value. */
+/* PRODUCT, VELOCITY and SEQUENCE sample per-axis min/max from unit draws. */
 #define LWE_PARTICLE_INIT_PRODUCT 1u
 #define LWE_PARTICLE_INIT_VELOCITY 2u
 #define LWE_PARTICLE_INIT_SIZE 3u
 #define LWE_PARTICLE_INIT_ANGULAR 4u
 #define LWE_PARTICLE_INIT_SEQUENCE 5u
+/* TURBULENT samples speed and phase from min/max on axes 0 and 1. */
 #define LWE_PARTICLE_INIT_TURBULENT 6u
 /* BOX_POSITION uses unit samples, per-axis min/max distances, direction in
  * multiplier, and unit sign draws in forward (< 0.5 selects negative). */
@@ -625,8 +627,8 @@ typedef lwe_status (*lwe_scene_particle_follow_callback) (
 /* SPHERE_POSITION uses unit angle/cosine/radius samples and the same
  * radius, direction and sign fields as DISK_POSITION. */
 #define LWE_PARTICLE_INIT_SPHERE_POSITION 9u
-/* RADIAL_VELOCITY uses the scaled spawn offset in position and the sampled
- * speed in sample[0]. The origin uses the positive Y direction. */
+/* RADIAL_VELOCITY uses the scaled spawn offset in position and the speed
+ * sampled from min[0]/max[0]. The origin uses the positive Y direction. */
 #define LWE_PARTICLE_INIT_RADIAL_VELOCITY 10u
 typedef struct lwe_scene_particle_initializer {
     uint32_t kind;
@@ -638,7 +640,6 @@ typedef struct lwe_scene_particle_initializer {
     float forward[3];
     float right[3];
     float exponent;
-    float phase;
     float time_offset;
     float scale;
     float angle;

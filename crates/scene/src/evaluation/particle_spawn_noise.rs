@@ -6,10 +6,13 @@ use std::f32::consts::PI;
 const MIN_DIRECTION_LENGTH: f32 = 0.0001;
 const PARTICLE_3D: u32 = 1 << 2;
 
-pub(super) fn initial_turbulent_velocity(input: ParticleInitializerInput) -> [f32; 3] {
+pub(super) fn initial_turbulent_velocity(
+    input: ParticleInitializerInput,
+    speed: f32,
+    phase: f32,
+) -> [f32; 3] {
     let forward = scene_direction(input.forward, Vec3::Y);
     let right = scene_direction(input.right, Vec3::X);
-    let phase = input.phase;
     let sample = Vec3::from_array(input.position) * 0.1
         + Vec3::splat(input.time_offset)
         + Vec3::new(phase, phase * 0.7, phase * 1.3);
@@ -45,7 +48,7 @@ pub(super) fn initial_turbulent_velocity(input: ParticleInitializerInput) -> [f3
         }
     }
 
-    (direction * input.sample[0] * input.multiplier[0]).to_array()
+    (direction * speed * input.multiplier[0]).to_array()
 }
 
 fn scene_direction([x, y, z]: [f32; 3], fallback: Vec3) -> Vec3 {
@@ -64,7 +67,7 @@ fn rotate(direction: Vec3, axis: Vec3, radians: f32) -> Vec3 {
 
 #[cfg(test)]
 mod tests {
-    use super::initial_turbulent_velocity;
+    use crate::evaluation::evaluate_particle_initializer;
     use legacy_scene::raw::{PARTICLE_INIT_TURBULENT, ParticleInitializerInput};
 
     #[test]
@@ -74,11 +77,12 @@ mod tests {
             position: [-20.0, 15.0, 30.0],
             forward: [0.5, -3.0, 1.0],
             right: [2.0, 1.0, -0.5],
-            phase: 0.625,
             time_offset: -0.25,
             scale: 0.25,
             angle: 0.5,
-            sample: [8.0, 0.0, 0.0],
+            sample: [0.25, 0.75, 0.0],
+            min: [7.0, 0.25, 0.0],
+            max: [11.0, 0.75, 0.0],
             multiplier: [1.5, 0.0, 0.0],
             flags: 4,
             ..Default::default()
@@ -98,7 +102,8 @@ mod tests {
                     position: [1e7; 3],
                     scale: 2.0,
                     angle: 0.5,
-                    sample: [4.0, 0.0, 0.0],
+                    min: [4.0, 0.0, 0.0],
+                    max: [4.0, 0.0, 0.0],
                     multiplier: [0.25, 0.0, 0.0],
                     flags: 4,
                     ..Default::default()
@@ -109,11 +114,12 @@ mod tests {
                 ParticleInitializerInput {
                     kind: PARTICLE_INIT_TURBULENT,
                     position: [5.0, 0.25, -12.5],
-                    phase: -0.125,
                     time_offset: 0.0625,
                     // The native angle limit is disabled at zero scale.
                     scale: 0.0,
-                    sample: [3.0, 0.0, 0.0],
+                    sample: [0.5, 0.5, 0.0],
+                    min: [4.0, 0.0, 0.0],
+                    max: [2.0, -0.25, 0.0],
                     multiplier: [2.0, 0.0, 0.0],
                     flags: 4,
                     ..Default::default()
@@ -122,7 +128,7 @@ mod tests {
             ),
         ];
         for (input, expected) in cases {
-            let actual = initial_turbulent_velocity(input);
+            let actual = evaluate_particle_initializer(input).unwrap();
             let expected = expected.map(f32::from_bits);
             for (actual, expected) in actual.into_iter().zip(expected) {
                 assert!((actual - expected).abs() < 3e-6, "{actual} != {expected}");

@@ -12,15 +12,14 @@ fn initializers_apply_authored_scaling_and_coordinate_conversion() {
     let mut input = ParticleInitializerInput {
         kind: PARTICLE_INIT_PRODUCT,
         sample: [0.5, 0.25, 1.0],
+        min: [0.0, 5.0, -1.0],
+        max: [1.0, 1.0, 2.0],
         multiplier: [2.0, 3.0, 0.5],
         ..Default::default()
     };
-    assert_eq!(evaluate_particle_initializer(input), Some([1.0, 0.75, 0.5]));
+    assert_eq!(evaluate_particle_initializer(input), Some([1.0, 6.0, 1.0]));
     input.kind = PARTICLE_INIT_VELOCITY;
-    assert_eq!(
-        evaluate_particle_initializer(input),
-        Some([1.0, -0.75, 0.5])
-    );
+    assert_eq!(evaluate_particle_initializer(input), Some([1.0, -6.0, 1.0]));
 
     input.kind = PARTICLE_INIT_SIZE;
     input.sample = [0.5, 0.25, 1.0];
@@ -37,7 +36,9 @@ fn initializers_apply_authored_scaling_and_coordinate_conversion() {
     input.kind = PARTICLE_INIT_SEQUENCE;
     input.sequence_index = 1;
     input.sequence_count = 4;
-    input.sample = [2.0, 0.0, 1.0];
+    input.sample = [0.5, 0.5, 0.75];
+    input.min = [1.0, -4.0, -2.0];
+    input.max = [3.0, 4.0, 2.0];
     let actual = evaluate_particle_initializer(input).unwrap();
     assert!(actual[0].abs() < 1e-6);
     assert_eq!([actual[1], actual[2]], [-6.0, 0.5]);

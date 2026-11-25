@@ -152,7 +152,9 @@ fn radial_velocity_uses_scaled_spawn_direction_and_handles_the_origin() {
     ] {
         let actual = evaluate_particle_initializer(ParticleInitializerInput {
             kind: PARTICLE_INIT_RADIAL_VELOCITY,
-            sample: [10.0, 0.0, 0.0],
+            sample: [0.25, 0.0, 0.0],
+            min: [16.0, 0.0, 0.0],
+            max: [8.0, 0.0, 0.0],
             position,
             ..Default::default()
         });

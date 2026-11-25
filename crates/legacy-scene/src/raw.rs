@@ -195,7 +195,7 @@ pub struct EvaluatorOptions {
     pub userdata: *mut c_void,
 }
 
-pub const PARTICLE_EVALUATOR_VERSION: u32 = 10;
+pub const PARTICLE_EVALUATOR_VERSION: u32 = 11;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -257,7 +257,6 @@ pub struct ParticleInitializerInput {
     pub forward: [f32; 3],
     pub right: [f32; 3],
     pub exponent: f32,
-    pub phase: f32,
     pub time_offset: f32,
     pub scale: f32,
     pub angle: f32,

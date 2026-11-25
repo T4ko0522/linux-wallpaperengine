@@ -14,7 +14,7 @@ pub fn evaluate_particle_initializer(input: ParticleInitializerInput) -> Option<
         input.min[axis]
             + input.sample[axis].powf(input.exponent) * (input.max[axis] - input.min[axis])
     };
-    let [x, y, z] = input.sample;
+    let uniform = |axis: usize| sample_range(input.sample[axis], input.min[axis], input.max[axis]);
     Some(match input.kind {
         PARTICLE_INIT_BOX_POSITION => std::array::from_fn(|axis| {
             let distance = sample_range(input.sample[axis], input.min[axis], input.max[axis]);
@@ -26,6 +26,7 @@ pub fn evaluate_particle_initializer(input: ParticleInitializerInput) -> Option<
             signed * input.multiplier[axis]
         }),
         PARTICLE_INIT_DISK_POSITION | PARTICLE_INIT_SPHERE_POSITION => {
+            let [x, y, z] = input.sample;
             let (sin, cos) = (x * std::f32::consts::TAU).sin_cos();
             let position = if input.kind == PARTICLE_INIT_DISK_POSITION {
                 let low = input.min[0] * input.min[0];
@@ -55,19 +56,20 @@ pub fn evaluate_particle_initializer(input: ParticleInitializerInput) -> Option<
             } else {
                 glam::Vec3::Y
             };
-            (direction * x).to_array()
+            (direction * uniform(0)).to_array()
         }
-        PARTICLE_INIT_PRODUCT => multiply(input.sample),
-        PARTICLE_INIT_VELOCITY => multiply([x, -y, z]),
+        PARTICLE_INIT_PRODUCT => multiply(std::array::from_fn(uniform)),
+        PARTICLE_INIT_VELOCITY => multiply([uniform(0), -uniform(1), uniform(2)]),
         PARTICLE_INIT_SIZE => [biased(0) * input.multiplier[0] / 2.0, 0.0, 0.0],
         PARTICLE_INIT_ANGULAR => multiply(std::array::from_fn(biased)),
         PARTICLE_INIT_SEQUENCE if input.sequence_count != 0 => {
+            let [x, y, z] = std::array::from_fn(uniform);
             let angle =
                 input.sequence_index as f32 / input.sequence_count as f32 * std::f32::consts::TAU;
             let (sin, cos) = angle.sin_cos();
             multiply([cos * x - sin * y, -sin * x - cos * y, z])
         }
-        PARTICLE_INIT_TURBULENT => initial_turbulent_velocity(input),
+        PARTICLE_INIT_TURBULENT => initial_turbulent_velocity(input, uniform(0), uniform(1)),
         _ => return None,
     })
 }

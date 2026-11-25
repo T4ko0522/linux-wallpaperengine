@@ -24,6 +24,18 @@ using namespace WallpaperEngine::Render::Utils;
 using namespace WallpaperEngine::Data::Model;
 
 namespace {
+float sampleInitializerRange (float unit, float min, float max) {
+    if (max < min) {
+	std::swap (min, max);
+    }
+    return min + unit * (max - min);
+}
+
+glm::vec3 sampleInitializerRange (const glm::vec3& unit, const glm::vec3& min, const glm::vec3& max) {
+    return { sampleInitializerRange (unit.x, min.x, max.x), sampleInitializerRange (unit.y, min.y, max.y),
+	     sampleInitializerRange (unit.z, min.z, max.z) };
+}
+
 float audioResponse (
     const std::array<float, 16>& bands, int mode, const glm::vec2& bounds, float exponent, int firstBand, int lastBand
 ) {
@@ -951,15 +963,17 @@ EmitterFunc CParticle::createSphereEmitter (const ParticleEmitter& emitter) {
 
 	    // Set velocity only if emitter specifies speed (otherwise use initializers)
 	    if (emitter.speedMax > 0.0f || emitter.speedMin != 0.0f) {
-		const float speed = WallpaperEngine::Maths::randomFloat (m_rng, emitter.speedMin, emitter.speedMax);
+		const float speedSample = WallpaperEngine::Maths::randomFloat (m_rng, 0, 1);
 		p.velocity = evaluateInitializer (
 		    { .kind = LWE_PARTICLE_INIT_RADIAL_VELOCITY,
-		      .sample = { speed },
+		      .sample = { speedSample },
+		      .min = { emitter.speedMin },
+		      .max = { emitter.speedMax },
 		      .position = { randomPos.x, randomPos.y, randomPos.z } },
 		    [&] {
 			const auto direction = glm::length (randomPos) > 0.0f
 			    ? glm::normalize (randomPos) : glm::vec3 (0.0f, 1.0f, 0.0f);
-			return direction * speed;
+			return direction * sampleInitializerRange (speedSample, emitter.speedMin, emitter.speedMax);
 		    }
 		);
 	    } else {
@@ -1057,13 +1071,17 @@ InitializerFunc CParticle::createColorRandomInitializer (const ColorRandomInitia
     DynamicValue* colorOverride = m_particle.instanceOverride.colorn->value.get ();
 
     return [this, minValue, maxValue, colorOverride] (ParticleInstance& p) {
-	const auto sample = WallpaperEngine::Maths::randomVec3 (m_rng, minValue->getVec3 (), maxValue->getVec3 ());
+	const auto sample = WallpaperEngine::Maths::randomVec3 (m_rng, glm::vec3 (0), glm::vec3 (1));
+	const auto min = minValue->getVec3 ();
+	const auto max = maxValue->getVec3 ();
 	const auto multiplier = colorOverride->getVec3 ();
 	p.color = evaluateInitializer (
 	    { .kind = LWE_PARTICLE_INIT_PRODUCT,
 	      .sample = { sample.x, sample.y, sample.z },
+	      .min = { min.x, min.y, min.z },
+	      .max = { max.x, max.y, max.z },
 	      .multiplier = { multiplier.x, multiplier.y, multiplier.z } },
-	    [&] { return sample * multiplier; }
+	    [&] { return sampleInitializerRange (sample, min, max) * multiplier; }
 	);
 	p.initial.color = p.color;
     };
@@ -1101,11 +1119,14 @@ InitializerFunc CParticle::createAlphaRandomInitializer (const AlphaRandomInitia
     DynamicValue* alphaOverride = m_particle.instanceOverride.alpha->value.get ();
 
     return [this, minValue, maxValue, alphaOverride] (ParticleInstance& p) {
-	const float sample = WallpaperEngine::Maths::randomFloat (m_rng, minValue->getFloat (), maxValue->getFloat ());
+	const float sample = WallpaperEngine::Maths::randomFloat (m_rng, 0, 1);
+	const float min = minValue->getFloat ();
+	const float max = maxValue->getFloat ();
 	const float multiplier = alphaOverride->getFloat ();
 	p.alpha = evaluateInitializer (
-		      { .kind = LWE_PARTICLE_INIT_PRODUCT, .sample = { sample }, .multiplier = { multiplier } },
-		      [&] { return glm::vec3 (sample * multiplier); }
+		      { .kind = LWE_PARTICLE_INIT_PRODUCT, .sample = { sample }, .min = { min }, .max = { max },
+			.multiplier = { multiplier } },
+		      [&] { return glm::vec3 (sampleInitializerRange (sample, min, max) * multiplier); }
 	).x;
 	p.initial.alpha = p.alpha;
     };
@@ -1117,11 +1138,14 @@ InitializerFunc CParticle::createLifetimeRandomInitializer (const LifetimeRandom
     DynamicValue* lifetimeOverride = m_particle.instanceOverride.lifetime->value.get ();
 
     return [this, minValue, maxValue, lifetimeOverride] (ParticleInstance& p) {
-	const float sample = WallpaperEngine::Maths::randomFloat (m_rng, minValue->getFloat (), maxValue->getFloat ());
+	const float sample = WallpaperEngine::Maths::randomFloat (m_rng, 0, 1);
+	const float min = minValue->getFloat ();
+	const float max = maxValue->getFloat ();
 	const float multiplier = lifetimeOverride->getFloat ();
 	p.lifetime = evaluateInitializer (
-			 { .kind = LWE_PARTICLE_INIT_PRODUCT, .sample = { sample }, .multiplier = { multiplier } },
-			 [&] { return glm::vec3 (sample * multiplier); }
+			 { .kind = LWE_PARTICLE_INIT_PRODUCT, .sample = { sample }, .min = { min }, .max = { max },
+			.multiplier = { multiplier } },
+			 [&] { return glm::vec3 (sampleInitializerRange (sample, min, max) * multiplier); }
 	).x;
 	p.initial.lifetime = p.lifetime;
     };
@@ -1133,13 +1157,20 @@ InitializerFunc CParticle::createVelocityRandomInitializer (const VelocityRandom
     DynamicValue* speedOverride = m_particle.instanceOverride.speed->value.get ();
 
     return [this, minValue, maxValue, speedOverride] (ParticleInstance& p) {
-	const auto sample = WallpaperEngine::Maths::randomVec3 (m_rng, minValue->getVec3 (), maxValue->getVec3 ());
+	const auto sample = WallpaperEngine::Maths::randomVec3 (m_rng, glm::vec3 (0), glm::vec3 (1));
+	const auto min = minValue->getVec3 ();
+	const auto max = maxValue->getVec3 ();
 	const float speed = speedOverride->getFloat ();
 	p.velocity += evaluateInitializer (
 	    { .kind = LWE_PARTICLE_INIT_VELOCITY,
 	      .sample = { sample.x, sample.y, sample.z },
+	      .min = { min.x, min.y, min.z },
+	      .max = { max.x, max.y, max.z },
 	      .multiplier = { speed, speed, speed } },
-	    [&] { return glm::vec3 (sample.x, -sample.y, sample.z) * speed; }
+	    [&] {
+		const auto velocity = sampleInitializerRange (sample, min, max);
+		return glm::vec3 (velocity.x, -velocity.y, velocity.z) * speed;
+	    }
 	);
     };
 }
@@ -1150,13 +1181,17 @@ InitializerFunc CParticle::createRotationRandomInitializer (const RotationRandom
     DynamicValue* speedOverride = m_particle.instanceOverride.speed->value.get ();
 
     return [this, minValue, maxValue, speedOverride] (ParticleInstance& p) {
-	const auto sample = WallpaperEngine::Maths::randomVec3 (m_rng, minValue->getVec3 (), maxValue->getVec3 ());
+	const auto sample = WallpaperEngine::Maths::randomVec3 (m_rng, glm::vec3 (0), glm::vec3 (1));
+	const auto min = minValue->getVec3 ();
+	const auto max = maxValue->getVec3 ();
 	const float speed = speedOverride->getFloat ();
 	p.rotation = evaluateInitializer (
 	    { .kind = LWE_PARTICLE_INIT_PRODUCT,
 	      .sample = { sample.x, sample.y, sample.z },
+	      .min = { min.x, min.y, min.z },
+	      .max = { max.x, max.y, max.z },
 	      .multiplier = { speed, speed, speed } },
-	    [&] { return sample * speed; }
+	    [&] { return sampleInitializerRange (sample, min, max) * speed; }
 	);
     };
 }
@@ -1215,21 +1250,25 @@ InitializerFunc CParticle::createTurbulentVelocityRandomInitializer (const Turbu
 	    speedOverride] (ParticleInstance& p) {
 	const auto authoredForward = forwardVal->getVec3 ();
 	const auto authoredRight = rightVal->getVec3 ();
-	const float speed = WallpaperEngine::Maths::randomFloat (m_rng, speedMin->getFloat (), speedMax->getFloat ());
+	const float speedSample = WallpaperEngine::Maths::randomFloat (m_rng, 0, 1);
 	const float scale = scaleVal->getFloat ();
 	const float offset = offsetVal->getFloat ();
 	const float timeOffset = m_time.value_or (0.0f) * timeScaleVal->getFloat ();
-	const float phase
-	    = WallpaperEngine::Maths::randomFloat (m_rng, phaseMinVal->getFloat (), phaseMaxVal->getFloat ());
+	const float phaseSample = WallpaperEngine::Maths::randomFloat (m_rng, 0, 1);
+	const float minSpeed = speedMin->getFloat ();
+	const float maxSpeed = speedMax->getFloat ();
+	const float minPhase = phaseMinVal->getFloat ();
+	const float maxPhase = phaseMaxVal->getFloat ();
 	const float instanceSpeed = speedOverride->getFloat ();
 	p.velocity += evaluateInitializer (
 	    { .kind = LWE_PARTICLE_INIT_TURBULENT,
-	      .sample = { speed },
+	      .sample = { speedSample, phaseSample },
+	      .min = { minSpeed, minPhase },
+	      .max = { maxSpeed, maxPhase },
 	      .multiplier = { instanceSpeed },
 	      .position = { p.position.x, p.position.y, p.position.z },
 	      .forward = { authoredForward.x, authoredForward.y, authoredForward.z },
 	      .right = { authoredRight.x, authoredRight.y, authoredRight.z },
-	      .phase = phase,
 	      .time_offset = timeOffset,
 	      .scale = scale,
 	      .angle = offset,
@@ -1239,6 +1278,7 @@ InitializerFunc CParticle::createTurbulentVelocityRandomInitializer (const Turbu
 		glm::vec3 right { authoredRight.x, -authoredRight.y, authoredRight.z };
 		forward = glm::length (forward) > 0.0001f ? glm::normalize (forward) : glm::vec3 (0, 1, 0);
 		right = glm::length (right) > 0.0001f ? glm::normalize (right) : glm::vec3 (1, 0, 0);
+		const float phase = sampleInitializerRange (phaseSample, minPhase, maxPhase);
 		const glm::vec3 samplePos
 		    = p.position * 0.1f + glm::vec3 (timeOffset) + glm::vec3 (phase, phase * 0.7f, phase * 1.3f);
 
@@ -1286,7 +1326,7 @@ InitializerFunc CParticle::createTurbulentVelocityRandomInitializer (const Turbu
 		    }
 		}
 
-		return result * speed * instanceSpeed;
+		return result * sampleInitializerRange (speedSample, minSpeed, maxSpeed) * instanceSpeed;
 	    }
 	);
     };
@@ -1323,12 +1363,15 @@ CParticle::createMapSequenceAroundControlPointInitializer (const MapSequenceArou
 	// This creates the natural clustering seen in the original
 	p.position = centerPos;
 
-	const auto sample
-	    = WallpaperEngine::Maths::randomVec3 (m_rng, speedMinValue->getVec3 (), speedMaxValue->getVec3 ());
+	const auto sample = WallpaperEngine::Maths::randomVec3 (m_rng, glm::vec3 (0), glm::vec3 (1));
+	const auto min = speedMinValue->getVec3 ();
+	const auto max = speedMaxValue->getVec3 ();
 	const float speed = speedOverride->getFloat ();
 	p.velocity = evaluateInitializer (
 	    { .kind = LWE_PARTICLE_INIT_SEQUENCE,
 	      .sample = { sample.x, sample.y, sample.z },
+	      .min = { min.x, min.y, min.z },
+	      .max = { max.x, max.y, max.z },
 	      .multiplier = { speed, speed, speed },
 	      .sequence_index = static_cast<uint32_t> (index),
 	      .sequence_count = static_cast<uint32_t> (count) },
@@ -1337,7 +1380,8 @@ CParticle::createMapSequenceAroundControlPointInitializer (const MapSequenceArou
 		const float sin = std::sin (angle);
 		const float cos = std::cos (angle);
 		const glm::mat3 rotation (cos, -sin, 0, sin, cos, 0, 0, 0, 1);
-		return rotation * glm::vec3 (sample.x, -sample.y, sample.z) * speed;
+		const auto velocity = sampleInitializerRange (sample, min, max);
+		return rotation * glm::vec3 (velocity.x, -velocity.y, velocity.z) * speed;
 	    }
 	);
     };
@@ -2005,6 +2049,20 @@ OperatorFunc CParticle::createControlPointAttractOperator (const ControlPointAtt
     };
 }
 
+glm::vec3 CParticle::sampleOscillator (const glm::vec3& min, const glm::vec3& max) {
+    // Keep the draw order: frequency, scale, then phase.
+    const glm::vec3 sample {
+	WallpaperEngine::Maths::randomFloat (m_rng, 0, 1),
+	WallpaperEngine::Maths::randomFloat (m_rng, 0, 1),
+	WallpaperEngine::Maths::randomFloat (m_rng, 0, 1),
+    };
+    return evaluateInitializer (
+	{ .kind = LWE_PARTICLE_INIT_PRODUCT, .sample = { sample.x, sample.y, sample.z },
+	  .min = { min.x, min.y, min.z }, .max = { max.x, max.y, max.z }, .multiplier = { 1, 1, 1 } },
+	[&] { return sampleInitializerRange (sample, min, max); }
+    );
+}
+
 template <typename Op>
 OperatorFunc CParticle::createScalarOscillateOperator (
     const Op& op, ParticleInstance::ScalarOscillator ParticleInstance::* state, float ParticleInstance::* value
@@ -2024,8 +2082,8 @@ OperatorFunc CParticle::createScalarOscillateOperator (
 	    const float freqMax = freqMaxValue->getFloat ();
 	    const float scaleMin = scaleMinValue->getFloat ();
 	    const float scaleMax = scaleMaxValue->getFloat ();
-	    const float phaseMin = phaseMinValue->getFloat ();
-	    const float phaseMax = phaseMaxValue->getFloat ();
+	    const glm::vec3 min { freqMin, scaleMin, phaseMinValue->getFloat () };
+	    const glm::vec3 max { freqMax, scaleMax, phaseMaxValue->getFloat () + glm::two_pi<float> () };
 	    const auto& evaluator = getScene ().particleEvaluator ();
 	    if (evaluator) {
 		m_oscillationRows.resize (count);
@@ -2035,10 +2093,10 @@ OperatorFunc CParticle::createScalarOscillateOperator (
 		auto& particle = particles[i];
 		auto& oscillator = particle.*state;
 		if (!oscillator.initialized) {
-		    oscillator.frequency = WallpaperEngine::Maths::randomFloat (m_rng, freqMin, freqMax);
-		    oscillator.scale = WallpaperEngine::Maths::randomFloat (m_rng, scaleMin, scaleMax);
-		    oscillator.phase
-			= WallpaperEngine::Maths::randomFloat (m_rng, phaseMin, phaseMax + glm::two_pi<float> ());
+		    const auto sample = sampleOscillator (min, max);
+		    oscillator.frequency = sample.x;
+		    oscillator.scale = sample.y;
+		    oscillator.phase = sample.z;
 		    oscillator.base = particle.*value;
 		    oscillator.initialized = true;
 		}
@@ -2078,12 +2136,10 @@ OperatorFunc CParticle::createOscillatePositionOperator (const OscillatePosition
 	       std::vector<ParticleInstance>& particles, uint32_t count, const std::vector<ControlPointData>&, float,
 	       float dt
 	   ) {
-	float freqMin = freqMinValue->getFloat ();
-	float freqMax = freqMaxValue->getFloat ();
-	float scaleMin = scaleMinValue->getFloat ();
-	float scaleMax = scaleMaxValue->getFloat ();
-	float phaseMin = phaseMinValue->getFloat ();
-	float phaseMax = phaseMaxValue->getFloat ();
+	const glm::vec3 min { freqMinValue->getFloat (), scaleMinValue->getFloat (), phaseMinValue->getFloat () };
+	const glm::vec3 max {
+	    freqMaxValue->getFloat (), scaleMaxValue->getFloat (), phaseMaxValue->getFloat () + glm::two_pi<float> (),
+	};
 	const auto mask = maskValue->getVec3 ();
 	const auto speed = speedOverride->getFloat ();
 	const auto& evaluator = getScene ().particleEvaluator ();
@@ -2097,10 +2153,10 @@ OperatorFunc CParticle::createOscillatePositionOperator (const OscillatePosition
 	    // Initialize per-particle oscillator values on first use (per axis)
 	    if (!p.oscillatePosition.initialized) {
 		for (int axis = 0; axis < 3; axis++) {
-		    p.oscillatePosition.frequency[axis] = WallpaperEngine::Maths::randomFloat (m_rng, freqMin, freqMax);
-		    p.oscillatePosition.scale[axis] = WallpaperEngine::Maths::randomFloat (m_rng, scaleMin, scaleMax);
-		    p.oscillatePosition.phase[axis]
-			= WallpaperEngine::Maths::randomFloat (m_rng, phaseMin, phaseMax + 2.0f * glm::pi<float> ());
+		    const auto sample = sampleOscillator (min, max);
+		    p.oscillatePosition.frequency[axis] = sample.x;
+		    p.oscillatePosition.scale[axis] = sample.y;
+		    p.oscillatePosition.phase[axis] = sample.z;
 		}
 		p.oscillatePosition.initialized = true;
 	    }

@@ -173,6 +173,7 @@ protected:
 	const Op& op, ParticleInstance::ScalarOscillator ParticleInstance::* state, float ParticleInstance::* value
     );
     OperatorFunc createOscillatePositionOperator (const OscillatePositionOperator& op);
+    glm::vec3 sampleOscillator (const glm::vec3& min, const glm::vec3& max);
 
     // Rendering
     void renderSprites ();

@@ -173,7 +173,10 @@ void checkExternalParticleEvaluation (const Fixture& fixture, const lwe_scene_ta
     );
     auto& particle = authored["objects"][0]["particle"];
     particle["controlpoint"] = json::array ({ { { "id", 1 }, { "offset", "12 0 0" } } });
-    particle["initializer"] = json::array ({ { { "name", "sizerandom" }, { "min", 32 }, { "max", 32 } } });
+    particle["initializer"] = json::array ({
+	{ { "name", "sizerandom" }, { "min", 32 }, { "max", 32 } },
+	{ { "name", "alpharandom" }, { "min", 0.75 }, { "max", 0.25 } },
+    });
     particle["operator"] = json::array ({
 	{ { "name", "controlpointattract" }, { "controlpoint", 1 }, { "origin", "4 0 0" },
 	  { "scale", 24 }, { "threshold", 64 } },
@@ -189,6 +192,8 @@ void checkExternalParticleEvaluation (const Fixture& fixture, const lwe_scene_ta
 	  { "startvalue", 1 }, { "endvalue", 2 } },
 	{ { "name", "oscillatesize" }, { "frequencymin", 2 }, { "frequencymax", 2 },
 	  { "scalemin", 0.5 }, { "scalemax", 1.5 } },
+	{ { "name", "oscillateposition" }, { "frequencymin", 4 }, { "frequencymax", 6 },
+	  { "scalemin", 0.25 }, { "scalemax", 0.75 }, { "phasemin", -1 }, { "phasemax", 0.5 } },
     });
     fixture.write (authored);
     Scene scene (fixture);
@@ -196,6 +201,9 @@ void checkExternalParticleEvaluation (const Fixture& fixture, const lwe_scene_ta
 	lwe_scene* handle;
 	unsigned calls = 0;
 	unsigned initializerCalls = 0;
+	unsigned alphaInitializerCalls = 0;
+	unsigned oscillatorInitializerCalls = 0;
+	unsigned positionOscillatorInitializerCalls = 0;
 	unsigned positionCalls = 0;
 	unsigned radialVelocityCalls = 0;
 	unsigned expectedPositionKind = LWE_PARTICLE_INIT_BOX_POSITION;
@@ -208,6 +216,7 @@ void checkExternalParticleEvaluation (const Fixture& fixture, const lwe_scene_ta
 	unsigned rotationCalls = 0;
 	unsigned curveCalls = 0;
 	unsigned oscillationCalls = 0;
+	unsigned positionOscillationCalls = 0;
     } state { scene.handle };
     lwe_scene_particle_evaluator_v1 evaluator {
 	.struct_size = sizeof evaluator,
@@ -309,11 +318,22 @@ void checkExternalParticleEvaluation (const Fixture& fixture, const lwe_scene_ta
 	    auto& state = *static_cast<State*> (userdata);
 	    assert (lwe_scene_resize (state.handle, width, height) == LWE_FAILED);
 	    assert (state.curveCalls == 1 && count == 1 && rows[0].age == step);
+	    if (input->kind == LWE_PARTICLE_OSCILLATE_POSITION) {
+		assert (state.oscillationCalls == 1 && state.positionOscillatorInitializerCalls == 3);
+		for (int axis = 0; axis < 3; ++axis) {
+		    assert (rows[0].frequency[axis] == 4 + axis);
+		    assert (rows[0].amplitude[axis] == 0.25f + axis * 0.125f);
+		    assert (rows[0].phase[axis] == 0.5f + axis);
+		    rows[0].value[axis] = 0;
+		}
+		++state.positionOscillationCalls;
+		return LWE_OK;
+	    }
 	    assert (input->kind == LWE_PARTICLE_OSCILLATE_SCALAR);
 	    assert (input->scale_min == 0.5f && input->scale_max == 1.5f);
-	    assert (rows[0].frequency[0] == 2 && rows[0].amplitude[0] == 24.0f);
+	    assert (rows[0].frequency[0] == 2 && rows[0].amplitude[0] == 24.0f && rows[0].phase[0] == 0.25f);
 	    ++state.oscillationCalls;
-	    rows[0].value[0] = 26.0f;
+	    rows[0].value[0] = 40.0f;
 	    return LWE_OK;
 	},
 	.events = [] (void*, uint32_t, lwe_scene_particle_event_row*, uint32_t,
@@ -323,8 +343,39 @@ void checkExternalParticleEvaluation (const Fixture& fixture, const lwe_scene_ta
 	.initialize = [] (void* userdata, const lwe_scene_particle_initializer* input, float (*value)[3]) -> lwe_status {
 	    auto& state = *static_cast<State*> (userdata);
 	    assert (lwe_scene_resize (state.handle, width, height) == LWE_FAILED);
+	    if (input->kind == LWE_PARTICLE_INIT_PRODUCT) {
+		if (input->multiplier[1] == 1) {
+		    for (int axis = 0; axis < 3; ++axis) {
+			assert (input->sample[axis] >= 0 && input->sample[axis] < 1);
+		    }
+		    if (input->min[0] == 4) {
+			assert (input->max[0] == 6 && input->min[1] == 0.25f && input->max[1] == 0.75f);
+			assert (input->min[2] == -1 && input->max[2] > 6.5f && input->max[2] < 7);
+			const auto axis = state.positionOscillatorInitializerCalls++;
+			assert (axis < 3);
+			(*value)[0] = 4 + axis;
+			(*value)[1] = 0.25f + axis * 0.125f;
+			(*value)[2] = 0.5f + axis;
+			return LWE_OK;
+		    }
+		    assert (input->min[0] == 2 && input->max[0] == 2);
+		    assert (input->min[1] == 0.5f && input->max[1] == 1.5f);
+		    assert (input->max[2] > 6.0f);
+		    ++state.oscillatorInitializerCalls;
+		    (*value)[0] = 2;
+		    (*value)[1] = 1;
+		    (*value)[2] = 0.25f;
+		    return LWE_OK;
+		}
+		assert (input->sample[0] >= 0 && input->sample[0] < 1);
+		assert (input->min[0] == 0.75f && input->max[0] == 0.25f && input->multiplier[0] == 1);
+		++state.alphaInitializerCalls;
+		(*value)[0] = 1;
+		return LWE_OK;
+	    }
 	    if (input->kind == LWE_PARTICLE_INIT_RADIAL_VELOCITY) {
-		assert (input->sample[0] == 16);
+		assert (input->sample[0] >= 0 && input->sample[0] < 1);
+		assert (input->min[0] == 16 && input->max[0] == 16);
 		for (int axis = 0; axis < 3; ++axis) {
 		    assert (input->position[axis] == 0);
 		    (*value)[axis] = axis == 1 ? 16 : 0;
@@ -369,6 +420,8 @@ void checkExternalParticleEvaluation (const Fixture& fixture, const lwe_scene_ta
     assert (scene.draw (target, bands) == empty + 2);
     assert (state.calls == 2);
     assert (state.initializerCalls == 1 && state.positionCalls == 1);
+    assert (state.alphaInitializerCalls == 1);
+    assert (state.oscillatorInitializerCalls == 1);
     assert (state.ageCalls == 1);
     assert (state.attractCalls == 1);
     assert (state.movementCalls == 1);
@@ -377,11 +430,12 @@ void checkExternalParticleEvaluation (const Fixture& fixture, const lwe_scene_ta
     assert (state.rotationCalls == 1);
     assert (state.curveCalls == 1);
     assert (state.oscillationCalls == 1);
+    assert (state.positionOscillationCalls == 1);
     assert (pixel (target, 80, 48) == background);
     assert (pixel (target, 112, 48) == white);
-    // The oscillation's output reaches x=129 at 45 degrees, unlike the curve's 24px square.
-    assert (pixel (target, 129, 48) == white);
-    assert (pixel (target, 121, 57) == background);
+    // The rotated 40px sprite covers this point after oscillation, outside the 24px curve result.
+    assert (pixel (target, 132, 48) == white);
+    assert (pixel (target, 128, 64) == background);
 
     emitter["instantaneous"] = 1;
     emitter["rate"] = 0;
@@ -810,8 +864,9 @@ void checkRandomSpritePhaseStaysFixed (const Fixture& fixture, const lwe_scene_t
     particle["emitter"] = json::array ();
     particle["animationmode"] = "randomframe";
     particle["maxcount"] = rows * columns;
+    // Keep the sampled pixels inside the sprites after the framebuffer is filtered.
     particle["initializer"] = json::array (
-	{ { { "name", "sizerandom" }, { "min", 6 }, { "max", 6 } },
+	{ { { "name", "sizerandom" }, { "min", 8 }, { "max", 8 } },
 	  { { "name", "lifetimerandom" }, { "min", 0.5 }, { "max", 0.5 } } }
     );
     for (int row = 0; row < rows; ++row) {

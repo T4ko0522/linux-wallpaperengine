@@ -153,7 +153,6 @@ FIELD(lwe_scene_particle_initializer, position, float (*)[3]);
 FIELD(lwe_scene_particle_initializer, forward, float (*)[3]);
 FIELD(lwe_scene_particle_initializer, right, float (*)[3]);
 FIELD(lwe_scene_particle_initializer, exponent, float*);
-FIELD(lwe_scene_particle_initializer, phase, float*);
 FIELD(lwe_scene_particle_initializer, time_offset, float*);
 FIELD(lwe_scene_particle_initializer, scale, float*);
 FIELD(lwe_scene_particle_initializer, angle, float*);
