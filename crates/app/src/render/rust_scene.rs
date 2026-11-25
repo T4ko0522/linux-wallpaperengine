@@ -5,6 +5,7 @@ use super::{
         self, Pass, PassGeometry, PassTarget, PreparedPasses, StyleUniform, TextureInput,
         VisibilityBinding,
     },
+    particle_layer::{self, ParticleClock},
     puppet_draw::{DrawPuppet, PreparedPuppet},
     scene_geometry::{
         IDENTITY, LayerGeometry, OUTPUT_QUAD, copy_projection, image_alignment, layer_geometry,
@@ -111,6 +112,7 @@ enum LayerInput {
         alignment: [f32; 2],
     },
     Text,
+    Particle,
     Base,
 }
 
@@ -140,6 +142,7 @@ struct PreparedLayer {
     geometry: LayerGeometry,
     style: LayerStyle,
     puppet: Option<PreparedPuppet>,
+    particle_vertices: Option<[[f32; 7]; 6]>,
 }
 
 impl std::fmt::Debug for PreparedRustScene {
@@ -414,8 +417,7 @@ impl PreparedRustScene {
                         return Ok(None);
                     };
                     let metadata = &model.document().input;
-                    if image.instance_texture_patch.is_some()
-                        || metadata.solidlayer
+                    if metadata.solidlayer
                         || metadata.fullscreen
                         || metadata.passthrough
                         || metadata.nopadding
@@ -516,6 +518,10 @@ impl PreparedRustScene {
                     object_tracks.alpha = value;
                     LayerInput::Text
                 }
+                ObjectAssetLinks::ParticleInline { .. } => {
+                    animated = true;
+                    LayerInput::Particle
+                }
                 _ => return Ok(None),
             };
             layer_inputs.push(layer);
@@ -578,6 +584,39 @@ impl PreparedRustScene {
             let opacity = frame.objects()[slot].alpha();
             let (size, geometry, style) = match layer_inputs[slot] {
                 LayerInput::Base => continue,
+                LayerInput::Particle => {
+                    if artifacts.len() == MAX_IMAGE_PASSES {
+                        return Ok(None);
+                    }
+                    let Some(particle) = particle_layer::prepare(graph, slot, sources, read, cpu)?
+                    else {
+                        return Ok(None);
+                    };
+                    artifacts.push(particle.program);
+                    images.push(PreparedLayer {
+                        passes: vec![Pass {
+                            target: None,
+                            enabled_by: None,
+                            inputs: [None; image_passes::TEXTURE_UNITS],
+                            blending: particle.blending,
+                        }],
+                        assets: Vec::new(),
+                        layer_start: layers.len(),
+                        slot,
+                        transform,
+                        size: [0.0; 2],
+                        glyph: None,
+                        geometry: LayerGeometry::Text,
+                        style: LayerStyle {
+                            rgba: [1.0; 4],
+                            brightness: 1.0,
+                            opacity,
+                        },
+                        puppet: None,
+                        particle_vertices: Some(particle.vertices),
+                    });
+                    continue;
+                }
                 LayerInput::Image {
                     size,
                     rgba,
@@ -637,6 +676,7 @@ impl PreparedRustScene {
                             opacity,
                         },
                         puppet: None,
+                        particle_vertices: None,
                     });
                     continue;
                 }
@@ -786,6 +826,7 @@ impl PreparedRustScene {
                 geometry,
                 style,
                 puppet,
+                particle_vertices: None,
             });
         }
         let Some(bytes) = assets.iter().try_fold(0usize, |total, name| {
@@ -901,6 +942,7 @@ struct DrawPass {
     style_uniforms: Vec<(StyleUniform, NativeUniformLocation)>,
     position: u32,
     uv: Option<u32>,
+    particle_uv: Option<u32>,
 }
 
 impl DrawPass {
@@ -916,6 +958,7 @@ impl DrawPass {
         let reflection = completed.reflection();
         let mut position = None;
         let mut uv = None;
+        let mut particle_uv = None;
         let mut matrix = None;
         let mut samplers = Vec::new();
         let mut texture0_resolution = None;
@@ -927,6 +970,7 @@ impl DrawPass {
             match (connection.storage, connection.name.as_str()) {
                 (ProgramStorage::Attribute, "a_Position") => position = Some(location),
                 (ProgramStorage::Attribute, "a_TexCoord") => uv = Some(location),
+                (ProgramStorage::Attribute, "a_TexCoordVec4") => particle_uv = Some(location),
                 (ProgramStorage::Uniform, "g_ModelViewProjectionMatrix") => matrix = Some(uniform),
                 (ProgramStorage::Uniform, "g_TextColor") => text_color = Some(uniform),
                 (ProgramStorage::Uniform, "g_Texture0Resolution") => {
@@ -960,6 +1004,7 @@ impl DrawPass {
             style_uniforms,
             position: position.ok_or("Image program has no position attribute")?,
             uv,
+            particle_uv,
         })
     }
 }
@@ -978,6 +1023,8 @@ struct DrawLayer {
     style: LayerStyle,
     puppet: Option<DrawPuppet>,
     puppet_projection: [f32; 16],
+    particle: Option<ParticleClock>,
+    particle_visible: bool,
 }
 
 pub(super) struct RustScene {
@@ -1030,6 +1077,11 @@ impl RustScene {
                     .flatten()
                     .flat_map(f32::to_ne_bytes),
             );
+            if let Some(vertices) = image.particle_vertices {
+                bytes.truncate(vertex_start);
+                bytes.extend(vertices.into_iter().flatten().flat_map(f32::to_ne_bytes));
+                bytes.resize(vertex_start + IMAGE_VERTEX_BYTES, 0);
+            }
             let passes = image
                 .passes
                 .into_iter()
@@ -1060,6 +1112,10 @@ impl RustScene {
                 style: image.style,
                 puppet: None,
                 puppet_projection,
+                particle: image
+                    .particle_vertices
+                    .map(|_| ParticleClock::new(image.transform.visible)),
+                particle_visible: false,
             });
         }
         if material_leases.next().is_some() {
@@ -1266,6 +1322,13 @@ impl RustScene {
         for image in &mut self.images {
             let object = &frame.objects()[image.slot];
             let transform = *object.transform();
+            if transform.visible {
+                if let Some(particle) = &mut image.particle {
+                    let visible = particle.advance(time);
+                    changed |= visible != image.particle_visible;
+                    image.particle_visible = visible;
+                }
+            }
             if image.style.opacity != object.alpha() {
                 image.style.opacity = object.alpha();
                 changed = true;
@@ -1297,10 +1360,16 @@ impl RustScene {
             {
                 chunk.copy_from_slice(&value.to_ne_bytes());
             }
-            unsafe {
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vertices.unwrap().1));
-                gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, image.vertex_start as i32, &bytes);
-                gl.bind_buffer(glow::ARRAY_BUFFER, None);
+            if image.particle.is_none() {
+                unsafe {
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vertices.unwrap().1));
+                    gl.buffer_sub_data_u8_slice(
+                        glow::ARRAY_BUFFER,
+                        image.vertex_start as i32,
+                        &bytes,
+                    );
+                    gl.bind_buffer(glow::ARRAY_BUFFER, None);
+                }
             }
             compositor::check_gl(gl, "update Image timeline geometry")?;
             image.transform = transform;
@@ -1360,7 +1429,9 @@ impl RustScene {
             gl.clear_buffer_f32_slice(glow::COLOR, 0, &self.color);
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
-            for image in self.images.iter().filter(|image| image.transform.visible) {
+            for image in self.images.iter().filter(|image| {
+                image.transform.visible && (image.particle.is_none() || image.particle_visible)
+            }) {
                 for route in image_passes::route_passes(
                     image.passes.iter().map(|pass| &pass.route),
                     |binding| effect_enabled(binding, &self.properties, &self.effect_timelines),
@@ -1448,6 +1519,22 @@ impl RustScene {
                     if let Some(puppet) = puppet {
                         puppet.draw(gl, pass.position, pass.uv);
                         gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
+                    } else if let Some(uv) = pass.particle_uv {
+                        let offset = image.vertex_start as i32;
+                        gl.enable_vertex_attrib_array(pass.position);
+                        gl.enable_vertex_attrib_array(uv);
+                        gl.vertex_attrib_pointer_f32(
+                            pass.position,
+                            3,
+                            glow::FLOAT,
+                            false,
+                            28,
+                            offset,
+                        );
+                        gl.vertex_attrib_pointer_f32(uv, 4, glow::FLOAT, false, 28, offset + 12);
+                        gl.enable(glow::DEPTH_CLAMP);
+                        gl.draw_arrays(glow::TRIANGLES, 0, 6);
+                        gl.disable(glow::DEPTH_CLAMP);
                     } else {
                         set_quad(
                             gl,

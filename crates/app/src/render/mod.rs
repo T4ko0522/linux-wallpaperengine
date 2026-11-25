@@ -10,6 +10,7 @@ pub mod scene_backend;
 pub mod scene_clock;
 
 mod image_passes;
+mod particle_layer;
 mod puppet_draw;
 mod rust_scene;
 mod scene_audio;

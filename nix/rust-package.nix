@@ -24,10 +24,11 @@ pkgs.rustPlatform.buildRustPackage {
       let
         relative = lib.removePrefix (toString root + "/") (toString path);
         parts = lib.splitString "/" relative;
-        sceneFixtures = map (name: "tests/rewrite/fixtures/${name}") [
-          "authored-size"
-          "parented-text"
-          "puppet-effects"
+        sceneFixtures = [
+          "tests/abi/fixtures/particle"
+          "tests/rewrite/fixtures/authored-size"
+          "tests/rewrite/fixtures/parented-text"
+          "tests/rewrite/fixtures/puppet-effects"
         ];
         bloomAssets = "src/WallpaperEngine/Assets/resources";
       in
@@ -51,6 +52,8 @@ pkgs.rustPlatform.buildRustPackage {
           "${bloomAssets}/bloom_material.json"
           "${bloomAssets}/bloom_model.json"
           "tests"
+          "tests/abi"
+          "tests/abi/fixtures"
           "tests/rewrite"
           "tests/rewrite/fixtures"
         ]
