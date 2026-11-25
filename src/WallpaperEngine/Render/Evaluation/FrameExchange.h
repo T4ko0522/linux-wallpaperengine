@@ -141,12 +141,19 @@ struct ImportedParticleSheetRow {
     ImportedParticleSheet sheet;
 };
 
+struct ImportedBloomImage {
+    Data::Model::ObjectData common;
+    Data::Parsers::ImportedImage image;
+    std::vector<Data::Parsers::ImportedImageEffect> effects;
+};
+
 struct ImportedSceneAssets {
     std::vector<ImportedPuppetMesh> meshes;
     std::optional<ImportedObjectOrder> order;
     std::vector<ImportedParticleSheetRow> particleSheets;
     std::optional<std::vector<Data::Parsers::ImportedImageModel>> imageModels;
     std::optional<Data::Parsers::ImportedImageModel> bloomModel;
+    std::optional<ImportedBloomImage> bloomImage;
     Data::Model::ImportedMaterials materials;
     Data::Model::ImportedEffects effects;
     std::optional<Data::Parsers::ImportedProject> project;

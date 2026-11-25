@@ -67,6 +67,8 @@ private:
     std::set<std::string> reusableParticles;
     std::set<const Data::Model::Property*> reprepareProperties;
     Data::Model::ObjectUniquePtr bloom;
+    glm::vec2 bloomRelativeSize { 1.0f };
+    glm::vec3 bloomRelativeOrigin { 0.5f, 0.5f, 0.0f };
     size_t sourceBytes = 0;
     bool scriptedSelector = false;
 };

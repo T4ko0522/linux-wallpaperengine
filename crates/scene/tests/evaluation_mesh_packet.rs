@@ -298,11 +298,12 @@ fn prepares_builtin_bloom_effect_and_external_materials() {
         .unwrap()
         .encode(&cancel)
         .unwrap();
-    assert_eq!(u16::from_le_bytes([packet[4], packet[5]]), 20);
+    assert_eq!(u16::from_le_bytes([packet[4], packet[5]]), 23);
     for name in [
         "effects/wpenginelinux/bloomeffect.json",
         "materials/wpenginelinux.json",
         "materials/util/combine.json",
+        "bloomimagewpenginelinux",
     ] {
         assert!(
             packet
@@ -327,7 +328,96 @@ fn prepares_builtin_bloom_effect_and_external_materials() {
         .unwrap()
         .encode(&cancel)
         .unwrap();
-    assert_ne!(u16::from_le_bytes([packet[4], packet[5]]), 20);
+    assert_ne!(u16::from_le_bytes([packet[4], packet[5]]), 23);
+}
+
+#[test]
+fn generated_bloom_image_can_be_planned_after_scene_and_material_inputs_are_removed() {
+    use legacy_scene::{Plan, PlanOptions, Text};
+    use wallpaperengine_scene::{
+        evaluation::prepare_project_asset_packet,
+        input::{ProjectKind, ProjectMetadata},
+    };
+
+    let fixture = Fixture::new();
+    fixture.put(
+        "project.json",
+        json!({"type":"scene", "file":"scene.json", "title":"Generated bloom"}),
+    );
+    fixture.put(
+        "scene.json",
+        json!({
+            "camera":{"center":"0 0 0","eye":"0 0 1","up":"0 1 0"},
+            "general": {
+                "bloom": true, "bloomstrength": 0.75, "bloomthreshold": 0.25,
+                "orthogonalprojection":{"width":160,"height":96}
+            },
+            "objects":[{"id":3}]
+        }),
+    );
+    fs::create_dir_all(fixture.0.join("materials/util")).unwrap();
+    fs::create_dir_all(fixture.0.join("shaders")).unwrap();
+    for shader in [
+        "genericimage2",
+        "downsample_quarter_bloom",
+        "downsample_eighth_blur_v",
+        "blur_h_bloom",
+        "combine",
+    ] {
+        if shader != "genericimage2" {
+            fixture.put(
+                &format!("materials/util/{shader}.json"),
+                json!({"passes":[{"shader":shader}]}),
+            );
+        }
+        fs::write(
+            fixture.0.join(format!("shaders/{shader}.vert")),
+            include_str!("../../../tests/rewrite/fixtures/authored-size/shaders/rectangle.vert"),
+        )
+        .unwrap();
+        fs::write(
+            fixture.0.join(format!("shaders/{shader}.frag")),
+            "void main() { gl_FragColor = vec4(1.0); }",
+        )
+        .unwrap();
+    }
+    let graph = fixture.load_graph();
+    let cancel = AtomicBool::new(false);
+    let evaluator = SceneFrameEvaluator::compile(&graph, IDENTITY, limits(), &cancel).unwrap();
+    let project = ProjectMetadata {
+        kind: ProjectKind::Scene,
+        title: "Generated bloom".into(),
+        file: "scene.json".into(),
+        workshop_id: None,
+        supports_audio_processing: false,
+        properties: Vec::new(),
+    };
+    let packet = prepare_project_asset_packet(&graph, &evaluator, &[], &project, &cancel)
+        .unwrap()
+        .encode(&cancel)
+        .unwrap();
+    let directory = Text::new(fixture.0.to_str().unwrap()).unwrap();
+    let options = PlanOptions {
+        generation: GENERATION,
+        project_directory: directory,
+        assets_directory: directory,
+        properties: &[],
+    };
+    let reference = Plan::create(&options).unwrap();
+    fs::remove_file(fixture.0.join("scene.json")).unwrap();
+    fs::remove_dir_all(fixture.0.join("materials")).unwrap();
+    let plan = Plan::create_with_meshes(&options, &packet).unwrap();
+    assert_eq!(plan.count().unwrap(), 6);
+    for index in 0..6 {
+        let actual: serde_json::Value =
+            serde_json::from_str(&plan.variant(index).unwrap()).unwrap();
+        let expected: serde_json::Value =
+            serde_json::from_str(&reference.variant(index).unwrap()).unwrap();
+        assert_eq!(actual, expected);
+    }
+    let variant: serde_json::Value = serde_json::from_str(&plan.variant(1).unwrap()).unwrap();
+    assert_eq!(variant["pass_id"], "object/-1/base/0");
+    assert_eq!(variant["shader"], "genericimage2");
 }
 
 impl Drop for Fixture {

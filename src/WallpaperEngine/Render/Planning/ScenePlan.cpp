@@ -4,6 +4,7 @@
 #include "PassInputs.h"
 #include "TextPlan.h"
 #include "TextureAsset.h"
+#include "WallpaperEngine/Data/Parsers/ObjectParser.h"
 #include "WallpaperEngine/Render/Shaders/Shader.h"
 #include <set>
 #include <stdexcept>
@@ -210,10 +211,24 @@ ScenePlan::ScenePlan (
 	addObject (*object, scene.project, imageTextureFormats, std::move (puppet));
     }
     if (scene.camera.bloom.enabled->value->getBool ()) {
-	bloom = bloomObject (
-	    scene, scene.camera.projection.width, scene.camera.projection.height,
-	    imported && imported->bloomModel ? &*imported->bloomModel : nullptr
-	);
+	if (imported && imported->bloomImage) {
+	    auto& definition = *imported->bloomImage;
+	    const glm::vec2 extent { scene.camera.projection.width, scene.camera.projection.height };
+	    bloomRelativeSize = definition.image.data.size;
+	    bloomRelativeOrigin = definition.common.origin->value->getVec3 ();
+	    definition.image.data.size = bloomRelativeSize * extent;
+	    definition.common.origin->value = std::make_unique<DynamicValue> (
+		glm::vec3 (bloomRelativeOrigin.x * extent.x, bloomRelativeOrigin.y * extent.y, bloomRelativeOrigin.z)
+	    );
+	    bloom = Data::Parsers::ObjectParser::importImage (
+		definition.image, std::move (definition.common), *imported->bloomModel, scene.project, definition.effects
+	    );
+	} else {
+	    bloom = bloomObject (
+		scene, scene.camera.projection.width, scene.camera.projection.height,
+		imported && imported->bloomModel ? &*imported->bloomModel : nullptr
+	    );
+	}
 	// The generated passes own their UserSettings but use the live scene values.
 	for (const auto& effect : bloom->as<Image> ()->effects) {
 	    for (const auto& pass : effect->passOverrides) {
@@ -274,8 +289,11 @@ const ImageEffectPassOverride& ScenePlan::particleOverride (const std::string& p
 Object* ScenePlan::bloomForSize (uint32_t width, uint32_t height) const {
     if (bloom) {
 	auto* image = bloom->as<Image> ();
-	image->size = glm::vec2 (width, height);
-	image->origin->value->update (glm::vec3 (width / 2.0f, height / 2.0f, 0.0f), DynamicValue::Initialization);
+	image->size = bloomRelativeSize * glm::vec2 (width, height);
+	image->origin->value->update (
+	    glm::vec3 (bloomRelativeOrigin.x * width, bloomRelativeOrigin.y * height, bloomRelativeOrigin.z),
+	    DynamicValue::Initialization
+	);
     }
     return bloom.get ();
 }

@@ -959,7 +959,7 @@ ImportedSceneAssets decodePuppetMeshes (
     const auto flags = reader.unsignedValue<uint16_t> ();
     constexpr uint16_t effectVisibilityClocks = 1 << 13;
     if (!std::ranges::equal (name, puppetMeshMagic)
-	|| packetVersion < 1 || packetVersion > 22
+	|| packetVersion < 1 || packetVersion > 23
 	|| (flags & ~(separateRenderOrderFlag | effectVisibilityClocks))
 	    > (packetVersion == 1 ? 0 : packetVersion < 18 ? 0x7ff : 0xfff)
 	|| ((flags & effectVisibilityClocks) && (packetVersion < 14 || !(flags & 512)))
@@ -1707,7 +1707,7 @@ ImportedSceneAssets decodePuppetMeshes (
 	    }
 	}
     }
-    if (!(flags & (2 | nativeUploadFormatFlag)) && checked.remaining () != 0) {
+    if (!(flags & (2 | nativeUploadFormatFlag)) && !(packetVersion >= 23 && result.bloomModel) && checked.remaining () != 0) {
 	throw std::runtime_error ("imported puppet mesh packet has trailing bytes");
     }
     const auto usedIds = std::span (ids).first (count);
@@ -1808,6 +1808,26 @@ ImportedSceneAssets decodePuppetMeshes (
     }
     if (!textureSegments.empty ()) {
 	throw std::runtime_error ("imported TEX has trailing segments");
+    }
+    if (packetVersion >= 23 && result.bloomModel) {
+	const Data::Model::Properties properties;
+	const auto setting = [&] { return readSceneSetting (reader, properties, true); };
+	Data::Model::ObjectData common {
+	    .id = reader.i32 (), .name = sceneText (reader),
+	    .origin = setting (), .groupScale = setting (), .groupAngles = setting (), .groupVisible = setting (),
+	};
+	auto effects = readImageEffects (reader, properties, false);
+	auto image = readImage (reader, properties);
+	if (common.id != -1 || image.model != result.bloomModel->filename || effects.size () != 1
+	    || effects.front ().file != "effects/wpenginelinux/bloomeffect.json"
+	    || !image.data.animationLayers.empty ()
+	    || std::ranges::any_of (effects.front ().passes, [] (const auto& pass) {
+		   return pass->constants.size () != 2 || !pass->constants.contains ("bloomstrength")
+		       || !pass->constants.contains ("bloomthreshold");
+	       })) {
+	    throw std::runtime_error ("invalid imported Bloom image");
+	}
+	result.bloomImage.emplace (std::move (common), std::move (image), std::move (effects));
     }
     if (reader.remaining () != 0) {
 	throw std::runtime_error ("imported puppet mesh packet has trailing bytes");

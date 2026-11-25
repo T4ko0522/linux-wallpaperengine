@@ -19,7 +19,7 @@ const PARTICLE_SHEET_FORMAT_VERSION: u16 = 16;
 const PUPPET_CLOCK_VERSION: u16 = 17;
 const IMAGE_FORMAT_VERSION: u16 = 18;
 const DEFERRED_IMAGE_VERSION: u16 = 19;
-const GENERATED_BLOOM_VERSION: u16 = 20;
+const GENERATED_BLOOM_IMAGE_VERSION: u16 = 23;
 const CAMERA_ZOOM_VERSION: u16 = 21;
 const GENERAL_ZOOM_VERSION: u16 = 22;
 const PARTICLE_SHEETS: u16 = 1;
@@ -93,6 +93,7 @@ pub struct MeshPacketPlan<'a> {
     model_rows: u32,
     materials: Vec<u8>,
     effects: Vec<u8>,
+    generated_bloom: Vec<u8>,
     project: Vec<u8>,
     scene_settings: Vec<u8>,
     scene_objects: Vec<u8>,
@@ -162,12 +163,12 @@ impl MeshPacketPlan<'_> {
         packet.extend_from_slice(b"LWMP");
         let deferred_images = self.image_textures.is_some_and(has_deferred_images);
         let sheet_formats = self.has_sheet_formats() || deferred_images;
-        let version = if self.general_zoom {
+        let version = if !self.generated_bloom.is_empty() {
+            GENERATED_BLOOM_IMAGE_VERSION
+        } else if self.general_zoom {
             GENERAL_ZOOM_VERSION
         } else if self.camera_zoom {
             CAMERA_ZOOM_VERSION
-        } else if self.graph.generated_bloom().is_some() {
-            GENERATED_BLOOM_VERSION
         } else if deferred_images {
             DEFERRED_IMAGE_VERSION
         } else if self.native_upload_formats.is_some() {
@@ -381,6 +382,7 @@ impl MeshPacketPlan<'_> {
                 packet.extend_from_slice(&(*format as u32).to_le_bytes());
             }
         }
+        packet.extend_from_slice(&self.generated_bloom);
         debug_assert_eq!(packet.len(), self.encoded_bytes);
         Ok(packet)
     }
@@ -635,6 +637,7 @@ fn encode_project(
 
 fn encode_scene_settings(
     scene: &SceneSettings,
+    generated_bloom: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, MeshPacketError> {
     let mut packet = Vec::new();
@@ -673,6 +676,10 @@ fn encode_scene_settings(
     }
     if let Some(zoom) = &general.zoom {
         encode_scene_setting(&mut packet, zoom, cancel)?;
+    } else if generated_bloom {
+        // v23 includes the v22 general zoom field, whose absent value is 1.
+        write_word(&mut packet, 3)?;
+        append_document_bytes(&mut packet, &1.0f32.to_le_bytes())?;
     }
     Ok(packet)
 }
@@ -692,6 +699,106 @@ fn encode_texture_map(
         write_name(packet, name.as_bytes())?;
     }
     Ok(())
+}
+
+fn encode_image_effects(
+    packet: &mut Vec<u8>,
+    effects: &[crate::input::ImageEffectReference],
+    evaluator: Option<(&SceneFrameEvaluator<'_>, i32)>,
+    cancel: &AtomicBool,
+) -> Result<(), MeshPacketError> {
+    write_word(packet, effects.len())?;
+    for (index, effect) in effects.iter().enumerate() {
+        checkpoint(cancel)?;
+        append_document_bytes(packet, &effect.id.to_le_bytes())?;
+        write_name(packet, effect.name.as_bytes())?;
+        write_name(packet, effect.file_reference.as_bytes())?;
+        let index = u32::try_from(index).map_err(|_| MeshPacketError::LimitExceeded)?;
+        let has_keys = evaluator
+            .is_some_and(|(evaluator, id)| evaluator.has_effect_visibility_timeline(id, index));
+        encode_scene_setting_with_keys(packet, &effect.visible, has_keys, cancel)?;
+        write_word(packet, effect.passes.len())?;
+        for pass in &effect.passes {
+            checkpoint(cancel)?;
+            append_document_bytes(packet, &pass.id.to_le_bytes())?;
+            write_word(packet, pass.combos.len())?;
+            for (name, value) in &pass.combos {
+                checkpoint(cancel)?;
+                write_name(packet, name.as_bytes())?;
+                append_document_bytes(packet, &value.to_le_bytes())?;
+            }
+            encode_setting_map(packet, &pass.constants, cancel)?;
+            for textures in [&pass.textures, &pass.user_textures] {
+                encode_texture_map(packet, textures, cancel)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn encode_image(
+    packet: &mut Vec<u8>,
+    image: &crate::input::ImagePayload,
+    cancel: &AtomicBool,
+) -> Result<(), MeshPacketError> {
+    write_name(packet, image.model_reference.as_bytes())?;
+    for setting in [
+        &image.scale,
+        &image.angles,
+        &image.visible,
+        &image.alpha,
+        &image.color,
+    ] {
+        encode_scene_setting(packet, setting, cancel)?;
+    }
+    write_name(packet, image.alignment.as_bytes())?;
+    for setting in [
+        &image.size,
+        &image.parallax_depth,
+        &image.color_blend_mode,
+        &image.brightness,
+    ] {
+        encode_scene_setting(packet, setting, cancel)?;
+    }
+    write_word(packet, image.animation_layers.len())?;
+    for layer in &image.animation_layers {
+        checkpoint(cancel)?;
+        append_document_bytes(packet, &layer.id.to_le_bytes())?;
+        write_word(packet, usize::from(layer.additive))?;
+        for setting in [&layer.rate, &layer.visible, &layer.blend, &layer.animation] {
+            encode_scene_setting(packet, setting, cancel)?;
+        }
+    }
+    if let Some(patch) = &image.instance_texture_patch {
+        for textures in [&patch.textures, &patch.user_textures] {
+            encode_texture_map(packet, textures, cancel)?;
+        }
+    } else {
+        write_word(packet, 0)?;
+        write_word(packet, 0)?;
+    }
+    Ok(())
+}
+
+fn encode_generated_bloom(
+    graph: &SceneAssetGraph,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, MeshPacketError> {
+    let (common, image) = graph.generated_bloom_image();
+    let mut packet = Vec::new();
+    append_document_bytes(&mut packet, &common.id.to_le_bytes())?;
+    write_name(&mut packet, common.name.as_bytes())?;
+    for setting in [
+        &common.origin,
+        &common.scale,
+        &common.angles,
+        &common.visible,
+    ] {
+        encode_scene_setting(&mut packet, setting, cancel)?;
+    }
+    encode_image_effects(&mut packet, &image.effects, None, cancel)?;
+    encode_image(&mut packet, &image, cancel)?;
+    Ok(packet)
 }
 
 fn encode_scene_objects(
@@ -736,31 +843,7 @@ fn encode_scene_objects(
         let effects = object
             .image()
             .map_or(&[][..], |image| image.effects.as_slice());
-        write_word(&mut packet, effects.len())?;
-        for (index, effect) in effects.iter().enumerate() {
-            checkpoint(cancel)?;
-            append_document_bytes(&mut packet, &effect.id.to_le_bytes())?;
-            write_name(&mut packet, effect.name.as_bytes())?;
-            write_name(&mut packet, effect.file_reference.as_bytes())?;
-            let index = u32::try_from(index).map_err(|_| MeshPacketError::LimitExceeded)?;
-            let has_keys = evaluator.has_effect_visibility_timeline(common.id, index);
-            encode_scene_setting_with_keys(&mut packet, &effect.visible, has_keys, cancel)?;
-            write_word(&mut packet, effect.passes.len())?;
-            for pass in &effect.passes {
-                checkpoint(cancel)?;
-                append_document_bytes(&mut packet, &pass.id.to_le_bytes())?;
-                write_word(&mut packet, pass.combos.len())?;
-                for (name, value) in &pass.combos {
-                    checkpoint(cancel)?;
-                    write_name(&mut packet, name.as_bytes())?;
-                    append_document_bytes(&mut packet, &value.to_le_bytes())?;
-                }
-                encode_setting_map(&mut packet, &pass.constants, cancel)?;
-                for textures in [&pass.textures, &pass.user_textures] {
-                    encode_texture_map(&mut packet, textures, cancel)?;
-                }
-            }
-        }
+        encode_image_effects(&mut packet, effects, Some((evaluator, common.id)), cancel)?;
         let text = object.text();
         write_word(&mut packet, usize::from(text.is_some()))?;
         if let Some(text) = text {
@@ -782,42 +865,7 @@ fn encode_scene_objects(
         let image = object.image();
         write_word(&mut packet, usize::from(image.is_some()))?;
         if let Some(image) = image {
-            write_name(&mut packet, image.model_reference.as_bytes())?;
-            for setting in [
-                &image.scale,
-                &image.angles,
-                &image.visible,
-                &image.alpha,
-                &image.color,
-            ] {
-                encode_scene_setting(&mut packet, setting, cancel)?;
-            }
-            write_name(&mut packet, image.alignment.as_bytes())?;
-            for setting in [
-                &image.size,
-                &image.parallax_depth,
-                &image.color_blend_mode,
-                &image.brightness,
-            ] {
-                encode_scene_setting(&mut packet, setting, cancel)?;
-            }
-            write_word(&mut packet, image.animation_layers.len())?;
-            for layer in &image.animation_layers {
-                checkpoint(cancel)?;
-                append_document_bytes(&mut packet, &layer.id.to_le_bytes())?;
-                write_word(&mut packet, usize::from(layer.additive))?;
-                for setting in [&layer.rate, &layer.visible, &layer.blend, &layer.animation] {
-                    encode_scene_setting(&mut packet, setting, cancel)?;
-                }
-            }
-            if let Some(patch) = &image.instance_texture_patch {
-                for textures in [&patch.textures, &patch.user_textures] {
-                    encode_texture_map(&mut packet, textures, cancel)?;
-                }
-            } else {
-                write_word(&mut packet, 0)?;
-                write_word(&mut packet, 0)?;
-            }
+            encode_image(&mut packet, image, cancel)?;
         }
         let sound = object.sound();
         write_word(&mut packet, usize::from(sound.is_some()))?;
@@ -1738,6 +1786,7 @@ fn prepare_asset_packet<'a>(
         model_rows: 0,
         materials: Vec::new(),
         effects: Vec::new(),
+        generated_bloom: Vec::new(),
         project: Vec::new(),
         scene_settings: Vec::new(),
         scene_objects: Vec::new(),
@@ -1877,6 +1926,12 @@ fn prepare_asset_packet<'a>(
     }
     if let Some((model, _)) = graph.generated_bloom() {
         plan.measure_model(model)?;
+        plan.generated_bloom = encode_generated_bloom(graph, cancel)?;
+        plan.encoded_bytes = checked_size(plan.encoded_bytes, [plan.generated_bloom.len()])?;
+        plan.native_mesh_bytes = checked_size(
+            plan.native_mesh_bytes,
+            [product(plan.generated_bloom.len(), 8)?],
+        )?;
     }
     if plan.model_rows != 0 {
         plan.encoded_bytes = checked_size(plan.encoded_bytes, [4])?;
@@ -1909,7 +1964,8 @@ pub fn prepare_project_asset_packet<'a>(
     }
     let mut plan = prepare_asset_packet(graph, evaluator, cancel)?;
     plan.general_zoom = graph.input().settings.general.zoom.is_some();
-    plan.camera_zoom = plan.general_zoom
+    plan.camera_zoom = !plan.generated_bloom.is_empty()
+        || plan.general_zoom
         || graph
             .input()
             .objects
@@ -1917,7 +1973,11 @@ pub fn prepare_project_asset_packet<'a>(
             .any(|object| object.camera_zoom().is_some());
     let mut plan = plan.with_particle_sheets(sheets, cancel)?;
     plan.project = encode_project(project, cancel)?;
-    plan.scene_settings = encode_scene_settings(&graph.input().settings, cancel)?;
+    plan.scene_settings = encode_scene_settings(
+        &graph.input().settings,
+        !plan.generated_bloom.is_empty(),
+        cancel,
+    )?;
     plan.effect_visibility_clocks = evaluator.has_effect_visibility_timelines();
     plan.scene_objects = encode_scene_objects(graph, evaluator, plan.camera_zoom, cancel)?;
     plan.particle_definitions = encode_particle_definitions(graph, cancel)?;

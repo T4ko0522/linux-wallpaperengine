@@ -235,6 +235,60 @@ impl SceneAssetGraph {
             .as_ref()
             .map(|(model, effect)| (model.as_ref(), effect.as_ref()))
     }
+    /// Generated layout is relative to the resolved scene projection. Native
+    /// planning applies that extent after automatic projection has been resolved.
+    pub(crate) fn generated_bloom_image(&self) -> (super::ObjectMetadata, super::ImagePayload) {
+        use super::{
+            ImageEffectPassOverride, ImageEffectReference, ImagePayload, ObjectMetadata,
+            UserSetting,
+        };
+        use glam::{Vec2, Vec3, Vec4};
+
+        let setting = UserSetting::default_value;
+        let common = ObjectMetadata {
+            id: -1,
+            name: "bloomimagewpenginelinux".into(),
+            dependencies: Vec::new(),
+            parent: None,
+            origin: setting(SettingValue::Vec3(Vec3::new(0.5, 0.5, 0.0))),
+            scale: setting(SettingValue::Vec3(Vec3::ONE)),
+            angles: setting(SettingValue::Vec3(Vec3::ZERO)),
+            visible: setting(SettingValue::Bool(true)),
+        };
+        let image = ImagePayload {
+            model_reference: BLOOM_MODEL.into(),
+            scale: setting(SettingValue::Vec3(Vec3::ONE)),
+            angles: setting(SettingValue::Vec3(Vec3::ZERO)),
+            visible: setting(SettingValue::Bool(true)),
+            alpha: setting(SettingValue::Float(1.0)),
+            color: setting(SettingValue::Vec4(Vec4::ONE)),
+            alignment: "center".into(),
+            size: setting(SettingValue::Vec2(Vec2::ONE)),
+            parallax_depth: setting(SettingValue::Vec2(Vec2::ZERO)),
+            color_blend_mode: setting(SettingValue::Int(0)),
+            brightness: setting(SettingValue::Float(1.0)),
+            effects: vec![ImageEffectReference {
+                id: 15_242_000,
+                name: String::new(),
+                visible: setting(SettingValue::Bool(true)),
+                file_reference: BLOOM_EFFECT.into(),
+                passes: (0..3)
+                    .map(|_| ImageEffectPassOverride {
+                        id: -1,
+                        combos: BTreeMap::new(),
+                        constants: ["bloomstrength", "bloomthreshold"]
+                            .map(|name| (name.into(), setting(SettingValue::Float(0.0))))
+                            .into(),
+                        textures: BTreeMap::new(),
+                        user_textures: BTreeMap::new(),
+                    })
+                    .collect(),
+            }],
+            animation_layers: Vec::new(),
+            instance_texture_patch: None,
+        };
+        (common, image)
+    }
     pub(crate) fn generated_materials(
         &self,
     ) -> impl Iterator<Item = &AssetDocument<MaterialMetadata>> {
