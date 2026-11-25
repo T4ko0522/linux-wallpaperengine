@@ -19,6 +19,7 @@ public:
     [[nodiscard]] std::shared_ptr<const TextureProvider> getTexture () const;
 
     [[nodiscard]] double getAnimationTime () const;
+    [[nodiscard]] std::span<const float> getAnimationDurations () const { return m_animationDurations; }
 
     void setup () override;
 
@@ -32,7 +33,7 @@ public:
 protected:
     void detectTexture ();
 
-    double m_animationTime = 0.0;
+    std::vector<float> m_animationDurations;
 
     std::shared_ptr<const TextureProvider> m_texture = nullptr;
     const Material& m_material;

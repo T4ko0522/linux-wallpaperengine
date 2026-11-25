@@ -418,6 +418,50 @@ void checkBackground (const GlContext& gl, int ticks) {
     );
 }
 
+void checkTextureAnimation (const fs::path& root, const GlContext& gl) {
+    const auto fixture = root / "tests/rewrite/fixtures/authored-size";
+    TemporaryProject project (fixture);
+    fs::copy_file (
+	root / "crates/scene/tests/fixtures/input_tex/original-compiler-two-sequences.tex",
+	project.path / "materials/rectangle.tex", fs::copy_options::overwrite_existing
+    );
+    struct State {
+	uint32_t selected = 2;
+	uint32_t calls = 0;
+	bool valid = true;
+    } state;
+    const auto callback = [] (void* userdata, double time, const float* cycle, uint32_t cycleCount, const float* frames,
+			      uint32_t frameCount, uint32_t* selected) -> lwe_status {
+	auto& state = *static_cast<State*> (userdata);
+	++state.calls;
+	state.valid = state.valid && time == 2.5 && cycleCount == 3 && frameCount == 3;
+	if (cycleCount == 3 && frameCount == 3) {
+	    state.valid = state.valid && cycle[0] == 1.0f && cycle[1] == 2.0f && cycle[2] == 2.0f
+		&& std::equal (cycle, cycle + 3, frames);
+	}
+	*selected = state.selected;
+	return LWE_OK;
+    };
+    const Scene scene (project.path, fixture);
+    expectStatus (
+	lwe_scene_set_texture_animation_evaluator_v1 (scene.handle, identity.generation + 1, callback, &state),
+	LWE_STALE_GENERATION
+    );
+    expectStatus (lwe_scene_set_texture_animation_evaluator_v1 (scene.handle, identity.generation, callback, &state));
+    expectStatus (
+	lwe_scene_set_texture_animation_evaluator_v1 (scene.handle, identity.generation, callback, &state), LWE_INVALID_ARGUMENT
+    );
+    scene.update (2.5f);
+    expectStatus (lwe_scene_render (scene.handle, &gl.target));
+    require (state.valid && state.calls != 0, "TEX duration tables were not passed to the evaluator");
+    state.selected = 3;
+    scene.update (2.5f);
+    expectStatus (lwe_scene_render (scene.handle, &gl.target), LWE_FAILED, "invalid external texture animation frame");
+    state.selected = UINT32_MAX;
+    scene.update (2.5f);
+    expectStatus (lwe_scene_render (scene.handle, &gl.target));
+}
+
 void checkImageAndFrames (const fs::path& project, const fs::path& assets, const GlContext& gl) {
     const Scene scene (project, assets);
     const std::array<Eval::ObjectLayout, 1> objects { { { 1, Eval::ObjectKind::Image, {}, {}, {} } } };
@@ -1524,11 +1568,17 @@ void checkLegacyStaticPuppet (const fs::path& project, const GlContext& gl) {
 
 int main (int argc, char** argv) {
     try {
-	require (argc == 2, "usage: scene-evaluation-live REPOSITORY_ROOT");
+	require (argc == 2 || (argc == 3 && std::string_view (argv[2]) == "texture-animation"),
+		 "usage: scene-evaluation-live REPOSITORY_ROOT [texture-animation]");
 	const fs::path root = argv[1];
 	const auto assets = root / "tests/rewrite/fixtures";
 	const auto projects = root / "tests/abi/fixtures/evaluation";
 	const GlContext gl;
+	checkTextureAnimation (root, gl);
+	if (argc == 3) {
+	    std::cout << "external TEX frame selection and invalid frame recovery verified\n";
+	    return EXIT_SUCCESS;
+	}
 	checkEffectThumbnail (assets / "authored-size", projects.parent_path () / "media/cover.ppm", gl);
 	checkImageAndFrames (projects / "scripted-image", assets / "authored-size", gl);
 	checkText (assets / "parented-text", gl);

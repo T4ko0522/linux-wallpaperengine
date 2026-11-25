@@ -9,6 +9,48 @@ pub(crate) type EffectVisibilityEvaluator =
     RefCell<Box<dyn FnMut(i32, u32, f32, bool) -> Result<Option<bool>, Error>>>;
 pub(crate) type ParticleAnimationEvaluator =
     fn(raw::ParticleAnimation, &mut [raw::ParticleAnimationRow]) -> bool;
+pub(crate) type TextureAnimationEvaluator = fn(f64, &[f32], &[f32]) -> Option<u32>;
+
+pub(crate) unsafe extern "C" fn evaluate_texture_animation(
+    userdata: *mut c_void,
+    time: f64,
+    cycle: *const f32,
+    cycle_count: u32,
+    frames: *const f32,
+    frame_count: u32,
+    selected: *mut u32,
+) -> i32 {
+    if userdata.is_null()
+        || selected.is_null()
+        || (cycle.is_null() && cycle_count != 0)
+        || (frames.is_null() && frame_count != 0)
+    {
+        return raw::INVALID_ARGUMENT;
+    }
+    let evaluate = unsafe { *userdata.cast::<TextureAnimationEvaluator>() };
+    let cycle = if cycle_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(cycle, cycle_count as usize) }
+    };
+    let frames = if frame_count == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(frames, frame_count as usize) }
+    };
+    match catch_unwind(AssertUnwindSafe(|| evaluate(time, cycle, frames))) {
+        Ok(frame) => {
+            unsafe {
+                *selected = frame.unwrap_or(u32::MAX);
+            }
+            raw::OK
+        }
+        Err(payload) => {
+            std::mem::forget(payload);
+            raw::FAILED
+        }
+    }
+}
 
 pub(crate) unsafe extern "C" fn evaluate_particle_animation(
     userdata: *mut c_void,
@@ -78,6 +120,70 @@ pub(crate) unsafe extern "C" fn evaluate_effect_visibility(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn texture_animation_borrows_both_duration_tables_and_returns_the_selected_frame() {
+        let evaluate: TextureAnimationEvaluator = |time, cycle, frames| {
+            assert_eq!(time, 2.0);
+            assert_eq!(cycle, [1.0, 2.0]);
+            assert_eq!(frames, [0.5, 2.5]);
+            Some(1)
+        };
+        let mut selected = u32::MAX;
+        let status = unsafe {
+            evaluate_texture_animation(
+                std::ptr::from_ref(&evaluate).cast_mut().cast(),
+                2.0,
+                [1.0, 2.0].as_ptr(),
+                2,
+                [0.5, 2.5].as_ptr(),
+                2,
+                &mut selected,
+            )
+        };
+        assert_eq!((status, selected), (raw::OK, 1));
+    }
+
+    #[test]
+    fn texture_animation_reports_no_frame_and_catches_panics_without_writing_the_output() {
+        let mut selected = 7;
+        let mut evaluate: TextureAnimationEvaluator = |_, _, _| None;
+        let invoke = |evaluate: &TextureAnimationEvaluator, selected: &mut u32| unsafe {
+            evaluate_texture_animation(
+                std::ptr::from_ref(evaluate).cast_mut().cast(),
+                0.0,
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                0,
+                selected,
+            )
+        };
+        assert_eq!(invoke(&evaluate, &mut selected), raw::OK);
+        assert_eq!(selected, u32::MAX);
+        evaluate = |_, _, _| panic!("fixture panic");
+        selected = 7;
+        assert_eq!(invoke(&evaluate, &mut selected), raw::FAILED);
+        assert_eq!(selected, 7);
+    }
+
+    #[test]
+    fn texture_animation_rejects_a_missing_nonempty_duration_table() {
+        let evaluate: TextureAnimationEvaluator = |_, _, _| panic!("unexpected callback");
+        let mut selected = 7;
+        let status = unsafe {
+            evaluate_texture_animation(
+                std::ptr::from_ref(&evaluate).cast_mut().cast(),
+                0.0,
+                std::ptr::null(),
+                1,
+                std::ptr::null(),
+                0,
+                &mut selected,
+            )
+        };
+        assert_eq!((status, selected), (raw::INVALID_ARGUMENT, 7));
+    }
 
     fn invoke(evaluator: &EffectVisibilityEvaluator, current: u32) -> (i32, u32, u32) {
         let userdata = std::ptr::from_ref(evaluator).cast_mut().cast();

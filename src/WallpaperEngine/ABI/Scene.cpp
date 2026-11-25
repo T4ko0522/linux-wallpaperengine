@@ -592,6 +592,33 @@ extern "C" lwe_status lwe_scene_set_particle_animation_evaluator_v1 (
 	};
     });
 }
+extern "C" lwe_status lwe_scene_set_texture_animation_evaluator_v1 (
+    lwe_scene* scene, uint64_t generation, lwe_scene_texture_animation_callback evaluate, void* userdata
+) {
+    return boundary ([&] {
+        require (scene && evaluate, "invalid texture animation evaluator arguments");
+        scene->check ();
+        if (generation != scene->generation) {
+            throw Failure { LWE_STALE_GENERATION, "stale texture animation evaluator generation" };
+        }
+        require (!scene->renderAttempted && !scene->renderer->evaluateTextureAnimation,
+                 "texture animation evaluator must be installed once before the first render");
+        scene->renderer->evaluateTextureAnimation = [scene, evaluate, userdata] (
+            double time, std::span<const float> cycle, std::span<const float> frames
+        ) {
+            uint32_t selected = UINT32_MAX;
+            EvaluationGuard guard (scene->evaluating);
+            if (evaluate (userdata, time, cycle.data (), static_cast<uint32_t> (cycle.size ()),
+                          frames.data (), static_cast<uint32_t> (frames.size ()), &selected) != LWE_OK) {
+                throw Failure { LWE_FAILED, "external texture animation evaluation failed" };
+            }
+            if (selected != UINT32_MAX && selected >= frames.size ()) {
+                throw Failure { LWE_FAILED, "invalid external texture animation frame" };
+            }
+            return selected;
+        };
+    });
+}
 extern "C" lwe_status lwe_scene_update_frame (lwe_scene* scene, const lwe_scene_update* update) {
     return boundary ([&] {
 	require (scene && update, "null update argument");

@@ -28,14 +28,18 @@ void CRenderable::detectTexture () {
 void CRenderable::setup () {
     CObject::setup ();
 
-    // calculate full animation time (if any)
-    this->m_animationTime = 0.0f;
-
+    m_animationDurations.clear ();
     for (const auto& cur : this->getTexture ()->getFrames ()) {
-	this->m_animationTime += cur->frametime;
+	m_animationDurations.push_back (cur->frametime);
     }
 }
 
 std::shared_ptr<const TextureProvider> CRenderable::getTexture () const { return this->m_texture; }
 
-double CRenderable::getAnimationTime () const { return this->m_animationTime; }
+double CRenderable::getAnimationTime () const {
+    double duration = 0.0;
+    for (float frame : m_animationDurations) {
+	duration += frame;
+    }
+    return duration;
+}

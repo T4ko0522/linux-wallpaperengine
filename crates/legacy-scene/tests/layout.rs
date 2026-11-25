@@ -164,6 +164,12 @@ fn rust_layout_matches_the_c_header() {
     );
     let _: unsafe extern "C" fn(*mut raw::Scene, *const raw::ParticleEvaluatorOptions) -> i32 =
         raw::lwe_scene_set_particle_evaluator_v1;
+    let _: unsafe extern "C" fn(
+        *mut raw::Scene,
+        u64,
+        raw::TextureAnimationCallback,
+        *mut std::ffi::c_void,
+    ) -> i32 = raw::lwe_scene_set_texture_animation_evaluator_v1;
     layout!(AudioSpectrum, "lwe_scene_audio_spectrum", {
         audio16: [f32; 16], audio32: [f32; 32], audio64: [f32; 64],
     });

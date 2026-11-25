@@ -492,6 +492,10 @@ impl OwnedScene {
                 })?;
             }
             use wallpaperengine_scene::evaluation as eval;
+            scene.set_texture_animation_evaluator(
+                generation,
+                eval::select_texture_animation_frame,
+            )?;
             scene.set_timeline_event_selector(generation, eval::select_timeline_events)?;
             scene
                 .set_particle_animation_evaluator(generation, eval::evaluate_particle_animation)?;

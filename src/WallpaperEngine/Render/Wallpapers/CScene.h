@@ -86,6 +86,10 @@ public:
 	const lwe_scene_particle_animation&, std::span<lwe_scene_particle_animation_row>
     )>;
     EvaluateParticleAnimation evaluateParticleAnimation;
+    using EvaluateTextureAnimation = std::function<uint32_t (
+        double, std::span<const float>, std::span<const float>
+    )>;
+    EvaluateTextureAnimation evaluateTextureAnimation;
     // Null denotes a legacy scene or a synthetic object outside the authored roster.
     [[nodiscard]] const Evaluation::FrameObject* evaluatedObject (const Object& object) const;
 

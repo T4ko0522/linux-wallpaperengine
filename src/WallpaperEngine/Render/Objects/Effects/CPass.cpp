@@ -1,7 +1,7 @@
-#include "WallpaperEngine/Render/Planning/PassInputs.h"
-#include "WallpaperEngine/Render/Planning/BorrowedPrograms.h"
-#include "WallpaperEngine/Render/Planning/ScenePlan.h"
 #include "CPass.h"
+#include "WallpaperEngine/Render/Planning/BorrowedPrograms.h"
+#include "WallpaperEngine/Render/Planning/PassInputs.h"
+#include "WallpaperEngine/Render/Planning/ScenePlan.h"
 #include <algorithm>
 #include <climits>
 #include <sstream>
@@ -244,15 +244,33 @@ CPass::resolveTextureAnimationState (const std::shared_ptr<const TextureProvider
 	return state;
     }
 
-    double currentRenderTime
-	= fmod (static_cast<double> (this->getContext ().getFrame ().time), this->m_renderable.getAnimationTime ());
-
-    for (const auto& frameCur : texture->getFrames ()) {
-	currentRenderTime -= frameCur->frametime;
-
-	if (currentRenderTime > 0.0f) {
-	    continue;
+    const auto& frames = texture->getFrames ();
+    uint32_t selected = UINT32_MAX;
+    if (const auto& evaluate = m_renderable.getScene ().evaluateTextureAnimation) {
+        if (m_animationTexture.lock () != texture) {
+            m_animationDurations.clear ();
+            for (const auto& frame : frames) {
+                m_animationDurations.push_back (frame->frametime);
+            }
+            m_animationTexture = texture;
 	}
+	selected = evaluate (
+	    static_cast<double> (getContext ().getFrame ().time), m_renderable.getAnimationDurations (),
+	    m_animationDurations
+	);
+    } else {
+	double remaining
+	    = fmod (static_cast<double> (getContext ().getFrame ().time), m_renderable.getAnimationTime ());
+	for (uint32_t index = 0; index < frames.size (); ++index) {
+	    remaining -= frames[index]->frametime;
+	    if (!(remaining > 0.0)) {
+		selected = index;
+		break;
+	    }
+	}
+    }
+    if (selected != UINT32_MAX) {
+	const auto& frameCur = frames.at (selected);
 
 	state.currentTexture = frameCur->frameNumber;
 	state.translation.x = frameCur->x / texture->getTextureWidth (state.currentTexture);
@@ -262,7 +280,6 @@ CPass::resolveTextureAnimationState (const std::shared_ptr<const TextureProvider
 	state.rotation.y = frameCur->width2 / static_cast<float> (texture->getTextureWidth (state.currentTexture));
 	state.rotation.z = frameCur->height2 / static_cast<float> (texture->getTextureHeight (state.currentTexture));
 	state.rotation.w = frameCur->height1 / static_cast<float> (texture->getTextureHeight (state.currentTexture));
-	break;
     }
 
     return state;
@@ -383,7 +400,8 @@ void CPass::setupRenderUniforms () {
 	    continue;
 	}
 	const auto cursor = m_timelineCursors.find (constant);
-	const auto time = cursor == m_timelineCursors.end () ? std::optional { scene.getTime () }
+	const auto time = cursor == m_timelineCursors.end ()
+	    ? std::optional { scene.getTime () }
 	    : scene.getScriptEngine ().timelineElapsed (cursor->second);
 	if (!time) {
 	    continue;

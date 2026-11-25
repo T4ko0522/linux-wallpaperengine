@@ -409,6 +409,20 @@ lwe_status lwe_scene_set_effect_visibility_evaluator_v1 (
     lwe_scene* scene, uint64_t generation, lwe_scene_effect_visibility_callback evaluate, void* userdata
 );
 
+/* Select the current frame from two duration tables in seconds. The cycle
+ * table belongs to the main texture and the frame table to the texture being
+ * drawn. Return a zero-based frame index or UINT32_MAX for no selection.
+ * Install once before the first render. Pointers passed to the callback are
+ * valid only during the call. Do not unwind or reenter the session. Keep the
+ * callback and userdata valid until stop/destroy. */
+typedef lwe_status (*lwe_scene_texture_animation_callback) (
+    void* userdata, double time, const float* cycle_durations, uint32_t cycle_count,
+    const float* frame_durations, uint32_t frame_count, uint32_t* frame_index
+);
+lwe_status lwe_scene_set_texture_animation_evaluator_v1 (
+    lwe_scene* scene, uint64_t generation, lwe_scene_texture_animation_callback evaluate, void* userdata
+);
+
 typedef struct lwe_scene_timeline_event_cursor {
     double cycle;
     size_t next;

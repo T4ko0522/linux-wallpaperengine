@@ -71,6 +71,8 @@ public:
     void addUniform (const std::string& name, const glm::mat4* value);
 
 private:
+    mutable std::weak_ptr<const TextureProvider> m_animationTexture;
+    mutable std::vector<float> m_animationDurations;
     struct TextureChainEntry {
 	std::shared_ptr<const TextureProvider> texture;
 	std::shared_ptr<TextureChainEntry> next;

@@ -678,6 +678,28 @@ impl OwnedScene {
         Ok(())
     }
 
+    /// Install CPU TEX frame selection before the first render.
+    ///
+    /// # Safety
+    /// Follow the render-thread/context contract of `Plan::attach_owned`.
+    pub unsafe fn set_texture_animation_evaluator(
+        &mut self,
+        generation: u64,
+        evaluate: fn(f64, &[f32], &[f32]) -> Option<u32>,
+    ) -> Result<(), Error> {
+        let callback = Rc::new(evaluate);
+        self.0.result(unsafe {
+            raw::lwe_scene_set_texture_animation_evaluator_v1(
+                self.0.active()?,
+                generation,
+                callbacks::evaluate_texture_animation,
+                Rc::as_ptr(&callback).cast_mut().cast(),
+            )
+        })?;
+        self.0.texture_animation_evaluator = Some(callback);
+        Ok(())
+    }
+
     /// Apply playback gain and mute. The host owns fade timing.
     /// Returns a native failure if no playback device is available.
     ///
@@ -760,6 +782,7 @@ struct NativeScene<'host> {
     evaluator: Option<Rc<evaluation::EvaluationCallback<'host>>>,
     particle_evaluator: Option<Rc<evaluation::ParticleEvaluator>>,
     particle_animation_evaluator: Option<Rc<callbacks::ParticleAnimationEvaluator>>,
+    texture_animation_evaluator: Option<Rc<callbacks::TextureAnimationEvaluator>>,
     uniform_evaluator: Option<Rc<Box<evaluation::EvaluateUniform<'host>>>>,
     effect_visibility_evaluator: Option<Rc<callbacks::EffectVisibilityEvaluator>>,
     mesh_storage: Option<Box<dyn Send + Sync>>,
@@ -826,6 +849,7 @@ impl<'host> NativeScene<'host> {
             evaluator: None,
             particle_evaluator: None,
             particle_animation_evaluator: None,
+            texture_animation_evaluator: None,
             uniform_evaluator: None,
             effect_visibility_evaluator: None,
             mesh_storage: None,

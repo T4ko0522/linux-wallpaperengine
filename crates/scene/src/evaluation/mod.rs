@@ -33,7 +33,9 @@ pub use scene_frame::{
     SceneIdentity,
 };
 
+mod texture;
 mod transport;
+pub use texture::select_texture_animation_frame;
 pub use transport::{
     AssetLayout, ObjectLayout, OwnedFrameInput, PuppetLayout, TransportError, TransportLimits,
     decode_frame, decode_frame_input, decode_frame_input_for_layout, encode_frame,

@@ -97,6 +97,9 @@ pub type TimelineEventSelector = unsafe extern "C" fn(
     *mut usize,
 ) -> i32;
 
+pub type TextureAnimationCallback =
+    unsafe extern "C" fn(*mut c_void, f64, *const f32, u32, *const f32, u32, *mut u32) -> i32;
+
 unsafe extern "C" {
     pub fn lwe_scene_set_timeline_event_selector_v1(
         scene: *mut Scene,
@@ -119,6 +122,12 @@ unsafe extern "C" {
         scene: *mut Scene,
         generation: u64,
         evaluate: ParticleAnimationCallback,
+        userdata: *mut c_void,
+    ) -> i32;
+    pub fn lwe_scene_set_texture_animation_evaluator_v1(
+        scene: *mut Scene,
+        generation: u64,
+        evaluate: TextureAnimationCallback,
         userdata: *mut c_void,
     ) -> i32;
 }
