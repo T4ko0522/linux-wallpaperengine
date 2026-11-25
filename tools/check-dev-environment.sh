@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-for tool in cmake ninja c++ clang-format clang-tidy python3 cargo rustc rustfmt clippy-driver pkg-config ffmpeg; do
+for tool in cmake ninja c++ clang-format clang-tidy python3 cargo rustc rustfmt clippy-driver nixfmt actionlint zizmor cargo-deny cargo-machete pkg-config ffmpeg; do
     if ! command -v "$tool" >/dev/null; then
         printf 'Missing development tool: %s\n' "$tool" >&2
         exit 1

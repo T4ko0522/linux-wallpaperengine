@@ -867,7 +867,10 @@ void main() {
         )
         .unwrap();
     }
-    if matches!(grid, ParticleGrid::AdditionalTexture | ParticleGrid::ShaderDefault) {
+    if matches!(
+        grid,
+        ParticleGrid::AdditionalTexture | ParticleGrid::ShaderDefault
+    ) {
         std::fs::copy(
             project.join("materials/rectangle.tex"),
             project.join("materials/extra.tex"),
@@ -1279,7 +1282,10 @@ fn assert_rust_video_texture(layout: VideoTexLayout) {
     let texture = write_video_texture_fixture(&project);
     let mut bytes = std::fs::read(&texture).unwrap();
     add_video_mipmap(&mut bytes);
-    if matches!(layout, VideoTexLayout::Images | VideoTexLayout::AnimatedImages) {
+    if matches!(
+        layout,
+        VideoTexLayout::Images | VideoTexLayout::AnimatedImages
+    ) {
         let image_count = 55;
         let first_image = 67;
         assert_eq!(&bytes[image_count..image_count + 4], &1u32.to_le_bytes());
@@ -1292,7 +1298,10 @@ fn assert_rust_video_texture(layout: VideoTexLayout) {
         bytes[second_image + 4..second_image + 8].copy_from_slice(&64u32.to_le_bytes());
         bytes[second_payload..].fill(0);
     }
-    if matches!(layout, VideoTexLayout::Animated | VideoTexLayout::AnimatedImages) {
+    if matches!(
+        layout,
+        VideoTexLayout::Animated | VideoTexLayout::AnimatedImages
+    ) {
         bytes[22..26].copy_from_slice(&38u32.to_le_bytes());
         bytes.extend_from_slice(b"TEXS0003\0");
         let image = u32::from(matches!(layout, VideoTexLayout::AnimatedImages));
@@ -2039,7 +2048,10 @@ fn scene_backend_applies_effect_before_puppet_skin() {
         .unwrap();
     let end = mdl.len() - 1;
     let events = [
-        (0.25_f32, br#"{"name":"reveal","frame":1,"value":42}"#.as_slice()),
+        (
+            0.25_f32,
+            br#"{"name":"reveal","frame":1,"value":42}"#.as_slice(),
+        ),
         (0.0_f32, br#"{"name":"start","frame":0}"#.as_slice()),
         (0.0_f32, b"null".as_slice()),
         (0.0_f32, b"42".as_slice()),
@@ -2092,7 +2104,8 @@ fn scene_backend_applies_effect_before_puppet_skin() {
     let scene = with_rate_change.join("scene.json");
     input["objects"][0]["animationlayers"][1]["rate"] =
         serde_json::json!({"value": 0, "user": "rate"});
-    input["objects"][0]["visible"]["script"] = serde_json::json!(r#"
+    input["objects"][0]["visible"]["script"] = serde_json::json!(
+        r#"
         let trace = '';
         let revealBeforeStart = false;
         export function animationEvent(event) {
@@ -2104,10 +2117,12 @@ fn scene_backend_applies_effect_before_puppet_skin() {
             // Markers crossed in one frame arrive in MDL order.
             return !revealBeforeStart && (trace === 'SP' || trace === 'PS');
         }
-    "#);
+    "#
+    );
     fs::write(scene, serde_json::to_vec(&input).unwrap()).unwrap();
     let path = with_rate_change.join("project.json");
-    let mut metadata: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut metadata: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     metadata["general"]["properties"]["rate"] =
         serde_json::json!({"type": "slider", "value": 0, "min": 0, "max": 1});
     fs::write(path, serde_json::to_vec(&metadata).unwrap()).unwrap();
@@ -2196,9 +2211,11 @@ fn scene_backend_applies_effect_before_puppet_skin() {
                     value: "1".into(),
                 },
             });
-            wait_event(&mut backend, &monitor, |event| {
-                matches!(event, BackendEvent::PropertyUpdated { request: reply, result: Ok(()) } if reply == &request)
-            });
+            wait_event(
+                &mut backend,
+                &monitor,
+                |event| matches!(event, BackendEvent::PropertyUpdated { request: reply, result: Ok(()) } if reply == &request),
+            );
         }
         let deadline = Instant::now() + Duration::from_secs(4);
         let frame = loop {

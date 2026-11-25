@@ -53,10 +53,11 @@ jobs:
       matrix:
         package: [default, tests, baseline-upstream, baseline-dotfiles]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           submodules: recursive
-      - uses: nixbuild/nix-quick-install-action@v35
+      - uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
       - name: Build pinned package
         run: nix build --print-build-logs .#${{ matrix.package }}
       - name: Run C++ tests
@@ -76,17 +77,18 @@ jobs:
           ./result/bin/linux-wallpaperengine build/comparison --baseline
       - name: Upload comparison results
         if: always() && matrix.package != 'tests'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: comparison-${{ matrix.package }}
           path: build/comparison/
   tooling:
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
           submodules: recursive
-      - uses: nixbuild/nix-quick-install-action@v35
+      - uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
       - name: Check configuration
         run: nix flake check --no-build --all-systems
       - name: Check development toolchain

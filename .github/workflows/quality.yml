@@ -1,0 +1,25 @@
+name: Quality
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  quality:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+      # QuickJS sets update=none for test262; the flake imports submodules.
+      - name: Fetch the pinned QuickJS test suite
+        run: git -C src/External/quickjs submodule update --init --checkout --depth 1 test262
+      - uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
+      - name: Check formatting, lints, dependencies and workflows
+        run: nix develop .#quality -c bash tools/check-quality.sh

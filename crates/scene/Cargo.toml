@@ -3,11 +3,12 @@ name = "wallpaperengine-scene"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+license-file.workspace = true
 publish = false
 
 [dependencies]
 wallpaperengine-resources = { path = "../resources" }
-wallpaperengine-legacy-scene = { path = "../legacy-scene" }
+legacy_scene = { package = "wallpaperengine-legacy-scene", path = "../legacy-scene" }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde.workspace = true
 sha2 = "0.10.9"

@@ -6,6 +6,7 @@ exclude = ["crates/media/vendor/libmpv2"]
 [workspace.package]
 edition = "2024"
 rust-version = "1.85"
+license-file = "LICENSE"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

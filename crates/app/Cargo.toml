@@ -4,6 +4,7 @@ version = "0.1.0"
 default-run = "wallpaperengine-app"
 edition.workspace = true
 rust-version.workspace = true
+license-file.workspace = true
 
 [dependencies]
 glam = { version = "=0.30.9", default-features = false, features = ["std"] }
@@ -20,7 +21,7 @@ wallpaperengine-media = { path = "../media" }
 wallpaperengine-resources = { path = "../resources" }
 
 wallpaperengine-scene = { path = "../scene" }
-wallpaperengine-legacy-scene = { path = "../legacy-scene" }
+legacy_scene = { package = "wallpaperengine-legacy-scene", path = "../legacy-scene" }
 
 
 [build-dependencies]

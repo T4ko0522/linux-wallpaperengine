@@ -50,18 +50,26 @@
               inherit rev hash;
             };
           baselineWebShutdownPatch = ./nix/patches/close-baseline-web-before-cef-shutdown.patch;
-          developmentTools = with pkgs; [
+          qualityTools = with pkgs; [
+            actionlint
             cargo
-            clang-tools
+            cargo-deny
+            cargo-machete
             clippy
-            ffmpeg
-            gdb
             nixfmt
-            pulseaudio
-            rust-analyzer
             rustc
             rustfmt
+            zizmor
           ];
+          developmentTools =
+            qualityTools
+            ++ (with pkgs; [
+              clang-tools
+              ffmpeg
+              gdb
+              pulseaudio
+              rust-analyzer
+            ]);
           packages = {
             web-host = import ./nix/web-host-package.nix { inherit pkgs cef; };
             scene = import ./nix/scene-package.nix { inherit pkgs; };
@@ -155,6 +163,11 @@
             packages = developmentTools;
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
             CEF_ROOT = cef;
+          };
+          devShells.quality = pkgs.mkShell {
+            packages = qualityTools ++ [ pkgs.pkg-config ];
+            buildInputs = packages.rust-app.buildInputs;
+            LWE_LEGACY_SCENE_LIB_DIR = "${packages.scene}/lib";
           };
           devShells.comparison = pkgs.mkShellNoCC {
             packages = with pkgs; [
