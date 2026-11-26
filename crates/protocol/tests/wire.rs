@@ -23,6 +23,24 @@ fn request(operation: &str) -> Vec<u8> {
 }
 
 #[test]
+fn preview_frames_have_explicit_leases_and_resize_dimensions() {
+    for operation in [
+        r#"{"op":"preview_frame","session_id":"preview-1","release":{"generation":1,"sequence":12}}"#,
+        r#"{"op":"resize_preview","session_id":"preview-1","size":{"width":640,"height":360}}"#,
+    ] {
+        let message = decode(&request(operation)).unwrap();
+        let encoded = encode(&message).unwrap();
+        assert_eq!(decode(&encoded[4..]).unwrap(), message);
+    }
+    assert!(
+        decode(&request(
+            r#"{"op":"resize_preview","session_id":"p","size":{"width":0,"height":360}}"#
+        ))
+        .is_err()
+    );
+}
+
+#[test]
 fn select_validates_arguments_before_runtime_dispatch() {
     let valid = r#"{"op":"select","target":{"kind":"independent","outputs":["DP-1"]},"wallpaper":{"source":{"kind":"path","path":"/wallpapers/日本語"},"properties":[]}}"#;
     assert!(decode(&request(valid)).is_ok());

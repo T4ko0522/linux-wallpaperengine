@@ -273,6 +273,9 @@ pub enum Operation {
     ListProperties {
         query: ProjectQuery,
     },
+    DumpStructure {
+        query: ProjectQuery,
+    },
     SetProperties {
         targets: Targets,
         properties: Vec<Property>,
@@ -291,6 +294,34 @@ pub enum Operation {
     ClosePreview {
         session_id: SessionId,
     },
+    ResizePreview {
+        session_id: SessionId,
+        size: Dimensions,
+    },
+    /// Return an image lease, then obtain the newest unread image if available.
+    PreviewFrame {
+        session_id: SessionId,
+        release: Option<PreviewFrameId>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewFrameId {
+    pub generation: u64,
+    pub sequence: u64,
+}
+
+/// Read-only RGBA8 image storage. Open the path while this lease is held and
+/// release the lease only after the image is no longer being read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreviewFrame {
+    pub id: PreviewFrameId,
+    pub path: FilePath,
+    pub size: Dimensions,
+    pub stride: u32,
+    pub top_left: bool,
 }
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -319,7 +350,7 @@ impl Operation {
                 validate_project_source(&wallpaper.source)?;
                 validate_wallpaper(wallpaper)?;
             }
-            Self::ListProperties { query } => {
+            Self::ListProperties { query } | Self::DumpStructure { query } => {
                 let absolute = |path: &FilePath| path.as_str().starts_with('/');
                 if !absolute(&query.caller_directory)
                     || query.assets_override.as_ref().is_some_and(|p| !absolute(p))

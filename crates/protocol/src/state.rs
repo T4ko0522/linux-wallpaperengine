@@ -86,6 +86,9 @@ pub enum TerminalOutcome {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SuccessResult {
+    Structure {
+        structure: String,
+    },
     Properties {
         properties: Vec<PropertyDefinition>,
     },
@@ -101,6 +104,9 @@ pub enum SuccessResult {
         session_id: SessionId,
     },
     SessionClosed {},
+    PreviewResized {
+        session_id: SessionId,
+    },
     ScreenshotSaved {
         path: FilePath,
     },
@@ -146,6 +152,9 @@ pub enum UnknownReason {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum QueryResult {
+    PreviewFrame {
+        frame: Option<PreviewFrame>,
+    },
     Client {
         lease: ClientLease,
         server_time: BootTimeMs,
