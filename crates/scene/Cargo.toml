@@ -12,7 +12,7 @@ legacy_scene = { package = "wallpaperengine-legacy-scene", path = "../legacy-sce
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde.workspace = true
 sha2 = "0.10.9"
-libc = "=0.2.191"
+libc.workspace = true
 lz4_flex = { version = "=0.11.6", default-features = false, features = ["std", "safe-decode", "safe-encode", "checked-decode"] }
 glam = { version = "=0.30.9", default-features = false, features = ["std"] }
 

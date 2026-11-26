@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define LWE_SCENE_ABI_VERSION 2u
+#define LWE_SCENE_ABI_VERSION 3u
 
 typedef struct lwe_scene lwe_scene;
 typedef int32_t lwe_status;
@@ -19,6 +19,16 @@ typedef int32_t lwe_status;
 #define LWE_STOPPED 4
 #define LWE_FAILED 5
 #define LWE_STALE_GENERATION 6
+#define LWE_HWDEC_AUTO 0u
+#define LWE_HWDEC_NVDEC_COPY 1u
+#define LWE_HWDEC_NO 2u
+#define LWE_SCALING_STRETCH 0u
+#define LWE_SCALING_DEFAULT 1u
+#define LWE_SCALING_FIT 2u
+#define LWE_SCALING_FILL 3u
+#define LWE_CLAMP_REPEAT 0u
+#define LWE_CLAMP_EDGE 1u
+#define LWE_CLAMP_BORDER 2u
 
 typedef struct lwe_string {
     const char* data;
@@ -30,6 +40,20 @@ typedef struct lwe_byte_slice {
     size_t size;
 } lwe_byte_slice;
 
+#define LWE_DEBUG_BASE_ONLY 1u
+#define LWE_DEBUG_NO_SOLID_FINAL 2u
+#define LWE_DEBUG_PASS_LOG 4u
+#define LWE_DEBUG_OBJECT_FILTER 8u
+#define LWE_DEBUG_DUMP_STRUCTURE 16u
+typedef struct lwe_scene_debug_options {
+    uint32_t flags;
+    int32_t object_id;
+    const int32_t* skip_objects;
+    uint32_t skip_object_count;
+    const int32_t* skip_effects;
+    uint32_t skip_effect_count;
+} lwe_scene_debug_options;
+
 typedef struct lwe_scene_options {
     uint32_t struct_size;
     uint32_t abi_version;
@@ -40,11 +64,17 @@ typedef struct lwe_scene_options {
     uint32_t height;
     uint32_t audio_enabled;
     uint32_t volume; /* 0..128, SDL mixer scale */
+    uint32_t disable_particles; /* Boolean, preserves scripts on other objects. */
+    uint32_t disable_parallax; /* Boolean. */
+    uint32_t hardware_decoder; /* LWE_HWDEC_* for embedded video. */
+    uint32_t scaling; /* LWE_SCALING_* for the final scene blit. */
+    uint32_t clamp; /* LWE_CLAMP_* for the scene framebuffer. */
     float initial_time; /* Initial timeline seconds, including script initialization. */
     float initial_daytime; /* Initial local day fraction, 0..1. */
     int64_t unix_time_ms; /* Unix epoch milliseconds, including script initialization. */
     void* gl_userdata;
     void* (*get_proc_address) (void* userdata, const char* name);
+    lwe_scene_debug_options debug;
 } lwe_scene_options;
 
 typedef struct lwe_scene_audio_spectrum {
@@ -74,6 +104,7 @@ typedef struct lwe_scene_update {
     lwe_string artist;
     lwe_string album;
     lwe_string artwork_url;
+    lwe_string track_id;
     double duration;
     double position;
     lwe_scene_audio_bands bands;
@@ -101,7 +132,7 @@ void lwe_scene_audio_monitor_destroy (lwe_scene_audio_monitor* monitor);
  * Strings are copied. Properties are applied to the parsed snapshot before
  * enumeration. No shader syntax validation happens until roundtrip conversion.
  * Attach uses the current session ABI version in its scene options. */
-#define LWE_SCENE_PLAN_VERSION 1u
+#define LWE_SCENE_PLAN_VERSION 2u
 #define LWE_SCENE_PLAN_MAX_INPUT_BYTES (8u * 1024u * 1024u)
 #define LWE_BUFFER_TOO_SMALL 7
 typedef struct lwe_scene_plan lwe_scene_plan;
@@ -117,8 +148,14 @@ typedef struct lwe_scene_plan_options {
     lwe_string assets_directory;
     const lwe_plan_property* properties;
     uint32_t property_count; /* max 4096, each string max 1 MiB; all input strings total <=8 MiB */
+    lwe_scene_debug_options debug;
 } lwe_scene_plan_options;
 lwe_status lwe_scene_plan_create (const lwe_scene_plan_options* options, lwe_scene_plan** out_plan);
+/* CPU-only project dump, without shader/font planning or renderer creation. */
+lwe_status lwe_project_structure_create (const lwe_scene_plan_options* options, lwe_scene_plan** out_plan);
+lwe_status lwe_scene_plan_copy_structure (
+    const lwe_scene_plan* plan, char* buffer, size_t capacity, size_t* required
+);
 /* CPU-only preparation with a mandatory LWMP v1 through v22 asset packet. The
  * packet is borrowed for the call. The host must derive each mesh and its
  * source digest from the same verified MDL. Native checks structure and
@@ -693,6 +730,8 @@ lwe_status lwe_scene_update_frame (lwe_scene* scene, const lwe_scene_update* upd
 lwe_status lwe_scene_render (lwe_scene* scene, const lwe_scene_target* target);
 lwe_status lwe_scene_resize (lwe_scene* scene, uint32_t width, uint32_t height);
 lwe_status lwe_scene_set_property (lwe_scene* scene, lwe_string name, lwe_string value);
+lwe_status lwe_scene_set_properties (lwe_scene* scene, const lwe_plan_property* properties, size_t count);
+lwe_status lwe_scene_set_audio_paused (lwe_scene* scene, uint64_t generation, uint32_t paused);
 /* Owner-thread operation; finite gain 0..1, mute 0/1. Generation must match.
  * Applies on the next SDL callback, multiplying the original volume. Muted/zero
  * gain still consumes PCM. Does not alter capture FFT or video-TEX mute.

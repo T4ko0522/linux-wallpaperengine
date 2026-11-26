@@ -1,4 +1,4 @@
-# シーン C ABI v1
+# シーン C ABI v3
 
 `include/wallpaperengine/scene.h` を C または Rust FFI から利用する。シンボルは `liblegacy-scene.so`（CMake target `legacy-scene`）が提供する。旧CLIの `linux-wallpaperengine-lib` もこれを共有リンクし、同じ `CScene` を呼ぶ。対象は Scene。Web と Video はこの ABI に含めない。
 
@@ -8,22 +8,22 @@
 
 1. ホストが OpenGL 3.3 以上のコンテキストを作り（Debug ビルドでは GL_KHR_debug も必要）、描画スレッドで current にする。
 2. `lwe_scene_create` にプロジェクト／共通アセットのディレクトリ、出力サイズ、世代番号、音声設定、GL 関数解決 callback と userdata を渡す。callback は同スレッドで同期呼出される。userdata は stop 完了まで有効に保ち、callback からの再入・例外・panic は禁止する。ABI バージョンと各構造体の `struct_size` はヘッダーに一致させる。失敗時の出力ハンドルは NULL。
-3. `lwe_scene_update_frame` に時刻・入力・メディア・FFT のスナップショットを渡し、`lwe_scene_render` で借用 FBO に描く。present はホストが行う。`resize` は描画先のサイズ。`set_property` は文字列でプロパティ値を更新する。
+3. `lwe_scene_update_frame` に時刻・入力・メディア・FFT のスナップショットを渡し、`lwe_scene_render` で借用 FBO に描く。present はホストが行う。`resize` は描画先のサイズ。`set_property` と `set_properties` は文字列でプロパティ値を更新する。
 4. 最後の出力を外すときも、元のコンテキストを current にして `stop`、`destroy` の順に呼ぶ。その後でホストの FBO とコンテキストを破棄する。`destroy` は停止を内包し、ハンドルを NULL にする。
 
 同期create／旧CLIは、音声出力を要求してもdeviceを開けない場合に音声を省略して生成する。staged attachは `audio_enabled=true` で音声初期化に失敗すると `LWE_FAILED` を返し、消費済みplanと取得資源を回収する。
 
-`lwe_scene_set_audio_gain(scene, generation, gain, mute)` はowner thread・セッション世代・停止状態を検査し、有限なgain 0〜1とmute 0／1を受け取る。拒否時は値を保持する。device未確保なら `audio_enabled=false` や同期createの無音フォールバックも含め `LWE_FAILED` を返す。元のvolumeでmixしたPCMへgainを乗算し、muteを優先する。staged attachは音声device／stream起動前からgain 0、同期createは既定1。無音中もPCMを消費する。構造体layoutとABI versionは不変だが、追加setterを使うバイナリは旧DSOへリンクできない。個別stream／scriptvolumeは未完了。RustのScene gain接続は限定検証済みだが、正式300ms AV同期は未合格。
+`lwe_scene_set_audio_gain(scene, generation, gain, mute)` はowner thread・セッション世代・停止状態を検査し、有限なgain 0〜1とmute 0／1を受け取る。拒否時は値を保持する。device未確保なら `audio_enabled=false` や同期createの無音フォールバックも含め `LWE_FAILED` を返す。元のvolumeでmixしたPCMへgainを乗算し、muteを優先する。staged attachは音声device／stream起動前からgain 0、同期createは既定1。ゲインやミュートで無音にしても PCM は消費する。`lwe_scene_set_audio_paused` は世代を照合して PCM の消費を停止・再開する。個別stream／scriptvolumeは未完了。RustのScene gain接続は限定検証済みだが、正式300ms AV同期は未合格。
 
 全セッションの操作を一つの描画スレッドで直列化する。同時に生存するセッションは同じ GL コンテキストを使う。GLEW の関数ポインターと機能判定はプロセスで共有されるため、セッションの生存中に別コンテキストで GLEW を再初期化しない。同じセッションを別スレッドから呼ぶとエラーになる。解放済みハンドルの使用は禁止。停止は繰り返せるが、停止後の更新・描画・プロパティ変更は拒否する。
 
-`set_property` の名前はプロジェクトに定義されたキー。combo は選択肢のキーに完全一致させ、slider は末尾に余分な文字がない有限の数値で内部の `int` 変換範囲に収める。bool は `true`、`false`、`1`、`0`。色は RGB(A) または16進表記（`#RGB`／`#RGBA`／`#RRGGBB`／`#RRGGBBAA`）で、数値成分は単一の空白またはカンマで区切る。未知の名前や不正な値は `LWE_INVALID_ARGUMENT` を返し、設定済みの値を保持する。
+`set_property` の名前はプロジェクトに定義されたキー。combo は選択肢のキーに完全一致させ、slider は末尾に余分な文字がない有限の数値で内部の `int` 変換範囲に収める。bool は `true`、`false`、`1`、`0`。色は RGB(A) または16進表記（`#RGB`／`#RGBA`／`#RRGGBB`／`#RRGGBBAA`）で、数値成分は単一の空白またはカンマで区切る。未知の名前や不正な値は `LWE_INVALID_ARGUMENT` を返し、設定済みの値を保持する。`set_properties` は最大4,096件・文字列合計1 MiBで、全件を検証してから適用する。
 
 入力文字列は UTF-8、NUL を含まないポインター＋バイト長で、1文字列の上限は1 MiB。呼出中にコピーし、呼出後に入力バッファを保持しない。内部オブジェクトや返却バッファは公開しない。エラーは呼出スレッドごとに保持し、`lwe_scene_error` で呼出側のバッファへコピーする。エラー文字列は最大1023バイトへ切り詰めるため、Rust 側では UTF-8 の保証がないバイト列として扱う。例外はステータスに変換する。Rust 側の panic は呼出側で処理し、FFI 境界を越えさせない。
 
 ## ホスト管理の音声bridge
 
-`lwe_scene_attach_managed_audio_v1(plan, options, bridge, out)` はdevice操作をホストへ委譲する追加入口。既存scene／attach optionsのサイズ・版と旧入口は変更しない。bridgeは `LWE_SCENE_AUDIO_BRIDGE_VERSION`（1）、完全一致のstruct_size、非NULL contextと全関数ポインターを要求する。検証失敗時はplanを保持し、構築開始後は消費する。bridgeをコピーしてcontextをretainし、音声無効時も検証・保持は行うがdeviceは開かない。
+`lwe_scene_attach_managed_audio_v1(plan, options, bridge, out)` はdevice操作をホストへ委譲する追加入口。scene options は ABI 3 で `disable_particles` と `disable_parallax` を受け取る。両値は 0 または 1 とする。`hardware_decoder` は組み込み動画の hwdec、`scaling` と `clamp` は最終描画の拡縮とテクスチャの境界処理を選ぶ。attach options の版は 1。bridgeは `LWE_SCENE_AUDIO_BRIDGE_VERSION`（1）、完全一致のstruct_size、非NULL contextと全関数ポインターを要求する。検証失敗時はplanを保持し、構築開始後は消費する。bridgeをコピーしてcontextをretainし、音声無効時も検証・保持は行うがdeviceは開かない。
 
 システム音の入力は `lwe_scene_audio_monitor_create`、`poll`、`destroy` を同じ描画スレッドで呼ぶ。GL コンテキストは不要。poll は PulseAudio の既定出力のモニターを進め、モノラルの16・32・64帯域をコピーする。通常CLIは対象 Scene 間でモニターを共有し、各 Scene のフレーム更新に帯域を渡す。
 
@@ -50,6 +50,8 @@ create／update／render／stop／未停止の destroy は元の GL コンテキ
 ## CPU shader plan（stage 1）
 
 `lwe_scene_plan_create` は `LWE_SCENE_PLAN_VERSION` と構造体サイズ、世代、project／assets、property snapshotから不変のplanを生成する。GL current・RenderContext・音声・SceneScript起動は不要。入力文字列をコピーし、独立planの生成と不変readは並行可能だが、attach／destroyは全read・convert・program-set準備の終了後に排他的に実行する。生成失敗時の出力はNULL、destroyはNULL handleを受理してポインターをNULLにする。
+
+plan ABI 2 と Scene options の `debug` は描画診断のフラグ、対象 Object ID、除外 Object／Effect ID を渡す。配列は生成呼出中にコピーする。BaseOnly と SkipEffect は CPU 計画から反映し、attach 時に計画と異なる指定を拒否する。PassLog は native の stderr とシステムログへ出力する。システムログの1行は最大4096 bytesとする。`lwe_project_structure_create` は描画資源を準備せずに Project を読み、`lwe_scene_plan_copy_structure` で StringPrinter の結果をコピーできる。Rust CLI の `--dump-structure` は CPU ワーカーの結果を stdout に返す。
 
 Rust CLI で C++ Scene を使う経路は `lwe_scene_plan_create_with_packages_v1` に LWMP と PKG 検索コールバックを渡す。コールバックはマウント ID とルート相対の名前に対し、検証済みのファイル記述子・絶対オフセット・長さを返す。記述子と userdata は plan の破棄まで、attach 後は Scene の破棄まで有効に保つ。native は範囲を検査して `pread` で読む。Rust の既定 TEX 準備も同じ索引を使う。
 

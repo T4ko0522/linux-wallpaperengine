@@ -181,7 +181,7 @@ impl<C: Fn(&Operation) -> bool> Backend for ThreadedBackend<C> {
             return;
         }
         let session = match &command {
-            BackendCommand::SetProperty { .. } => {
+            BackendCommand::SetProperty { .. } | BackendCommand::SetProperties { .. } => {
                 // SettingsExecution waits for the previous update's receipt.
                 assert!(self.property.replace(command).is_none());
                 self.dirty = true;

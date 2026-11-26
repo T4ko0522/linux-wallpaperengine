@@ -534,6 +534,92 @@ fn pointer_drag_reports_buttons_and_surface_leave() {
 
 #[test]
 #[ignore = "requires the dedicated CEF host"]
+fn album_artwork_reaches_the_thumbnail_listener_as_png_and_releases_its_budget() {
+    use base64::Engine;
+    use std::io::Cursor;
+    let directory = std::env::temp_dir().join(format!("web-host-artwork-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(directory.clone());
+    std::fs::write(directory.join("index.html"), r#"<html><body style="background:rgb(160,40,80)"><script>
+    let track = false, cover = false;
+    function draw() { document.body.style.background = track && cover ? 'rgb(40,160,80)' : 'rgb(160,40,80)'; }
+    window.wallpaperRegisterMediaPropertiesListener(event => { track = event.title === 'track'; draw(); });
+    window.wallpaperRegisterMediaThumbnailListener(event => {
+        cover = false; draw();
+        if (!event.thumbnail) return;
+        const image = new Image();
+        image.onload = () => {
+            const canvas = document.createElement('canvas'); canvas.width = canvas.height = 2;
+            const context = canvas.getContext('2d'); context.drawImage(image,0,0);
+            const pixel = context.getImageData(0,0,1,1).data;
+            cover = pixel[0] === 255 && pixel[1] === 0 && pixel[2] === 0 &&
+                event.primaryColor === '#ff0000' && event.textColor === '#000000' &&
+                typeof event.secondaryColor === 'string' && typeof event.tertiaryColor === 'string' &&
+                event.highContrastColor === '#000000'; draw();
+        };
+        image.src = event.thumbnail;
+    });
+    </script></body></html>"#).unwrap();
+    let mut png = Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let artwork = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(png.into_inner())
+    );
+    let mut cfg = config();
+    cfg.root = directory;
+    let budget = SharedBudget::default();
+    let mut playback = web::Playback::start(
+        web::RequestIdentity::new(77).unwrap(),
+        cfg,
+        budget.clone(),
+        web::PlaybackAudio::Silent,
+    )
+    .unwrap();
+    loop {
+        match playback.set_environment(
+            json!({"media":{"properties":{"title":"track"}}}),
+            Some(&artwork),
+        ) {
+            Ok(()) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(1))
+            }
+            Err(error) => panic!("{error}"),
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        assert!(Instant::now() < deadline, "thumbnail frame deadline");
+        if let Ok(Some(frame)) = playback.latest_frame() {
+            let offset = (48 * 160 + 120) * 4;
+            if frame.frame.pixels()[offset..offset + 4] == [80, 160, 40, 255] {
+                break;
+            }
+        }
+        thread::sleep(Duration::from_millis(3));
+    }
+    let receipt = playback.stop();
+    drop(playback);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while receipt.poll() == web::StopProgress::Pending {
+        assert!(Instant::now() < deadline, "artwork cleanup deadline");
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(receipt.poll(), web::StopProgress::Completed);
+    assert_eq!(budget.cpu_used(), 0);
+}
+
+#[test]
+#[ignore = "requires the dedicated CEF host"]
 fn paused_page_freezes_timers_and_audio_then_applies_pending_properties() {
     let directory = std::env::temp_dir().join(format!("web-host-pause-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();

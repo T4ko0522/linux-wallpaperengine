@@ -14,7 +14,7 @@ serde.workspace = true
 serde_json.workspace = true
 wallpaperengine-protocol = { path = "../protocol" }
 wallpaperengine-runtime = { path = "../runtime" }
-libc = "0.2"
+libc.workspace = true
 
 wallpaperengine-platform = { path = "../platform" }
 wallpaperengine-media = { path = "../media" }

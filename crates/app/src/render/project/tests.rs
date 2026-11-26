@@ -33,7 +33,7 @@ impl Fixture {
     }
 
     fn submit(&self, service: &mut ProjectPreparer) -> io::Result<ProjectTicket> {
-        service.submit(self.0.clone(), self.0.clone(), 3, vec![])
+        service.submit(self.0.clone(), self.0.clone(), 3, vec![], true)
     }
 }
 impl Drop for Fixture {
@@ -121,6 +121,7 @@ fn scene_preparation_forwards_known_raw_properties_to_the_native_plan() {
                 raw_property("missing", "anything"),
                 override_position.clone(),
             ],
+            true,
         )
         .unwrap();
     let project = wait_for(|| ticket.poll()).unwrap();
@@ -131,22 +132,21 @@ fn scene_preparation_forwards_known_raw_properties_to_the_native_plan() {
 }
 
 #[test]
-fn web_and_video_preparation_reject_raw_property_overrides() {
-    for kind in ["web", "video"] {
-        let fixture = Fixture::new(kind, "unused");
-        let mut service = ProjectPreparer::new(Budget::default());
-        let mut ticket = service
-            .submit(
-                fixture.0.clone(),
-                fixture.0.clone(),
-                3,
-                vec![raw_property("position", "100")],
-            )
-            .unwrap();
-        let error = wait_for(|| ticket.poll()).unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::Unsupported, "{kind}");
-        assert!(error.to_string().contains("only supported for Scene"));
-    }
+fn video_preparation_rejects_raw_property_overrides() {
+    let fixture = Fixture::new("video", "unused");
+    let mut service = ProjectPreparer::new(Budget::default());
+    let mut ticket = service
+        .submit(
+            fixture.0.clone(),
+            fixture.0.clone(),
+            3,
+            vec![raw_property("position", "100")],
+            true,
+        )
+        .unwrap();
+    let error = wait_for(|| ticket.poll()).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    assert!(error.to_string().contains("unsupported for Video"));
 }
 
 #[test]
@@ -169,7 +169,7 @@ fn scene_callback_retains_its_budget_and_evaluates_after_worker_and_sources_exit
     let budget = Budget::default();
     let mut service = ProjectPreparer::new(budget.clone());
     let mut ticket = service
-        .submit(fixture.0.clone(), common.0.clone(), 73, vec![])
+        .submit(fixture.0.clone(), common.0.clone(), 73, vec![], true)
         .unwrap();
     let result = wait_for(|| ticket.poll()).unwrap();
     let LoadedKind::Scene { evaluation, .. } = result.kind else {
@@ -371,7 +371,9 @@ fn scene_preparation_releases_reservation_on_failure_or_cancellation() {
             let classified = classify(root.clone(), vec![], budget, cancel)?;
             classified_send.send(()).unwrap();
             resume_recv.recv_timeout(Duration::from_secs(3)).unwrap();
-            let error = classified.prepare(&root, 1, budget, cancel).unwrap_err();
+            let error = classified
+                .prepare(&root, 1, budget, cancel, true)
+                .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::Interrupted);
             Err(error)
         })
@@ -405,12 +407,12 @@ fn web_uses_the_declared_nested_entry_and_preserves_literal_url_characters() {
         service
             .submit_job(move |budget, cancel| {
                 classify_with_host(root, vec![], budget, cancel, Some("/trusted/web-host"))?
-                    .prepare(Path::new("/unused/common-assets"), 3, budget, cancel)
+                    .prepare(Path::new("/unused/common-assets"), 3, budget, cancel, true)
             })
             .unwrap();
     let result = wait_for(|| ticket.poll()).unwrap();
     assert_eq!(result.root, fixture.0.canonicalize().unwrap());
-    let LoadedKind::Web { entry, host } = result.kind else {
+    let LoadedKind::Web { entry, host, .. } = result.kind else {
         panic!("expected a Web project");
     };
     assert_eq!(entry, "nested/p%C3%A1gina%20%2B%20100%25%20%23%3F.html");
@@ -485,7 +487,9 @@ fn canonical_root_must_be_representable_in_the_native_path_contract() {
     let alias = fixture.0.join("utf8-alias");
     symlink(target, &alias).unwrap();
     let mut service = ProjectPreparer::new(Budget::default());
-    let mut ticket = service.submit(alias, fixture.0.clone(), 3, vec![]).unwrap();
+    let mut ticket = service
+        .submit(alias, fixture.0.clone(), 3, vec![], true)
+        .unwrap();
     assert_eq!(
         wait_for(|| ticket.poll()).unwrap_err().kind(),
         io::ErrorKind::InvalidInput,
@@ -623,4 +627,67 @@ fn worker_panic_is_unverified_even_when_its_reservation_is_released() {
     }
     drop(service);
     assert_eq!(receipt.poll(), ProjectCleanup::Unverified);
+}
+
+#[test]
+fn web_preparation_transports_defaults_and_typed_overrides() {
+    let fixture = Fixture::new("web", "index.html");
+    fs::write(fixture.0.join("index.html"), "entry").unwrap();
+    fs::write(
+        fixture.0.join("project.json"),
+        r#"{"type":"web","title":"fixture","file":"index.html","general":{"properties":{
+        "enabled":{"type":"bool","value":false},
+        "speed":{"type":"slider","value":2,"min":0,"max":10},
+        "label":{"type":"textinput","value":"default"}
+    }}}"#,
+    )
+    .unwrap();
+    let budget = Budget::default();
+    let result = classify_with_host(
+        fixture.0.clone(),
+        PropertyOverrides {
+            raw: vec![raw_property("speed", "4.5")],
+            typed: vec![wallpaperengine_protocol::Property {
+                name: wallpaperengine_protocol::PropertyName::new("label").unwrap(),
+                value: wallpaperengine_protocol::PropertyValue::Text {
+                    value: "0012".into(),
+                },
+            }],
+        },
+        &budget,
+        &AtomicBool::new(false),
+        Some("/trusted/web-host"),
+    )
+    .unwrap()
+    .prepare(
+        Path::new("/unused"),
+        1,
+        &budget,
+        &AtomicBool::new(false),
+        true,
+    )
+    .unwrap();
+    let LoadedKind::Web { properties, .. } = result.kind else {
+        panic!("Web expected")
+    };
+    assert_eq!(
+        properties.initial(),
+        serde_json::json!({
+            "enabled":{"value":false}, "speed":{"value":4.5}, "label":{"value":"0012"}
+        })
+    );
+}
+
+#[test]
+fn disabled_scene_features_use_native_render_settings() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/rewrite/fixtures/authored-size")
+        .canonicalize()
+        .unwrap();
+    let mut service = ProjectPreparer::new(Budget::default());
+    let mut ticket = service
+        .submit(root.clone(), root, 4, vec![], false)
+        .unwrap();
+    let project = wait_for(|| ticket.poll()).unwrap();
+    assert!(matches!(project.kind, LoadedKind::Scene { .. }));
 }

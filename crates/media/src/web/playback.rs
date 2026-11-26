@@ -137,6 +137,11 @@ pub struct PlaybackFrame {
 struct Mailbox {
     desired: (u64, Extent),
     gain: AudioGain,
+    paused: bool,
+    properties: serde_json::Map<String, serde_json::Value>,
+    environment: Option<serde_json::Value>,
+    artwork: (u64, String),
+    pointer: std::collections::VecDeque<(i32, i32, u8, bool)>,
     latest: Option<PlaybackFrame>,
     status: PlaybackStatus,
 }
@@ -155,6 +160,11 @@ impl Shared {
             mailbox: Mutex::new(Mailbox {
                 desired: (0, extent),
                 gain: AudioGain::default(),
+                paused: false,
+                properties: serde_json::Map::new(),
+                environment: None,
+                artwork: (0, String::new()),
+                pointer: std::collections::VecDeque::new(),
                 latest: None,
                 status: PlaybackStatus {
                     request,
@@ -230,8 +240,8 @@ impl PlaybackReceipt {
         }
     }
 }
-/// One worker per request, at most 64 process-wide. Commands are two coalesced
-/// slots (resize, gain), latest image is one slot, and Stop has an atomic lane.
+/// One worker per request, at most 64 process-wide. Commands use coalesced
+/// slots (resize, gain, bounded property differences), latest image is one slot, and Stop has an atomic lane.
 /// Caller methods never wait on the native host, SDL, a queue, or a worker join.
 /// Replacing the published image preserves it until the new copy succeeds, so
 /// this worker temporarily needs two snapshots. Image payload budget is the
@@ -308,21 +318,29 @@ impl Playback {
                         return;
                     }
                 };
+                let mut artwork = super::artwork::Artwork::new(budget.clone());
                 let mut sink = Sink::new(audio, budget);
-                if catch_unwind(AssertUnwindSafe(|| run(&owner, &mut source, &mut sink))).is_err() {
+                if catch_unwind(AssertUnwindSafe(|| {
+                    run(&owner, &mut source, &mut sink, &mut artwork)
+                }))
+                .is_err()
+                {
                     owner.fail(PlaybackFailure::OwnerPanic);
                 }
                 // Keep the Source outside the unwind boundary so panic cannot drop
                 // its completion proof. A cleanup panic is explicitly unverified.
+                artwork.cancel();
                 let clean =
                     catch_unwind(AssertUnwindSafe(|| cleanup(&owner, &mut source, &mut sink)));
                 let dropped = catch_unwind(AssertUnwindSafe(|| {
+                    let artwork_clean = artwork.finish();
                     drop(source);
                     drop(sink);
+                    artwork_clean
                 }));
-                if matches!(clean, Ok(true)) && dropped.is_ok() {
+                if matches!(clean, Ok(true)) && matches!(dropped, Ok(true)) {
                     owner.cleanup.store(true, Ordering::Release);
-                } else if clean.is_err() || dropped.is_err() {
+                } else if clean.is_err() || dropped.is_err() || matches!(dropped, Ok(false)) {
                     owner.fail(PlaybackFailure::OwnerPanic);
                 }
             })?;
@@ -365,6 +383,135 @@ impl Playback {
         let mut mailbox = self.try_mailbox()?;
         self.accepting()?;
         mailbox.gain = gain;
+        Ok(())
+    }
+    pub fn set_paused(&mut self, paused: bool) -> io::Result<()> {
+        let mut mailbox = self.try_mailbox()?;
+        self.accepting()?;
+        mailbox.paused = paused;
+        Ok(())
+    }
+    /// Queue surface-pixel movement and a complete left/right/middle button mask.
+    pub fn pointer(&mut self, x: i32, y: i32, buttons: u8, inside: bool) -> io::Result<()> {
+        if buttons & !7 != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid pointer buttons",
+            ));
+        }
+        let buttons = if inside { buttons } else { 0 };
+        let mut mailbox = self.try_mailbox()?;
+        self.accepting()?;
+        if mailbox.pointer.len() >= 2
+            && mailbox
+                .pointer
+                .iter()
+                .rev()
+                .take(2)
+                .all(|last| last.2 == buttons && last.3 == inside)
+        {
+            mailbox.pointer.pop_back();
+        }
+        if mailbox.pointer.len() == 256 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "pointer input queue full",
+            ));
+        }
+        mailbox.pointer.push_back((x, y, buttons, inside));
+        Ok(())
+    }
+    /// Keep the latest spectrum and media snapshot when the host is busy.
+    pub fn set_environment(
+        &mut self,
+        environment: serde_json::Value,
+        artwork_url: Option<&str>,
+    ) -> io::Result<()> {
+        let serde_json::Value::Object(mut update) = environment else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "environment must be an object",
+            ));
+        };
+        let media_update = match update.remove("media") {
+            Some(serde_json::Value::Object(media)) => Some(media),
+            Some(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "media environment must be an object",
+                ));
+            }
+            None => None,
+        };
+        let mut mailbox = self.try_mailbox()?;
+        self.accepting()?;
+        let mut merged = mailbox
+            .environment
+            .clone()
+            .unwrap_or_else(|| serde_json::json!({}));
+        merged
+            .as_object_mut()
+            .expect("validated environment object")
+            .extend(update);
+        if let Some(media) = media_update {
+            if merged.get("media").is_none() {
+                merged["media"] = serde_json::json!({});
+            }
+            merged["media"]
+                .as_object_mut()
+                .expect("validated media environment")
+                .extend(media);
+        }
+        let artwork = if let Some(url) = artwork_url {
+            let url = if url.len() <= super::artwork::MAX_URL_BYTES {
+                url
+            } else {
+                ""
+            };
+            let generation = mailbox
+                .artwork
+                .0
+                .checked_add(1)
+                .ok_or_else(|| io::Error::other("artwork generation exhausted"))?;
+            if merged.get("media").is_none() {
+                merged["media"] = serde_json::json!({});
+            }
+            merged["media"]["thumbnail"] = super::artwork::empty_notification();
+            Some((generation, url.to_owned()))
+        } else {
+            None
+        };
+        if serde_json::to_vec(&merged)?.len() > 48 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Web environment exceeds control message budget",
+            ));
+        }
+        if let Some(artwork) = artwork {
+            mailbox.artwork = artwork;
+        }
+        mailbox.environment = Some(merged);
+        Ok(())
+    }
+    /// Merge pending property differences while keeping the control mailbox bounded.
+    pub fn set_properties(&mut self, properties: serde_json::Value) -> io::Result<()> {
+        let serde_json::Value::Object(properties) = properties else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "properties must be an object",
+            ));
+        };
+        let mut mailbox = self.try_mailbox()?;
+        self.accepting()?;
+        let mut merged = mailbox.properties.clone();
+        merged.extend(properties);
+        if serde_json::to_vec(&merged)?.len() > 48 * 1024 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Web properties exceed control message budget",
+            ));
+        }
+        mailbox.properties = merged;
         Ok(())
     }
     pub fn latest_frame(&mut self) -> io::Result<Option<PlaybackFrame>> {
@@ -416,7 +563,17 @@ fn finish_startup(shared: &Shared, receipt: &SessionStartReceipt) {
 trait Source: Send + 'static {
     fn poll(&mut self) -> io::Result<Option<Shutdown>>;
     fn stop(&mut self) -> io::Result<()>;
+    fn pause(&mut self, paused: bool) -> io::Result<()>;
     fn resize(&mut self, extent: Extent) -> io::Result<()>;
+    fn properties(&mut self, properties: serde_json::Value) -> io::Result<()>;
+    fn environment(&mut self, environment: serde_json::Value) -> io::Result<()>;
+    fn pointer(
+        &mut self,
+        x: i32,
+        y: i32,
+        button: Option<(u8, bool)>,
+        leave: bool,
+    ) -> io::Result<()>;
     fn frame(&mut self) -> io::Result<Option<Frame>>;
     fn pcm(&mut self) -> io::Result<Option<PcmPacket>>;
     fn pcm_status(&self) -> PcmStatus;
@@ -432,8 +589,30 @@ impl Source for Session {
     fn stop(&mut self) -> io::Result<()> {
         self.request_stop()
     }
+    fn pause(&mut self, paused: bool) -> io::Result<()> {
+        self.set_paused(paused)
+    }
     fn resize(&mut self, extent: Extent) -> io::Result<()> {
         self.resize(extent)
+    }
+    fn pointer(
+        &mut self,
+        x: i32,
+        y: i32,
+        button: Option<(u8, bool)>,
+        leave: bool,
+    ) -> io::Result<()> {
+        if leave {
+            self.pointer_leave(x, y)
+        } else {
+            self.pointer(x, y, button)
+        }
+    }
+    fn environment(&mut self, environment: serde_json::Value) -> io::Result<()> {
+        self.set_environment(environment)
+    }
+    fn properties(&mut self, properties: serde_json::Value) -> io::Result<()> {
+        self.set_properties(properties)
     }
     fn frame(&mut self) -> io::Result<Option<Frame>> {
         self.latest_frame()
@@ -457,8 +636,16 @@ impl Source for Session {
         self.cleanup_unverified()
     }
 }
-fn run(shared: &Shared, source: &mut impl Source, sink: &mut Sink) {
+fn run(
+    shared: &Shared,
+    source: &mut impl Source,
+    sink: &mut Sink,
+    artwork: &mut super::artwork::Artwork,
+) {
     let mut applied = 0;
+    let mut pointer_buttons = 0u8;
+    let mut artwork_generation = 0;
+    let mut applied_pause = None;
     while !shared.stop.load(Ordering::Acquire) {
         let result = (|| -> io::Result<bool> {
             if let Some(shutdown) = source.poll()? {
@@ -471,6 +658,14 @@ fn run(shared: &Shared, source: &mut impl Source, sink: &mut Sink) {
             if source.failed() {
                 shared.fail(PlaybackFailure::Session);
                 return Ok(false);
+            }
+            let paused = shared.lock().paused;
+            if applied_pause != Some(paused) {
+                match source.pause(paused) {
+                    Ok(()) => applied_pause = Some(paused),
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                    Err(error) => return Err(error),
+                }
             }
             let gain = shared.lock().gain;
             if sink.update(gain).is_err() {
@@ -511,6 +706,95 @@ fn run(shared: &Shared, source: &mut impl Source, sink: &mut Sink) {
             drop(m);
             if shared.stop.load(Ordering::Acquire) {
                 return Ok(false);
+            }
+            {
+                let mut mailbox = shared.lock();
+                if !mailbox.properties.is_empty() {
+                    match source.properties(serde_json::Value::Object(mailbox.properties.clone())) {
+                        Ok(()) => mailbox.properties.clear(),
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            {
+                let mut mailbox = shared.lock();
+                if let Some(environment) = &mailbox.environment {
+                    match source.environment(environment.clone()) {
+                        Ok(()) => {
+                            mailbox.environment.take();
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+            }
+            {
+                let mut mailbox = shared.lock();
+                while let Some(&(x, y, buttons, inside)) = mailbox.pointer.front() {
+                    let changed = buttons ^ pointer_buttons;
+                    if changed == 0 {
+                        match source.pointer(x, y, None, !inside) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(error) => return Err(error),
+                        }
+                    } else {
+                        let mut blocked = false;
+                        // CEF uses left, middle, right. Scene masks use left, right, middle.
+                        for (mask, button) in [(1, 0), (2, 2), (4, 1)] {
+                            if changed & mask != 0 {
+                                match source.pointer(
+                                    x,
+                                    y,
+                                    Some((button, buttons & mask != 0)),
+                                    false,
+                                ) {
+                                    Ok(()) => {
+                                        pointer_buttons =
+                                            (pointer_buttons & !mask) | (buttons & mask)
+                                    }
+                                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                                        blocked = true;
+                                        break;
+                                    }
+                                    Err(error) => return Err(error),
+                                }
+                            }
+                        }
+                        if blocked {
+                            break;
+                        }
+                        if !inside {
+                            match source.pointer(x, y, None, true) {
+                                Ok(()) => {}
+                                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                                Err(error) => return Err(error),
+                            }
+                        }
+                    }
+                    mailbox.pointer.pop_front();
+                }
+            }
+            let (generation, url) = {
+                let mailbox = shared.lock();
+                let generation = mailbox.artwork.0;
+                (
+                    generation,
+                    (generation != artwork_generation).then(|| mailbox.artwork.1.clone()),
+                )
+            };
+            artwork_generation = generation;
+            artwork.update(generation, url);
+            if let Some(environment) = artwork.notification() {
+                let mailbox = shared.lock();
+                if mailbox.artwork.0 == artwork_generation {
+                    match source.environment(environment) {
+                        Ok(()) => artwork.submitted(),
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(error) => return Err(error),
+                    }
+                }
             }
             let desired = shared.lock().desired;
             if desired.0 != applied {

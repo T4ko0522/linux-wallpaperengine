@@ -13,9 +13,20 @@ fn discovery() -> Option<SteamDiscovery> {
 }
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args == ["--daemon"]
+    let autostart = args == ["--autostart"];
+    if autostart
+        || args == ["--daemon"]
         || (args.len() == 3 && args[0] == "--daemon" && args[1] == "--expected-socket")
     {
+        let settings = settings_directory()?;
+        if autostart
+            && !wallpaperengine_runtime::settings::SettingsStore::open(&settings)?
+                .read()?
+                .general
+                .autostart
+        {
+            return Ok(());
+        }
         // Keep the guard through worker destruction and the final SDL drain.
         let _signals = unsafe { wallpaperengine_app::daemon::signal::Signals::install()? };
         let endpoint = Endpoint::from_environment()?;
@@ -27,8 +38,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         return unsafe {
             wallpaperengine_app::daemon::audio_service::run(move |audio| {
                 match Server::with_execution_factory(&endpoint, || {
-                    let playback = Playback::open(settings_directory()?, args.len() == 1)?
-                        .with_audio_client(audio);
+                    let playback =
+                        Playback::open(&settings, args.len() == 1)?.with_audio_client(audio);
                     PropertyQueries::new(playback, discovery())
                 }) {
                     Ok(server) => {
@@ -41,57 +52,82 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
         .map_err(Into::into);
     }
-    let operations = match args.as_slice() {
+    let mut structure_query = None;
+    let mut operations = match args.as_slice() {
         [flag] if flag == "--status" => vec![Operation::Status {}],
         [flag] if flag == "--resync" => vec![Operation::Resync {}],
         [flag] if flag == "--acquire-client" => vec![Operation::AcquireClient {}],
         [flag, key] if flag == "--result" => vec![Operation::Result {
             target: serde_json::from_str(key)?,
         }],
-        _ => match cli::parse_args(args.iter().map(String::as_str))? {
-            cli::Command::Help => {
-                println!(
-                    "linux-wallpaperengine: --status | --resync | --acquire-client | --result <request-key-json>\nScene, Video and Web desktop playback supports repeated --screen-root or --screen-span OUTPUT,OUTPUT,... and requires --scaling stretch, --layer background, --no-fullscreen-pause, --noautomute and --disable-mouse. Web additionally requires --no-audio-processing. Use --fps <1-60> to set the frame rate limit (default 30).\nUse --playlist NAME in window mode or after --screen-root or --screen-span to select a configured playlist.\nChange a running Scene property with --screen-root OUTPUT --set-property NAME=VALUE, or use --screen-span with all outputs of a span.\nOpen an independent Xwayland window with --window <x>x<y>x<width>x<height> (default size 1280x720).\nCapture a wallpaper with --screenshot <ms> --screenshot-output <path>. Use --window <x>x<y>x<width>x<height> to set the capture dimensions (default 1920x1080)."
-                );
-                return Ok(());
+        _ => {
+            let command = cli::parse_args(args.iter().map(String::as_str))?;
+            if let cli::Command::Run(options) = &command {
+                if options.playback.dump_structure {
+                    structure_query = Some(cli::property_query(
+                        options,
+                        &std::env::current_dir()?,
+                        discovery().as_ref(),
+                    )?);
+                }
             }
-            cli::Command::Run(options) if options.operation == cli::Operation::ListProperties => {
-                vec![Operation::ListProperties {
-                    query: cli::property_query(
+            match command {
+                cli::Command::Help => {
+                    println!(
+                        "linux-wallpaperengine: --status | --resync | --acquire-client | --result <request-key-json>\nScene, Video and Web desktop playback supports repeated --screen-root or --screen-span OUTPUT,OUTPUT,...\nScene and Video support --scaling default|stretch|fit|fill and --clamp clamp|border|repeat. Use --disable-mouse to ignore pointer input.\nUse --no-fullscreen-pause to keep playing under fullscreen apps, --fullscreen-pause-only-active to pause for the active fullscreen app, and --fullscreen-pause-ignore-appid APP_ID to exclude matching apps. Use --noautomute to keep wallpaper audio playing alongside other apps. Use --fps <1-60> to set the frame rate limit (default 30).\nUse --layer background|bottom|top|overlay to choose the desktop layer (default bottom). Layer changes require layer-shell v2.\nScene playback accepts --disable-particles, --disable-parallax and --render-debug base-only|no-solid-final|pass-log|object=<id>|skip-object=<id>|skip-effect=<id>. Use --dump-structure to print the parsed wallpaper structure. Use --hwdec auto|nvdec-copy|no for Video and embedded Scene video.\nUse --playlist NAME in window mode or after --screen-root or --screen-span to select a configured playlist.\nChange a running Scene or Web property with --screen-root OUTPUT --set-property NAME=VALUE, or use --screen-span with all outputs of a span.\nOpen an independent Xwayland window with --window <x>x<y>x<width>x<height> (default size 1280x720).\nCapture a wallpaper with --screenshot <ms> --screenshot-output <path>. Use --window <x>x<y>x<width>x<height> to set the capture dimensions (default 1920x1080)."
+                    );
+                    return Ok(());
+                }
+                cli::Command::Run(options)
+                    if options.operation == cli::Operation::ListProperties =>
+                {
+                    vec![Operation::ListProperties {
+                        query: cli::property_query(
+                            &options,
+                            &std::env::current_dir()?,
+                            discovery().as_ref(),
+                        )?,
+                    }]
+                }
+                cli::Command::Run(options) if options.operation == cli::Operation::Desktop => {
+                    cli::desktop_operations(
                         &options,
                         &std::env::current_dir()?,
                         discovery().as_ref(),
-                    )?,
-                }]
-            }
-            cli::Command::Run(options) if options.operation == cli::Operation::Desktop => {
-                cli::desktop_operations(&options, &std::env::current_dir()?, discovery().as_ref())?
-            }
-            cli::Command::Run(options) if options.operation == cli::Operation::SetProperty => {
-                vec![cli::live_property_operation(&options)?]
-            }
-            cli::Command::Run(options)
-                if matches!(options.operation, cli::Operation::Screenshot(_)) =>
-            {
-                vec![cli::screenshot_operation(
+                    )?
+                }
+                cli::Command::Run(options) if options.operation == cli::Operation::SetProperty => {
+                    vec![cli::live_property_operation(&options)?]
+                }
+                cli::Command::Run(options)
+                    if matches!(options.operation, cli::Operation::Screenshot(_)) =>
+                {
+                    vec![cli::screenshot_operation(
+                        &options,
+                        &std::env::current_dir()?,
+                        discovery().as_ref(),
+                    )?]
+                }
+                cli::Command::Run(options) => vec![cli::window_operation(
                     &options,
                     &std::env::current_dir()?,
                     discovery().as_ref(),
-                )?]
+                )?],
             }
-            cli::Command::Run(options) => vec![cli::window_operation(
-                &options,
-                &std::env::current_dir()?,
-                discovery().as_ref(),
-            )?],
-        },
+        }
     };
+    if let Some(query) = structure_query {
+        operations.insert(0, Operation::DumpStructure { query });
+    }
     if operations.iter().any(|operation| {
         matches!(operation, Operation::Select { .. })
             && !wallpaperengine_app::daemon::playback::supported(operation)
     }) {
-        return Err(io::Error::new(io::ErrorKind::Unsupported,
-            "unsupported_operation: desktop playback requires 1-60 FPS, background layer, stretch/clamp, and disabled fullscreen pause, automute and mouse; typed properties and render debug are not supported (see --help)").into());
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "unsupported_operation: invalid desktop playback options (see --help)",
+        )
+        .into());
     }
     let endpoint = Endpoint::from_environment()?;
     let mut client = if matches!(operations.as_slice(), [Operation::SetProperty { .. }]) {
@@ -111,6 +147,7 @@ fn execute(
     operation: Operation,
 ) -> Result<(), Box<dyn Error>> {
     let is_list = matches!(operation, Operation::ListProperties { .. });
+    let is_structure = matches!(operation, Operation::DumpStructure { .. });
     let overrides = match &operation {
         Operation::ListProperties { query } => query.raw_properties.clone(),
         _ => vec![],
@@ -135,6 +172,17 @@ fn execute(
             }
             print!("{}", format_properties(std::slice::from_ref(property)));
         }
+    } else if let Message::Completed {
+        outcome:
+            TerminalOutcome::Success {
+                result: SuccessResult::Structure { structure },
+            },
+        ..
+    } = &reply
+    {
+        print!("{structure}");
+    } else if is_structure {
+        return Err(io::Error::other("structure query did not return a complete dump").into());
     } else if is_list {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,

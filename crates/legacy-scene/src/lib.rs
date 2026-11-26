@@ -53,6 +53,7 @@ mod callbacks;
 mod evaluation;
 pub use audio_monitor::{AudioBands, AudioMonitor, AudioSpectrum};
 pub use evaluation::ParticleEvaluator;
+pub mod media;
 pub mod raw;
 mod staged;
 pub use staged::*;
@@ -96,6 +97,60 @@ impl Text<'_> {
 mod tests {
     use super::*;
     use std::{cell::Cell, ffi::CStr, rc::Rc};
+
+    #[test]
+    fn creation_options_forward_disabled_render_features() {
+        let resolver = Rc::new(ResolverState::new(Box::new(|_: &CStr| ptr::null_mut())));
+        let scene = NativeScene::new(resolver);
+        let options = Options {
+            disable_particles: true,
+            disable_parallax: true,
+            ..Default::default()
+        };
+        let raw = options.raw(&scene.callback);
+        assert_eq!(raw.disable_particles, 1);
+        assert_eq!(raw.disable_parallax, 1);
+        assert_eq!(raw.abi_version, 3);
+    }
+
+    #[test]
+    fn creation_options_copy_debug_flags_and_signed_filters() {
+        let resolver = Rc::new(ResolverState::new(Box::new(|_: &CStr| ptr::null_mut())));
+        let scene = NativeScene::new(resolver);
+        let options = Options {
+            debug: RenderDebug {
+                base_only: true,
+                no_solid_final: true,
+                pass_log: true,
+                object_filter: Some(-7),
+                skip_objects: vec![-9, 2],
+                skip_effects: vec![4],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let raw = options.raw(&scene.callback);
+        assert_eq!(raw.debug.flags, 15);
+        assert_eq!(raw.debug.object_id, -7);
+        assert_eq!(
+            unsafe {
+                std::slice::from_raw_parts(
+                    raw.debug.skip_objects,
+                    raw.debug.skip_object_count as usize,
+                )
+            },
+            [-9, 2]
+        );
+        assert_eq!(
+            unsafe {
+                std::slice::from_raw_parts(
+                    raw.debug.skip_effects,
+                    raw.debug.skip_effect_count as usize,
+                )
+            },
+            [4]
+        );
+    }
 
     #[test]
     fn audio_gain_rejects_destroyed_borrowed_and_owned_sessions() {
@@ -345,8 +400,36 @@ fn callback_status(panicked: &Cell<bool>) -> Result<(), Error> {
     }
 }
 
-/// Creation snapshot. Numeric validation is performed by the native ABI.
-/// Defaults are silent audio, volume 128, and explicit zero clocks/epoch.
+/// Decoder selection for video textures in a Scene.
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(u32)]
+pub enum HardwareDecoder {
+    #[default]
+    Auto = 0,
+    NvdecCopy = 1,
+    No = 2,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(u32)]
+pub enum Scaling {
+    #[default]
+    Stretch = 0,
+    Default = 1,
+    Fit = 2,
+    Fill = 3,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(u32)]
+pub enum Clamp {
+    #[default]
+    Repeat = 0,
+    Edge = 1,
+    Border = 2,
+}
+
+/// Creation snapshot. Defaults are silent audio, volume 128, and zero clocks.
 #[derive(Debug, Clone)]
 pub struct Options<'a> {
     pub generation: u64,
@@ -356,9 +439,15 @@ pub struct Options<'a> {
     pub height: u32,
     pub audio_enabled: bool,
     pub volume: u32,
+    pub disable_particles: bool,
+    pub disable_parallax: bool,
+    pub hardware_decoder: HardwareDecoder,
+    pub scaling: Scaling,
+    pub clamp: Clamp,
     pub initial_time: f32,
     pub initial_daytime: f32,
     pub unix_time_ms: i64,
+    pub debug: RenderDebug,
 }
 impl Options<'_> {
     fn raw(&self, callback: &Rc<Callback<'_>>) -> raw::Options {
@@ -372,11 +461,17 @@ impl Options<'_> {
             height: self.height,
             audio_enabled: self.audio_enabled.into(),
             volume: self.volume,
+            disable_particles: self.disable_particles.into(),
+            disable_parallax: self.disable_parallax.into(),
+            hardware_decoder: self.hardware_decoder as u32,
+            scaling: self.scaling as u32,
+            clamp: self.clamp as u32,
             initial_time: self.initial_time,
             initial_daytime: self.initial_daytime,
             unix_time_ms: self.unix_time_ms,
             gl_userdata: Rc::as_ptr(callback).cast_mut().cast(),
             get_proc_address: Some(resolve),
+            debug: self.debug.raw(),
         }
     }
 }
@@ -390,9 +485,43 @@ impl Default for Options<'_> {
             height: 0,
             audio_enabled: false,
             volume: 128,
+            disable_particles: false,
+            disable_parallax: false,
+            hardware_decoder: HardwareDecoder::Auto,
+            scaling: Scaling::Stretch,
+            clamp: Clamp::Repeat,
             initial_time: 0.0,
             initial_daytime: 0.0,
             unix_time_ms: 0,
+            debug: RenderDebug::default(),
+        }
+    }
+}
+
+/// Render diagnostics, copied by the native creation/plan calls.
+#[derive(Debug, Clone, Default)]
+pub struct RenderDebug {
+    pub base_only: bool,
+    pub no_solid_final: bool,
+    pub pass_log: bool,
+    pub dump_structure: bool,
+    pub object_filter: Option<i32>,
+    pub skip_objects: Vec<i32>,
+    pub skip_effects: Vec<i32>,
+}
+impl RenderDebug {
+    fn raw(&self) -> raw::DebugOptions {
+        raw::DebugOptions {
+            flags: u32::from(self.base_only)
+                | (u32::from(self.no_solid_final) << 1)
+                | (u32::from(self.pass_log) << 2)
+                | (u32::from(self.object_filter.is_some()) << 3)
+                | (u32::from(self.dump_structure) << 4),
+            object_id: self.object_filter.unwrap_or_default(),
+            skip_objects: self.skip_objects.as_ptr(),
+            skip_object_count: self.skip_objects.len().try_into().unwrap_or(u32::MAX),
+            skip_effects: self.skip_effects.as_ptr(),
+            skip_effect_count: self.skip_effects.len().try_into().unwrap_or(u32::MAX),
         }
     }
 }
@@ -415,6 +544,7 @@ pub struct Frame<'a> {
     pub artist: Text<'a>,
     pub album: Text<'a>,
     pub artwork_url: Text<'a>,
+    pub track_id: Text<'a>,
     pub duration: f64,
     pub position: f64,
     pub bands: AudioBands,
@@ -436,6 +566,7 @@ impl Default for Frame<'_> {
             artist: Text::default(),
             album: Text::default(),
             artwork_url: Text::default(),
+            track_id: Text::default(),
             duration: 0.0,
             position: 0.0,
             bands: AudioBands::default(),
@@ -742,6 +873,18 @@ impl OwnedScene {
     pub unsafe fn set_property(&mut self, name: Text<'_>, value: Text<'_>) -> Result<(), Error> {
         self.0.set_property(name, value)
     }
+    /// # Safety
+    /// The original render context must be current on this thread.
+    pub unsafe fn set_properties(&mut self, updates: &[(Text<'_>, Text<'_>)]) -> Result<(), Error> {
+        self.0.set_properties(updates)
+    }
+    /// # Safety
+    /// The original render context must be current on this thread.
+    pub unsafe fn set_audio_paused(&mut self, generation: u64, paused: bool) -> Result<(), Error> {
+        self.0.result(unsafe {
+            raw::lwe_scene_set_audio_paused(self.0.active()?, generation, paused.into())
+        })
+    }
 
     /// # Safety
     /// The original render context must be current on this thread. Keep the
@@ -905,6 +1048,7 @@ impl<'host> NativeScene<'host> {
             artist: frame.artist.raw(),
             album: frame.album.raw(),
             artwork_url: frame.artwork_url.raw(),
+            track_id: frame.track_id.raw(),
             duration: frame.duration,
             position: frame.position,
             bands: frame.bands,
@@ -927,6 +1071,18 @@ impl<'host> NativeScene<'host> {
 
     fn set_property(&mut self, name: Text<'_>, value: Text<'_>) -> Result<(), Error> {
         self.result(unsafe { raw::lwe_scene_set_property(self.active()?, name.raw(), value.raw()) })
+    }
+    fn set_properties(&mut self, updates: &[(Text<'_>, Text<'_>)]) -> Result<(), Error> {
+        let updates: Vec<_> = updates
+            .iter()
+            .map(|(name, value)| raw::PlanProperty {
+                name: name.raw(),
+                value: value.raw(),
+            })
+            .collect();
+        self.result(unsafe {
+            raw::lwe_scene_set_properties(self.active()?, updates.as_ptr(), updates.len())
+        })
     }
 
     fn stop(&mut self) -> Result<(), Error> {

@@ -385,3 +385,78 @@ fn a_saved_playlist_is_resolved_when_the_execution_starts() {
         wallpaper
     );
 }
+
+#[test]
+fn fullscreen_pause_preserves_playlist_remaining_time() {
+    let clock = FixtureClock::manual();
+    let mut f = Fixture::with_clock(None, None, clock.clone());
+    let (selection, _) = playlist(&f, "seconds");
+    let key = f.submit("playlist", selection);
+    let (first, _) = prepared_project(&mut f);
+    f.finish(first);
+    assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
+    clock.advance(400);
+    f.event(BackendEvent::PauseChanged { paused: true });
+    f.until(|native| {
+        native.commands.iter().any(|command|
+        matches!(command, BackendCommand::Pause { session, paused: true } if *session == first))
+    });
+    clock.advance(5000);
+    for _ in 0..10 {
+        f.server.tick().unwrap();
+    }
+    assert!(
+        !f.native
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|command| matches!(command, BackendCommand::Prepare { .. }))
+    );
+    f.event(BackendEvent::PauseChanged { paused: false });
+    f.server.tick().unwrap();
+    clock.advance(599);
+    for _ in 0..10 {
+        f.server.tick().unwrap();
+    }
+    assert!(
+        !f.native
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|command| matches!(command, BackendCommand::Prepare { .. }))
+    );
+    clock.advance(1);
+    let (next, _) = prepared_project(&mut f);
+    assert_ne!(first, next);
+}
+
+#[test]
+fn fullscreen_pause_keeps_update_on_pause_playlist_timers_running() {
+    let clock = FixtureClock::manual();
+    let mut f = Fixture::with_clock(None, None, clock.clone());
+    let (selection, _) = playlist(&f, "seconds");
+    let Operation::Select { wallpaper, .. } = &selection else {
+        unreachable!()
+    };
+    let WallpaperSource::Playlist { catalog_path, .. } = &wallpaper.source else {
+        unreachable!()
+    };
+    let mut catalog: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(catalog_path.as_str()).unwrap()).unwrap();
+    catalog["steamuser"]["general"]["playlists"][0]["settings"]["updateonpause"] = true.into();
+    std::fs::write(catalog_path.as_str(), serde_json::to_vec(&catalog).unwrap()).unwrap();
+    let key = f.submit("playlist", selection);
+    let (first, _) = prepared_project(&mut f);
+    f.finish(first);
+    assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
+    f.event(BackendEvent::PauseChanged { paused: true });
+    f.until(|native| {
+        native.commands.iter().any(|command|
+        matches!(command, BackendCommand::Pause { session, paused: true } if *session == first))
+    });
+    clock.advance(1000);
+    let (next, _) = prepared_project(&mut f);
+    assert_ne!(first, next);
+}

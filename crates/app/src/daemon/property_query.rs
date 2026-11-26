@@ -28,6 +28,7 @@ struct Job {
     key: RequestKey,
     query: ProjectQuery,
     cancel: Arc<AtomicBool>,
+    structure: bool,
 }
 struct Work {
     key: RequestKey,
@@ -40,8 +41,9 @@ struct Work {
 pub struct PropertyQueries<E> {
     inner: E,
     inner_error: Option<ProtocolError>,
-    jobs: mpsc::SyncSender<Job>,
-    replies: mpsc::Receiver<(RequestKey, TerminalOutcome)>,
+    jobs: Option<mpsc::SyncSender<Job>>,
+    replies: Option<mpsc::Receiver<(RequestKey, TerminalOutcome)>>,
+    worker: Option<std::thread::JoinHandle<()>>,
     work: Vec<Work>,
     cancellations: Vec<Dispatch>,
     own_cancels: Vec<RequestKey>,
@@ -53,20 +55,30 @@ impl<E: Execution> PropertyQueries<E> {
         let executable = std::env::current_exe()?;
         let (jobs, receive) = mpsc::sync_channel::<Job>(CAPACITY);
         let (send, replies) = mpsc::sync_channel(CAPACITY);
-        std::thread::Builder::new()
+        let worker = std::thread::Builder::new()
             .name("property-query".into())
             .spawn(move || {
-                while let Ok(Job { key, query, cancel }) = receive.recv() {
-                    let outcome =
-                        match read_properties(&query, discovery.as_ref(), &executable, &cancel) {
-                            Ok(properties) => TerminalOutcome::Success {
-                                result: SuccessResult::Properties { properties },
-                            },
-                            Err(error) => TerminalOutcome::Failed {
-                                error,
-                                effect: FailureEffect::Unchanged,
-                            },
-                        };
+                while let Ok(Job {
+                    key,
+                    query,
+                    cancel,
+                    structure,
+                }) = receive.recv()
+                {
+                    let result = if structure {
+                        read_structure(&query, discovery.as_ref(), &executable, &cancel)
+                            .map(|structure| SuccessResult::Structure { structure })
+                    } else {
+                        read_properties(&query, discovery.as_ref(), &executable, &cancel)
+                            .map(|properties| SuccessResult::Properties { properties })
+                    };
+                    let outcome = match result {
+                        Ok(result) => TerminalOutcome::Success { result },
+                        Err(error) => TerminalOutcome::Failed {
+                            error,
+                            effect: FailureEffect::Unchanged,
+                        },
+                    };
                     drop(query);
                     drop(cancel);
                     if send.send((key, outcome)).is_err() {
@@ -77,19 +89,45 @@ impl<E: Execution> PropertyQueries<E> {
         Ok(Self {
             inner,
             inner_error: None,
-            jobs,
-            replies,
+            jobs: Some(jobs),
+            replies: Some(replies),
+            worker: Some(worker),
             work: vec![],
             cancellations: vec![],
             own_cancels: vec![],
             failed: vec![],
         })
     }
+
+    fn owns_cancel(&self, operation: &Operation, target: &RequestKey) -> bool {
+        self.work.iter().any(|work| work.key == *target) || !self.inner.supports(operation)
+    }
+}
+impl<E> PropertyQueries<E> {
+    fn stop_worker(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        for work in &self.work {
+            work.cancel.store(true, Ordering::Relaxed);
+        }
+        // Close both channels before joining, including a worker waiting to
+        // send a reply that the control loop will no longer receive.
+        self.jobs.take();
+        self.replies.take();
+        self.worker.take()
+    }
+
+    fn join_worker(worker: Option<std::thread::JoinHandle<()>>) -> io::Result<()> {
+        worker.map_or(Ok(()), |worker| {
+            worker
+                .join()
+                .map_err(|_| io::Error::other("property worker panicked"))
+        })
+    }
 }
 impl<E> Drop for PropertyQueries<E> {
     fn drop(&mut self) {
-        for work in &self.work {
-            work.cancel.store(true, Ordering::Relaxed);
+        let worker = self.stop_worker();
+        if let Err(error) = Self::join_worker(worker) {
+            eprintln!("{error}");
         }
     }
 }
@@ -103,11 +141,46 @@ fn failure(code: ErrorCode, message: impl Into<String>) -> TerminalOutcome {
     }
 }
 impl<E: Execution> Execution for PropertyQueries<E> {
-    fn shutdown(&mut self) -> io::Result<()> {
-        for work in &self.work {
-            work.cancel.store(true, Ordering::Relaxed);
+    fn control_message_limit(&self) -> usize {
+        self.inner.control_message_limit()
+    }
+    fn authorize_connection(
+        &self,
+        connection: u64,
+        operation: &Operation,
+    ) -> Result<(), ErrorCode> {
+        self.inner.authorize_connection(connection, operation)
+    }
+
+    fn admitted_on_connection(&mut self, connection: u64, key: RequestKey, operation: Operation) {
+        let owned = match &operation {
+            Operation::ListProperties { .. } | Operation::DumpStructure { .. } => true,
+            Operation::Cancel { target } => self.owns_cancel(&operation, target),
+            _ => false,
+        };
+        if owned {
+            self.admitted(key, operation);
+        } else {
+            self.inner
+                .admitted_on_connection(connection, key, operation);
         }
-        self.inner.shutdown()
+    }
+
+    fn connection_closed(&mut self, connection: u64) {
+        self.inner.connection_closed(connection);
+    }
+
+    fn query_connection(
+        &mut self,
+        connection: u64,
+        operation: &Operation,
+    ) -> Option<Result<QueryResult, ErrorCode>> {
+        self.inner.query_connection(connection, operation)
+    }
+
+    fn shutdown(&mut self) -> io::Result<()> {
+        let worker = self.stop_worker();
+        self.inner.shutdown().and(Self::join_worker(worker))
     }
     fn restart_required(&self) -> bool {
         self.inner.restart_required()
@@ -115,17 +188,22 @@ impl<E: Execution> Execution for PropertyQueries<E> {
     fn supports(&self, operation: &Operation) -> bool {
         matches!(
             operation,
-            Operation::ListProperties { .. } | Operation::Cancel { .. }
+            Operation::ListProperties { .. }
+                | Operation::DumpStructure { .. }
+                | Operation::Cancel { .. }
         ) || self.inner.supports(operation)
     }
     fn admission(&self, operation: &Operation) -> Result<(), ErrorCode> {
         match operation {
-            Operation::ListProperties { .. } if self.work.len() < CAPACITY => Ok(()),
-            Operation::ListProperties { .. } => Err(ErrorCode::CapacityExceeded),
-            Operation::Cancel { target }
-                if self.work.iter().any(|w| &w.key == target)
-                    || !self.inner.supports(operation) =>
+            Operation::ListProperties { .. } | Operation::DumpStructure { .. }
+                if self.work.len() < CAPACITY =>
             {
+                Ok(())
+            }
+            Operation::ListProperties { .. } | Operation::DumpStructure { .. } => {
+                Err(ErrorCode::CapacityExceeded)
+            }
+            Operation::Cancel { target } if self.owns_cancel(operation, target) => {
                 if self.own_cancels.len() < CAPACITY {
                     Ok(())
                 } else {
@@ -142,25 +220,25 @@ impl<E: Execution> Execution for PropertyQueries<E> {
     }
     fn admitted(&mut self, key: RequestKey, operation: Operation) {
         match operation {
-            Operation::ListProperties { .. } => self.work.push(Work {
-                key,
-                token: None,
-                cancel: Arc::new(AtomicBool::new(false)),
-                started: Instant::now(),
-                timed_out: false,
-            }),
-            Operation::Cancel { ref target }
-                if self.work.iter().any(|w| &w.key == target)
-                    || !self.inner.supports(&operation) =>
-            {
+            Operation::ListProperties { .. } | Operation::DumpStructure { .. } => {
+                self.work.push(Work {
+                    key,
+                    token: None,
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    started: Instant::now(),
+                    timed_out: false,
+                })
+            }
+            Operation::Cancel { ref target } if self.owns_cancel(&operation, target) => {
                 self.own_cancels.push(key)
             }
             _ => self.inner.admitted(key, operation),
         }
     }
     fn start(&mut self, dispatch: Dispatch) {
+        let structure = matches!(dispatch.operation, Operation::DumpStructure { .. });
         match dispatch.operation {
-            Operation::ListProperties { query } => {
+            Operation::ListProperties { query } | Operation::DumpStructure { query } => {
                 let work = self
                     .work
                     .iter_mut()
@@ -171,15 +249,16 @@ impl<E: Execution> Execution for PropertyQueries<E> {
                     key: dispatch.key,
                     query,
                     cancel: work.cancel.clone(),
+                    structure,
                 };
-                if let Err(error) = self.jobs.try_send(job) {
-                    let job = match error {
-                        mpsc::TrySendError::Full(job) | mpsc::TrySendError::Disconnected(job) => {
-                            job
-                        }
-                    };
+                let key = job.key.clone();
+                if self
+                    .jobs
+                    .as_ref()
+                    .is_none_or(|jobs| jobs.try_send(job).is_err())
+                {
                     self.failed.push((
-                        job.key,
+                        key,
                         failure(ErrorCode::ResourceExhausted, "property worker unavailable"),
                     ));
                 }
@@ -279,8 +358,8 @@ impl<E: Execution> Execution for PropertyQueries<E> {
                 work.cancel.store(true, Ordering::Relaxed);
             }
         }
-        loop {
-            match self.replies.try_recv() {
+        while let Some(replies) = &self.replies {
+            match replies.try_recv() {
                 Ok(reply) => self.failed.push(reply),
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -328,14 +407,11 @@ fn input_error(error: input::ParseError) -> ProtocolError {
         message: error.to_string(),
     }
 }
-fn read_properties(
+fn query_paths(
     query: &ProjectQuery,
     discovery: Option<&SteamDiscovery>,
     executable: &std::path::Path,
-    cancel: &AtomicBool,
-) -> Result<Vec<PropertyDefinition>, ProtocolError> {
-    let mut budget = ReadBudget::new(4 * MAX_BODY_BYTES as u64, cancel);
-    budget.checkpoint(0).map_err(input_error)?;
+) -> Result<(std::path::PathBuf, std::path::PathBuf), ProtocolError> {
     let root = match &query.source {
         ProjectSource::Path { path } => std::path::PathBuf::from(path.as_str()),
         ProjectSource::Workshop { id } => discovery
@@ -355,9 +431,6 @@ fn read_properties(
             message: "project path must be absolute".into(),
         });
     }
-    let mut root = Mount::open(&root, &mut budget).map_err(input_error)?;
-    // Legacy createSceneAssets requires a valid common asset mount, even when
-    // project.json is found in the project directory.
     let common_path = match &query.assets_override {
         Some(path) => std::path::PathBuf::from(path.as_str()),
         None => discovery.map_or_else(
@@ -370,6 +443,19 @@ fn read_properties(
             |d| d.assets_directory(None),
         ),
     };
+    Ok((root, common_path))
+}
+
+fn read_properties(
+    query: &ProjectQuery,
+    discovery: Option<&SteamDiscovery>,
+    executable: &std::path::Path,
+    cancel: &AtomicBool,
+) -> Result<Vec<PropertyDefinition>, ProtocolError> {
+    let mut budget = ReadBudget::new(4 * MAX_BODY_BYTES as u64, cancel);
+    budget.checkpoint(0).map_err(input_error)?;
+    let (root, common_path) = query_paths(query, discovery, executable)?;
+    let mut root = Mount::open(&root, &mut budget).map_err(input_error)?;
     let mut common = Mount::open(&common_path, &mut budget).map_err(input_error)?;
     let name = AssetName::new(b"project.json".to_vec()).expect("constant asset");
     let bytes = project_bytes(&mut root, &mut common, query, &name, &mut budget, cancel)
@@ -401,6 +487,88 @@ fn read_properties(
         });
     }
     Ok(properties)
+}
+
+fn read_structure(
+    query: &ProjectQuery,
+    discovery: Option<&SteamDiscovery>,
+    executable: &std::path::Path,
+    cancel: &AtomicBool,
+) -> Result<String, ProtocolError> {
+    use legacy_scene::{Plan, PlanOptions, RenderDebug, Text};
+    let failure = |message: String| ProtocolError {
+        code: ErrorCode::LoadFailed,
+        message,
+    };
+    let properties = read_properties(query, discovery, executable, cancel)?;
+    let (root, assets) = query_paths(query, discovery, executable)?;
+    let overrides: Vec<_> = properties
+        .iter()
+        .filter(|property| {
+            query
+                .raw_properties
+                .iter()
+                .any(|raw| raw.name == property.name)
+        })
+        .filter_map(|property| {
+            let value = match property.current.as_ref()? {
+                PropertyValue::Bool { value } => value.to_string(),
+                PropertyValue::Number { value } => value.get().to_string(),
+                PropertyValue::Text { value } => value.clone(),
+                PropertyValue::Color { rgba } => rgba[..3]
+                    .iter()
+                    .map(|value| value.get().to_string())
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            };
+            Some((property.name.as_str(), value))
+        })
+        .collect();
+    let text = |value| Text::new(value).map_err(|error| failure(error.to_string()));
+    let snapshot: Vec<_> = overrides
+        .iter()
+        .map(|(name, value)| Ok((text(name)?, text(value)?)))
+        .collect::<Result<_, ProtocolError>>()?;
+    ReadBudget::new(0, cancel)
+        .checkpoint(0)
+        .map_err(input_error)?;
+    let plan = Plan::project_structure(&PlanOptions {
+        generation: 0,
+        project_directory: text(
+            root.to_str()
+                .ok_or_else(|| failure("non UTF-8 project path".into()))?,
+        )?,
+        assets_directory: text(
+            assets
+                .to_str()
+                .ok_or_else(|| failure("non UTF-8 assets path".into()))?,
+        )?,
+        properties: &snapshot,
+        debug: &RenderDebug::default(),
+    })
+    .map_err(|error| failure(error.to_string()))?;
+    let limit = MAX_BODY_BYTES - 4096;
+    if plan
+        .structure_size()
+        .map_err(|error| failure(error.to_string()))?
+        > limit
+    {
+        return Err(ProtocolError {
+            code: ErrorCode::CapacityExceeded,
+            message: "structure exceeds wire budget".into(),
+        });
+    }
+    let structure = plan
+        .structure()
+        .map_err(|error| failure(error.to_string()))?;
+    ReadBudget::new(0, cancel)
+        .checkpoint(0)
+        .map_err(input_error)?;
+    serde_json::to_writer(SizeLimit(limit), &structure).map_err(|_| ProtocolError {
+        code: ErrorCode::CapacityExceeded,
+        message: "structure exceeds wire budget".into(),
+    })?;
+    Ok(structure)
 }
 struct SizeLimit(usize);
 impl io::Write for SizeLimit {
@@ -689,6 +857,14 @@ mod tests {
     use super::super::Unavailable;
     use super::*;
     #[test]
+    fn shutdown_reports_a_failed_property_worker() {
+        let mut execution = PropertyQueries::new(Unavailable, None).unwrap();
+        let worker = execution.stop_worker().unwrap();
+        worker.join().unwrap();
+        execution.worker = Some(std::thread::spawn(|| panic!("property worker failed")));
+        assert!(execution.shutdown().is_err());
+    }
+    #[test]
     fn timeout_waits_for_worker_release_before_one_terminal_failure() {
         // A held worker reply models a filesystem call that has not returned.
         // Expiring the control clock cannot claim that its resources are free.
@@ -697,8 +873,9 @@ mod tests {
         let mut execution = PropertyQueries {
             inner: Unavailable,
             inner_error: None,
-            jobs,
-            replies,
+            jobs: Some(jobs),
+            replies: Some(replies),
+            worker: None,
             work: vec![],
             cancellations: vec![],
             own_cancels: vec![],
@@ -985,8 +1162,9 @@ mod tests {
         let mut execution = PropertyQueries {
             inner: Broken,
             inner_error: None,
-            jobs,
-            replies,
+            jobs: Some(jobs),
+            replies: Some(replies),
+            worker: None,
             work: vec![],
             cancellations: vec![],
             own_cancels: vec![],

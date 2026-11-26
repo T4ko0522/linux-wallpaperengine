@@ -16,14 +16,81 @@ use std::{
     thread::{self, JoinHandle},
 };
 use wallpaperengine_media::MemoryAsset;
-use wallpaperengine_protocol::RawProperty;
+use wallpaperengine_protocol::{Property, PropertyValue, RawProperty};
 use wallpaperengine_scene::{
     Budget, Reservation,
     input::{
         AssetName, DirectoryAssets, ErrorKind, InputLimits, ParseError, ProjectKind,
-        ProjectMetadata, RawProject, ReadBudget,
+        ProjectMetadata, PropertyDefinition, PropertyKind, RawProject, ReadBudget,
     },
 };
+
+pub(super) struct PropertyOverrides {
+    pub raw: Vec<RawProperty>,
+    pub typed: Vec<Property>,
+}
+
+impl From<Vec<RawProperty>> for PropertyOverrides {
+    fn from(raw: Vec<RawProperty>) -> Self {
+        Self {
+            raw,
+            typed: Vec::new(),
+        }
+    }
+}
+
+pub(super) fn typed_overrides(
+    properties: Vec<Property>,
+    definitions: &[PropertyDefinition],
+) -> io::Result<Vec<RawProperty>> {
+    let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
+    properties
+        .into_iter()
+        .map(|Property { name, value }| {
+            let definition = definitions
+                .iter()
+                .find(|definition| definition.name == name.as_str())
+                .ok_or_else(|| invalid("unknown typed property"))?;
+            let value = match (&definition.kind, value) {
+                (PropertyKind::Boolean(_), PropertyValue::Bool { value }) => value.to_string(),
+                (PropertyKind::Slider { .. }, PropertyValue::Number { value })
+                    if (i32::MIN as f64..=i32::MAX as f64)
+                        .contains(&f64::from(value.get() as f32)) =>
+                {
+                    (value.get() as f32).to_string()
+                }
+                (PropertyKind::Color(_), PropertyValue::Color { rgba })
+                    if rgba.iter().all(|value| (0.0..=1.0).contains(&value.get())) =>
+                {
+                    rgba.map(|value| format!("{:.9e}", value.get() as f32))
+                        .join(" ")
+                }
+                (PropertyKind::Combo { options, .. }, PropertyValue::Text { value })
+                    if options.iter().any(|option| option.key == value) =>
+                {
+                    value
+                }
+                (
+                    PropertyKind::TextInput(_)
+                    | PropertyKind::File(_)
+                    | PropertyKind::Directory(_)
+                    | PropertyKind::UserShortcut(_)
+                    | PropertyKind::SceneTexture(_),
+                    PropertyValue::Text { value },
+                ) => value,
+                _ => {
+                    return Err(invalid(
+                        "typed property value does not match its definition",
+                    ));
+                }
+            };
+            if value.len() > wallpaperengine_protocol::MAX_BODY_BYTES || value.contains('\0') {
+                return Err(invalid("invalid typed property value"));
+            }
+            Ok(RawProperty { name, value })
+        })
+        .collect()
+}
 
 const MAX_JOBS: usize = 2;
 const MAX_PATH_BYTES: usize = 4095;
@@ -45,6 +112,7 @@ const PARSE_RESERVATION: usize = (MAX_PARSED_BYTES + 2 * MAX_DOCUMENT_BYTES) as 
 pub struct LoadedProject {
     pub root: PathBuf,
     pub kind: LoadedKind,
+    pub scene_properties: Vec<PropertyDefinition>,
 }
 
 #[derive(Debug)]
@@ -60,6 +128,8 @@ pub enum LoadedKind {
         /// URL path relative to the host's wallpaper root, with reserved bytes escaped.
         entry: String,
         host: PathBuf,
+        properties: super::web_session::WebProperties,
+        supports_audio_processing: bool,
     },
 }
 
@@ -81,6 +151,8 @@ enum ClassifiedKind {
     Web {
         entry: String,
         host: PathBuf,
+        properties: super::web_session::WebProperties,
+        supports_audio_processing: bool,
     },
 }
 
@@ -224,11 +296,19 @@ impl ProjectPreparer {
         root: PathBuf,
         common: PathBuf,
         generation: u64,
-        properties: Vec<RawProperty>,
+        properties: impl Into<PropertyOverrides>,
+        allow_direct_rendering: bool,
     ) -> io::Result<ProjectTicket> {
         validate_root(&root)?;
+        let properties = properties.into();
         self.submit_job(move |budget, cancel| {
-            classify(root, properties, budget, cancel)?.prepare(&common, generation, budget, cancel)
+            classify(root, properties, budget, cancel)?.prepare(
+                &common,
+                generation,
+                budget,
+                cancel,
+                allow_direct_rendering,
+            )
         })
     }
 
@@ -306,7 +386,9 @@ impl ClassifiedProject {
         generation: u64,
         budget: &Budget,
         cancel: &AtomicBool,
+        allow_direct_rendering: bool,
     ) -> io::Result<LoadedProject> {
+        let mut scene_properties = Vec::new();
         let kind = match self.kind {
             ClassifiedKind::Scene {
                 name,
@@ -321,13 +403,14 @@ impl ClassifiedProject {
                         name,
                         project: &metadata,
                         properties: &properties,
+                        allow_direct_rendering,
                     },
                     generation,
                     budget,
                     cancel,
                 )?;
                 let supports_audio_processing = metadata.supports_audio_processing;
-                drop(metadata);
+                scene_properties = metadata.properties;
                 drop(reservation);
                 match evaluation {
                     PreparedSceneInput::Rust(image) => LoadedKind::RustScene(image),
@@ -338,7 +421,17 @@ impl ClassifiedProject {
                     },
                 }
             }
-            ClassifiedKind::Web { entry, host } => LoadedKind::Web { entry, host },
+            ClassifiedKind::Web {
+                entry,
+                host,
+                properties,
+                supports_audio_processing,
+            } => LoadedKind::Web {
+                entry,
+                host,
+                properties,
+                supports_audio_processing,
+            },
             ClassifiedKind::Video(name) => {
                 let reads = ReadBudget::new(u64::MAX, cancel);
                 let assets = DirectoryAssets::open(&self.root, LIMITS).map_err(project_error)?;
@@ -357,6 +450,7 @@ impl ClassifiedProject {
         Ok(LoadedProject {
             root: self.root,
             kind,
+            scene_properties,
         })
     }
 }
@@ -380,7 +474,7 @@ fn validate_root(root: &Path) -> io::Result<()> {
 
 fn classify(
     root: PathBuf,
-    properties: Vec<RawProperty>,
+    properties: impl Into<PropertyOverrides>,
     budget: &Budget,
     cancel: &AtomicBool,
 ) -> io::Result<ClassifiedProject> {
@@ -395,7 +489,7 @@ fn classify(
 
 fn classify_with_host(
     root: PathBuf,
-    mut properties: Vec<RawProperty>,
+    properties: impl Into<PropertyOverrides>,
     budget: &Budget,
     cancel: &AtomicBool,
     host: Option<&str>,
@@ -421,12 +515,17 @@ fn classify_with_host(
     let project = RawProject::parse(&bytes, LIMITS, &mut reads)
         .and_then(RawProject::validate)
         .map_err(project_error)?;
-    if project.kind != ProjectKind::Scene && !properties.is_empty() {
+    let PropertyOverrides {
+        raw: mut properties,
+        typed,
+    } = properties.into();
+    if project.kind == ProjectKind::Video && (!properties.is_empty() || !typed.is_empty()) {
         return Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "property overrides are only supported for Scene playback",
+            "property overrides are unsupported for Video playback",
         ));
     }
+    properties.extend(typed_overrides(typed, &project.properties)?);
     let kind = match project.kind {
         ProjectKind::Scene => {
             let known: std::collections::BTreeSet<_> = project
@@ -454,7 +553,14 @@ fn classify_with_host(
                     .read(&asset_name, &mut reads)
                     .map_err(project_error)?,
             );
-            ClassifiedKind::Web { entry, host }
+            let properties =
+                super::web_session::WebProperties::new(project.properties, &properties)?;
+            ClassifiedKind::Web {
+                entry,
+                host,
+                properties,
+                supports_audio_processing: project.supports_audio_processing,
+            }
         }
         ProjectKind::Video => ClassifiedKind::Video(checked_asset_name(project.file)?),
     };

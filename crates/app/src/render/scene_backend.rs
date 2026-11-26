@@ -10,9 +10,9 @@ use super::{
     scene::{self, SceneCancellation, SceneFrame, SceneHost, SceneShaders, SceneValidation},
 };
 use crate::daemon::{Backend, BackendCommand, BackendEvent};
-use legacy_scene::{AudioBands, AudioMonitor};
+use legacy_scene::{AudioBands, AudioMonitor, media};
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::VecDeque,
     rc::{Rc, Weak},
     time::{Duration, Instant},
@@ -23,7 +23,7 @@ use std::{
     path::PathBuf,
 };
 use wallpaperengine_media::{
-    AudioOutput, VideoPreparation, VideoPreparer,
+    AudioOutput, VideoDecoder, VideoPreparation, VideoPreparer,
     audio_runtime::AudioClient,
     web::{Extent, PlaybackReceipt, RequestIdentity, SessionConfig, SharedBudget, StopProgress},
 };
@@ -149,6 +149,7 @@ struct Slot<'a> {
     wallpaper: Box<Wallpaper>,
     phase: Phase<'a>,
     evaluation: Option<PreparedEvaluation>,
+    scene_properties: Vec<wallpaperengine_scene::input::PropertyDefinition>,
     audio_monitor: Option<Rc<RefCell<SharedAudioMonitor>>>,
     stopping: bool,
     failed: bool,
@@ -160,8 +161,29 @@ struct Slot<'a> {
     last: Instant,
     time: f32,
     paused: bool,
+    auto_muted: bool,
     cpu_receipt: Option<CleanupReceipt>,
     displayed: bool,
+}
+impl Slot<'_> {
+    fn audio_suppressed(&self) -> bool {
+        self.paused || self.auto_muted || !self.wallpaper.playback.audio_enabled
+    }
+
+    fn playback_gain(&self) -> f32 {
+        if self.audio_suppressed() {
+            0.
+        } else {
+            self.mix.gain
+        }
+    }
+
+    fn playback_mix(&self) -> Mix {
+        Mix {
+            gain: self.playback_gain(),
+            ..self.mix
+        }
+    }
 }
 /// State of the exact image handed to the Xwayland consumer. Current slot
 /// values can advance while that consumer is blocked in swap.
@@ -214,6 +236,9 @@ pub struct SceneBackend<'a> {
     layout: Option<OutputLayout>,
     smoke: Option<(u32, u32)>,
     offscreen: bool,
+    layer: Layer,
+    fullscreen_paused: bool,
+    fullscreen_unavailable_reported: bool,
     catalog: SceneCatalog,
     cpu: Budget,
     gpu: Budget,
@@ -228,6 +253,8 @@ pub struct SceneBackend<'a> {
     retry_open: bool,
     reopen_missing: bool,
     last_present: BTreeMap<OutputKey, Instant>,
+    pointer: CanvasPointer,
+    pointer_origin: Option<(OutputId, (f64, f64))>,
     av_trace: Option<av_trace::AvTrace>,
     wall_clock: Box<dyn Fn() -> Result<WallClockSnapshot> + 'a>,
 }
@@ -237,12 +264,47 @@ struct OutputGeometry {
     size: BufferSize,
 }
 
+#[derive(Clone, Copy)]
+struct CanvasPointer {
+    position: (f32, f32),
+    buttons: u32,
+}
+impl Default for CanvasPointer {
+    fn default() -> Self {
+        Self {
+            position: (0.0, 1.0),
+            buttons: 0,
+        }
+    }
+}
+impl CanvasPointer {
+    fn scene(self, enabled: bool) -> (f32, f32, u32) {
+        if enabled {
+            (self.position.0, self.position.1, self.buttons & 3)
+        } else {
+            (0.0, 1.0, 0)
+        }
+    }
+}
+
 struct OutputLayout {
     canvas: BufferSize,
     crops: BTreeMap<OutputId, [f32; 4]>,
 }
 
 impl OutputLayout {
+    fn pointer(
+        &self,
+        output: &OutputId,
+        geometry: OutputGeometry,
+        position: (f64, f64),
+    ) -> Option<(f32, f32)> {
+        let crop = self.crops.get(output)?;
+        let x = crop[0] + position.0 as f32 / geometry.size.logical.0 as f32 * crop[2];
+        let y =
+            1.0 - crop[1] - crop[3] + position.1 as f32 / geometry.size.logical.1 as f32 * crop[3];
+        Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
+    }
     fn new(geometry: &BTreeMap<OutputId, OutputGeometry>) -> Result<Self> {
         let rectangles = geometry.iter().map(|(output, geometry)| {
             let (x, y) = geometry.position;
@@ -283,6 +345,16 @@ impl OutputLayout {
             })
             .collect();
         Ok(Self { canvas, crops })
+    }
+}
+
+fn surface_layer(layer: Layer) -> wallpaperengine_platform::wayland::Layer {
+    use wallpaperengine_platform::wayland::Layer as SurfaceLayer;
+    match layer {
+        Layer::Background => SurfaceLayer::Background,
+        Layer::Bottom => SurfaceLayer::Bottom,
+        Layer::Top => SurfaceLayer::Top,
+        Layer::Overlay => SurfaceLayer::Overlay,
     }
 }
 
@@ -330,7 +402,12 @@ struct SharedSceneState {
     compositor: Option<ProgramRequest>,
     compositor_ready: bool,
     web_budget: Option<SharedBudget>,
+    web_image_limit: usize,
+    web_image_slots: std::num::NonZeroUsize,
+    web_shutdown_timeout: Duration,
     audio_monitor: Weak<RefCell<SharedAudioMonitor>>,
+    media: media::SharedMonitor,
+    external_audio: OnceCell<Option<media::AudioActivity>>,
     presentation_trace: Option<super::presentation_trace::PresentationTrace>,
 }
 
@@ -370,7 +447,12 @@ impl SharedSceneHost {
             compositor: None,
             compositor_ready: false,
             web_budget: None,
+            web_image_limit: 256 * 1024 * 1024,
+            web_image_slots: std::num::NonZeroUsize::new(3).unwrap(),
+            web_shutdown_timeout: Duration::from_secs(5),
             audio_monitor: Weak::new(),
+            media: media::SharedMonitor::default(),
+            external_audio: OnceCell::new(),
             presentation_trace,
         }))))
     }
@@ -387,6 +469,38 @@ impl SharedSceneHost {
         }));
         shared.audio_monitor = Rc::downgrade(&monitor);
         Ok(monitor)
+    }
+
+    fn media_snapshot(&self) -> Rc<media::Snapshot> {
+        self.0.borrow_mut().media.sample()
+    }
+
+    pub(crate) fn configure_cache(&self, limits: CacheLimits) -> Result<()> {
+        self.0.borrow_mut().host.configure_program_cache(limits)
+    }
+
+    pub(crate) fn configure_web(
+        &self,
+        image_limit: usize,
+        image_slots: std::num::NonZeroUsize,
+        shutdown_timeout: Duration,
+    ) -> std::io::Result<()> {
+        let timeout_ms = u32::try_from(shutdown_timeout.as_millis()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "CEF shutdown timeout exceeds u32 milliseconds",
+            )
+        })?;
+        let mut shared = self.0.borrow_mut();
+        shared.web_image_limit = image_limit;
+        shared.web_image_slots = image_slots;
+        shared.web_shutdown_timeout = shutdown_timeout;
+        if let Some(budget) = &shared.web_budget {
+            budget.set_image_limit(image_limit);
+            budget.set_image_slots(image_slots);
+            budget.set_shutdown_timeout_ms(timeout_ms);
+        }
+        Ok(())
     }
 
     fn ensure_compositor(&self, key: OutputKey, cpu: &Budget, gpu: &Budget) -> Result<bool> {
@@ -514,18 +628,25 @@ impl<'a> SceneBackend<'a> {
         host: SharedSceneHost,
     ) -> Self {
         let monitor = SceneMonitor(Rc::new(RefCell::new(Observation::default())));
-        let web_budget = host
-            .0
-            .borrow_mut()
+        let mut shared = host.0.borrow_mut();
+        let web_image_limit = shared.web_image_limit;
+        let web_image_slots = shared.web_image_slots;
+        let web_budget = shared
             .web_budget
             .get_or_insert_with(|| {
                 SharedBudget::with_cpu_budget(
                     cpu.clone(),
-                    256 * 1024 * 1024,
+                    web_image_limit,
                     std::num::NonZeroUsize::new(16).unwrap(),
                 )
             })
             .clone();
+        drop(shared);
+        web_budget.set_image_slots(web_image_slots);
+        web_budget.set_shutdown_timeout_ms(
+            u32::try_from(host.0.borrow().web_shutdown_timeout.as_millis())
+                .expect("validated CEF shutdown timeout"),
+        );
         Self {
             audio_client: None,
             projects: ProjectPreparer::new(cpu.clone()),
@@ -541,6 +662,9 @@ impl<'a> SceneBackend<'a> {
             layout: None,
             smoke: None,
             offscreen: false,
+            layer: Layer::Background,
+            fullscreen_paused: false,
+            fullscreen_unavailable_reported: false,
             catalog,
             cpu,
             gpu,
@@ -555,6 +679,8 @@ impl<'a> SceneBackend<'a> {
             retry_open: false,
             reopen_missing: false,
             last_present: BTreeMap::new(),
+            pointer: CanvasPointer::default(),
+            pointer_origin: None,
             av_trace: av_trace::optional("render"),
             wall_clock: Box::new(WallClockSnapshot::system),
         }
@@ -573,11 +699,32 @@ impl<'a> SceneBackend<'a> {
         };
         let host = &mut self.host.0.borrow_mut().host;
         if read {
-            host.read_capture(key, id, &self.cpu).map(Some)
+            host.read_capture(key, id, &self.cpu, &self.gpu).map(Some)
         } else {
             host.report_video_presented(key, &[frame], &[id])?;
             Ok(None)
         }
+    }
+
+    pub(crate) fn preview_frame(
+        &mut self,
+        id: NativeId,
+        time: Duration,
+        delta: Duration,
+        read: bool,
+    ) -> Result<Option<scene::CapturePixels>> {
+        let key = self.key.ok_or("preview target retired")?;
+        let Some(frame) = self.render_offscreen(id, time, delta)? else {
+            return Ok(None);
+        };
+        let host = &mut self.host.0.borrow_mut().host;
+        let pixels = if read {
+            Some(host.read_capture(key, id, &self.cpu, &self.gpu)?)
+        } else {
+            None
+        };
+        host.report_video_presented(key, &[frame], &[id])?;
+        Ok(pixels)
     }
 
     pub(crate) fn resize_window(&mut self, extent: wallpaperengine_platform::Extent) -> Result<()> {
@@ -620,9 +767,13 @@ impl<'a> SceneBackend<'a> {
                 generation: slot.generation.current(),
                 time: time.as_secs_f32(),
                 delta: if slot.paused { 0. } else { delta.as_secs_f32() },
-                mix: slot.mix,
+                mix: slot.playback_mix(),
                 preserve_resize: slot.displayed,
+                paused: slot.paused && !self.offscreen,
+                audio_suppressed: slot.audio_suppressed(),
                 wall,
+                mouse: self.pointer.scene(slot.wallpaper.playback.mouse_enabled),
+                media: matches!(slot.phase, Phase::Live { .. }).then(|| self.host.media_snapshot()),
                 bands: slot
                     .audio_monitor
                     .as_ref()
@@ -696,15 +847,17 @@ impl<'a> SceneBackend<'a> {
             }
             match &slot.phase {
                 Phase::Web(web) => {
-                    gains_accepted &=
-                        web.gain_accepted_for(slot.wallpaper.playback.volume.get(), slot.mix.gain);
+                    gains_accepted &= web.gain_accepted_for(
+                        slot.wallpaper.playback.volume.get(),
+                        slot.playback_gain(),
+                    );
                 }
                 Phase::Video { .. } if slot.wallpaper.playback.audio_enabled => {
                     gains_accepted &= shared.host.video_gain_accepted(
                         key,
                         *id,
                         slot.wallpaper.playback.volume.get(),
-                        slot.mix.gain,
+                        slot.playback_gain(),
                         false,
                     )?;
                 }
@@ -783,7 +936,7 @@ impl<'a> SceneBackend<'a> {
             let gain = if silence || slot.stopping || slot.paused {
                 0.
             } else {
-                slot.mix.gain
+                slot.playback_gain()
             };
             let result = match &mut slot.phase {
                 Phase::Live { .. } if slot.window_scene_gain != Some(gain) => self
@@ -846,10 +999,14 @@ impl<'a> SceneBackend<'a> {
             delta: delta.as_secs_f32(),
             mix: Mix {
                 opacity: 1.,
-                gain: slot.mix.gain,
+                gain: slot.playback_gain(),
             },
             preserve_resize: slot.displayed,
+            paused: slot.paused && !self.offscreen,
+            audio_suppressed: slot.audio_suppressed(),
             wall: (self.wall_clock)()?,
+            mouse: self.pointer.scene(slot.wallpaper.playback.mouse_enabled),
+            media: matches!(slot.phase, Phase::Live { .. }).then(|| self.host.media_snapshot()),
             bands: slot
                 .audio_monitor
                 .as_ref()
@@ -944,6 +1101,19 @@ impl<'a> SceneBackend<'a> {
         if self.slots.contains_key(&id) {
             return;
         }
+        if !self.offscreen {
+            let layer_result = self
+                .host
+                .0
+                .borrow()
+                .host
+                .validate_layer(surface_layer(wallpaper.playback.layer));
+            if let Err(error) = layer_result {
+                self.diagnostic(error);
+                self.reject_prepare(id);
+                return;
+            }
+        }
         if self.key.is_none()
             && self.slots.is_empty()
             && !self.transport_failed
@@ -998,7 +1168,16 @@ impl<'a> SceneBackend<'a> {
             PathBuf::from(path.as_str()),
             PathBuf::from(assets),
             generation.current(),
-            std::mem::take(&mut wallpaper.raw_properties),
+            super::project::PropertyOverrides {
+                raw: std::mem::take(&mut wallpaper.raw_properties),
+                typed: std::mem::take(&mut wallpaper.properties),
+            },
+            wallpaper.playback.particles_enabled
+                && wallpaper.playback.parallax_enabled
+                && wallpaper.presentation.scaling == Scaling::Stretch
+                && wallpaper.presentation.clamp == Clamp::Clamp
+                && wallpaper.playback.render_debug.is_empty()
+                && !wallpaper.playback.dump_structure,
         );
         match submitted {
             Ok(ticket) => {
@@ -1010,6 +1189,7 @@ impl<'a> SceneBackend<'a> {
                         wallpaper,
                         phase: Phase::Project(ticket),
                         evaluation: None,
+                        scene_properties: Vec::new(),
                         audio_monitor: None,
                         stopping: false,
                         failed: false,
@@ -1024,6 +1204,7 @@ impl<'a> SceneBackend<'a> {
                         last: now,
                         time: 0.,
                         paused: false,
+                        auto_muted: false,
                         cpu_receipt: None,
                         displayed: false,
                     },
@@ -1050,6 +1231,7 @@ impl<'a> SceneBackend<'a> {
                             Phase::ProjectCleanup(ticket.cancel())
                         }
                         Some(Ok(project)) => {
+                            slot.scene_properties = project.scene_properties;
                             match project.kind {
                                 LoadedKind::RustScene(image) => Phase::RustScene {
                                     leases: Vec::with_capacity(image.artifacts.len()),
@@ -1091,7 +1273,15 @@ impl<'a> SceneBackend<'a> {
                                             properties: &properties,
                                             generation: &slot.generation,
                                         },
-                                        evaluation.take_mesh_plan(),
+                                        match evaluation.take_mesh_plan().with_render_debug(
+                                            render_debug(&slot.wallpaper.playback.render_debug),
+                                        ) {
+                                            Ok(meshes) => meshes,
+                                            Err(error) => {
+                                                self.failed(id, slot, error);
+                                                return false;
+                                            }
+                                        },
                                     );
                                     match result {
                                         Ok(ticket) => {
@@ -1117,6 +1307,11 @@ impl<'a> SceneBackend<'a> {
                                         f64::from(playback.volume.get()) / 128.,
                                         !playback.audio_enabled,
                                         audio,
+                                        match playback.hwdec {
+                                            HardwareDecoder::Auto => VideoDecoder::Auto,
+                                            HardwareDecoder::NvdecCopy => VideoDecoder::NvdecCopy,
+                                            HardwareDecoder::No => VideoDecoder::No,
+                                        },
                                         std::sync::Arc::new(move || render.unpark()),
                                     ) {
                                         Ok(ticket) => Phase::VideoPreparing(ticket),
@@ -1126,16 +1321,23 @@ impl<'a> SceneBackend<'a> {
                                         }
                                     }
                                 }
-                                LoadedKind::Web { entry, host } => {
+                                LoadedKind::Web {
+                                    entry,
+                                    host,
+                                    properties,
+                                    supports_audio_processing,
+                                } => {
                                     let result = (|| -> Result<WebSession> {
-                                        if slot.wallpaper.playback.audio_processing
-                                            && !self.offscreen
+                                        if supports_audio_processing
+                                            && slot.wallpaper.playback.audio_processing
                                         {
-                                            return Err("Web audio processing is unsupported. Use --no-audio-processing".into());
+                                            slot.audio_monitor = Some(shared.audio_monitor()?);
                                         }
                                         let extent = self.web_extent()?;
                                         let mut config =
                                             SessionConfig::new(host, project.root, extent);
+                                        config.shutdown_timeout =
+                                            shared.0.borrow().web_shutdown_timeout;
                                         if self.outputs.len() == 1 {
                                             let shared = self.host.0.borrow();
                                             let output = shared
@@ -1155,6 +1357,7 @@ impl<'a> SceneBackend<'a> {
                                                 }
                                             }
                                         }
+                                        config.properties = properties.initial();
                                         config.entry = entry;
                                         config.fps = slot.wallpaper.playback.fps.get() as i32;
                                         let audio = if slot.wallpaper.playback.audio_enabled {
@@ -1171,6 +1374,7 @@ impl<'a> SceneBackend<'a> {
                                             RequestIdentity::new(slot.generation.current())?,
                                             self.web_budget.clone(),
                                             audio,
+                                            properties,
                                         )
                                     })();
                                     match result {
@@ -1226,6 +1430,7 @@ impl<'a> SceneBackend<'a> {
                                 prepared,
                                 cleanup.clone(),
                                 programs.clone(),
+                                slot.wallpaper.presentation.clone(),
                             ) {
                                 Ok(()) => Phase::Video {
                                     programs,
@@ -1273,11 +1478,7 @@ impl<'a> SceneBackend<'a> {
                         video_session::Playback {
                             paused: slot.paused,
                             visible: slot.mix.opacity > 0.,
-                            gain: if playback.audio_enabled {
-                                slot.mix.gain
-                            } else {
-                                0.
-                            },
+                            gain: slot.playback_gain(),
                             volume: playback.volume.get(),
                             muted: !playback.audio_enabled,
                         },
@@ -1345,16 +1546,17 @@ impl<'a> SceneBackend<'a> {
                     let key = self.key.ok_or("Web output absent")?;
                     let extent = self.web_extent()?;
                     let volume = slot.wallpaper.playback.volume.get();
-                    let gain_result = web.update_gain(volume, slot.mix.gain);
+                    let gain_result = web.update_gain(volume, slot.playback_gain());
                     if let Some(trace) = &mut self.av_trace {
-                        let observation = (slot.mix.gain.to_bits(), volume, web.gain_accepted());
+                        let observation =
+                            (slot.playback_gain().to_bits(), volume, web.gain_accepted());
                         if slot.av_last_web_gain != Some(observation) || gain_result.is_err() {
                             slot.av_last_web_gain = Some(observation);
                             trace.record("web_mailbox", || {
                                 serde_json::json!({
                                     "session": format_args!("{id:?}").to_string(),
                                     "generation": slot.generation.current(),
-                                    "gain": slot.mix.gain, "volume": volume,
+                                    "gain": slot.playback_gain(), "volume": volume,
                                     "accepted": web.gain_accepted(),
                                     "error": gain_result.as_ref().err().map(ToString::to_string),
                                 })
@@ -1362,6 +1564,20 @@ impl<'a> SceneBackend<'a> {
                         }
                     }
                     gain_result?;
+                    web.set_paused(slot.paused)?;
+                    if slot.wallpaper.playback.mouse_enabled && self.pointer_origin.is_some() {
+                        web.pointer(
+                            self.pointer.position,
+                            self.pointer.buttons,
+                            self.pointer_origin.is_some(),
+                        );
+                    }
+                    let now = Instant::now();
+                    let bands = slot
+                        .audio_monitor
+                        .as_ref()
+                        .map(|monitor| monitor.borrow_mut().sample(now));
+                    web.update_environment(now, bands, shared.media_snapshot())?;
                     web.update(
                         &mut shared.0.borrow_mut().host,
                         key,
@@ -1525,8 +1741,29 @@ impl<'a> SceneBackend<'a> {
                             generation: slot.generation.current(),
                             audio_enabled: slot.wallpaper.playback.audio_enabled,
                             volume: slot.wallpaper.playback.volume.get() as u32,
+                            disable_particles: !slot.wallpaper.playback.particles_enabled,
+                            disable_parallax: !slot.wallpaper.playback.parallax_enabled,
+                            hardware_decoder: match slot.wallpaper.playback.hwdec {
+                                HardwareDecoder::Auto => legacy_scene::HardwareDecoder::Auto,
+                                HardwareDecoder::NvdecCopy => {
+                                    legacy_scene::HardwareDecoder::NvdecCopy
+                                }
+                                HardwareDecoder::No => legacy_scene::HardwareDecoder::No,
+                            },
+                            scaling: match slot.wallpaper.presentation.scaling {
+                                Scaling::Stretch => legacy_scene::Scaling::Stretch,
+                                Scaling::Default => legacy_scene::Scaling::Default,
+                                Scaling::Fit => legacy_scene::Scaling::Fit,
+                                Scaling::Fill => legacy_scene::Scaling::Fill,
+                            },
+                            clamp: match slot.wallpaper.presentation.clamp {
+                                Clamp::Clamp => legacy_scene::Clamp::Edge,
+                                Clamp::Border => legacy_scene::Clamp::Border,
+                                Clamp::Repeat => legacy_scene::Clamp::Repeat,
+                            },
                             initial_daytime: wall.daytime(),
                             unix_time_ms: wall.unix_time_ms(),
+                            debug: render_debug(&slot.wallpaper.playback.render_debug),
                             ..Default::default()
                         };
                         let audio = self
@@ -1805,6 +2042,8 @@ impl<'a> SceneBackend<'a> {
 
     fn retire_surface(&mut self) -> Result<()> {
         self.last_present.clear();
+        self.pointer = CanvasPointer::default();
+        self.pointer_origin = None;
         let previous_key = self.key.take();
         self.reconnect_configuring = false;
         self.reopen_missing = false;
@@ -1941,6 +2180,164 @@ impl<'a> SceneBackend<'a> {
             }
         }
     }
+    fn forward_pointer(&mut self) {
+        for slot in self
+            .slots
+            .values_mut()
+            .filter(|slot| slot.wallpaper.playback.mouse_enabled && !slot.stopping)
+        {
+            if let Phase::Web(web) = &mut slot.phase {
+                web.pointer(
+                    self.pointer.position,
+                    self.pointer.buttons,
+                    self.pointer_origin.is_some(),
+                );
+            }
+        }
+    }
+    fn update_pointer(&mut self) {
+        if let Some((output, position)) = &self.pointer_origin {
+            match self
+                .geometry
+                .get(output)
+                .filter(|_| self.surfaces.contains_key(output))
+                .and_then(|geometry| self.layout.as_ref()?.pointer(output, *geometry, *position))
+            {
+                Some(position) => self.pointer.position = position,
+                None => {
+                    self.pointer.buttons = 0;
+                    self.pointer_origin = None;
+                    self.forward_pointer();
+                }
+            }
+        }
+        let mut input = Vec::new();
+        {
+            let mut shared = self.host.0.borrow_mut();
+            for (output, key) in &self.surfaces {
+                for event in shared.host.take_pointer_input(*key) {
+                    input.push((output.clone(), event));
+                }
+            }
+        }
+        input.sort_by_key(|(_, event)| event.sequence);
+        let mut input = input.into_iter().peekable();
+        while let Some((output, event)) = input.next() {
+            if !event.inside {
+                // Adjacent output surfaces share one canvas in a span.
+                if input
+                    .peek()
+                    .is_some_and(|(next_output, next)| next.inside && next_output != &output)
+                {
+                    continue;
+                }
+                if self
+                    .pointer_origin
+                    .as_ref()
+                    .is_none_or(|(active, _)| active != &output)
+                {
+                    continue;
+                }
+                self.pointer_origin = None;
+            } else {
+                self.pointer_origin = Some((output.clone(), event.position));
+            }
+            let Some(geometry) = self.geometry.get(&output) else {
+                continue;
+            };
+            let Some(position) = self
+                .layout
+                .as_ref()
+                .and_then(|layout| layout.pointer(&output, *geometry, event.position))
+            else {
+                continue;
+            };
+            self.pointer = CanvasPointer {
+                position,
+                buttons: event.buttons,
+            };
+            self.forward_pointer();
+        }
+    }
+    fn update_fullscreen_pause(&mut self) {
+        if self.offscreen {
+            return;
+        }
+        let playback = self
+            .slots
+            .values()
+            .rev()
+            .find(|slot| !slot.stopping && !slot.failed)
+            .map(|slot| &slot.wallpaper.playback);
+        let (requested, unavailable) = {
+            let shared = self.host.0.borrow();
+            let enabled = playback.is_some_and(|playback| playback.pause_on_fullscreen);
+            let requested = playback
+                .filter(|playback| playback.pause_on_fullscreen)
+                .is_some_and(|playback| {
+                    shared.host.fullscreen_pause_requested(
+                        playback.fullscreen_pause_only_active,
+                        &playback.fullscreen_pause_ignore_app_ids,
+                    )
+                });
+            (requested, enabled && !shared.host.fullscreen_supported())
+        };
+        if unavailable && !self.fullscreen_unavailable_reported {
+            self.diagnostic(
+                "fullscreen pause unavailable: compositor lacks foreign-toplevel-management v2",
+            );
+        }
+        self.fullscreen_unavailable_reported = unavailable;
+        if requested != self.fullscreen_paused {
+            self.fullscreen_paused = requested;
+            self.events
+                .push_back(BackendEvent::PauseChanged { paused: requested });
+        }
+    }
+    fn update_automute(&mut self) -> Result<()> {
+        let Some(key) = self.key else { return Ok(()) };
+        if !self.slots.values().any(|slot| {
+            !slot.stopping
+                && slot.wallpaper.playback.audio_enabled
+                && slot.wallpaper.playback.automute
+        }) {
+            return Ok(());
+        }
+        let mut shared = self.host.0.borrow_mut();
+        let external = shared
+            .external_audio
+            .get_or_init(|| {
+                let activity = media::AudioActivity::new();
+                if activity.is_none() {
+                    eprintln!("Automute unavailable: could not start the audio activity monitor");
+                }
+                activity
+            })
+            .as_ref()
+            .is_some_and(media::AudioActivity::playing);
+        for (id, slot) in &mut self.slots {
+            let playback = &slot.wallpaper.playback;
+            let muted = playback.automute
+                && playback.audio_enabled
+                && (external
+                    || (!self.offscreen
+                        && shared.host.fullscreen_pause_requested(
+                            playback.fullscreen_pause_only_active,
+                            &playback.fullscreen_pause_ignore_app_ids,
+                        )));
+            if slot.auto_muted != muted {
+                slot.auto_muted = muted;
+                if matches!(slot.phase, Phase::Live { .. }) && !slot.stopping {
+                    // A compositor can withhold frame callbacks under a fullscreen window.
+                    shared
+                        .host
+                        .set_scene_audio_gain(key, *id, slot.playback_gain())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn tick_inner(&mut self) -> Result<()> {
         self.failed_frame = false;
         let wall = (self.wall_clock)()?;
@@ -1977,6 +2374,9 @@ impl<'a> SceneBackend<'a> {
             }
             self.compositing = self.host.ensure_compositor(key, &self.cpu, &self.gpu)?;
         }
+        self.update_pointer();
+        self.update_fullscreen_pause();
+        self.update_automute()?;
         let mut released = Vec::new();
         {
             let ids: Vec<_> = self.slots.keys().copied().collect();
@@ -2042,9 +2442,14 @@ impl<'a> SceneBackend<'a> {
                         generation: slot.generation.current(),
                         time: slot.time,
                         delta,
-                        mix: slot.mix,
+                        mix: slot.playback_mix(),
                         preserve_resize: slot.displayed,
+                        paused: slot.paused,
+                        audio_suppressed: slot.audio_suppressed(),
                         wall,
+                        mouse: self.pointer.scene(slot.wallpaper.playback.mouse_enabled),
+                        media: matches!(slot.phase, Phase::Live { .. })
+                            .then(|| self.host.media_snapshot()),
                         bands: slot
                             .audio_monitor
                             .as_ref()
@@ -2116,9 +2521,13 @@ impl<'a> SceneBackend<'a> {
                     && ready.contains(&surface);
                 // Keep diagnostics sampling the render while the frame gate waits.
                 if can_present || read_pixels && surface == key {
+                    if can_present {
+                        host.set_layer(surface, surface_layer(self.layer))?;
+                    }
                     let readback = host.composite(
                         surface,
                         &valid_frames,
+                        canvas,
                         crops[name],
                         read_pixels && surface == key,
                     )?;
@@ -2182,7 +2591,7 @@ impl<'a> SceneBackend<'a> {
                             key,
                             *id,
                             playback.volume.get(),
-                            slot.mix.gain,
+                            slot.playback_gain(),
                             false,
                         )?;
                     }
@@ -2222,16 +2631,60 @@ impl<'a> SceneBackend<'a> {
         Ok(())
     }
 
-    fn set_property(&mut self, session: NativeId, request: RequestKey, property: &RawProperty) {
-        let result = match self.slots.get(&session) {
-            Some(slot) if !slot.stopping && !slot.failed => match (self.key, &slot.phase) {
+    fn set_typed_properties(
+        &mut self,
+        session: NativeId,
+        request: RequestKey,
+        properties: Vec<Property>,
+    ) {
+        let result = self
+            .slots
+            .get(&session)
+            .ok_or_else(scene_absent)
+            .and_then(|slot| {
+                let definitions = match &slot.phase {
+                    Phase::Web(web) => web.property_definitions(),
+                    Phase::Live { .. } => &slot.scene_properties,
+                    Phase::Video { .. } => {
+                        return Err(ProtocolError {
+                            code: ErrorCode::UnsupportedOperation,
+                            message: "live property changes require a Scene or Web wallpaper"
+                                .into(),
+                        });
+                    }
+                    _ => return Err(scene_absent()),
+                };
+                super::project::typed_overrides(properties, definitions).map_err(|error| {
+                    ProtocolError {
+                        code: ErrorCode::InvalidArgument,
+                        message: error.to_string(),
+                    }
+                })
+            });
+        match result {
+            Ok(properties) => self.set_properties(session, request, &properties),
+            Err(error) => self.events.push_back(BackendEvent::PropertyUpdated {
+                request,
+                result: Err(error),
+            }),
+        }
+    }
+
+    fn set_properties(
+        &mut self,
+        session: NativeId,
+        request: RequestKey,
+        properties: &[RawProperty],
+    ) {
+        let result = match self.slots.get_mut(&session) {
+            Some(slot) if !slot.stopping && !slot.failed => match (self.key, &mut slot.phase) {
                 (Some(key), Phase::Live { .. }) => {
                     let result = self
                         .host
                         .0
                         .borrow_mut()
                         .host
-                        .set_session_property(key, session, property);
+                        .set_session_properties(key, session, properties);
                     if result
                         .as_ref()
                         .is_err_and(|error| error.is::<ContextLost>())
@@ -2263,9 +2716,20 @@ impl<'a> SceneBackend<'a> {
                         }
                     })
                 }
-                (_, Phase::Web(_) | Phase::Video { .. }) => Err(ProtocolError {
+                (_, Phase::Web(web)) => {
+                    web.set_properties(properties)
+                        .map_err(|error| ProtocolError {
+                            code: if error.kind() == std::io::ErrorKind::InvalidInput {
+                                ErrorCode::InvalidArgument
+                            } else {
+                                ErrorCode::Internal
+                            },
+                            message: error.to_string(),
+                        })
+                }
+                (_, Phase::Video { .. }) => Err(ProtocolError {
                     code: ErrorCode::UnsupportedOperation,
-                    message: "live property changes require a Scene wallpaper".into(),
+                    message: "live property changes require a Scene or Web wallpaper".into(),
                 }),
                 _ => Err(scene_absent()),
             },
@@ -2306,6 +2770,10 @@ impl Backend for SceneBackend<'_> {
             | Operation::SetProperty {
                 targets: Targets::Outputs { outputs },
                 ..
+            }
+            | Operation::SetProperties {
+                targets: Targets::Outputs { outputs },
+                ..
             } => self.matches_outputs(outputs),
             Operation::RetrySave { .. } | Operation::Cancel { .. } => true,
             _ => false,
@@ -2339,12 +2807,32 @@ impl Backend for SceneBackend<'_> {
                 }
             }
             BackendCommand::Pause { session, paused } => {
-                if let Some(slot) = self.slots.get_mut(&session) {
+                if let Some(slot) = self.slots.get_mut(&session)
+                    && slot.paused != paused
+                {
                     slot.paused = paused;
+                    slot.last = Instant::now();
+                    if let Some(key) = self.key
+                        && matches!(slot.phase, Phase::Live { .. })
+                    {
+                        let result = self
+                            .host
+                            .0
+                            .borrow_mut()
+                            .host
+                            .set_scene_audio_paused(key, session, paused);
+                        if let Err(error) = result {
+                            self.diagnostic(error);
+                            self.owner_lost();
+                        }
+                    }
                 }
             }
             BackendCommand::Present { session } => {
                 if let Some(slot) = self.slots.get_mut(&session) {
+                    if !slot.stopping && !slot.failed {
+                        self.layer = slot.wallpaper.playback.layer;
+                    }
                     slot.present = Some(BTreeSet::new());
                 }
             }
@@ -2353,7 +2841,14 @@ impl Backend for SceneBackend<'_> {
                 request,
                 property,
             } => {
-                self.set_property(session, request, &property);
+                self.set_properties(session, request, std::slice::from_ref(&property));
+            }
+            BackendCommand::SetProperties {
+                session,
+                request,
+                properties,
+            } => {
+                self.set_typed_properties(session, request, properties);
             }
         }
     }
@@ -2465,7 +2960,6 @@ impl SceneCatalog {
         };
         let p = &wallpaper.playback;
         wallpaper.validate().is_ok()
-            && wallpaper.properties.is_empty()
             && wallpaper
                 .assets_override
                 .as_ref()
@@ -2475,20 +2969,22 @@ impl SceneCatalog {
             } else {
                 p.fps.get() == self.fps
             })
-            && p.hwdec == HardwareDecoder::Auto
-            && p.layer == Layer::Background
-            && !p.pause_on_fullscreen
-            && !p.fullscreen_pause_only_active
-            && p.fullscreen_pause_ignore_app_ids.is_empty()
-            && !p.automute
-            && !p.mouse_enabled
-            && p.parallax_enabled
-            && p.particles_enabled
-            && !p.dump_structure
-            && p.render_debug.is_empty()
-            && wallpaper.presentation.scaling == Scaling::Stretch
-            && wallpaper.presentation.clamp == Clamp::Clamp
     }
+}
+
+pub(crate) fn render_debug(options: &[RenderDebug]) -> legacy_scene::RenderDebug {
+    let mut debug = legacy_scene::RenderDebug::default();
+    for option in options {
+        match *option {
+            RenderDebug::BaseOnly {} => debug.base_only = true,
+            RenderDebug::NoSolidFinal {} => debug.no_solid_final = true,
+            RenderDebug::PassLog {} => debug.pass_log = true,
+            RenderDebug::Object { id } => debug.object_filter = Some(id),
+            RenderDebug::SkipObject { id } => debug.skip_objects.push(id),
+            RenderDebug::SkipEffect { id } => debug.skip_effects.push(id),
+        }
+    }
+    debug
 }
 
 impl Drop for SceneBackend<'_> {
@@ -4222,5 +4718,67 @@ void main() {
         assert_eq!(layout.crops[&left], [0., 0., 0.25, 0.5]);
         assert_eq!(layout.crops[&right], [0.25, 0., 0.25, 0.5]);
         assert_eq!(layout.crops[&vertical], [0.5, 0., 0.5, 1.]);
+    }
+    #[test]
+    fn pointer_coordinates_follow_span_crops_and_logical_rotated_extents() {
+        let left = OutputId::new("left").unwrap();
+        let portrait = OutputId::new("portrait").unwrap();
+        let geometry = BTreeMap::from([
+            (
+                left.clone(),
+                OutputGeometry {
+                    position: (-200, 50),
+                    size: BufferSize::new((200, 100), 2).unwrap(),
+                },
+            ),
+            (
+                portrait.clone(),
+                OutputGeometry {
+                    position: (0, -50),
+                    size: BufferSize::new((100, 200), 1).unwrap(),
+                },
+            ),
+        ]);
+        let layout = OutputLayout::new(&geometry).unwrap();
+        let (x, y) = layout
+            .pointer(&left, geometry[&left], (100.0, 50.0))
+            .unwrap();
+        assert!((x - 1.0 / 3.0).abs() < 0.00001);
+        assert!((y - 0.75).abs() < 0.00001);
+        let (x, y) = layout
+            .pointer(&portrait, geometry[&portrait], (50.0, 100.0))
+            .unwrap();
+        assert!((x - 5.0 / 6.0).abs() < 0.00001);
+        assert!((y - 0.5).abs() < 0.00001);
+        assert_eq!(
+            CanvasPointer {
+                position: (0.25, 0.75),
+                buttons: 7
+            }
+            .scene(false),
+            (0.0, 1.0, 0)
+        );
+        assert_eq!(
+            CanvasPointer {
+                position: (0.25, 0.75),
+                buttons: 7
+            }
+            .scene(true),
+            (0.25, 0.75, 3)
+        );
+    }
+    #[test]
+    fn product_accepts_pointer_enabled_playback_and_explicit_disable() {
+        let mut wallpaper = Wallpaper::new(WallpaperSource::Path {
+            path: FilePath::new("/project").unwrap(),
+        });
+        wallpaper.assets_override = Some(FilePath::new("/assets").unwrap());
+        wallpaper.playback.pause_on_fullscreen = false;
+        wallpaper.playback.automute = false;
+        wallpaper.presentation.scaling = Scaling::Stretch;
+        assert!(wallpaper.playback.mouse_enabled);
+        assert!(SceneCatalog::product().supports(&wallpaper));
+        wallpaper.playback.mouse_enabled = false;
+        assert!(SceneCatalog::product().supports(&wallpaper));
     }
 }

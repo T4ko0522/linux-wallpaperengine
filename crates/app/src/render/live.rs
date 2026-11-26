@@ -12,7 +12,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use wallpaperengine_media::{AudioOutput, MemoryAsset, State, VideoPreparer};
+use wallpaperengine_media::{AudioOutput, MemoryAsset, State, VideoDecoder, VideoPreparer};
 use wallpaperengine_platform::{
     Result,
     wayland::{OutputKey, WaylandHost},
@@ -69,8 +69,14 @@ fn owned_video_wayland() -> Result<()> {
         let length = usize::try_from(input.metadata()?.len())?;
         let asset = MemoryAsset::read_accounted(input, length, &cpu)?;
         let stats = asset.stats();
-        let mut preparation =
-            pool.start_with_wakeup(asset, 1.0, true, AudioOutput::Null, wake.clone())?;
+        let mut preparation = pool.start_with_wakeup(
+            asset,
+            1.0,
+            true,
+            AudioOutput::Null,
+            VideoDecoder::No,
+            wake.clone(),
+        )?;
         let until = Instant::now() + Duration::from_secs(5);
         let mut old_frames = 0;
         let prepared = loop {

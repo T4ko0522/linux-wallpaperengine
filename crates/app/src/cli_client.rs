@@ -163,7 +163,10 @@ pub fn execute(
     }
     if matches!(
         operation,
-        Operation::OpenPreview { .. } | Operation::ClosePreview { .. }
+        Operation::OpenPreview { .. }
+            | Operation::ClosePreview { .. }
+            | Operation::ResizePreview { .. }
+            | Operation::PreviewFrame { .. }
     ) {
         return Err(failure(
             FailureReason::Protocol("connection-owned previews require a persistent client"),

@@ -89,9 +89,18 @@ pub enum BackendCommand {
         request: RequestKey,
         property: RawProperty,
     },
+    SetProperties {
+        session: NativeId,
+        request: RequestKey,
+        properties: Vec<Property>,
+    },
 }
 #[derive(Debug)]
 pub enum BackendEvent {
+    /// The output owner's fullscreen policy changed. Applied to transition and playlist clocks.
+    PauseChanged {
+        paused: bool,
+    },
     /// Must precede events for sessions retired by this loss.
     OutputsLost,
     /// Old cleanup and new surface configure have both completed.
@@ -923,7 +932,10 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 self.finish(&key, failure(code, FailureEffect::Unchanged), ledger);
                 continue;
             }
-            if let Operation::SetProperty { property, .. } = &self.work[i].operation {
+            if matches!(
+                self.work[i].operation,
+                Operation::SetProperty { .. } | Operation::SetProperties { .. }
+            ) {
                 if self.property_update.is_some() {
                     continue;
                 }
@@ -947,11 +959,22 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 let protocol_id = lease.protocol_id.clone();
                 if ledger.begin_apply(self.work[i].token.as_ref().unwrap()) {
                     self.property_update = Some((key.clone(), protocol_id));
-                    self.backend.command(BackendCommand::SetProperty {
-                        session,
-                        request: key,
-                        property: property.clone(),
-                    });
+                    let command = match &self.work[i].operation {
+                        Operation::SetProperty { property, .. } => BackendCommand::SetProperty {
+                            session,
+                            request: key,
+                            property: property.clone(),
+                        },
+                        Operation::SetProperties { properties, .. } => {
+                            BackendCommand::SetProperties {
+                                session,
+                                request: key,
+                                properties: properties.clone(),
+                            }
+                        }
+                        _ => unreachable!(),
+                    };
+                    self.backend.command(command);
                 }
                 continue;
             }
@@ -1654,6 +1677,20 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         }
     }
     fn event(&mut self, event: BackendEvent, ledger: &mut Ledger<Clock>) {
+        if let BackendEvent::PauseChanged { paused } = event {
+            let now = self.clock.now();
+            // Settle elapsed time under the previous pause state before changing lifecycle.
+            for lease in self.leases.values_mut() {
+                if let Some(playlist) = lease.playlist.as_mut() {
+                    let previous =
+                        self.transition.lifecycle(lease.lease.id()) == Some(Lifecycle::Paused);
+                    playlist.due(now, previous);
+                }
+            }
+            let actions = self.transition.set_paused(paused);
+            self.actions(actions, ledger);
+            return;
+        }
         if let BackendEvent::PropertyUpdated { request, result } = event {
             if self
                 .property_update
@@ -1708,7 +1745,8 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             BackendEvent::OutputsLost
             | BackendEvent::OutputsReconnected
             | BackendEvent::OwnerLost
-            | BackendEvent::PropertyUpdated { .. } => unreachable!(),
+            | BackendEvent::PropertyUpdated { .. }
+            | BackendEvent::PauseChanged { .. } => unreachable!(),
             BackendEvent::Ready { .. } => {
                 if l.stopping || l.checking || !self.transition.first_frame(&l.lease) {
                     return;
@@ -1801,6 +1839,10 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
             | Operation::SetProperty {
                 targets: Targets::Outputs { outputs },
                 ..
+            }
+            | Operation::SetProperties {
+                targets: Targets::Outputs { outputs },
+                ..
             } => self.matches_outputs(outputs),
             Operation::Cancel { .. } | Operation::RetrySave { .. } => true,
             _ => false,
@@ -1841,7 +1883,11 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
                 return Err(ErrorCode::CapacityExceeded);
             }
         }
-        if matches!(operation, Operation::SetProperty { .. }) && self.displayed_lease().is_none() {
+        if matches!(
+            operation,
+            Operation::SetProperty { .. } | Operation::SetProperties { .. }
+        ) && self.displayed_lease().is_none()
+        {
             return Err(ErrorCode::NotFound);
         }
         Ok(())
@@ -1858,7 +1904,9 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
         }
         if !matches!(
             operation,
-            Operation::Cancel { .. } | Operation::SetProperty { .. }
+            Operation::Cancel { .. }
+                | Operation::SetProperty { .. }
+                | Operation::SetProperties { .. }
         ) {
             if let Some((_, explicit)) = &mut self.pending_follow {
                 *explicit = false;
@@ -1906,7 +1954,10 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
         } else {
             None
         };
-        let property_target = if matches!(operation, Operation::SetProperty { .. }) {
+        let property_target = if matches!(
+            operation,
+            Operation::SetProperty { .. } | Operation::SetProperties { .. }
+        ) {
             self.displayed_lease().map(|lease| lease.lease.id())
         } else {
             None

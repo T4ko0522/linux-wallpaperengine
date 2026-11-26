@@ -14,6 +14,29 @@ impl MonotonicClock for Clock {
 /// before acceptance, and retain accepted work independently of any connection.
 /// Only a completed real apply/cleanup/save may report success.
 pub trait Execution {
+    /// Maximum body bytes for newly started incoming control frames.
+    fn control_message_limit(&self) -> usize {
+        MAX_BODY_BYTES
+    }
+    fn authorize_connection(
+        &self,
+        _connection: u64,
+        _operation: &Operation,
+    ) -> Result<(), ErrorCode> {
+        Ok(())
+    }
+    fn admitted_on_connection(&mut self, _connection: u64, key: RequestKey, operation: Operation) {
+        self.admitted(key, operation);
+    }
+    fn connection_closed(&mut self, _connection: u64) {}
+    /// Authorize the connection before querying or returning an image lease.
+    fn query_connection(
+        &mut self,
+        _connection: u64,
+        _operation: &Operation,
+    ) -> Option<Result<QueryResult, ErrorCode>> {
+        None
+    }
     /// Terminal reclamation, after serving ends. May block while process main
     /// continues pumping audio. Never persists a Stop intent. Do not serve again.
     fn shutdown(&mut self) -> std::io::Result<()> {
@@ -80,8 +103,9 @@ impl<E: Execution> Control<E> {
             clock,
         }
     }
-    pub fn handle(
+    pub fn handle_connection(
         &mut self,
+        connection: u64,
         message: ValidatedMessage,
         subscription: &mut Option<Subscription>,
     ) -> Message {
@@ -92,6 +116,12 @@ impl<E: Execution> Control<E> {
                 "clients may only send requests",
             );
         };
+        if let Some(result) = self.execution.query_connection(connection, &operation) {
+            return match result {
+                Ok(result) => Message::Reply { id, result },
+                Err(code) => rejection(Some(id), code, "preview query failed"),
+            };
+        }
         if matches!(operation, Operation::Status {} | Operation::Resync {}) {
             if let Some(error) = &self.state_error {
                 return Message::Rejected {
@@ -145,6 +175,13 @@ impl<E: Execution> Control<E> {
                     }
                 );
                 if fresh {
+                    if let Err(code) = self.execution.authorize_connection(connection, &operation) {
+                        return rejection(
+                            Some(id),
+                            code,
+                            "operation belongs to another connection or session",
+                        );
+                    }
                     if let Err(code) = self.execution.admission(&operation) {
                         return rejection(
                             Some(id),
@@ -156,7 +193,11 @@ impl<E: Execution> Control<E> {
                 return match self.ledger.submit(message) {
                     Ok(key) => {
                         if fresh {
-                            self.execution.admitted(key.clone(), operation);
+                            self.execution.admitted_on_connection(
+                                connection,
+                                key.clone(),
+                                operation,
+                            );
                         }
                         Message::Accepted { key }
                     }

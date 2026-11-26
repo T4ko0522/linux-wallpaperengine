@@ -145,15 +145,15 @@ public:
     }
 
     [[nodiscard]] bool tryUpdate (std::string_view key, UpdateSource source) {
-	const auto option = std::find_if (this->m_options.cbegin (), this->m_options.cend (), [&] (const auto& option) {
-	    return option.selection.key == key;
-	});
+	const auto option = findOption (key);
 	if (option == this->m_options.cend ()) {
 	    return false;
 	}
 	this->select (option, source);
 	return true;
     }
+
+    [[nodiscard]] bool accepts (std::string_view key) const { return findOption (key) != m_options.cend (); }
 
     [[nodiscard]] const ComboOption* getSelectedOption () const {
 	return this->m_selectedOption ? &this->m_options[*this->m_selectedOption] : nullptr;
@@ -175,6 +175,12 @@ public:
     }
 
 private:
+    [[nodiscard]] std::vector<ComboOption>::const_iterator findOption (std::string_view key) const {
+	return std::find_if (m_options.cbegin (), m_options.cend (), [&] (const auto& option) {
+	    return option.selection.key == key;
+	});
+    }
+
     void select (std::vector<ComboOption>::const_iterator option, UpdateSource source) {
 	this->m_selectedOption = std::distance (this->m_options.cbegin (), option);
 	this->DynamicValue::update (option->selection.key, source);

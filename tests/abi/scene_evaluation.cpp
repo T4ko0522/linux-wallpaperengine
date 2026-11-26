@@ -176,7 +176,8 @@ public:
     Scene& operator= (const Scene&) = delete;
 
     void update (
-	float time, const lwe_scene_audio_bands& bands = {}, std::string_view title = {}, std::string_view artwork = {}
+	float time, const lwe_scene_audio_bands& bands = {}, std::string_view title = {}, std::string_view artwork = {},
+	double position = 0
     ) const {
 	lwe_scene_update update {};
 	update.struct_size = sizeof (update);
@@ -186,6 +187,7 @@ public:
 	update.unix_time_ms = 1700000000123LL;
 	update.title = text (title);
 	update.artwork_url = text (artwork);
+	update.position = position;
 	update.bands = bands;
 	expectStatus (lwe_scene_update_frame (handle, &update));
     }
@@ -682,23 +684,38 @@ void checkScriptPropertyNotifications (const fs::path& project, const fs::path& 
     render (scene, gl, callback);
     require (gl.pixel (40, 48) == rectangle && gl.pixel (80, 48) == background, "initial user properties");
 
-    expectStatus (lwe_scene_set_property (scene.handle, text ("position"), text ("110")));
+    const std::array invalid {
+	lwe_plan_property { text ("position"), text ("65") },
+	lwe_plan_property { text ("missing"), text ("10") },
+    };
+    expectStatus (lwe_scene_set_properties (scene.handle, invalid.data (), invalid.size ()), LWE_INVALID_ARGUMENT);
     callback.expectedFrame = 2;
     callback.time = 2.0f;
+    scene.update (callback.time);
+    render (scene, gl, callback);
+    require (gl.pixel (40, 48) == rectangle, "invalid batch applied its first property");
+
+    const std::array valid {
+	lwe_plan_property { text ("position"), text ("100") },
+	lwe_plan_property { text ("offset"), text ("20") },
+    };
+    expectStatus (lwe_scene_set_properties (scene.handle, valid.data (), valid.size ()));
+    callback.expectedFrame = 3;
+    callback.time = 3.0f;
     callback.objects[0].origin.x = 120;
     callback.expectedInputs[0].origin.x = 120;
     scene.update (callback.time);
     render (scene, gl, callback);
     require (gl.pixel (120, 48) == rectangle && gl.pixel (40, 48) == background, "changed user property");
 
-    expectStatus (lwe_scene_set_property (scene.handle, text ("position"), text ("110.0")));
-    callback.expectedFrame = 3;
-    callback.time = 3.0f;
+    expectStatus (lwe_scene_set_property (scene.handle, text ("position"), text ("100.0")));
+    callback.expectedFrame = 4;
+    callback.time = 4.0f;
     scene.update (callback.time);
     render (scene, gl, callback);
     require (gl.pixel (120, 48) == rectangle, "unchanged user property produced an event");
 
-    for (const auto frame : { 4, 5, 6 }) {
+    for (const auto frame : { 5, 6, 7 }) {
 	callback.expectedFrame = frame;
 	callback.time = static_cast<float> (frame);
 	scene.update (callback.time);
@@ -948,7 +965,10 @@ void checkEffectThumbnail (const fs::path& project, const fs::path& art, const G
 		    let cancelHide;
 		    export function mediaThumbnailChanged(event) {
 			if (cancelHide) cancelHide();
-			thisObject.visible = event.hasThumbnail;
+			thisObject.visible = event.hasThumbnail && Math.abs(event.primaryColor.x - 32 / 255) < 0.01
+			    && Math.abs(event.primaryColor.y - 112 / 255) < 0.01
+			    && Math.abs(event.primaryColor.z - 64 / 255) < 0.01
+			    && event.highContrastColor.x === 1;
 			if (event.hasThumbnail) {
 			    cancelHide = engine.setTimeout(() => { thisObject.visible = false; }, 250);
 			}
@@ -974,19 +994,20 @@ void checkEffectThumbnail (const fs::path& project, const fs::path& art, const G
     const Scene scene (fixture.path, fixture.path);
     const auto url = "file://" + art.string ();
     constexpr Pixel swapped { 32, 80, 224, 255 };
-    const auto draw = [&] (float time, std::string_view artwork, Pixel expected) {
-	scene.update (time, {}, {}, artwork);
+    const auto draw = [&] (float time, std::string_view artwork, Pixel expected, double position = 0) {
+	scene.update (time, {}, {}, artwork, position);
 	gl.clearTarget ();
 	expectStatus (lwe_scene_render (scene.handle, &gl.target));
 	require (gl.pixel (80, 48) == expected, "thumbnail effect visibility at " + std::to_string (time));
     };
     draw (0, {}, rectangle);
     draw (0.25f, url, swapped);
-    draw (0.375f, url, swapped);
-    draw (0.5f, url, rectangle);
+    draw (0.375f, url, swapped, 1'000'000);
+    draw (0.5f, url, rectangle, 10'000'000);
     draw (0.75f, {}, rectangle);
     draw (1.0f, url, swapped);
     draw (1.125f, {}, rectangle);
+    draw (1.25f, "file:///nonexistent/lwe-fixture-cover.ppm", rectangle);
 }
 
 void checkEvaluatedAlpha (const fs::path& project, const GlContext& gl) {
@@ -1568,12 +1589,27 @@ void checkLegacyStaticPuppet (const fs::path& project, const GlContext& gl) {
 
 int main (int argc, char** argv) {
     try {
-	require (argc == 2 || (argc == 3 && std::string_view (argv[2]) == "texture-animation"),
-		 "usage: scene-evaluation-live REPOSITORY_ROOT [texture-animation]");
+	const std::string_view test = argc == 3 ? argv[2] : "";
+	require (argc == 2 || (argc == 3 && (test == "texture-animation" || test == "timeline-sound" ||
+		 test == "property-batch" || test == "album-art")),
+		 "usage: scene-evaluation-live REPOSITORY_ROOT [texture-animation|timeline-sound|property-batch|album-art]");
 	const fs::path root = argv[1];
 	const auto assets = root / "tests/rewrite/fixtures";
 	const auto projects = root / "tests/abi/fixtures/evaluation";
 	const GlContext gl;
+	if (test == "property-batch") {
+	    checkScriptPropertyNotifications (projects / "property-script", assets / "authored-size", gl);
+	    return EXIT_SUCCESS;
+	}
+	if (test == "album-art") {
+	    checkEffectThumbnail (assets / "authored-size", projects.parent_path () / "media/cover.ppm", gl);
+	    return EXIT_SUCCESS;
+	}
+	if (test == "timeline-sound") {
+	    checkTimelineEvent (projects / "timeline-event", assets / "authored-size",
+		projects.parent_path () / "sound-once/tone.wav", gl);
+	    return EXIT_SUCCESS;
+	}
 	checkTextureAnimation (root, gl);
 	if (argc == 3) {
 	    std::cout << "external TEX frame selection and invalid frame recovery verified\n";

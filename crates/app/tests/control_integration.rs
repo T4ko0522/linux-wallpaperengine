@@ -2054,3 +2054,71 @@ fn first_prepare_receives_latest_observed_budget_after_stop_only() {
 
 #[path = "control_integration/shutdown.rs"]
 mod shutdown;
+
+#[test]
+fn fullscreen_pause_freezes_an_in_progress_fade_and_restores_gain() {
+    let clock = FixtureClock::manual();
+    let mut f = Fixture::with_clock(None, None, clock.clone());
+    let first = f.submit("first", select());
+    let old = f.prepared();
+    f.finish(old);
+    assert!(matches!(
+        f.terminal(&first),
+        TerminalOutcome::Success { .. }
+    ));
+    let second = f.submit("second", select());
+    let new = f.prepared();
+    f.event(BackendEvent::Ready { session: new });
+    f.until(|native| {
+        native.commands.iter().any(|command|
+        matches!(command, BackendCommand::Pause { session, paused: false } if *session == new))
+    });
+    clock.advance(150);
+    f.server.tick().unwrap();
+    f.event(BackendEvent::PauseChanged { paused: true });
+    f.until(|native| {
+        native.commands.iter().any(|command|
+        matches!(command, BackendCommand::Pause { session, paused: true } if *session == new))
+    });
+    clock.advance(5000);
+    for _ in 0..10 {
+        f.server.tick().unwrap();
+    }
+    {
+        let native = f.native.lock().unwrap();
+        let mix = native
+            .commands
+            .iter()
+            .rev()
+            .find_map(|command| match command {
+                BackendCommand::Mix { session, mix } if *session == new => Some(*mix),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(mix.opacity, 0.5);
+        assert_eq!(mix.gain, 0.0);
+        assert!(!native.commands.iter().any(
+            |command| matches!(command, BackendCommand::Present { session } if *session == new)
+        ));
+    }
+    f.event(BackendEvent::PauseChanged { paused: false });
+    f.server.tick().unwrap();
+    clock.advance(150);
+    f.until(|native| {
+        native.commands.iter().any(
+            |command| matches!(command, BackendCommand::Present { session } if *session == new),
+        )
+    });
+    f.event(BackendEvent::Presented { session: new });
+    f.until(|native| {
+        native
+            .commands
+            .iter()
+            .any(|command| matches!(command, BackendCommand::Stop { session } if *session == old))
+    });
+    f.event(BackendEvent::Released { session: old });
+    assert!(matches!(
+        f.terminal(&second),
+        TerminalOutcome::Success { .. }
+    ));
+}

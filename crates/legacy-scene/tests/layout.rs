@@ -212,11 +212,17 @@ fn rust_layout_matches_the_c_header() {
     height: u32,
     audio_enabled: u32,
     volume: u32,
+    disable_particles: u32,
+    disable_parallax: u32,
+    hardware_decoder: u32,
+    scaling: u32,
+    clamp: u32,
     initial_time: f32,
     initial_daytime: f32,
     unix_time_ms: i64,
     gl_userdata: *mut std::ffi::c_void,
     get_proc_address: Option<raw::GetProcAddress>,
+    debug: raw::DebugOptions,
     });
     layout!(Update, "lwe_scene_update", {
     struct_size: u32,
@@ -234,6 +240,7 @@ fn rust_layout_matches_the_c_header() {
     artist: raw::StringSlice,
     album: raw::StringSlice,
     artwork_url: raw::StringSlice,
+    track_id: raw::StringSlice,
     duration: f64,
     position: f64,
     bands: raw::AudioBands,
@@ -270,6 +277,14 @@ fn rust_layout_matches_the_c_header() {
     name: raw::StringSlice,
     value: raw::StringSlice,
         });
+    layout!(DebugOptions, "lwe_scene_debug_options", {
+    flags: u32,
+    object_id: i32,
+    skip_objects: *const i32,
+    skip_object_count: u32,
+    skip_effects: *const i32,
+    skip_effect_count: u32,
+        });
     layout!(PlanOptions, "lwe_scene_plan_options", {
     struct_size: u32,
     abi_version: u32,
@@ -278,6 +293,7 @@ fn rust_layout_matches_the_c_header() {
     assets_directory: raw::StringSlice,
     properties: *const raw::PlanProperty,
     property_count: u32,
+    debug: raw::DebugOptions,
         });
     layout!(CompletedProgram, "lwe_completed_program", {
     struct_size: u32,

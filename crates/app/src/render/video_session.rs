@@ -3,6 +3,7 @@ use wallpaperengine_platform::{
     Result,
     wayland::{BufferSize, RenderContext},
 };
+use wallpaperengine_protocol::{PresentationOptions, Scaling};
 use wallpaperengine_resources::Budget;
 
 pub(super) struct Playback {
@@ -20,10 +21,13 @@ pub(super) struct VideoSlot {
     playing: bool,
     displayed: bool,
     awaiting_swap: bool,
+    prepared_aspect: Option<f32>,
+    texture_aspect: Option<f32>,
+    presentation: PresentationOptions,
 }
 
 impl VideoSlot {
-    pub fn new(video: OwnedVideo) -> Self {
+    pub fn new(video: OwnedVideo, presentation: PresentationOptions) -> Self {
         Self {
             video,
             target: None,
@@ -31,6 +35,9 @@ impl VideoSlot {
             playing: false,
             displayed: false,
             awaiting_swap: false,
+            prepared_aspect: None,
+            texture_aspect: None,
+            presentation,
         }
     }
 
@@ -42,6 +49,10 @@ impl VideoSlot {
         budget: &Budget,
     ) -> Result<bool> {
         let requested = self.update_controls(proof, playback)?;
+        let aspect = self.video.video_aspect();
+        if self.presentation.scaling != Scaling::Stretch && aspect.is_none() {
+            return Ok(false);
+        }
         let resize = !self.current_size(size);
         let result = if self.awaiting_swap {
             if resize {
@@ -63,6 +74,7 @@ impl VideoSlot {
                         .prepare_frame(proof, size.pixels.0, size.pixels.1, true)?
                 {
                     self.awaiting_swap = true;
+                    self.prepared_aspect = aspect;
                     self.copy_frame(proof, size, budget)?;
                 }
                 Ok(())
@@ -119,7 +131,12 @@ impl VideoSlot {
         let next = if self.current_size(size) {
             None
         } else {
-            Some(Target::new(proof, size, budget)?)
+            Some(Target::with_clamp(
+                proof,
+                size,
+                budget,
+                self.presentation.clamp,
+            )?)
         };
         let target = next.as_ref().or(self.target.as_ref()).unwrap();
         let copied = unsafe {
@@ -132,6 +149,9 @@ impl VideoSlot {
                 true,
             )
         };
+        if matches!(copied, Ok(true)) {
+            self.texture_aspect = self.prepared_aspect;
+        }
         match (next, copied) {
             (Some(next), Ok(true)) => {
                 if let Some(old) = self.target.replace(next) {
@@ -171,6 +191,16 @@ impl VideoSlot {
         self.target.as_ref().map(Target::texture)
     }
 
+    pub fn target_size(&self) -> Option<BufferSize> {
+        self.target.as_ref().map(Target::size)
+    }
+
+    pub fn uv_scale(&self, canvas: BufferSize) -> [f32; 2] {
+        self.texture_aspect.map_or([1., 1.], |aspect| {
+            presentation_scale(self.presentation.scaling, canvas.pixels, aspect)
+        })
+    }
+
     pub fn release(mut self, proof: &RenderContext<'_>) {
         self.video
             .stop(proof)
@@ -178,5 +208,46 @@ impl VideoSlot {
         if let Some(target) = self.target.take() {
             target.release(proof);
         }
+    }
+}
+
+fn presentation_scale(scaling: Scaling, (width, height): (i32, i32), aspect: f32) -> [f32; 2] {
+    let viewport = width as f32 / height as f32;
+    let ratio = viewport / aspect;
+    let horizontal = match scaling {
+        Scaling::Fit => viewport >= aspect,
+        Scaling::Fill => viewport < aspect,
+        Scaling::Default if viewport != 1. => (viewport > 1.) != (aspect >= 1.),
+        Scaling::Default | Scaling::Stretch => return [1., 1.],
+    };
+    if horizontal {
+        [ratio, 1.]
+    } else {
+        [1., ratio.recip()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn video_presentation_preserves_aspect_with_centered_fit_and_fill() {
+        assert_eq!(
+            presentation_scale(Scaling::Fit, (160, 90), 8. / 9.),
+            [2., 1.]
+        );
+        assert_eq!(
+            presentation_scale(Scaling::Fill, (160, 90), 8. / 9.),
+            [1., 0.5]
+        );
+        assert_eq!(
+            presentation_scale(Scaling::Fit, (90, 160), 9. / 8.),
+            [1., 2.]
+        );
+        assert_eq!(
+            presentation_scale(Scaling::Fill, (90, 160), 9. / 8.),
+            [0.5, 1.]
+        );
     }
 }

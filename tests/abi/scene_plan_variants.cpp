@@ -203,7 +203,10 @@ static void addTextureSegments (const fs::path& path) {
     assert (lwe_scene_plan_add_texture_segments_v1 (value, large.data (), large.size (), &largeSlice, 1) == LWE_OK);
     assert (lwe_scene_plan_destroy (&value) == LWE_OK);
 }
-static json plan (const fs::path& path, const std::vector<std::pair<std::string, std::string>>& properties = {}) {
+static json plan (
+    const fs::path& path, const std::vector<std::pair<std::string, std::string>>& properties = {},
+    lwe_scene_debug_options debug = {}
+) {
     auto directory = path.string ();
     lwe_scene_plan_options options {};
     options.struct_size = sizeof (options);
@@ -216,6 +219,7 @@ static json plan (const fs::path& path, const std::vector<std::pair<std::string,
     }
     options.properties = snapshot.data ();
     options.property_count = snapshot.size ();
+    options.debug = debug;
     lwe_scene_plan* value = nullptr;
     auto status = lwe_scene_plan_create (&options, &value);
     if (status != LWE_OK) {
@@ -320,6 +324,14 @@ int main (int argc, char** argv) {
     write (directory / "scene.json", scene);
     auto effects = plan (directory);
     assert (effects.size () == 5);
+    lwe_scene_debug_options baseOnly {};
+    baseOnly.flags = LWE_DEBUG_BASE_ONLY;
+    assert (plan (directory, {}, baseOnly).size () == 2);
+    const int32_t skippedEffect = 7;
+    lwe_scene_debug_options skipEffect {};
+    skipEffect.skip_effects = &skippedEffect;
+    skipEffect.skip_effect_count = 1;
+    assert (plan (directory, {}, skipEffect).size () == 2);
     assert (effects[3]["shader"] == "commands/copy");
     assert (plan (directory, { { "visible", "false" } }).size () == 2);
     assert (plan (directory, { { "tint", "0.0 0.5 0.0" } }).size () == 4);

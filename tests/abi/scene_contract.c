@@ -3,6 +3,12 @@
 #include <math.h>
 #include <string.h>
 
+static void* no_gl (void* userdata, const char* name) {
+    (void)userdata;
+    (void)name;
+    return NULL;
+}
+
 int main (void) {
     lwe_scene* scene = NULL;
     lwe_scene_options options = { 0 };
@@ -35,6 +41,39 @@ int main (void) {
     assert (lwe_scene_create (&options, &scene) == LWE_INVALID_ARGUMENT);
     lwe_scene_error (error, sizeof (error));
     assert (strstr (error, "clock") != NULL);
+    options.unix_time_ms = 0;
+    options.width = 160;
+    options.height = 96;
+    options.get_proc_address = no_gl;
+    options.disable_particles = 2;
+    assert (lwe_scene_create (&options, &scene) == LWE_INVALID_ARGUMENT);
+    lwe_scene_error (error, sizeof (error));
+    assert (strstr (error, "render settings") != NULL);
+    options.disable_particles = 0;
+    options.disable_parallax = 2;
+    assert (lwe_scene_create (&options, &scene) == LWE_INVALID_ARGUMENT);
+    lwe_scene_error (error, sizeof (error));
+    assert (strstr (error, "render settings") != NULL);
+    options.disable_parallax = 0;
+    options.hardware_decoder = 3;
+    assert (lwe_scene_create (&options, &scene) == LWE_INVALID_ARGUMENT);
+    lwe_scene_error (error, sizeof (error));
+    assert (strstr (error, "hardware decoder") != NULL);
+    options.hardware_decoder = LWE_HWDEC_AUTO;
+    options.scaling = 4;
+    assert (lwe_scene_create (&options, &scene) == LWE_INVALID_ARGUMENT);
+    lwe_scene_error (error, sizeof (error));
+    assert (strstr (error, "presentation") != NULL);
+    options.scaling = LWE_SCALING_STRETCH;
+    options.debug.flags = 32;
+    assert (lwe_scene_create (&options, &scene) == LWE_INVALID_ARGUMENT);
+    lwe_scene_error (error, sizeof (error));
+    assert (strstr (error, "debug flags") != NULL);
+    options.debug.flags = 0;
+    options.debug.skip_effect_count = 1;
+    assert (lwe_scene_create (&options, &scene) == LWE_INVALID_ARGUMENT);
+    lwe_scene_error (error, sizeof (error));
+    assert (strstr (error, "debug filters") != NULL);
     assert (lwe_scene_destroy (&scene) == LWE_OK);
     assert (lwe_scene_stop (NULL) == LWE_INVALID_ARGUMENT);
     return 0;

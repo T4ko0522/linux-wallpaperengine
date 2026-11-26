@@ -8,7 +8,7 @@
 //! The `layout` integration test checks every field against the C header.
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 2;
+pub const ABI_VERSION: u32 = 3;
 pub const OK: i32 = 0;
 pub const INVALID_ARGUMENT: i32 = 1;
 pub const UNSUPPORTED_VERSION: i32 = 2;
@@ -145,13 +145,29 @@ pub struct Options {
     pub height: u32,
     pub audio_enabled: u32,
     pub volume: u32,
+    pub disable_particles: u32,
+    pub disable_parallax: u32,
+    pub hardware_decoder: u32,
+    pub scaling: u32,
+    pub clamp: u32,
     pub initial_time: f32,
     pub initial_daytime: f32,
     pub unix_time_ms: i64,
     pub gl_userdata: *mut c_void,
     pub get_proc_address: Option<GetProcAddress>,
+    pub debug: DebugOptions,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct DebugOptions {
+    pub flags: u32,
+    pub object_id: i32,
+    pub skip_objects: *const i32,
+    pub skip_object_count: u32,
+    pub skip_effects: *const i32,
+    pub skip_effect_count: u32,
+}
 #[repr(C)]
 pub struct Update {
     pub struct_size: u32,
@@ -169,6 +185,7 @@ pub struct Update {
     pub artist: StringSlice,
     pub album: StringSlice,
     pub artwork_url: StringSlice,
+    pub track_id: StringSlice,
     pub duration: f64,
     pub position: f64,
     pub bands: AudioBands,
@@ -479,6 +496,12 @@ unsafe extern "C" {
     pub fn lwe_scene_render(scene: *mut Scene, target: *const Target) -> i32;
     pub fn lwe_scene_resize(scene: *mut Scene, width: u32, height: u32) -> i32;
     pub fn lwe_scene_set_property(scene: *mut Scene, name: StringSlice, value: StringSlice) -> i32;
+    pub fn lwe_scene_set_properties(
+        scene: *mut Scene,
+        properties: *const PlanProperty,
+        count: usize,
+    ) -> i32;
+    pub fn lwe_scene_set_audio_paused(scene: *mut Scene, generation: u64, paused: u32) -> i32;
     pub fn lwe_scene_set_audio_gain(
         scene: *mut Scene,
         generation: u64,
@@ -490,7 +513,7 @@ unsafe extern "C" {
     pub fn lwe_scene_error(buffer: *mut c_char, capacity: usize) -> usize;
 }
 
-pub const PLAN_VERSION: u32 = 1;
+pub const PLAN_VERSION: u32 = 2;
 pub const PLAN_MAX_INPUT_BYTES: u32 = 8 * 1024 * 1024;
 pub const ATTACH_VERSION: u32 = 1;
 pub const BUFFER_TOO_SMALL: i32 = 7;
@@ -522,6 +545,7 @@ pub struct PlanOptions {
     pub assets_directory: StringSlice,
     pub properties: *const PlanProperty,
     pub property_count: u32,
+    pub debug: DebugOptions,
 }
 pub const PACKAGE_PROJECT: u32 = 0;
 pub const PACKAGE_SCENE: u32 = 1;
@@ -568,6 +592,13 @@ pub struct AttachOptions {
 }
 unsafe extern "C" {
     pub fn lwe_scene_plan_create(options: *const PlanOptions, out: *mut *mut Plan) -> i32;
+    pub fn lwe_project_structure_create(options: *const PlanOptions, out: *mut *mut Plan) -> i32;
+    pub fn lwe_scene_plan_copy_structure(
+        plan: *const Plan,
+        buffer: *mut c_char,
+        capacity: usize,
+        required: *mut usize,
+    ) -> i32;
     pub fn lwe_scene_plan_create_with_meshes_v1(
         options: *const PlanOptions,
         packet: *const u8,

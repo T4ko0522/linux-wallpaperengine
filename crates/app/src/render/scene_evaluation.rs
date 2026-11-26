@@ -102,6 +102,7 @@ pub(super) struct SceneLoadInput<'a> {
     pub name: AssetName,
     pub project: &'a wallpaperengine_scene::input::ProjectMetadata,
     pub properties: &'a [wallpaperengine_protocol::RawProperty],
+    pub allow_direct_rendering: bool,
 }
 
 pub(super) enum PreparedSceneInput {
@@ -143,6 +144,7 @@ impl PreparedEvaluation {
             name,
             project,
             properties,
+            allow_direct_rendering,
         } = input;
         static NEXT_SCENE: AtomicU64 = AtomicU64::new(1);
         let mut read = ReadBudget::new(MAX_READ_BYTES as u64, cancel);
@@ -248,7 +250,8 @@ impl PreparedEvaluation {
                 &mut read,
             )
             .map_err(|error| io::Error::new(project_error(error.cause.clone()).kind(), error))?;
-        if !project.supports_audio_processing
+        if allow_direct_rendering
+            && !project.supports_audio_processing
             && let Some(mut image) = super::rust_scene::PreparedRustScene::prepare(
                 &graph,
                 &evaluator,

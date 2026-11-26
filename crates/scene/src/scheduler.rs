@@ -93,6 +93,7 @@ pub struct MeshPlanInput {
     packet_storage: Reservation,
     native_storage: Reservation,
     sources: Option<PlanSources>,
+    debug: legacy_scene::RenderDebug,
 }
 
 #[derive(Debug)]
@@ -118,7 +119,26 @@ impl MeshPlanInput {
             packet_storage,
             native_storage,
             sources: None,
+            debug: legacy_scene::RenderDebug::default(),
         })
+    }
+
+    pub fn with_render_debug(mut self, debug: legacy_scene::RenderDebug) -> Result<Self, Error> {
+        let bytes = debug
+            .skip_objects
+            .len()
+            .checked_add(debug.skip_effects.len())
+            .and_then(|count| count.checked_mul(size_of::<i32>()))
+            .filter(|bytes| *bytes <= 8 << 20)
+            .ok_or(Error::InvalidConfig)?;
+        self.packet_storage.resize(
+            self.packet_storage
+                .bytes()
+                .checked_add(bytes)
+                .ok_or(Error::QueueFull)?,
+        )?;
+        self.debug = debug;
+        Ok(self)
     }
 
     /// Reuse the asset mounts from validation for native package lookup and
@@ -366,6 +386,8 @@ struct State {
     queue: VecDeque<Job>,
     followups: VecDeque<Followup>,
     queue_bytes: usize,
+    queue_capacity_limit: usize,
+    queue_bytes_limit: usize,
     retained: Vec<Retained>,
     completions: Vec<Arc<Slot>>,
     continuation_completions: Vec<Box<dyn ReapContinuation>>,
@@ -416,6 +438,8 @@ impl Preparation {
                 queue: VecDeque::new(),
                 followups: VecDeque::new(),
                 queue_bytes: 0,
+                queue_capacity_limit: config.queue_capacity,
+                queue_bytes_limit: config.queue_bytes,
                 retained: Vec::new(),
                 completions: Vec::new(),
                 continuation_completions: Vec::new(),
@@ -521,7 +545,10 @@ impl Preparation {
             )
             .ok_or(Error::QueueFull)?;
         let queue_bytes = bytes
-            .checked_add(meshes.as_ref().map_or(0, |m| m.packet.len()))
+            .checked_add(meshes.as_ref().map_or(0, |m| {
+                m.packet.len()
+                    + (m.debug.skip_objects.len() + m.debug.skip_effects.len()) * size_of::<i32>()
+            }))
             .and_then(|b| {
                 b.checked_add(
                     meshes
@@ -537,13 +564,8 @@ impl Preparation {
         if state.stopping {
             return Err(Error::Stopped);
         }
-        if self.core.stats.outstanding.load(Ordering::Acquire) >= self.core.config.queue_capacity
-            || queue_bytes
-                > self
-                    .core
-                    .config
-                    .queue_bytes
-                    .saturating_sub(state.queue_bytes)
+        if self.core.stats.outstanding.load(Ordering::Acquire) >= state.queue_capacity_limit
+            || queue_bytes > state.queue_bytes_limit.saturating_sub(state.queue_bytes)
         {
             return Err(Error::QueueFull);
         }
@@ -719,6 +741,19 @@ impl Preparation {
     }
     pub fn set_unused_cache_limit(&self, bytes: usize) {
         self.core.cache.set_limit(bytes);
+    }
+    /// Change admission limits without cancelling queued work or live plans.
+    pub fn set_queue_limits(&self, capacity: usize, bytes: usize) -> Result<(), Error> {
+        if capacity == 0 || capacity > 65536 || bytes == 0 {
+            return Err(Error::InvalidConfig);
+        }
+        let mut state = self.core.state.try_lock().map_err(|_| Error::Busy)?;
+        if state.stopping {
+            return Err(Error::Stopped);
+        }
+        state.queue_capacity_limit = capacity;
+        state.queue_bytes_limit = bytes;
+        Ok(())
     }
 }
 impl Drop for Preparation {
@@ -1380,6 +1415,10 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
         return Err(error);
     }
     let mut meshes = job.input.meshes.take();
+    let debug = meshes
+        .as_mut()
+        .map(|meshes| std::mem::take(&mut meshes.debug))
+        .unwrap_or_default();
     let mut asset_storage = None;
     let mut asset_sources = None;
     let mut deferred_textures = BTreeMap::new();
@@ -1406,12 +1445,14 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
         job.slot.expected,
         &core.budget,
         input,
+        &debug,
     )?;
     if let Some(MeshPlanInput {
         packet,
         packet_storage,
         native_storage,
         sources: _,
+        debug: _,
     }) = meshes
     {
         plan.retain_mesh_storage(native_storage);
@@ -1779,6 +1820,7 @@ mod tests {
             packet_storage: budget.reserve(bytes).unwrap(),
             native_storage: budget.reserve(500).unwrap(),
             sources: None,
+            debug: Default::default(),
         };
         let too_large = service.submit_with_meshes(request(&generation), mesh_input(129));
         assert!(matches!(too_large, Err(Error::QueueFull)));
@@ -1832,6 +1874,7 @@ mod tests {
                     native_storage: budget.reserve(500).unwrap(),
                     packet,
                     sources: None,
+                    debug: Default::default(),
                 };
                 service.submit_with_meshes(request, meshes).unwrap()
             } else {
@@ -1883,6 +1926,53 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
     }
+    #[test]
+    fn lowered_queue_limits_keep_existing_plans_and_reject_new_admission() {
+        let service = Preparation::new(Config::default(), Budget::default()).unwrap();
+        let generation = Generation::new(1);
+        let existing = done(submit(&service, &generation)).unwrap();
+        let path = fixture();
+        let request = || Request {
+            project: &path,
+            assets: &path,
+            properties: &[],
+            generation: &generation,
+        };
+        let configure = |capacity, bytes| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match service.set_queue_limits(capacity, bytes) {
+                    Err(Error::Busy) => {
+                        assert!(Instant::now() < deadline);
+                        thread::yield_now();
+                    }
+                    result => break result.unwrap(),
+                }
+            }
+        };
+        let rejected = || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                match service.submit(request()) {
+                    Err(Error::Busy) => {
+                        assert!(Instant::now() < deadline);
+                        thread::yield_now();
+                    }
+                    result => break assert!(matches!(result, Err(Error::QueueFull))),
+                }
+            }
+        };
+        configure(1, 128 << 20);
+        rejected();
+        assert_eq!(existing.generation(), 1);
+        configure(64, 1);
+        rejected();
+        assert_eq!(existing.generation(), 1);
+        configure(64, 128 << 20);
+        let next = done(submit(&service, &generation)).unwrap();
+        assert_eq!(next.generation(), 1);
+    }
+
     #[test]
     fn two_workers_progress_while_poll_and_cancel_do_not_wait() {
         let service = Preparation::new(Config::default(), Budget::new(2 << 30).unwrap()).unwrap();

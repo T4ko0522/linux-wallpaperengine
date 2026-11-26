@@ -122,6 +122,16 @@ impl GeneralSettings {
                 "control message exceeds protocol limit".into(),
             ));
         }
+        if u32::try_from(self.cef_shutdown_ms).is_err() {
+            return Err(StoreError::Invalid(
+                "CEF shutdown deadline exceeds protocol limit".into(),
+            ));
+        }
+        if u32::try_from(self.image_buffers_per_path).is_err() {
+            return Err(StoreError::Invalid(
+                "image buffer count exceeds shared image protocol limit".into(),
+            ));
+        }
         if self.image_buffer_bytes > self.cpu_active_bytes
             || self.cpu_queue_bytes > self.cpu_active_bytes
         {

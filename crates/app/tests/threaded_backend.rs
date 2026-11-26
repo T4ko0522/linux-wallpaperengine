@@ -152,7 +152,9 @@ impl Backend for Fake {
                 }
             }
             BackendCommand::Pause { .. } => {}
-            BackendCommand::SetProperty { .. } => panic!("unexpected property update"),
+            BackendCommand::SetProperty { .. } | BackendCommand::SetProperties { .. } => {
+                panic!("unexpected property update")
+            }
         }
     }
     fn flush(&mut self) {

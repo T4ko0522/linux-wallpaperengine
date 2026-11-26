@@ -72,6 +72,7 @@ impl Fixture {
             project_directory: path,
             assets_directory: path,
             properties: &[],
+            debug: &Default::default(),
         })
         .unwrap()
     }

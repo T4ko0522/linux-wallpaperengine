@@ -164,8 +164,8 @@ void ScenePlan::append (PlannedVariant variant) {
 }
 ScenePlan::ScenePlan (
     const Data::Model::Scene& scene, Evaluation::ImportedSceneAssets* imported,
-    std::map<std::string, Data::Assets::TextureUniquePtr> textures
-) : textures (std::move (textures)) {
+    std::map<std::string, Data::Assets::TextureUniquePtr> textures, RenderSettings settings
+) : textures (std::move (textures)), settings (std::move (settings)) {
     if (imported) {
 	validateImportedPuppets (scene, imported->meshes);
 	if (imported->order) {
@@ -322,6 +322,10 @@ void ScenePlan::addObject (
 	const auto& image = *object.as<Image> ();
 	trackSelector (*image.colorBlendMode);
 	for (const auto& effect : image.effects) {
+	    if (settings.debug.baseOnly
+		|| std::ranges::find (settings.debug.skipEffects, effect->id) != settings.debug.skipEffects.end ()) {
+		continue;
+	    }
 	    if (usesCompositeTint (*effect)) {
 		trackSelector (*effect->visible);
 	    }
@@ -336,7 +340,7 @@ void ScenePlan::addObject (
 	}
 	const auto format = imageTextureFormat (*image.model->material, *project.assetLocator, imageTextureFormats);
 	const auto& imagePlan
-	    = images.emplace (object.id, planImage (image, project, RenderSettings {}, std::move (puppet)))
+	    = images.emplace (object.id, planImage (image, project, settings, std::move (puppet)))
 		  .first->second;
 	for (const auto& group : imagePlan.passPlan.groups) {
 	    for (const auto& pass : group.passes) {

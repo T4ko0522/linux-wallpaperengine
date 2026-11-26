@@ -1392,35 +1392,37 @@ impl RustScene {
         Ok(changed)
     }
 
-    pub(super) fn set_property(&mut self, name: &str, raw: &str) -> io::Result<bool> {
+    pub(super) fn set_properties(
+        &mut self,
+        updates: &[wallpaperengine_protocol::RawProperty],
+    ) -> io::Result<bool> {
         let invalid = |message| io::Error::new(io::ErrorKind::InvalidInput, message);
-        let index = self
-            .properties
-            .iter()
-            .position(|(known, _)| known == name)
-            .ok_or_else(|| invalid("unknown property"))?;
-        let value = parse_bool(raw)?;
-        if self.properties[index].1 == value {
+        let mut next = self.properties.clone();
+        for update in updates {
+            let entry = next
+                .iter_mut()
+                .find(|(known, _)| known == update.name.as_str())
+                .ok_or_else(|| invalid("unknown property"))?;
+            entry.1 = parse_bool(&update.value)?;
+        }
+        if next == self.properties {
             return Ok(false);
         }
         for image in &self.images {
             image_passes::route_passes(image.passes.iter().map(|pass| &pass.route), |binding| {
-                match binding {
-                    VisibilityBinding::Property(property) if property == index => value,
-                    _ => effect_enabled(binding, &self.properties, &self.effect_timelines),
-                }
+                effect_enabled(binding, &next, &self.effect_timelines)
             })
             .try_for_each(|pass| pass.map(|_| ()).map_err(invalid))?;
         }
-        self.properties[index].1 = value;
         if let Some(evaluation) = &mut self.evaluation {
             for &(slot, property) in &evaluation.inputs.visibility_properties {
-                if property == index {
-                    evaluation.inputs.objects[slot].input.local.visible = value;
+                if self.properties[property].1 != next[property].1 {
+                    evaluation.inputs.objects[slot].input.local.visible = next[property].1;
                     evaluation.last_time = None;
                 }
             }
         }
+        self.properties = next;
         Ok(true)
     }
 

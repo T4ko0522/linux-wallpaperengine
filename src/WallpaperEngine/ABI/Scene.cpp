@@ -12,6 +12,8 @@
 #include "WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.h"
 #include "WallpaperEngine/Audio/Drivers/SDLAudioDriver.h"
 #include "WallpaperEngine/Data/Model/Property.h"
+#include "WallpaperEngine/Data/Dumpers/StringPrinter.h"
+#include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Data/Parsers/ProjectParser.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
 
@@ -20,6 +22,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <thread>
@@ -51,6 +54,38 @@ std::string copyString (lwe_string value) {
     }
     require (std::memchr (value.data, 0, value.size) == nullptr, "embedded NUL in string");
     return { value.data, value.size };
+}
+Render::RenderSettings debugSettings (const lwe_scene_debug_options& debug) {
+    constexpr uint32_t knownFlags = LWE_DEBUG_BASE_ONLY | LWE_DEBUG_NO_SOLID_FINAL | LWE_DEBUG_PASS_LOG
+	| LWE_DEBUG_OBJECT_FILTER | LWE_DEBUG_DUMP_STRUCTURE;
+    require ((debug.flags & ~knownFlags) == 0, "unknown render debug flags");
+    require (
+	debug.skip_object_count <= LWE_SCENE_PLAN_MAX_INPUT_BYTES / sizeof (int32_t)
+	    && debug.skip_effect_count <= LWE_SCENE_PLAN_MAX_INPUT_BYTES / sizeof (int32_t) - debug.skip_object_count
+	    && (debug.skip_objects || !debug.skip_object_count)
+	    && (debug.skip_effects || !debug.skip_effect_count),
+	"invalid render debug filters"
+    );
+    Render::RenderSettings settings;
+    settings.debug.baseOnly = (debug.flags & LWE_DEBUG_BASE_ONLY) != 0;
+    settings.debug.noSolidFinal = (debug.flags & LWE_DEBUG_NO_SOLID_FINAL) != 0;
+    settings.debug.passLog = (debug.flags & LWE_DEBUG_PASS_LOG) != 0;
+    if (debug.flags & LWE_DEBUG_OBJECT_FILTER) {
+	settings.debug.objectFilter = debug.object_id;
+    }
+    if (debug.skip_object_count) {
+	settings.debug.skipObjects.assign (debug.skip_objects, debug.skip_objects + debug.skip_object_count);
+    }
+    if (debug.skip_effect_count) {
+	settings.debug.skipEffects.assign (debug.skip_effects, debug.skip_effects + debug.skip_effect_count);
+    }
+    return settings;
+}
+void enablePassLog () {
+    static std::once_flag configured;
+    std::call_once (configured, [] {
+	sLog.addOutput (&std::cerr);
+    });
 }
 void dimensions (uint32_t width, uint32_t height) {
     require (width > 0 && height > 0 && width <= INT32_MAX && height <= INT32_MAX, "invalid dimensions");
@@ -135,24 +170,31 @@ Data::Model::Color propertyColor (const std::string& text) {
     return color;
 }
 
-void updateProperty (Data::Model::Property& property, const std::string& text) {
-    using namespace Data::Model;
-    constexpr auto source = DynamicValue::UpdateSource::User;
+using PropertyValue = std::variant<std::string, float, bool, Data::Model::Color>;
 
-    if (auto* combo = dynamic_cast<PropertyCombo*> (&property)) {
-	require (combo->tryUpdate (text, source), "unknown combo option");
+PropertyValue prepareProperty (const Data::Model::Property& property, std::string text) {
+    using namespace Data::Model;
+    if (const auto* combo = dynamic_cast<const PropertyCombo*> (&property)) {
+	require (combo->accepts (text), "unknown combo option");
     } else if (property.is<PropertySlider> ()) {
 	const auto value = propertyNumber<float> (text, "invalid slider value");
 	require (fitsPropertyInt (value), "slider value is out of range");
-	property.update (value, source);
+	return value;
     } else if (property.is<PropertyBoolean> ()) {
 	require (text == "true" || text == "false" || text == "1" || text == "0", "invalid boolean value");
-	property.update (text == "true" || text == "1", source);
+	return text == "true" || text == "1";
     } else if (property.is<PropertyColor> ()) {
-	property.update (propertyColor (text), source);
-    } else {
-	property.update (text, source);
+	return propertyColor (text);
     }
+    return text;
+}
+
+void applyProperty (Data::Model::Property& property, const PropertyValue& value) {
+    std::visit ([&] (const auto& input) { property.update (input, Data::Model::DynamicValue::UpdateSource::User); }, value);
+}
+
+void updateProperty (Data::Model::Property& property, std::string text) {
+    applyProperty (property, prepareProperty (property, std::move (text)));
 }
 
 class SnapshotMedia final : public Media::MediaSource {
@@ -172,6 +214,8 @@ struct lwe_scene_plan {
     Data::Model::ProjectUniquePtr project;
     std::unique_ptr<Render::Planning::ScenePlan> prepared;
     std::vector<std::string> variants;
+    std::string structure;
+    Render::RenderSettings settings;
 };
 
 struct lwe_scene {
@@ -237,8 +281,15 @@ struct lwe_scene {
 	}
 	try {
 	    audio = std::make_unique<Audio::AudioContext> (*driver);
-	    Render::RenderSettings settings;
+	    auto settings = debugSettings (options.debug);
+	    if (settings.debug.passLog) {
+		enablePassLog ();
+	    }
 	    settings.failOnObjectSetupError = true;
+	    settings.disableParticles = options.disable_particles != 0;
+	    settings.disableParallax = options.disable_parallax != 0;
+	    static constexpr std::array decoders { "auto", "nvdec-copy", "no" };
+	    settings.hwdec = decoders.at (options.hardware_decoder);
 	    settings.audio.enabled = options.audio_enabled != 0;
 	    settings.audio.volume = static_cast<int> (options.volume);
 	    context = std::make_unique<Render::RenderContext> (
@@ -257,8 +308,16 @@ struct lwe_scene {
 	    frame.daytime = options.initial_daytime;
 	    frame.unixTimeMs = options.unix_time_ms;
 	    context->setFrame (frame);
+	    using Resolution = Render::WallpaperState::TextureUVsScaling;
+	    static constexpr std::array scaling {
+		Resolution::StretchUVs, Resolution::DefaultUVs, Resolution::ZoomFitUVs, Resolution::ZoomFillUVs
+	    };
+	    static constexpr std::array clamp {
+		Data::Assets::TextureFlags_NoFlags, Data::Assets::TextureFlags_ClampUVs,
+		Data::Assets::TextureFlags_ClampUVsBorder
+	    };
 	    renderer = std::make_unique<Render::Wallpapers::CScene> (
-		*project->wallpaper, *context, *audio, Render::WallpaperState::TextureUVsScaling::StretchUVs, 0,
+		*project->wallpaper, *context, *audio, scaling.at (options.scaling), clamp.at (options.clamp),
 		borrowed.get ()
 	    );
 	    if (auto* managed = dynamic_cast<Audio::Drivers::ManagedAudioDriver*> (driver.get ())) {
@@ -353,6 +412,10 @@ extern "C" lwe_status lwe_scene_create (const lwe_scene_options* options, lwe_sc
 	dimensions (options->width, options->height);
 	require (options->get_proc_address, "GL procedure resolver is required");
 	require (options->audio_enabled <= 1 && options->volume <= 128, "invalid audio settings");
+	require (options->disable_particles <= 1 && options->disable_parallax <= 1, "invalid render settings");
+	(void)debugSettings (options->debug);
+	require (options->hardware_decoder <= LWE_HWDEC_NO, "invalid hardware decoder");
+	require (options->scaling <= LWE_SCALING_FILL && options->clamp <= LWE_CLAMP_BORDER, "invalid presentation");
 	require (options->project_directory.size && options->assets_directory.size, "asset paths must not be empty");
 	*out = new lwe_scene (*options);
     });
@@ -658,6 +721,7 @@ extern "C" lwe_status lwe_scene_update_frame (lwe_scene* scene, const lwe_scene_
 	media.title = copyString (update->title);
 	media.artist = copyString (update->artist);
 	media.album = copyString (update->album);
+	media.trackId = copyString (update->track_id);
 	auto artwork = copyString (update->artwork_url);
 	if (!artwork.empty ()) {
 	    media.url = std::move (artwork);
@@ -723,25 +787,62 @@ extern "C" lwe_status lwe_scene_resize (lwe_scene* scene, uint32_t width, uint32
     });
 }
 extern "C" lwe_status lwe_scene_set_property (lwe_scene* scene, lwe_string name, lwe_string value) {
+    const lwe_plan_property property { name, value };
+    return lwe_scene_set_properties (scene, &property, 1);
+}
+
+extern "C" lwe_status lwe_scene_set_properties (lwe_scene* scene, const lwe_plan_property* properties, size_t count) {
     return boundary ([&] {
 	require (scene, "null session");
 	scene->check ();
-	auto key = copyString (name);
-	auto text = copyString (value);
-	const auto property = scene->project->properties.find (key);
-	require (property != scene->project->properties.end (), "unknown property");
-	if (scene->plan && scene->plan->prepared->requiresReprepare (*property->second)) {
-	    throw Failure { LWE_REPREPARATION_REQUIRED, "property requires asynchronous preparation" };
+	require ((properties || count == 0) && count <= 4096, "invalid property batch");
+	struct Change {
+	    std::string name;
+	    Data::Model::Property* property;
+	    PropertyValue value;
+	};
+	std::vector<Change> changes;
+	changes.reserve (count);
+	std::set<std::string> names;
+	size_t total = 0;
+	for (size_t i = 0; i < count; ++i) {
+	    const auto& property = properties[i];
+	    require (property.name.size <= 1024 * 1024 && property.value.size <= 1024 * 1024, "property string exceeds 1 MiB");
+	    total += property.name.size + property.value.size;
+	    require (total <= 1024 * 1024, "property batch exceeds 1 MiB");
+	    auto key = copyString (property.name);
+	    const auto found = scene->project->properties.find (key);
+	    require (found != scene->project->properties.end (), "unknown property");
+	    require (names.insert (key).second, "duplicate property");
+	    if (scene->plan && scene->plan->prepared->requiresReprepare (*found->second)) {
+		throw Failure { LWE_REPREPARATION_REQUIRED, "property requires asynchronous preparation" };
+	    }
+	    changes.push_back ({ std::move (key), found->second.get (),
+		prepareProperty (*found->second, copyString (property.value)) });
 	}
-	auto& current = *property->second;
-	const Data::Model::DynamicValue previous (current);
-	updateProperty (current, text);
-	if (previous.getType () != current.getType () || previous.getVec4 () != current.getVec4 ()
-	    || previous.getString () != current.getString ()) {
-	    scene->renderer->getScriptEngine ().userPropertyChanged (key);
+	for (const auto& change : changes) {
+	    auto& current = *change.property;
+	    const Data::Model::DynamicValue previous (current);
+	    applyProperty (current, change.value);
+	    if (previous.getType () != current.getType () || previous.getVec4 () != current.getVec4 ()
+		|| previous.getString () != current.getString ()) {
+		scene->renderer->getScriptEngine ().userPropertyChanged (change.name);
+	    }
 	}
     });
 }
+extern "C" lwe_status lwe_scene_set_audio_paused (lwe_scene* scene, uint64_t generation, uint32_t paused) {
+    return boundary ([&] {
+	require (scene && paused <= 1, "invalid audio pause");
+	scene->check ();
+	if (generation != scene->generation) {
+	    throw Failure { LWE_STALE_GENERATION, "stale session generation" };
+	}
+	// Leave stream read positions untouched while the whole Scene is paused.
+	scene->detector.setIsPlaying (paused != 0);
+    });
+}
+
 extern "C" lwe_status lwe_scene_set_audio_gain (lwe_scene* scene, uint64_t generation, float gain, uint32_t mute) {
     return boundary ([&] {
 	require (scene, "null session");
@@ -788,7 +889,7 @@ extern "C" size_t lwe_scene_error (char* buffer, size_t capacity) {
 static lwe_status createPlan (
     const lwe_scene_plan_options* options, lwe_scene_plan** out_plan,
     std::optional<std::span<const uint8_t>> packet,
-    std::optional<const lwe_scene_package_source*> packageSource = std::nullopt
+    std::optional<const lwe_scene_package_source*> packageSource = std::nullopt, bool structureOnly = false
 ) {
     if (out_plan) {
 	*out_plan = nullptr;
@@ -799,6 +900,7 @@ static lwe_status createPlan (
 	if (options->abi_version != LWE_SCENE_PLAN_VERSION) {
 	    throw Failure { LWE_UNSUPPORTED_VERSION, "unsupported plan ABI version" };
 	}
+	const auto settings = debugSettings (options->debug);
 	const auto* packages = packageSource.value_or (nullptr);
 	if (packageSource) {
 	    require (packages && packages->struct_size >= sizeof (*packages), "missing or short package source");
@@ -830,6 +932,7 @@ static lwe_status createPlan (
 	    imported.emplace (Render::Evaluation::decodePuppetMeshes (*packet, options->generation));
 	}
 	auto result = std::make_unique<lwe_scene_plan> ();
+	result->settings = settings;
 	result->generation = options->generation;
 	auto assets = Assets::createSceneAssets (
 	    copyString (options->project_directory), copyString (options->assets_directory), result->media, packages
@@ -850,17 +953,29 @@ static lwe_status createPlan (
 		json, std::move (assets), models, std::move (materials), std::move (effects)
 	    );
 	}
-	require (result->project->type == Data::Model::Project::Type_Scene, "only scene projects are supported");
 	for (uint32_t i = 0; i < options->property_count; ++i) {
 	    const auto name = copyString (options->properties[i].name);
 	    const auto found = result->project->properties.find (name);
 	    require (found != result->project->properties.end (), "unknown snapshot property");
 	    updateProperty (*found->second, copyString (options->properties[i].value));
 	}
+	if (structureOnly) {
+	    Data::Dumpers::StringPrinter printer;
+	    printer.printWallpaper (*result->project->wallpaper);
+	    result->structure = printer.str ();
+	    *out_plan = result.release ();
+	    return;
+	}
+	require (result->project->type == Data::Model::Project::Type_Scene, "only scene projects are supported");
 	result->prepared = std::make_unique<Render::Planning::ScenePlan> (
 	    *result->project->wallpaper->as<Data::Model::Scene> (), imported ? &*imported : nullptr,
-	    imported ? std::move (imported->textures) : std::map<std::string, Data::Assets::TextureUniquePtr> {}
+	    imported ? std::move (imported->textures) : std::map<std::string, Data::Assets::TextureUniquePtr> {}, settings
 	);
+	if (options->debug.flags & LWE_DEBUG_DUMP_STRUCTURE) {
+	    Data::Dumpers::StringPrinter printer;
+	    printer.printWallpaper (*result->project->wallpaper);
+	    result->structure = printer.str ();
+	}
 	result->project->importedMaterials.clear ();
 	result->project->importedEffects.clear ();
 	result->project->importedParticles.reset ();
@@ -989,6 +1104,19 @@ void copyResult (const std::string& value, char* buffer, size_t capacity, size_t
     std::memcpy (buffer, value.c_str (), *required);
 }
 }
+extern "C" lwe_status lwe_scene_plan_copy_structure (
+    const lwe_scene_plan* plan, char* buffer, size_t capacity, size_t* required
+) {
+    return boundary ([&] {
+	require (plan, "null plan");
+	copyResult (plan->structure, buffer, capacity, required);
+    });
+}
+extern "C" lwe_status lwe_project_structure_create (
+    const lwe_scene_plan_options* options, lwe_scene_plan** out_plan
+) {
+    return createPlan (options, out_plan, std::nullopt, std::nullopt, true);
+}
 struct lwe_shader_conversion {
     std::string json;
 };
@@ -1017,7 +1145,7 @@ extern "C" lwe_status lwe_scene_plan_convert (const lwe_scene_plan* plan, uint32
 	*out = nullptr;
     }
     return boundary ([&] {
-	require (plan && out && index < plan->prepared->variants.size (), "invalid conversion argument");
+	require (plan && plan->prepared && out && index < plan->prepared->variants.size (), "invalid conversion argument");
 	const auto& v = plan->prepared->variants[index];
 	*out = convertShaderPair (v.vertex, v.fragment, v.roundtrip).release ();
     });
@@ -1207,6 +1335,7 @@ extern "C" lwe_status lwe_scene_program_set_prepare (
     }
     return boundary ([&] {
 	require (plan && out && share_group && programs, "null program-set argument");
+	require (plan->prepared != nullptr, "structure snapshot has no render plan");
 	const auto& variants = plan->prepared->variants;
 	require (program_count == variants.size (), "incomplete program set");
 	size_t metadataBytes = 0;
@@ -1302,6 +1431,7 @@ static lwe_status attachScene (
 	    );
 	}
 	require (plan && *plan && options && out, "null attach argument");
+	require ((*plan)->prepared != nullptr, "structure snapshot has no render plan");
 	require (options->struct_size >= sizeof (*options), "short attach options");
 	if (options->abi_version != LWE_SCENE_ATTACH_VERSION) {
 	    throw Failure { LWE_UNSUPPORTED_VERSION, "unsupported attach version" };
@@ -1317,6 +1447,15 @@ static lwe_status attachScene (
 	    std::isfinite (o.initial_daytime) && o.initial_daytime >= 0 && o.initial_daytime <= 1, "invalid daytime"
 	);
 	require (o.get_proc_address && o.audio_enabled <= 1 && o.volume <= 128, "invalid scene configuration");
+	require (o.disable_particles <= 1 && o.disable_parallax <= 1, "invalid render settings");
+	const auto debug = debugSettings (o.debug);
+	const auto& planned = (*plan)->settings.debug;
+	require (
+	    debug.debug.baseOnly == planned.baseOnly && debug.debug.skipEffects == planned.skipEffects,
+	    "render debug settings differ from prepared plan"
+	);
+	require (o.hardware_decoder <= LWE_HWDEC_NO, "invalid hardware decoder");
+	require (o.scaling <= LWE_SCALING_FILL && o.clamp <= LWE_CLAMP_BORDER, "invalid presentation");
 	const auto* prepared = options->program_set;
 	require (
 	    prepared && prepared->planIdentity == (*plan)->identity && prepared->shareGroup == options->share_group,

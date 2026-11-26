@@ -16,6 +16,7 @@ pub use session::{
     Session, SessionConfig, SessionStartProgress, SessionStartReceipt, Shutdown, StopReason,
 };
 
+mod artwork;
 mod audio_output;
 pub use audio_output::{
     AudioCallbackStats, AudioGain, AudioGainSample, AudioInput, AudioOutput, AudioProgress,

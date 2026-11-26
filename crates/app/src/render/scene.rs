@@ -549,9 +549,22 @@ impl OwnedScene {
     ) -> Result<()> {
         self.call(proof, |s| unsafe { s.set_property(name, value) })
     }
+    fn set_properties(
+        &mut self,
+        proof: &RenderContext<'_>,
+        values: &[(Text<'_>, Text<'_>)],
+    ) -> Result<()> {
+        self.call(proof, |scene| unsafe { scene.set_properties(values) })
+    }
     pub fn render_output(&mut self, proof: &RenderContext<'_>, size: BufferSize) -> Result<()> {
         self.resize(proof, size.pixels.0 as u32, size.pixels.1 as u32)?;
         self.call(proof, |s| unsafe { s.render(0, false) })
+    }
+    fn set_audio_paused(&mut self, proof: &RenderContext<'_>, paused: bool) -> Result<()> {
+        let generation = self.generation;
+        self.call(proof, |scene| unsafe {
+            scene.set_audio_paused(generation, paused)
+        })
     }
     /// # Safety
     /// FBO must be complete, of the configured Scene extent, in this context.
@@ -742,6 +755,9 @@ impl RustSceneSlot {
         budget: &Budget,
         frame: &SceneFrame,
     ) -> Result<bool> {
+        if frame.paused {
+            return Ok(self.target.size() == size);
+        }
         self.dirty |= self.image.advance(proof, frame.time)?;
         if self.target.size() == size {
             if self.dirty {
@@ -789,6 +805,9 @@ impl SceneSlot {
         frame: &SceneFrame,
         budget: &Budget,
     ) -> Result<bool> {
+        if frame.paused {
+            return Ok(self.target.size() == size);
+        }
         if self.target.size() != size {
             match super::compositor::Target::new(proof, size, budget) {
                 Ok(next) => {
@@ -810,18 +829,22 @@ impl SceneSlot {
             }
         }
         self.target.begin_scene(proof)?;
-        self.scene.update(
-            proof,
-            &Frame {
-                generation: frame.generation,
-                time: frame.time,
-                delta_time: frame.delta,
-                daytime: frame.wall.daytime(),
-                unix_time_ms: frame.wall.unix_time_ms(),
-                bands: frame.bands,
-                ..Default::default()
-            },
-        )?;
+        let mut update = Frame {
+            generation: frame.generation,
+            time: frame.time,
+            delta_time: frame.delta,
+            daytime: frame.wall.daytime(),
+            unix_time_ms: frame.wall.unix_time_ms(),
+            bands: frame.bands,
+            mouse_x: frame.mouse.0 * self.target.size().pixels.0 as f32,
+            mouse_y: (1.0 - frame.mouse.1) * self.target.size().pixels.1 as f32,
+            mouse_buttons: frame.mouse.2,
+            ..Default::default()
+        };
+        if let Some(media) = &frame.media {
+            media.apply_to(&mut update);
+        }
+        self.scene.update(proof, &update)?;
         // Match the legacy Wayland Scene orientation before compositing or cropping.
         unsafe {
             self.scene
@@ -838,6 +861,16 @@ impl WallpaperSlot {
             Self::Web(texture) => Some(texture),
             Self::Video(slot) => slot.texture(),
         }
+    }
+    fn layer(&self, opacity: f32, canvas: BufferSize) -> Option<super::compositor::Layer<'_>> {
+        Some(super::compositor::Layer {
+            texture: self.texture()?,
+            opacity,
+            scale: match self {
+                Self::Video(video) => video.uv_scale(canvas),
+                _ => [1., 1.],
+            },
+        })
     }
     fn release(self, proof: &RenderContext<'_>) {
         match self {
@@ -880,8 +913,14 @@ pub(super) struct SceneFrame {
     pub delta: f32,
     pub mix: wallpaperengine_runtime::session::Mix,
     pub preserve_resize: bool,
+    /// Keep the attached target without evaluating SceneScript or advancing animation.
+    pub paused: bool,
+    pub audio_suppressed: bool,
     pub wall: super::scene_clock::WallClockSnapshot,
     pub bands: legacy_scene::AudioBands,
+    /// Top-left-origin normalized canvas position and left/right button mask.
+    pub mouse: (f32, f32, u32),
+    pub media: Option<std::rc::Rc<legacy_scene::media::Snapshot>>,
 }
 pub(super) struct FrameReport {
     pub failed: Vec<wallpaperengine_runtime::session::SessionId>,
@@ -1004,6 +1043,7 @@ impl SceneHost {
         prepared: wallpaperengine_media::PreparedVideo,
         cleanup: super::VideoCleanup,
         programs: super::video::VideoPrograms,
+        presentation: wallpaperengine_protocol::PresentationOptions,
     ) -> Result<()> {
         let mut pending = Some(prepared);
         let result = self.host.access_resources(key, |proof, collection| {
@@ -1020,7 +1060,10 @@ impl SceneHost {
             )?;
             collection.slots.insert(
                 id,
-                WallpaperSlot::Video(Box::new(super::video_session::VideoSlot::new(video))),
+                WallpaperSlot::Video(Box::new(super::video_session::VideoSlot::new(
+                    video,
+                    presentation,
+                ))),
             );
             Ok(())
         });
@@ -1052,6 +1095,21 @@ impl SceneHost {
                 trace.record("scene_audio_control", || serde_json::json!({"session": format!("{id:?}"), "gain": gain, "accepted": result.is_ok()}));
             }
             result
+        })
+    }
+
+    pub(super) fn set_scene_audio_paused(
+        &mut self,
+        key: OutputKey,
+        id: SessionId,
+        paused: bool,
+    ) -> Result<()> {
+        self.host.access_resources(key, |proof, collection| {
+            if let Some(WallpaperSlot::Scene(slot)) = collection.and_then(|c| c.slots.get_mut(&id))
+            {
+                slot.scene.set_audio_paused(&proof, paused)?;
+            }
+            Ok(())
         })
     }
 
@@ -1140,23 +1198,28 @@ impl SceneHost {
         self.av_trace = trace;
     }
 
-    pub(super) fn set_session_property(
+    pub(super) fn set_session_properties(
         &mut self,
         key: OutputKey,
         id: wallpaperengine_runtime::session::SessionId,
-        property: &wallpaperengine_protocol::RawProperty,
+        properties: &[wallpaperengine_protocol::RawProperty],
     ) -> Result<()> {
         self.host.access_resources(key, |proof, collection| {
             match collection.and_then(|collection| collection.slots.get_mut(&id)) {
-                Some(WallpaperSlot::Scene(slot)) => slot.scene.set_property(
-                    &proof,
-                    Text::new(property.name.as_str())?,
-                    Text::new(&property.value)?,
-                ),
+                Some(WallpaperSlot::Scene(slot)) => {
+                    let values = properties
+                        .iter()
+                        .map(|property| {
+                            Ok((
+                                Text::new(property.name.as_str())?,
+                                Text::new(&property.value)?,
+                            ))
+                        })
+                        .collect::<std::result::Result<Vec<_>, legacy_scene::Error>>()?;
+                    slot.scene.set_properties(&proof, &values)
+                }
                 Some(WallpaperSlot::RustScene(slot)) => {
-                    slot.dirty |= slot
-                        .image
-                        .set_property(property.name.as_str(), &property.value)?;
+                    slot.dirty |= slot.image.set_properties(properties)?;
                     Ok(())
                 }
                 _ => Err("Scene slot absent".into()),
@@ -1280,11 +1343,12 @@ impl SceneHost {
                 if report.failed.contains(&new.session) && !report.failed.contains(&old.session) {
                     if let Some(WallpaperSlot::Scene(slot)) = collection.slots.get_mut(&old.session)
                     {
-                        let gain = if old.mix.gain == 0.0 && new.mix.gain == 0.0 {
-                            0.0
-                        } else {
-                            1.0
-                        };
+                        let gain =
+                            if old.audio_suppressed || old.mix.gain == 0.0 && new.mix.gain == 0.0 {
+                                0.0
+                            } else {
+                                1.0
+                            };
                         slot.scene.set_gain(&proof, gain)?;
                     }
                     if let Some(WallpaperSlot::Scene(slot)) = collection.slots.get_mut(&new.session)
@@ -1300,6 +1364,7 @@ impl SceneHost {
         &mut self,
         key: OutputKey,
         frames: &[SceneFrame],
+        canvas: BufferSize,
         crop: [f32; 4],
         read_pixel: bool,
     ) -> Result<Option<[u8; 4]>> {
@@ -1312,8 +1377,7 @@ impl SceneHost {
                     collection
                         .slots
                         .get(&frame.session)
-                        .and_then(WallpaperSlot::texture)
-                        .map(|texture| (texture, frame.mix.opacity))
+                        .and_then(|slot| slot.layer(frame.mix.opacity, canvas))
                 })
                 .collect();
             collection
@@ -1345,13 +1409,43 @@ impl SceneHost {
         key: OutputKey,
         id: wallpaperengine_runtime::session::SessionId,
         cpu: &Budget,
+        gpu: &Budget,
     ) -> Result<CapturePixels> {
         self.host.access_resources(key, |proof, collection| {
-            let texture = collection
-                .and_then(|collection| collection.slots.get(&id))
-                .and_then(WallpaperSlot::texture)
-                .ok_or("capture texture missing")?;
-            texture.read_rgba(&proof, cpu)
+            let collection = collection.ok_or("capture collection missing")?;
+            let slot = collection.slots.get(&id).ok_or("capture texture missing")?;
+            if let WallpaperSlot::Video(video) = slot
+                && let Some(size) = video.target_size()
+                && video.uv_scale(size) != [1., 1.]
+            {
+                let layer = slot.layer(1., size).ok_or("capture texture missing")?;
+                let compositor = collection
+                    .compositor
+                    .as_mut()
+                    .ok_or("compositor not ready")?;
+                let target = super::compositor::Target::new(&proof, size, gpu)?;
+                let result = compositor
+                    .draw(
+                        &proof,
+                        size,
+                        &[layer],
+                        [0., 0., 1., 1.],
+                        Some(target.name()),
+                    )
+                    .and_then(|()| target.texture().read_rgba(&proof, cpu));
+                if result.as_ref().is_err_and(|error| {
+                    error.is::<wallpaperengine_platform::wayland::ContextLost>()
+                }) {
+                    target.abandon();
+                } else {
+                    target.release(&proof);
+                }
+                result
+            } else {
+                slot.texture()
+                    .ok_or("capture texture missing")?
+                    .read_rgba(&proof, cpu)
+            }
         })
     }
 
@@ -1372,8 +1466,7 @@ impl SceneHost {
                     collection
                         .slots
                         .get(&frame.session)
-                        .and_then(WallpaperSlot::texture)
-                        .map(|texture| (texture, frame.mix.opacity))
+                        .and_then(|slot| slot.layer(frame.mix.opacity, size))
                         .ok_or("window texture missing")
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1623,6 +1716,25 @@ impl SceneHost {
             .filter_map(|o| o.name)
             .collect()
     }
+    pub(super) fn validate_layer(
+        &self,
+        layer: wallpaperengine_platform::wayland::Layer,
+    ) -> Result<()> {
+        self.host.validate_layer(layer)
+    }
+    pub(super) fn set_layer(
+        &mut self,
+        key: OutputKey,
+        layer: wallpaperengine_platform::wayland::Layer,
+    ) -> Result<()> {
+        self.host.set_layer(key, layer)
+    }
+    pub(super) fn fullscreen_supported(&self) -> bool {
+        self.host.fullscreen_supported()
+    }
+    pub(super) fn fullscreen_pause_requested(&self, only_active: bool, ignored: &[String]) -> bool {
+        self.host.fullscreen_pause_requested(only_active, ignored)
+    }
     pub fn open_output(&mut self, name: &str) -> Result<OutputKey> {
         self.host.open_output(name)
     }
@@ -1634,6 +1746,12 @@ impl SceneHost {
     }
     pub fn snapshot(&self, key: OutputKey) -> Option<&wallpaperengine_platform::wayland::Output> {
         self.host.snapshot(key)
+    }
+    pub fn take_pointer_input(
+        &mut self,
+        key: OutputKey,
+    ) -> Vec<wallpaperengine_platform::wayland::PointerInput> {
+        self.host.take_pointer_input(key)
     }
     pub fn poll_events(&mut self) -> Result<Vec<wallpaperengine_platform::wayland::Event>> {
         self.host.poll_events()

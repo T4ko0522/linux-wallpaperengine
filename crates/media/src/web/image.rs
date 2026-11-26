@@ -113,6 +113,9 @@ impl SharedBudget {
     pub fn cpu_used(&self) -> usize {
         self.0.cpu.used()
     }
+    pub(crate) fn reserve_artwork(&self, bytes: usize) -> io::Result<CpuReservation> {
+        self.0.cpu.reserve(bytes).map_err(io::Error::other)
+    }
     pub(crate) fn reserve_pcm(&self, bytes: usize) -> io::Result<CpuReservation> {
         self.0.cpu.reserve(bytes).map_err(io::Error::other)
     }

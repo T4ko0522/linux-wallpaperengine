@@ -9,6 +9,7 @@ fn plan() -> Plan {
         project_directory: Text::new(project.to_str().unwrap()).unwrap(),
         assets_directory: Text::new(assets.to_str().unwrap()).unwrap(),
         properties: &[],
+        debug: &Default::default(),
     })
     .unwrap()
 }
@@ -195,6 +196,7 @@ fn variant_and_conversion_use_caller_owned_nul_terminated_copies() {
                 assets_directory: path,
                 properties: ptr::null(),
                 property_count: 0,
+                debug: std::mem::zeroed(),
             };
             assert_eq!(raw::lwe_scene_plan_create(&options, &mut handle), raw::OK);
         }
@@ -247,4 +249,23 @@ fn failed_cpu_construction_returns_owned_error_and_cleans_null_outputs() {
         assert_eq!(error.message, message);
         assert!(!error.message.is_empty());
     }
+}
+
+#[test]
+fn project_structure_uses_the_native_printer_without_shader_planning() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let path = root.join("tests/rewrite/fixtures/authored-size");
+    let dump = Plan::project_structure(&PlanOptions {
+        generation: 0,
+        project_directory: Text::new(path.to_str().unwrap()).unwrap(),
+        assets_directory: Text::new(path.to_str().unwrap()).unwrap(),
+        properties: &[],
+        debug: &Default::default(),
+    })
+    .unwrap();
+    assert_eq!(dump.count().unwrap(), 0);
+    assert!(dump.convert(0).is_err());
+    let structure = dump.structure().unwrap();
+    assert!(structure.starts_with("Scene wallpaper:"));
+    assert!(structure.contains("Objects count: 1"), "{structure}");
 }

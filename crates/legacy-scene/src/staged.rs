@@ -17,6 +17,7 @@ pub struct PlanOptions<'a> {
     pub project_directory: Text<'a>,
     pub assets_directory: Text<'a>,
     pub properties: &'a [(Text<'a>, Text<'a>)],
+    pub debug: &'a crate::RenderDebug,
 }
 
 /// A callback-backed index of entries in the selected PKG mounts.
@@ -103,12 +104,16 @@ unsafe impl Send for Plan {}
 unsafe impl Sync for Plan {}
 impl Plan {
     pub fn create(options: &PlanOptions<'_>) -> Result<Self, Error> {
-        Self::create_inner(options, None, None)
+        Self::create_inner(options, None, None, false)
+    }
+    /// Parse a project for StringPrinter output without preparing render assets.
+    pub fn project_structure(options: &PlanOptions<'_>) -> Result<Self, Error> {
+        Self::create_inner(options, None, None, true)
     }
     /// Prepare using the supplied LWMP asset packet. Native borrows the bytes
     /// only for this call and owns the imported scene data thereafter.
     pub fn create_with_meshes(options: &PlanOptions<'_>, packet: &[u8]) -> Result<Self, Error> {
-        Self::create_inner(options, Some(packet), None)
+        Self::create_inner(options, Some(packet), None, false)
     }
     /// Prepare using a supplied LWMP packet and a PKG source. One bit in
     /// `mount_mask` selects each mount by its `raw::PACKAGE_*` ID. The plan
@@ -126,12 +131,13 @@ impl Plan {
             lookup: Some(package_lookup::<P>),
             userdata: Arc::as_ptr(&source).cast_mut().cast(),
         };
-        Self::create_inner(options, Some(packet), Some((packages, source)))
+        Self::create_inner(options, Some(packet), Some((packages, source)), false)
     }
     fn create_inner(
         options: &PlanOptions<'_>,
         packet: Option<&[u8]>,
         packages: Option<(raw::PackageSource, Arc<dyn PackageSource>)>,
+        structure_only: bool,
     ) -> Result<Self, Error> {
         if options.properties.len() > 4096 {
             return Err(invalid("too many properties"));
@@ -153,6 +159,7 @@ impl Plan {
             assets_directory: options.assets_directory.raw(),
             properties: properties.as_ptr(),
             property_count: count,
+            debug: options.debug.raw(),
         };
         let (packages, package_source) = packages.unzip();
         let mut plan = Self {
@@ -162,21 +169,25 @@ impl Plan {
             package_source,
         };
         Error::from_status(unsafe {
-            match (packet, packages.as_ref()) {
-                (Some(packet), Some(packages)) => raw::lwe_scene_plan_create_with_packages_v1(
-                    &input,
-                    packet.as_ptr(),
-                    packet.len(),
-                    packages,
-                    &mut plan.handle,
-                ),
-                (Some(packet), None) => raw::lwe_scene_plan_create_with_meshes_v1(
-                    &input,
-                    packet.as_ptr(),
-                    packet.len(),
-                    &mut plan.handle,
-                ),
-                (None, _) => raw::lwe_scene_plan_create(&input, &mut plan.handle),
+            if structure_only {
+                raw::lwe_project_structure_create(&input, &mut plan.handle)
+            } else {
+                match (packet, packages.as_ref()) {
+                    (Some(packet), Some(packages)) => raw::lwe_scene_plan_create_with_packages_v1(
+                        &input,
+                        packet.as_ptr(),
+                        packet.len(),
+                        packages,
+                        &mut plan.handle,
+                    ),
+                    (Some(packet), None) => raw::lwe_scene_plan_create_with_meshes_v1(
+                        &input,
+                        packet.as_ptr(),
+                        packet.len(),
+                        &mut plan.handle,
+                    ),
+                    (None, _) => raw::lwe_scene_plan_create(&input, &mut plan.handle),
+                }
             }
         })?;
         Ok(plan)
@@ -228,6 +239,20 @@ impl Plan {
     /// Returns the required buffer size, including the trailing NUL.
     pub fn variant_size(&self, index: u32) -> Result<usize, Error> {
         self.copy_variant(index, None)
+    }
+    pub fn structure(&self) -> Result<String, Error> {
+        copy_string(self.copy_structure(None)?, |buffer| {
+            self.copy_structure(Some(buffer))
+        })
+    }
+    pub fn structure_size(&self) -> Result<usize, Error> {
+        self.copy_structure(None)
+    }
+
+    fn copy_structure(&self, buffer: Option<&mut [u8]>) -> Result<usize, Error> {
+        copy_bounded(buffer, |buffer, capacity, required| unsafe {
+            raw::lwe_scene_plan_copy_structure(self.handle, buffer, capacity, required)
+        })
     }
     /// Copies the variant JSON and returns the bytes written, including the NUL.
     /// A short buffer is left unchanged.

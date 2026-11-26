@@ -45,6 +45,7 @@ impl NativePlan {
         generation: u64,
         budget: &Budget,
         meshes: Option<(&[u8], Option<PreparedPackages>)>,
+        debug: &legacy_scene::RenderDebug,
     ) -> Result<Self, Error> {
         // Both borrowed property arrays coexist during Plan::create. The
         // original strings remain covered by the scheduler's input charge.
@@ -67,6 +68,7 @@ impl NativePlan {
             project_directory: Text::new(project).map_err(native_error)?,
             assets_directory: Text::new(assets).map_err(native_error)?,
             properties: &text_properties,
+            debug,
         };
         let plan = match meshes {
             Some((packet, Some(packages))) => Plan::create_with_packages(

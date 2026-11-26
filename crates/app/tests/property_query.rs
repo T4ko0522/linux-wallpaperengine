@@ -882,3 +882,24 @@ fn direct_project_and_common_asset_packages_are_valid_mounts() {
             .success()
     );
 }
+
+#[test]
+fn real_cli_dump_structure_returns_native_printer_output() {
+    let fixture = Fixture::new();
+    fixture.project(r#"{"type":"web","title":"fixture","file":"index.html","general":{"properties":{"enabled":{"type":"bool","value":false,"text":"Enabled"}}}}"#);
+    let output = Fixture::command_at(&fixture.root)
+        .args(["./wallpaper", "--dump-structure", "--list-properties"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        printed.starts_with("Web wallpaper: index.html\n"),
+        "{printed}"
+    );
+    assert!(printed.contains("enabled"), "{printed}");
+}

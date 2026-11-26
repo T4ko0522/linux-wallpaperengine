@@ -12,6 +12,7 @@ fn wait(mut done: impl FnMut() -> bool) {
         thread::sleep(Duration::from_millis(1));
     }
 }
+type PointerCall = (i32, i32, Option<(u8, bool)>, bool);
 struct Fake {
     pool: ImagePool,
     extent: Extent,
@@ -21,6 +22,10 @@ struct Fake {
     panic_once: bool,
     panic_on_drop: bool,
     failure: Arc<AtomicBool>,
+    pointer: Option<mpsc::Sender<PointerCall>>,
+    properties: Option<mpsc::Sender<serde_json::Value>>,
+    environment: Option<mpsc::Sender<serde_json::Value>>,
+    pauses: Option<mpsc::Sender<bool>>,
     drop_gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 impl Fake {
@@ -34,6 +39,10 @@ impl Fake {
             panic_once: false,
             panic_on_drop: false,
             failure: Arc::new(AtomicBool::new(false)),
+            pointer: None,
+            properties: None,
+            environment: None,
+            pauses: None,
             drop_gate: None,
         }
     }
@@ -66,9 +75,39 @@ impl Source for Fake {
         self.stopping = true;
         Ok(())
     }
+    fn pause(&mut self, paused: bool) -> io::Result<()> {
+        if let Some(sender) = &self.pauses {
+            sender.send(paused).unwrap();
+        }
+        Ok(())
+    }
     fn resize(&mut self, extent: Extent) -> io::Result<()> {
         self.extent = extent;
         self.generation += 1;
+        Ok(())
+    }
+    fn pointer(
+        &mut self,
+        x: i32,
+        y: i32,
+        button: Option<(u8, bool)>,
+        leave: bool,
+    ) -> io::Result<()> {
+        if let Some(sender) = &self.pointer {
+            sender.send((x, y, button, leave)).unwrap();
+        }
+        Ok(())
+    }
+    fn environment(&mut self, environment: serde_json::Value) -> io::Result<()> {
+        if let Some(sender) = &self.environment {
+            sender.send(environment).unwrap();
+        }
+        Ok(())
+    }
+    fn properties(&mut self, properties: serde_json::Value) -> io::Result<()> {
+        if let Some(sender) = &self.properties {
+            sender.send(properties).unwrap();
+        }
         Ok(())
     }
     fn frame(&mut self) -> io::Result<Option<Frame>> {
@@ -436,4 +475,252 @@ fn cancellation_before_native_start_drops_capture_and_detects_drop_panic() {
             assert_eq!(receipt.poll(), StopProgress::Completed);
         }
     }
+}
+
+#[test]
+fn property_differences_reach_the_session_without_untouched_values() {
+    let (sender, receiver) = mpsc::channel();
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.properties = Some(sender);
+    let mut playback = start(|| Ok(fake));
+    let difference = serde_json::json!({"speed":{"value":4.5}});
+    wait(|| match playback.set_properties(difference.clone()) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+        Err(error) => panic!("{error}"),
+    });
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(3)).unwrap(),
+        difference
+    );
+    assert_eq!(
+        playback
+            .set_properties(serde_json::json!({"large":"x".repeat(50 * 1024)}))
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::InvalidInput
+    );
+    let receipt = playback.stop();
+    wait(|| receipt.poll() != StopProgress::Pending);
+    assert_eq!(receipt.poll(), StopProgress::Completed);
+}
+
+#[test]
+fn newer_spectrum_keeps_a_pending_media_notification() {
+    let (resume, gate) = mpsc::channel();
+    let (sender, receiver) = mpsc::channel();
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.environment = Some(sender);
+    let mut playback = start(move || {
+        gate.recv().unwrap();
+        Ok(fake)
+    });
+    playback
+        .set_environment(
+            serde_json::json!({"media":{"properties":{"title":"track"}},"audio":[0]}),
+            None,
+        )
+        .unwrap();
+    playback
+        .set_environment(serde_json::json!({"audio":[1]}), None)
+        .unwrap();
+    resume.send(()).unwrap();
+    assert_eq!(
+        receiver.recv_timeout(Duration::from_secs(3)).unwrap(),
+        serde_json::json!({"media":{"properties":{"title":"track"}},"audio":[1]})
+    );
+    let receipt = playback.stop();
+    wait(|| receipt.poll() != StopProgress::Pending);
+    assert_eq!(receipt.poll(), StopProgress::Completed);
+}
+
+#[test]
+fn pointer_click_positions_and_release_survive_pending_motion() {
+    let (resume, gate) = mpsc::channel();
+    let (sender, receiver) = mpsc::channel();
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.pointer = Some(sender);
+    let mut playback = start(move || {
+        gate.recv().unwrap();
+        Ok(fake)
+    });
+    playback.pointer(10, 20, 0, true).unwrap();
+    playback.pointer(11, 21, 1, true).unwrap();
+    playback.pointer(12, 22, 1, true).unwrap();
+    playback.pointer(12, 22, 0, false).unwrap();
+    playback.pointer(50, 60, 6, true).unwrap();
+    playback.pointer(50, 60, 0, false).unwrap();
+    resume.send(()).unwrap();
+    let mut calls = Vec::new();
+    for _ in 0..10 {
+        calls.push(receiver.recv_timeout(Duration::from_secs(3)).unwrap());
+    }
+    assert_eq!(
+        calls,
+        [
+            (10, 20, None, false),
+            (11, 21, Some((0, true)), false),
+            (12, 22, None, false),
+            (12, 22, Some((0, false)), false),
+            (12, 22, None, true),
+            (50, 60, Some((2, true)), false),
+            (50, 60, Some((1, true)), false),
+            (50, 60, Some((2, false)), false),
+            (50, 60, Some((1, false)), false),
+            (50, 60, None, true)
+        ]
+    );
+    let receipt = playback.stop();
+    wait(|| receipt.poll() != StopProgress::Pending);
+    assert_eq!(receipt.poll(), StopProgress::Completed);
+}
+
+#[test]
+fn artwork_refresh_reloads_a_reused_file_url_for_the_next_track() {
+    use image::{ImageFormat, Rgba, RgbaImage};
+    use std::io::Cursor;
+    let path =
+        std::env::temp_dir().join(format!("lwe-playback-artwork-{}.png", std::process::id()));
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(path.clone());
+    let write_image = |color| {
+        let mut encoded = Cursor::new(Vec::new());
+        RgbaImage::from_pixel(2, 2, Rgba(color))
+            .write_to(&mut encoded, ImageFormat::Png)
+            .unwrap();
+        std::fs::write(&path, encoded.into_inner()).unwrap();
+    };
+    write_image([255, 0, 0, 255]);
+    let url = url::Url::from_file_path(&path).unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.environment = Some(sender);
+    let mut playback = start(|| Ok(fake));
+    let mut refresh = |color| {
+        wait(
+            || match playback.set_environment(serde_json::json!({}), Some(url.as_str())) {
+                Ok(()) => true,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+                Err(error) => panic!("{error}"),
+            },
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let event = receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            if event["media"]["thumbnail"]["thumbnail"] != "" {
+                assert_eq!(event["media"]["thumbnail"]["primaryColor"], color);
+                break;
+            }
+        }
+    };
+    refresh("#ff0000");
+    write_image([0, 0, 255, 255]);
+    refresh("#0000ff");
+    let receipt = playback.stop();
+    wait(|| receipt.poll() != StopProgress::Pending);
+    assert_eq!(receipt.poll(), StopProgress::Completed);
+}
+
+#[test]
+fn stale_artwork_is_discarded_while_frames_continue_during_download() {
+    use std::{
+        io::{Cursor, Read, Write},
+        net::TcpListener,
+    };
+    let encode = |color| {
+        let mut bytes = Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(2, 2, image::Rgba(color))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    };
+    let red = encode([255, 0, 0, 255]);
+    let blue = encode([0, 0, 255, 255]);
+    let server = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/cover.png", server.local_addr().unwrap());
+    let (accepted, ready) = mpsc::channel();
+    let (resume, gate) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = server.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let mut request = [0; 4096];
+        assert!(stream.read(&mut request).unwrap() > 0);
+        accepted.send(()).unwrap();
+        gate.recv_timeout(Duration::from_secs(3)).unwrap();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            red.len()
+        )
+        .unwrap();
+        stream.write_all(&red).unwrap();
+    });
+    let (sender, receiver) = mpsc::channel();
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.environment = Some(sender);
+    let mut playback = start(|| Ok(fake));
+    wait(|| {
+        playback
+            .set_environment(serde_json::json!({}), Some(&url))
+            .is_ok()
+    });
+    ready.recv_timeout(Duration::from_secs(3)).unwrap();
+    let frame = take(&mut playback);
+    assert_eq!(frame.frame.pixels()[0], 42);
+    drop(frame);
+    use base64::Engine;
+    let latest = format!(
+        "data:image/png;base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(blue)
+    );
+    wait(|| {
+        playback
+            .set_environment(serde_json::json!({}), Some(&latest))
+            .is_ok()
+    });
+    resume.send(()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let event = receiver
+            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+            .unwrap();
+        let thumbnail = &event["media"]["thumbnail"];
+        if thumbnail["thumbnail"] != "" {
+            assert_eq!(thumbnail["primaryColor"], "#0000ff");
+            break;
+        }
+    }
+    server.join().unwrap();
+    let receipt = playback.stop();
+    wait(|| receipt.poll() != StopProgress::Pending);
+    assert_eq!(receipt.poll(), StopProgress::Completed);
+}
+
+#[test]
+fn pause_during_startup_and_resume_reach_the_owned_session() {
+    let (resume, gate) = mpsc::channel();
+    let (sender, receiver) = mpsc::channel();
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.pauses = Some(sender);
+    let mut playback = start(move || {
+        gate.recv().unwrap();
+        Ok(fake)
+    });
+    playback.set_paused(true).unwrap();
+    resume.send(()).unwrap();
+    assert!(receiver.recv_timeout(Duration::from_secs(3)).unwrap());
+    wait(|| playback.set_paused(false).is_ok());
+    assert!(!receiver.recv_timeout(Duration::from_secs(3)).unwrap());
+    let receipt = playback.stop();
+    wait(|| receipt.poll() != StopProgress::Pending);
+    assert_eq!(receipt.poll(), StopProgress::Completed);
 }

@@ -83,6 +83,21 @@ pub enum AudioOutput {
     System,
     Null,
 }
+#[derive(Clone, Copy, Debug)]
+pub enum VideoDecoder {
+    Auto,
+    NvdecCopy,
+    No,
+}
+impl VideoDecoder {
+    fn mpv_option(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::NvdecCopy => "nvdec-copy",
+            Self::No => "no",
+        }
+    }
+}
 struct Loader {
     data: *const c_void,
     resolve: unsafe fn(*const c_void, &str) -> *mut c_void,
@@ -156,6 +171,11 @@ impl std::fmt::Display for VideoAttachError {
 }
 impl std::error::Error for VideoAttachError {}
 
+struct VideoCoreTarget<'a> {
+    vo: &'a str,
+    decoder: VideoDecoder,
+}
+
 fn prepare_core(
     asset: MemoryAsset,
     volume: f64,
@@ -164,7 +184,18 @@ fn prepare_core(
     vo: &str,
     permit: Option<preparation::Permit>,
 ) -> Result<PreparedVideo> {
-    prepare_core_with_wakeup(asset, volume, muted, audio, vo, permit, None)
+    prepare_core_with_wakeup(
+        asset,
+        volume,
+        muted,
+        audio,
+        VideoCoreTarget {
+            vo,
+            decoder: VideoDecoder::No,
+        },
+        permit,
+        None,
+    )
 }
 
 fn prepare_core_with_wakeup(
@@ -172,7 +203,7 @@ fn prepare_core_with_wakeup(
     volume: f64,
     muted: bool,
     audio: AudioOutput,
-    vo: &str,
+    target: VideoCoreTarget<'_>,
     permit: Option<preparation::Permit>,
     wake: Option<VideoWake>,
 ) -> Result<PreparedVideo> {
@@ -185,8 +216,8 @@ fn prepare_core_with_wakeup(
             ("input-default-bindings", "no"),
             ("input-vo-keyboard", "no"),
             ("terminal", "no"),
-            ("vo", vo),
-            ("hwdec", "no"),
+            ("vo", target.vo),
+            ("hwdec", target.decoder.mpv_option()),
             ("idle", "yes"),
             ("keep-open", "yes"),
             ("loop-file", "no"),
@@ -293,6 +324,8 @@ pub struct VideoSession<'host> {
     mix: AudioMix,
     error: Option<String>,
     observed_volume: Option<f64>,
+    video_aspect: Option<f32>,
+    video_rotation: i64,
     controls: Queue,
     frame_seen: bool,
     frame_probe_sent: bool,
@@ -468,6 +501,8 @@ impl<'host> VideoSession<'host> {
             mix: prepared.mix,
             error: None,
             observed_volume: None,
+            video_aspect: None,
+            video_rotation: 0,
             controls: Queue::default(),
             frame_seen: false,
             frame_probe_sent: false,
@@ -489,6 +524,12 @@ impl<'host> VideoSession<'host> {
         )?))
     }
     fn load(&mut self) -> Result<()> {
+        self.active()?
+            .observe_property("video-out-params/aspect", libmpv2::Format::Double, 0)
+            .map_err(|error| error.to_string())?;
+        self.active()?
+            .observe_property("video-out-params/rotate", libmpv2::Format::Int64, 0)
+            .map_err(|error| error.to_string())?;
         self.enqueue([Action::Load])
     }
     fn enqueue<const N: usize>(&mut self, actions: [Action; N]) -> Result<()> {
@@ -548,6 +589,16 @@ impl<'host> VideoSession<'host> {
     pub fn frame_status(&self) -> FrameStatus {
         self.frame_status
     }
+    /// Display aspect includes the sample aspect ratio and the video's rotation.
+    pub fn video_aspect(&self) -> Option<f32> {
+        self.video_aspect.map(|aspect| {
+            if self.video_rotation.rem_euclid(180) == 90 {
+                aspect.recip()
+            } else {
+                aspect
+            }
+        })
+    }
     /// Drain queued events without waiting. FileLoaded alone never signals Ready.
     pub fn update(&mut self) -> Result<bool> {
         const MAX_EVENTS: usize = 256;
@@ -555,6 +606,8 @@ impl<'host> VideoSession<'host> {
             let mut volume = None;
             let mut reply = None;
             let mut current_frame = false;
+            let mut video_aspect = None;
+            let mut video_rotation = None;
             let event = self.active()?.wait_event(0.0).map(|event| {
                 event
                     .map(|e| match e {
@@ -580,10 +633,32 @@ impl<'host> VideoSession<'host> {
                             reply = Some(id);
                             0
                         }
+                        Event::PropertyChange {
+                            name: "video-out-params/aspect",
+                            change: libmpv2::events::PropertyData::Double(value),
+                            ..
+                        } => {
+                            video_aspect = Some(value as f32);
+                            0
+                        }
+                        Event::PropertyChange {
+                            name: "video-out-params/rotate",
+                            change: libmpv2::events::PropertyData::Int64(value),
+                            ..
+                        } => {
+                            video_rotation = Some(value);
+                            0
+                        }
                         _ => event_signal(&e),
                     })
                     .map_err(|e| e.to_string())
             });
+            if let Some(aspect) = video_aspect.filter(|value| (0.0001..=10_000.).contains(value)) {
+                self.video_aspect = Some(aspect);
+            }
+            if let Some(rotation) = video_rotation {
+                self.video_rotation = rotation;
+            }
             if let Some(action) = reply.and_then(|id| self.controls.complete(id)) {
                 match action {
                     Action::GetVolume => self.observed_volume = volume,
@@ -982,11 +1057,16 @@ mod tests {
             1.0,
             true,
             AudioOutput::Null,
-            "null",
+            VideoCoreTarget {
+                vo: "null",
+                decoder: VideoDecoder::NvdecCopy,
+            },
             None,
             Some(wake),
         )
         .unwrap();
+        let decoder: String = prepared.mpv.get_property("options/hwdec").unwrap();
+        assert_eq!(decoder, "nvdec-copy");
         let mut session = VideoSession::from_prepared(prepared);
         session.load().unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);

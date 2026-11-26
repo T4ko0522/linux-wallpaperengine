@@ -193,6 +193,9 @@ impl OwnedVideo {
             .as_ref()
             .map_or(FrameStatus::NoFrame, VideoSession::frame_status)
     }
+    pub(super) fn video_aspect(&self) -> Option<f32> {
+        self.session.as_ref().and_then(VideoSession::video_aspect)
+    }
     pub fn next_frame_delay(&self, proof: &RenderContext<'_>) -> Result<Option<Duration>> {
         self.binding.validate(proof)?;
         self.session

@@ -6,6 +6,7 @@ use wallpaperengine_platform::{
     reflection::{ProgramReflection, ProgramStorage},
     wayland::{BufferSize, RenderBinding, RenderContext},
 };
+use wallpaperengine_protocol::Clamp;
 use wallpaperengine_scene::{Budget, Reservation};
 
 pub(super) const VERTEX: &str = "#version 330 core
@@ -23,17 +24,20 @@ uniform sampler2D second_layer;
 uniform vec2 weights;
 uniform vec2 top_left;
 uniform vec4 crop;
+uniform vec4 layer_scale;
 layout(location = 0) out vec4 color;
 void main() {
     vec2 canvas_uv = crop.xy + uv * crop.zw;
     vec3 rgb = vec3(0.0);
     // CEF already premultiplies RGB. Each weighted layer is over black.
     if (weights.x > 0.0) {
-        vec2 coord = vec2(canvas_uv.x, mix(canvas_uv.y, 1.0 - canvas_uv.y, top_left.x));
+        vec2 coord = canvas_uv * layer_scale.xy + 0.5 * (1.0 - layer_scale.xy);
+        coord.y = mix(coord.y, 1.0 - coord.y, top_left.x);
         rgb += texture(first_layer, coord).rgb * weights.x;
     }
     if (weights.y > 0.0) {
-        vec2 coord = vec2(canvas_uv.x, mix(canvas_uv.y, 1.0 - canvas_uv.y, top_left.y));
+        vec2 coord = canvas_uv * layer_scale.zw + 0.5 * (1.0 - layer_scale.zw);
+        coord.y = mix(coord.y, 1.0 - coord.y, top_left.y);
         rgb += texture(second_layer, coord).rgb * weights.y;
     }
     color = vec4(rgb, 1.0);
@@ -77,7 +81,7 @@ fn reserve_target(budget: &Budget, pixels: (i32, i32)) -> Result<Reservation> {
 }
 
 enum TextureSource<'a> {
-    Empty,
+    Empty(Clamp),
     Bgra(&'a [u8]),
     Rgba(&'a [u8]),
     Mask(&'a [u8]),
@@ -109,7 +113,14 @@ impl Texture {
         let gl = proof.gl();
         let (width, height) = pixels;
         let (format, data, wrap, top_left) = match source {
-            TextureSource::Empty => (glow::RGBA, None, glow::CLAMP_TO_EDGE, false),
+            TextureSource::Empty(clamp) => {
+                let wrap = match clamp {
+                    Clamp::Clamp => glow::CLAMP_TO_EDGE,
+                    Clamp::Border => glow::CLAMP_TO_BORDER,
+                    Clamp::Repeat => glow::REPEAT,
+                };
+                (glow::RGBA, None, wrap, false)
+            }
             TextureSource::Bgra(data) => (glow::BGRA, Some(data), glow::CLAMP_TO_EDGE, true),
             TextureSource::Rgba(data) => (glow::RGBA, Some(data), glow::REPEAT, false),
             TextureSource::Mask(data) => (glow::RED, Some(data), glow::CLAMP_TO_EDGE, false),
@@ -340,7 +351,16 @@ impl Target {
         size: BufferSize,
         budget: &Budget,
     ) -> Result<Self> {
-        let texture = Texture::new(proof, size.pixels, TextureSource::Empty, budget)?;
+        Self::with_clamp(proof, size, budget, Clamp::Clamp)
+    }
+
+    pub(super) fn with_clamp(
+        proof: &RenderContext<'_>,
+        size: BufferSize,
+        budget: &Budget,
+        clamp: Clamp,
+    ) -> Result<Self> {
+        let texture = Texture::new(proof, size.pixels, TextureSource::Empty(clamp), budget)?;
         let gl = proof.gl();
         let result = (|| {
             let framebuffer = unsafe { gl.create_framebuffer() };
@@ -443,6 +463,13 @@ pub(super) struct Compositor {
     weights: NativeUniformLocation,
     top_left: NativeUniformLocation,
     crop: NativeUniformLocation,
+    layer_scale: NativeUniformLocation,
+}
+
+pub(super) struct Layer<'a> {
+    pub texture: &'a Texture,
+    pub opacity: f32,
+    pub scale: [f32; 2],
 }
 
 impl Compositor {
@@ -464,6 +491,7 @@ impl Compositor {
         let weights = uniform(reflection, "weights", glow::FLOAT_VEC2)?;
         let top_left = uniform(reflection, "top_left", glow::FLOAT_VEC2)?;
         let crop = uniform(reflection, "crop", glow::FLOAT_VEC4)?;
+        let layer_scale = uniform(reflection, "layer_scale", glow::FLOAT_VEC4)?;
         if !reflection
             .fragment_outputs()
             .iter()
@@ -516,6 +544,7 @@ impl Compositor {
             weights,
             top_left,
             crop,
+            layer_scale,
         })
     }
 
@@ -525,7 +554,7 @@ impl Compositor {
         &mut self,
         proof: &RenderContext<'_>,
         size: BufferSize,
-        layers: &[(&Texture, f32)],
+        layers: &[Layer<'_>],
         crop: [f32; 4],
         framebuffer: Option<NativeFramebuffer>,
     ) -> Result<()> {
@@ -539,7 +568,16 @@ impl Compositor {
         let mut weights = [0.0; 2];
         let mut textures = [None; 2];
         let mut top_left = [0.0; 2];
-        for (index, &(texture, opacity)) in layers.iter().enumerate() {
+        let mut scale = [[1., 1.]; 2];
+        for (
+            index,
+            &Layer {
+                texture,
+                opacity,
+                scale: image_scale,
+            },
+        ) in layers.iter().enumerate()
+        {
             texture.binding.validate(proof)?;
             if !(0.0..=1.0).contains(&opacity) {
                 return Err("invalid wallpaper opacity".into());
@@ -547,6 +585,7 @@ impl Compositor {
             weights[index] = opacity;
             top_left[index] = if texture.top_left { 1.0 } else { 0.0 };
             textures[index] = texture.name;
+            scale[index] = image_scale;
         }
         let gl = proof.gl();
         check_gl(gl, "before wallpaper compositing")?;
@@ -569,6 +608,7 @@ impl Compositor {
                 gl.uniform_2_f32(Some(&self.weights), weights[0], weights[1]);
                 gl.uniform_2_f32(Some(&self.top_left), top_left[0], top_left[1]);
                 gl.uniform_4_f32(Some(&self.crop), crop[0], crop[1], crop[2], crop[3]);
+                gl.uniform_4_f32_slice(Some(&self.layer_scale), scale.as_flattened());
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 for unit in [1, 0] {
                     gl.active_texture(glow::TEXTURE0 + unit);

@@ -161,10 +161,11 @@ fn web_gpu_preserves_orientation_and_premultiplied_alpha() -> Result<()> {
         let size = host.snapshot(key).unwrap().size.unwrap();
         let frames = std::slice::from_ref(frame);
         let report = host.render_sessions(key, frames, size, gpu)?;
-        host.composite(key, frames, [0., 0., 1., 1.], false)?;
+        host.composite(key, frames, size, [0., 0., 1., 1.], false)?;
         Ok(report)
     }
     let mut frame = SceneFrame {
+        mouse: (0.0, 0.0, 0),
         session,
         generation: 1,
         time: 0.0,
@@ -174,8 +175,11 @@ fn web_gpu_preserves_orientation_and_premultiplied_alpha() -> Result<()> {
             gain: 0.0,
         },
         preserve_resize: true,
+        paused: false,
+        audio_suppressed: true,
         wall: super::super::scene_clock::WallClockSnapshot::new(0, 0.0)?,
         bands: Default::default(),
+        media: None,
     };
     for (opacity, upper, lower) in [
         (1.0, [128, 0, 0, 255], [0, 0, 255, 255]),

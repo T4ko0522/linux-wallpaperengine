@@ -3010,7 +3010,7 @@ fn socket_scene_select_stop_and_prepare_failure_preserve_real_output() {
 }
 
 #[test]
-fn limited_scene_catalog_rejects_unknown_sources_and_unsupported_options_before_admission() {
+fn limited_scene_catalog_checks_sources_and_accepts_playback_options() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/rewrite/fixtures/authored-size")
         .canonicalize()
@@ -3021,7 +3021,7 @@ fn limited_scene_catalog_rejects_unknown_sources_and_unsupported_options_before_
     });
     assert!(
         !catalog.supports(&wallpaper),
-        "legacy defaults need capabilities absent from this backend"
+        "the default frame rate differs from the catalog frame rate"
     );
     wallpaper.playback.fps = FrameRate::new(60).unwrap();
     wallpaper.playback.layer = Layer::Background;
@@ -3031,12 +3031,18 @@ fn limited_scene_catalog_rejects_unknown_sources_and_unsupported_options_before_
     wallpaper.playback.mouse_enabled = false;
     wallpaper.presentation.scaling = Scaling::Stretch;
     assert!(catalog.supports(&wallpaper));
+    for layer in [Layer::Background, Layer::Bottom, Layer::Top, Layer::Overlay] {
+        wallpaper.playback.layer = layer;
+        assert!(catalog.supports(&wallpaper));
+    }
     let supported = wallpaper.clone();
     wallpaper
         .playback
         .fullscreen_pause_ignore_app_ids
         .push("test".into());
-    assert!(!catalog.supports(&wallpaper));
+    wallpaper.playback.pause_on_fullscreen = true;
+    wallpaper.playback.fullscreen_pause_only_active = true;
+    assert!(catalog.supports(&wallpaper));
     wallpaper = supported.clone();
     wallpaper.source = WallpaperSource::Path {
         path: FilePath::new("/unknown/scene").unwrap(),
@@ -3044,10 +3050,12 @@ fn limited_scene_catalog_rejects_unknown_sources_and_unsupported_options_before_
     assert!(!catalog.supports(&wallpaper));
     wallpaper = supported.clone();
     wallpaper.playback.particles_enabled = false;
-    assert!(!catalog.supports(&wallpaper));
+    assert!(catalog.supports(&wallpaper));
+    wallpaper.playback.parallax_enabled = false;
+    assert!(catalog.supports(&wallpaper));
     wallpaper = supported;
     wallpaper.presentation.clamp = Clamp::Repeat;
-    assert!(!catalog.supports(&wallpaper));
+    assert!(catalog.supports(&wallpaper));
 }
 
 #[test]
@@ -3067,7 +3075,7 @@ fn dynamic_catalog_accepts_unregistered_absolute_inputs_without_io() {
         name: PropertyName::new("color").unwrap(),
         value: PropertyValue::Bool { value: true },
     });
-    assert!(!catalog.supports(&value));
+    assert!(catalog.supports(&value));
     value.properties.clear();
     value.source = WallpaperSource::Path {
         path: FilePath::new("relative/project").unwrap(),

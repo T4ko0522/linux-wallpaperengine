@@ -69,6 +69,15 @@ impl SteamDiscovery {
         }
         self.find(&WORKSHOP_ROOTS, &Path::new("431960").join(id))
     }
+    pub fn workshop_projects(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        WORKSHOP_ROOTS
+            .iter()
+            .filter_map(|root| std::fs::read_dir(self.home.join(root).join("431960")).ok())
+            .flatten()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.join("project.json").is_file())
+    }
     /// Explicit and executable-adjacent paths follow legacy discovery semantics;
     /// the returned path is a candidate and is not guaranteed to exist.
     pub fn assets_directory(&self, explicit: Option<&Path>) -> PathBuf {

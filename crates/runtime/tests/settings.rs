@@ -579,6 +579,22 @@ fn settings_default_budgets_match_acceptance_and_wire_cap_cannot_grow() {
             })
             .is_err()
     );
+    let over_wire_limit = Some(u64::from(u32::MAX) + 1);
+    for patch in [
+        GeneralPatch {
+            cef_shutdown_ms: over_wire_limit,
+            ..Default::default()
+        },
+        GeneralPatch {
+            image_buffers_per_path: over_wire_limit,
+            ..Default::default()
+        },
+    ] {
+        assert!(matches!(
+            store.update_general(patch),
+            Err(StoreError::Invalid(_))
+        ));
+    }
 }
 #[test]
 fn settings_request_metadata_is_bounded_without_evicting_offline_assignments() {

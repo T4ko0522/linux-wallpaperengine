@@ -21,7 +21,7 @@ public:
     // Index and order storage are consumed by the plan.
     explicit ScenePlan (
 	const Data::Model::Scene& scene, Evaluation::ImportedSceneAssets* imported = nullptr,
-	std::map<std::string, Data::Assets::TextureUniquePtr> textures = {}
+	std::map<std::string, Data::Assets::TextureUniquePtr> textures = {}, RenderSettings settings = {}
     );
     std::vector<PlannedVariant> variants;
 
@@ -71,5 +71,6 @@ private:
     glm::vec3 bloomRelativeOrigin { 0.5f, 0.5f, 0.0f };
     size_t sourceBytes = 0;
     bool scriptedSelector = false;
+    RenderSettings settings;
 };
 }

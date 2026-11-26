@@ -1,5 +1,6 @@
 //! Product desktop playback activation. Settings metadata precedes any render owner.
 use super::playback_capture::{self, Capture, CaptureEvent, CaptureJob};
+use super::playback_preview::{self, ActivePreview, PreviewEvent, PreviewJob, Previews};
 use super::playback_window::{ActiveWindow, WindowEvent, WindowJob};
 use super::threaded_backend::{RenderWorker, ShutdownReceipt, ShutdownState, ThreadedBackend};
 use super::{Backend, BackendCommand, BackendEvent, Clock, Execution, SettingsExecution};
@@ -12,7 +13,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -40,9 +41,6 @@ pub(super) fn standalone_options(wallpaper: &mut Wallpaper) {
     playback.fullscreen_pause_ignore_app_ids.clear();
     playback.automute = false;
     playback.mouse_enabled = false;
-    if wallpaper.presentation.scaling == Scaling::Default {
-        wallpaper.presentation.scaling = Scaling::Stretch;
-    }
 }
 
 fn outputs(operation: &Operation) -> Option<&[OutputId]> {
@@ -58,6 +56,10 @@ fn outputs(operation: &Operation) -> Option<&[OutputId]> {
             targets: Targets::Outputs { outputs },
         }
         | Operation::SetProperty {
+            targets: Targets::Outputs { outputs },
+            ..
+        }
+        | Operation::SetProperties {
             targets: Targets::Outputs { outputs },
             ..
         } => Some(outputs),
@@ -82,6 +84,18 @@ fn supported_wallpaper(wallpaper: &Wallpaper) -> bool {
 
 pub fn supported(operation: &Operation) -> bool {
     match operation {
+        Operation::OpenPreview {
+            wallpaper,
+            size,
+            muted,
+        } => {
+            let mut wallpaper = wallpaper.clone();
+            standalone_options(&mut wallpaper);
+            wallpaper.playback.audio_enabled &= !muted;
+            playback_preview::valid_size(*size) && SceneCatalog::product().supports(&wallpaper)
+        }
+        Operation::ResizePreview { size, .. } => playback_preview::valid_size(*size),
+        Operation::ClosePreview { .. } | Operation::PreviewFrame { .. } => true,
         Operation::Window {
             wallpaper,
             geometry,
@@ -119,7 +133,8 @@ pub fn supported(operation: &Operation) -> bool {
         Operation::Stop { .. }
         | Operation::Resume { .. }
         | Operation::Retry { .. }
-        | Operation::SetProperty { .. } => outputs(operation)
+        | Operation::SetProperty { .. }
+        | Operation::SetProperties { .. } => outputs(operation)
             .is_some_and(|outputs| (1..=MAX_GROUP_OUTPUTS).contains(&outputs.len())),
         Operation::Cancel { .. } | Operation::RetrySave { .. } => true,
         _ => false,
@@ -130,7 +145,8 @@ fn supports_with_audio(operation: &Operation, has_audio: bool) -> bool {
     supported(operation)
         && (has_audio
             || !matches!(operation, Operation::Select { wallpaper, .. } | Operation::Window { wallpaper, .. }
-                if wallpaper.playback.audio_enabled))
+                if wallpaper.playback.audio_enabled)
+                && !matches!(operation, Operation::OpenPreview { wallpaper, muted: false, .. } if wallpaper.playback.audio_enabled))
 }
 
 fn group_target(snapshot: &settings::Snapshot, output: &OutputId) -> SelectionTarget {
@@ -186,6 +202,7 @@ pub struct Playback {
     capture_key: Option<RequestKey>,
     capture: Option<CaptureWork>,
     windows: Vec<(RequestKey, Option<WindowWork>)>,
+    previews: Previews,
     activation_error: Option<String>,
     failed: Vec<Dispatch>,
     cancel_dispatches: Vec<(Dispatch, RequestKey)>,
@@ -225,6 +242,7 @@ impl Playback {
         let metadata =
             Metadata::new(SettingsStore::open(directory.as_ref()).map_err(io::Error::other)?)?;
         let snapshot = store.read().map_err(io::Error::other)?;
+        let restore = restore || snapshot.general.autostart;
         Ok(Self {
             audio: None,
             store,
@@ -235,6 +253,7 @@ impl Playback {
             capture_key: None,
             capture: None,
             windows: Vec::new(),
+            previews: Previews::default(),
             activation_error: None,
             failed: vec![],
             cancel_dispatches: vec![],
@@ -257,7 +276,9 @@ impl Playback {
         let outputs = outputs(operation)?;
         if matches!(
             operation,
-            Operation::Stop { .. } | Operation::SetProperty { .. }
+            Operation::Stop { .. }
+                | Operation::SetProperty { .. }
+                | Operation::SetProperties { .. }
         ) {
             let mut key = outputs.to_vec();
             key.sort_unstable();
@@ -331,7 +352,7 @@ impl Playback {
 
     fn ensure_renderer(&mut self) -> io::Result<()> {
         if self.renderer.is_none() {
-            self.renderer = Some(RenderOwner::start()?);
+            self.renderer = Some(RenderOwner::start(self.snapshot.general.clone())?);
         }
         Ok(())
     }
@@ -665,6 +686,7 @@ impl Playback {
             }
             sessions.extend(snapshot.sessions.iter().cloned());
         }
+        sessions.extend(self.previews.sessions());
         sessions.extend(self.windows.iter().filter_map(|(_, work)| {
             Some(SessionState {
                 session_id: work.as_ref()?.session.clone()?,
@@ -686,8 +708,44 @@ impl Playback {
     }
 }
 impl Execution for Playback {
+    fn control_message_limit(&self) -> usize {
+        // Settings validation keeps this within the 1 MiB protocol ceiling.
+        self.snapshot.general.control_message_bytes as usize
+    }
+    fn authorize_connection(
+        &self,
+        connection: u64,
+        operation: &Operation,
+    ) -> std::result::Result<(), ErrorCode> {
+        self.previews.authorize(connection, operation)
+    }
+    fn admitted_on_connection(&mut self, connection: u64, key: RequestKey, operation: Operation) {
+        if matches!(
+            operation,
+            Operation::OpenPreview { .. }
+                | Operation::ClosePreview { .. }
+                | Operation::ResizePreview { .. }
+        ) {
+            self.previews.admitted(connection, key, &operation);
+        } else {
+            self.admitted(key, operation);
+        }
+    }
+    fn connection_closed(&mut self, connection: u64) {
+        self.previews.disconnected(connection);
+    }
+    fn query_connection(
+        &mut self,
+        connection: u64,
+        operation: &Operation,
+    ) -> Option<std::result::Result<QueryResult, ErrorCode>> {
+        self.previews.query(connection, operation)
+    }
+
     fn shutdown(&mut self) -> io::Result<()> {
+        let metadata = self.metadata.as_mut().and_then(Metadata::stop);
         let mut result = Ok(());
+        self.previews.shutdown();
         for (_, work) in &self.windows {
             if let Some(work) = work {
                 work.stop.store(true, Ordering::Release);
@@ -707,7 +765,7 @@ impl Execution for Playback {
         if let Some(renderer) = self.renderer.take() {
             result = renderer.shutdown().and(result);
         }
-        result
+        result.and(Metadata::join(metadata))
     }
 
     fn restart_required(&self) -> bool {
@@ -727,6 +785,10 @@ impl Execution for Playback {
             Operation::Cancel { .. }
             | Operation::RetrySave { .. }
             | Operation::Window { .. }
+            | Operation::OpenPreview { .. }
+            | Operation::ClosePreview { .. }
+            | Operation::ResizePreview { .. }
+            | Operation::PreviewFrame { .. }
             | Operation::Screenshot { .. } => true,
             Operation::Resume { .. } | Operation::Retry { .. } => {
                 self.target(operation).is_some_and(|target| {
@@ -753,6 +815,17 @@ impl Execution for Playback {
     fn admission(&self, operation: &Operation) -> Result<(), ErrorCode> {
         if !self.supports(operation) {
             return Err(ErrorCode::UnsupportedOperation);
+        }
+        if matches!(
+            operation,
+            Operation::OpenPreview { .. }
+                | Operation::ClosePreview { .. }
+                | Operation::ResizePreview { .. }
+        ) {
+            if self.restart_required() {
+                return Err(ErrorCode::Io);
+            }
+            return self.previews.admission(operation);
         }
         if matches!(operation, Operation::Window { .. }) {
             return if self.restart_required() {
@@ -783,7 +856,10 @@ impl Execution for Playback {
             if let Some(group) = self.groups.get(&key) {
                 return group.execution.admission(operation);
             }
-            if matches!(operation, Operation::SetProperty { .. }) {
+            if matches!(
+                operation,
+                Operation::SetProperty { .. } | Operation::SetProperties { .. }
+            ) {
                 return Err(ErrorCode::NotFound);
             }
             if self.groups.len() + self.retired.len() >= 2 * MAX_GROUPS {
@@ -836,6 +912,15 @@ impl Execution for Playback {
     }
 
     fn admitted(&mut self, key: RequestKey, operation: Operation) {
+        if matches!(
+            operation,
+            Operation::OpenPreview { .. }
+                | Operation::ClosePreview { .. }
+                | Operation::ResizePreview { .. }
+        ) {
+            self.previews.admitted(0, key, &operation);
+            return;
+        }
         if matches!(operation, Operation::Window { .. }) {
             self.windows.push((key, None));
             return;
@@ -896,6 +981,27 @@ impl Execution for Playback {
     }
 
     fn start(&mut self, dispatch: Dispatch) {
+        if matches!(
+            dispatch.operation,
+            Operation::OpenPreview { .. }
+                | Operation::ClosePreview { .. }
+                | Operation::ResizePreview { .. }
+        ) {
+            let registration = self
+                .ensure_renderer()
+                .map(|()| self.renderer.as_ref().unwrap().registration());
+            let settings = self.snapshot.general.clone();
+            self.previews.start(dispatch, self.audio.clone(), |job| {
+                let registration = registration?;
+                registration
+                    .previews
+                    .try_send((job, settings))
+                    .map_err(|_| "preview renderer unavailable")?;
+                registration.thread.unpark();
+                Ok(())
+            });
+            return;
+        }
         if matches!(dispatch.operation, Operation::Window { .. }) {
             self.start_window(dispatch);
             return;
@@ -928,8 +1034,9 @@ impl Execution for Playback {
         hub: &mut StateHub,
     ) -> Result<Vec<ValidatedMessage>, ErrorCode> {
         self.retired.retain(|group| !group.execution.retired());
-        if let Some(metadata) = &self.metadata {
-            if let Ok(snapshot) = metadata.replies.try_recv() {
+        if let Some((requests, replies)) = self.metadata.as_ref().and_then(|m| m.channels.as_ref())
+        {
+            if let Ok(snapshot) = replies.try_recv() {
                 match snapshot {
                     Ok(snapshot) => {
                         self.metadata_error = None;
@@ -946,10 +1053,17 @@ impl Execution for Playback {
                 }
             }
             if Instant::now() >= self.next_read {
-                let _ = metadata.requests.try_send(());
+                let _ = requests.try_send(());
                 self.next_read = Instant::now() + Duration::from_millis(100);
             }
         }
+        ledger.configure_admission(
+            usize::try_from(self.snapshot.general.operation_queue)
+                .map_err(|_| ErrorCode::CapacityExceeded)?,
+            usize::try_from(self.snapshot.general.result_history)
+                .map_err(|_| ErrorCode::CapacityExceeded)?,
+            self.snapshot.general.client_lease_ms,
+        )?;
         if std::mem::take(&mut self.restore) {
             let targets = self
                 .snapshot
@@ -975,6 +1089,9 @@ impl Execution for Playback {
                 }
             }
         }
+        if let Some(renderer) = &self.renderer {
+            renderer.configure(&self.snapshot.general);
+        }
         let mut result = Vec::new();
         for group in self.groups.values_mut() {
             match group.execution.tick(ledger, &mut group.state) {
@@ -982,6 +1099,7 @@ impl Execution for Playback {
                 Err(code) if result.is_empty() => {
                     self.tick_capture(ledger, &mut result);
                     self.tick_windows(ledger, &mut result);
+                    self.previews.tick(ledger, &mut result);
                     if result.is_empty() {
                         return Err(code);
                     }
@@ -1033,6 +1151,7 @@ impl Execution for Playback {
         }
         self.tick_capture(ledger, &mut result);
         self.tick_windows(ledger, &mut result);
+        self.previews.tick(ledger, &mut result);
         self.publication_error = self.publish(hub).err().map(|code| ProtocolError {
             code,
             message: "desktop playback state exceeds publication capacity".into(),
@@ -1103,19 +1222,84 @@ impl ControlAvTrace {
 
 type RenderConfiguration = (Preparation, Budget, Budget, SharedSceneHost);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RenderLimits {
+    cpu_active: usize,
+    gpu_active: usize,
+    cpu_cache: usize,
+    gpu_cache: usize,
+    gpu_programs: usize,
+    disk: u64,
+    queue_capacity: usize,
+    queue_bytes: usize,
+    image_bytes: usize,
+    image_slots: std::num::NonZeroUsize,
+    web_shutdown: Duration,
+}
+
+impl RenderLimits {
+    fn from_settings(
+        settings: &settings::GeneralSettings,
+    ) -> wallpaperengine_platform::Result<Self> {
+        Ok(Self {
+            cpu_active: usize::try_from(settings.cpu_active_bytes)?,
+            gpu_active: usize::try_from(settings.gpu_active_bytes)?,
+            cpu_cache: usize::try_from(settings.cpu_cache_bytes)?,
+            gpu_cache: usize::try_from(settings.gpu_cache_bytes)?,
+            gpu_programs: usize::try_from(settings.gpu_cache_programs)?,
+            disk: settings.disk_cache_bytes,
+            queue_capacity: usize::try_from(settings.cpu_queue)?,
+            queue_bytes: usize::try_from(settings.cpu_queue_bytes)?,
+            image_bytes: usize::try_from(settings.image_buffer_bytes)?,
+            image_slots: std::num::NonZeroUsize::new(usize::try_from(
+                settings.image_buffers_per_path,
+            )?)
+            .ok_or_else(|| io::Error::other("image count must be positive"))?,
+            web_shutdown: Duration::from_millis(settings.cef_shutdown_ms),
+        })
+    }
+
+    fn apply_cpu(
+        &self,
+        service: &Preparation,
+        cpu: &Budget,
+        gpu: &Budget,
+    ) -> wallpaperengine_platform::Result<()> {
+        cpu.set_limit(self.cpu_active)?;
+        gpu.set_limit(self.gpu_active)?;
+        service.set_queue_limits(self.queue_capacity, self.queue_bytes)?;
+        service.set_unused_cache_limit(self.cpu_cache);
+        service.set_disk_limit(self.disk)?;
+        Ok(())
+    }
+
+    fn apply(&self, configuration: &RenderConfiguration) -> wallpaperengine_platform::Result<()> {
+        let (service, cpu, gpu, host) = configuration;
+        self.apply_cpu(service, cpu, gpu)?;
+        host.configure_web(self.image_bytes, self.image_slots, self.web_shutdown)?;
+        host.configure_cache(wallpaperengine_platform::gpu_cache::CacheLimits {
+            in_use_bytes: self.gpu_active,
+            unused_bytes: self.gpu_cache,
+            unused_programs: self.gpu_programs,
+            ..Default::default()
+        })
+    }
+}
+
 struct RenderGroup {
     target: SelectionTarget,
-    settings: settings::GeneralSettings,
     audio: Option<AudioClient>,
     worker: RenderWorker,
 }
 
 #[derive(Clone)]
 struct RenderRegistration {
+    settings: Arc<Mutex<settings::GeneralSettings>>,
     thread: std::thread::Thread,
     sender: mpsc::SyncSender<RenderGroup>,
     capture: mpsc::SyncSender<(CaptureJob, settings::GeneralSettings)>,
     windows: mpsc::SyncSender<(WindowJob, settings::GeneralSettings)>,
+    previews: mpsc::SyncSender<(PreviewJob, settings::GeneralSettings)>,
 }
 
 struct RenderOwner {
@@ -1125,11 +1309,17 @@ struct RenderOwner {
 }
 
 impl RenderOwner {
-    fn start() -> io::Result<Self> {
+    fn start(settings: settings::GeneralSettings) -> io::Result<Self> {
+        let settings = Arc::new(Mutex::new(settings));
+        let render_settings = settings.clone();
         let (sender, incoming) = mpsc::sync_channel::<RenderGroup>(MAX_GROUPS);
         let (capture, captures) = mpsc::sync_channel::<(CaptureJob, settings::GeneralSettings)>(1);
         let (windows, window_requests) =
             mpsc::sync_channel::<(WindowJob, settings::GeneralSettings)>(MAX_WINDOWS);
+        let (previews, preview_requests) = mpsc::sync_channel::<(
+            PreviewJob,
+            settings::GeneralSettings,
+        )>(playback_preview::MAX_PREVIEWS);
         let health_lost = Arc::new(AtomicBool::new(false));
         let render_lost = health_lost.clone();
         let join = std::thread::Builder::new()
@@ -1140,7 +1330,32 @@ impl RenderOwner {
                 let mut disconnected = false;
                 let mut active_capture = None;
                 let mut active_windows = Vec::new();
+                let mut active_previews = Vec::new();
+                let mut applied_limits = None;
                 loop {
+                    let settings = render_settings
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .clone();
+                    if let Some(configuration) = configuration.get() {
+                        let limits = RenderLimits::from_settings(&settings);
+                        match limits.and_then(|limits| {
+                            if applied_limits.as_ref() != Some(&limits) {
+                                limits.apply(configuration)?;
+                                applied_limits = Some(limits);
+                            }
+                            Ok(())
+                        }) {
+                            Ok(()) => (),
+                            Err(error)
+                                if error.downcast_ref::<wallpaperengine_scene::Error>()
+                                    == Some(&wallpaperengine_scene::Error::Busy) => {}
+                            Err(error) => {
+                                eprintln!("render resource configuration failed: {error}");
+                                render_lost.store(true, Ordering::Release);
+                            }
+                        }
+                    }
                     match incoming.try_recv() {
                         Ok(group) => groups.push((
                             LazyScene {
@@ -1148,7 +1363,7 @@ impl RenderOwner {
                                 configuration: &configuration,
                                 backend: None,
                                 target: group.target,
-                                settings: group.settings,
+                                settings: render_settings.clone(),
                                 events: VecDeque::new(),
                             },
                             group.worker,
@@ -1169,9 +1384,13 @@ impl RenderOwner {
                     }
                     if !disconnected
                         && active_capture.is_none()
-                        && let Ok((job, settings)) = captures.try_recv()
+                        && let Ok((job, _)) = captures.try_recv()
                     {
                         let reply = job.reply.clone();
+                        let settings = render_settings
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
                         let result = render_configuration(&configuration, &settings)
                             .and_then(|(service, cpu, gpu, host)| {
                                 SceneBackend::connect_offscreen(
@@ -1202,8 +1421,12 @@ impl RenderOwner {
                         }
                         active_capture.take().unwrap().finish(outcome);
                     }
-                    if !disconnected && let Ok((job, settings)) = window_requests.try_recv() {
+                    if !disconnected && let Ok((job, _)) = window_requests.try_recv() {
                         let reply = job.reply.clone();
+                        let settings = render_settings
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
                         let result = render_configuration(&configuration, &settings)
                             .and_then(|(service, cpu, gpu, host)| {
                                 SceneBackend::connect_offscreen(
@@ -1238,10 +1461,55 @@ impl RenderOwner {
                             index += 1;
                         }
                     }
+                    if !disconnected && let Ok((job, _)) = preview_requests.try_recv() {
+                        let reply = job.reply.clone();
+                        let settings = render_settings
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .clone();
+                        let result = render_configuration(&configuration, &settings)
+                            .and_then(|(service, cpu, gpu, host)| {
+                                SceneBackend::connect_offscreen(
+                                    service,
+                                    cpu.clone(),
+                                    gpu.clone(),
+                                    host.clone(),
+                                    job.size,
+                                )
+                            })
+                            .and_then(|backend| ActivePreview::new(job, backend));
+                        match result {
+                            Ok(preview) => active_previews.push(preview),
+                            Err(error) => {
+                                let _ = reply.send(PreviewEvent::Released(Err(error)));
+                            }
+                        }
+                    }
+                    let mut index = 0;
+                    while index < active_previews.len() {
+                        let preview = &mut active_previews[index];
+                        preview.configure_image_slots(
+                            std::num::NonZeroUsize::new(settings.image_buffers_per_path as usize)
+                                .expect("validated positive image count"),
+                        );
+                        if let Some(result) = preview.tick(disconnected) {
+                            if preview.owner_lost()
+                                || result.as_ref().is_err_and(|error| {
+                                    error.is::<wallpaperengine_platform::wayland::ContextLost>()
+                                })
+                            {
+                                render_lost.store(true, Ordering::Release);
+                            }
+                            active_previews.swap_remove(index).finish(result);
+                        } else {
+                            index += 1;
+                        }
+                    }
                     if disconnected
                         && groups.is_empty()
                         && active_capture.is_none()
                         && active_windows.is_empty()
+                        && active_previews.is_empty()
                     {
                         break;
                     }
@@ -1251,10 +1519,12 @@ impl RenderOwner {
         Ok(Self {
             health_lost,
             registration: Some(RenderRegistration {
+                settings,
                 thread: join.thread().clone(),
                 sender,
                 capture,
                 windows,
+                previews,
             }),
             join: Some(join),
         })
@@ -1273,6 +1543,18 @@ impl RenderOwner {
             .as_ref()
             .expect("running render thread")
             .clone()
+    }
+
+    fn configure(&self, settings: &settings::GeneralSettings) {
+        let registration = self.registration.as_ref().expect("running render thread");
+        let mut current = registration
+            .settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if *current != *settings {
+            *current = settings.clone();
+            registration.thread.unpark();
+        }
     }
 
     fn shutdown(mut self) -> io::Result<()> {
@@ -1311,7 +1593,6 @@ impl Owner {
             .sender
             .try_send(RenderGroup {
                 target: self.target.clone(),
-                settings: self.settings.clone(),
                 audio: self.audio.clone(),
                 worker,
             })
@@ -1451,7 +1732,7 @@ struct LazyScene<'a> {
     configuration: &'a std::cell::OnceCell<RenderConfiguration>,
     backend: Option<SceneBackend<'a>>,
     target: SelectionTarget,
-    settings: settings::GeneralSettings,
+    settings: Arc<Mutex<settings::GeneralSettings>>,
     events: VecDeque<BackendEvent>,
 }
 fn render_configuration<'a>(
@@ -1479,6 +1760,12 @@ fn render_configuration<'a>(
                 ..Default::default()
             },
         )?;
+        host.configure_web(
+            usize::try_from(settings.image_buffer_bytes)?,
+            std::num::NonZeroUsize::new(usize::try_from(settings.image_buffers_per_path)?)
+                .ok_or_else(|| io::Error::other("image count must be positive"))?,
+            Duration::from_millis(settings.cef_shutdown_ms),
+        )?;
         let _ = configuration.set((service, cpu, gpu, host));
     }
     Ok(configuration.get().unwrap())
@@ -1486,7 +1773,12 @@ fn render_configuration<'a>(
 
 impl<'a> LazyScene<'a> {
     fn initialize(&mut self) -> wallpaperengine_platform::Result<()> {
-        let (service, cpu, gpu, host) = render_configuration(self.configuration, &self.settings)?;
+        let settings = self
+            .settings
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let (service, cpu, gpu, host) = render_configuration(self.configuration, &settings)?;
         let (mut backend, _) = SceneBackend::connect_shared(
             service,
             SceneCatalog::product(),
@@ -1538,30 +1830,222 @@ impl Backend for LazyScene<'_> {
     }
 }
 
+type MetadataReply = Result<settings::Snapshot, settings::StoreError>;
+
 struct Metadata {
-    requests: mpsc::SyncSender<()>,
-    replies: mpsc::Receiver<Result<settings::Snapshot, settings::StoreError>>,
+    channels: Option<(mpsc::SyncSender<()>, mpsc::Receiver<MetadataReply>)>,
+    stopping: Arc<AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 impl Metadata {
     fn new(store: SettingsStore) -> io::Result<Self> {
         let (requests, receive) = mpsc::sync_channel(1);
         let (send, replies) = mpsc::sync_channel(1);
-        std::thread::Builder::new()
+        let stopping = Arc::new(AtomicBool::new(false));
+        let stopped = stopping.clone();
+        let worker = std::thread::Builder::new()
             .name("settings-metadata".into())
             .spawn(move || {
                 while receive.recv().is_ok() {
-                    if send.send(store.read()).is_err() {
+                    if stopped.load(Ordering::Acquire) || send.send(store.read()).is_err() {
                         break;
                     }
                 }
             })?;
-        Ok(Self { requests, replies })
+        Ok(Self {
+            channels: Some((requests, replies)),
+            stopping,
+            worker: Some(worker),
+        })
+    }
+
+    fn stop(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        // Do not start queued reads. Release a worker blocked on send.
+        self.stopping.store(true, Ordering::Release);
+        self.channels.take();
+        self.worker.take()
+    }
+
+    fn join(worker: Option<std::thread::JoinHandle<()>>) -> io::Result<()> {
+        worker.map_or(Ok(()), |worker| {
+            worker
+                .join()
+                .map_err(|_| io::Error::other("metadata worker panicked"))
+        })
+    }
+}
+
+impl Drop for Metadata {
+    fn drop(&mut self) {
+        let worker = self.stop();
+        if let Err(error) = Self::join(worker) {
+            eprintln!("{error}");
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn persisted_control_limits_reach_the_live_ledger_without_losing_accepted_keys() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = std::env::temp_dir().join(format!("lwe-ledger-settings-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = SettingsStore::open(&path).unwrap();
+        store
+            .update_general(settings::GeneralPatch {
+                operation_queue: Some(1),
+                result_history: Some(4),
+                client_lease_ms: Some(1000),
+                control_message_bytes: Some(512),
+                ..Default::default()
+            })
+            .unwrap();
+        let mut playback = Playback::open(&path, false).unwrap();
+        let boot = BootId::new("settings").unwrap();
+        let clock = Clock(Instant::now());
+        let mut ledger = Ledger::new(boot.clone(), clock);
+        let mut hub = StateHub::new(boot, wallpaperengine_runtime::Limits::default());
+        playback.tick(&mut ledger, &mut hub).unwrap();
+        assert_eq!(playback.control_message_limit(), 512);
+        let original = ledger.acquire_client().unwrap();
+        assert!(original.expires_at.0 <= 1100);
+        let request = |id: &str| {
+            validate(Message::Request {
+                id: RequestId::new(id).unwrap(),
+                scope: Some(original.scope.clone()),
+                operation: Operation::Resume {
+                    targets: Targets::All {},
+                },
+            })
+            .unwrap()
+        };
+        let first = request("one");
+        let key = ledger.submit(first.clone()).unwrap();
+        assert_eq!(
+            ledger.submit(request("two")),
+            Err(ErrorCode::CapacityExceeded)
+        );
+
+        let updated = store
+            .update_general(settings::GeneralPatch {
+                operation_queue: Some(2),
+                client_lease_ms: Some(100),
+                control_message_bytes: Some(128),
+                ..Default::default()
+            })
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while playback.snapshot.generation != updated.generation {
+            playback.next_read = Instant::now();
+            playback.tick(&mut ledger, &mut hub).unwrap();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let short = ledger.acquire_client().unwrap();
+        assert_eq!(playback.control_message_limit(), 128);
+        assert!(short.expires_at.0 < original.expires_at.0);
+        ledger.submit(request("two")).unwrap();
+
+        let updated = store
+            .update_general(settings::GeneralPatch {
+                result_history: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+        while playback.snapshot.generation != updated.generation {
+            playback.next_read = Instant::now();
+            playback.tick(&mut ledger, &mut hub).unwrap();
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(ledger.submit(first).unwrap(), key);
+        assert_eq!(ledger.result(&key), ResultState::Pending {});
+        assert_eq!(
+            ledger.submit(request("three")),
+            Err(ErrorCode::CapacityExceeded)
+        );
+        playback.shutdown().unwrap();
+        drop(playback);
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn live_resource_limits_preserve_charges_and_limit_future_reservations() {
+        let cpu = Budget::new(4096).unwrap();
+        let gpu = Budget::new(4096).unwrap();
+        let cpu_live = cpu.reserve(256).unwrap();
+        let gpu_live = gpu.reserve(512).unwrap();
+        let service = Preparation::new(Default::default(), cpu.clone()).unwrap();
+        let settings = settings::GeneralSettings {
+            cpu_active_bytes: 128,
+            gpu_active_bytes: 256,
+            cpu_cache_bytes: 0,
+            gpu_cache_bytes: 0,
+            gpu_cache_programs: 0,
+            disk_cache_bytes: 0,
+            cpu_queue: 1,
+            cpu_queue_bytes: 64,
+            ..Default::default()
+        };
+        let limits = RenderLimits::from_settings(&settings).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match limits.apply_cpu(&service, &cpu, &gpu) {
+                Ok(()) => break,
+                Err(error)
+                    if error.downcast_ref::<wallpaperengine_scene::Error>()
+                        == Some(&wallpaperengine_scene::Error::Busy) =>
+                {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert_eq!((cpu.limit(), cpu.used()), (128, 256));
+        assert_eq!((gpu.limit(), gpu.used()), (256, 512));
+        assert!(cpu.reserve(1).is_err());
+        assert!(gpu.reserve(1).is_err());
+        drop((cpu_live, gpu_live));
+        assert!(cpu.reserve(128).is_ok());
+        assert!(gpu.reserve(256).is_ok());
+    }
+
+    #[test]
+    fn live_render_configuration_keeps_only_latest_settings() {
+        let initial = settings::GeneralSettings::default();
+        let renderer = RenderOwner::start(initial.clone()).unwrap();
+        let registration = renderer.registration();
+        let updated = settings::GeneralSettings {
+            cpu_cache_bytes: 4096,
+            gpu_cache_bytes: 8192,
+            ..initial
+        };
+        renderer.configure(&updated);
+        assert_eq!(*registration.settings.lock().unwrap(), updated);
+        drop(registration);
+        renderer.shutdown().unwrap();
+    }
+
+    #[test]
+    fn shutdown_reports_a_failed_metadata_worker() {
+        use std::os::unix::fs::PermissionsExt;
+        let path =
+            std::env::temp_dir().join(format!("lwe-metadata-failure-{}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut playback = Playback::open(&path, false).unwrap();
+        let metadata = playback.metadata.as_mut().unwrap();
+        Metadata::join(metadata.stop()).unwrap();
+        metadata.worker = Some(std::thread::spawn(|| panic!("metadata worker failed")));
+        let result = playback.shutdown();
+        std::fs::remove_dir_all(path).unwrap();
+        assert!(result.is_err());
+    }
 
     #[test]
     fn signal_shutdown_reports_render_destructor_failure_after_reclamation() {

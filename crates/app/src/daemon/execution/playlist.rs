@@ -32,7 +32,7 @@ impl PlaylistState {
         self.sampled_at = now;
     }
 
-    fn due(&mut self, now: BootTimeMs, paused: bool) -> bool {
+    pub(super) fn due(&mut self, now: BootTimeMs, paused: bool) -> bool {
         if paused && !self.cursor.update_on_pause() {
             if let Some(deadline) = &mut self.next_at {
                 deadline.0 = deadline

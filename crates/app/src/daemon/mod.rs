@@ -6,6 +6,7 @@ mod endpoint;
 mod execution;
 pub mod playback;
 mod playback_capture;
+mod playback_preview;
 mod playback_window;
 mod property_query;
 pub mod signal;
@@ -33,6 +34,7 @@ struct Pending {
     bytes: usize,
 }
 struct Connection {
+    id: u64,
     socket: UnixStream,
     decoder: Decoder,
     output: VecDeque<Pending>,
@@ -96,6 +98,7 @@ pub struct Server<E = Unavailable> {
     _lock: File,
     _endpoint: Endpoint,
     connections: Vec<Connection>,
+    next_connection: u64,
 }
 impl Server<Unavailable> {
     pub fn bind(endpoint: &Endpoint) -> io::Result<Self> {
@@ -142,6 +145,7 @@ impl<E: Execution> Server<E> {
             _endpoint: endpoint.clone(),
             control,
             connections: vec![],
+            next_connection: 1,
         })
     }
     /// Publish an actual execution-state snapshot, never a predicted success.
@@ -168,7 +172,13 @@ impl<E: Execution> Server<E> {
                         continue;
                     }
                     socket.set_nonblocking(true)?;
+                    let id = self.next_connection;
+                    self.next_connection = self
+                        .next_connection
+                        .checked_add(1)
+                        .ok_or_else(|| io::Error::other("connection identities exhausted"))?;
                     self.connections.push(Connection {
+                        id,
                         socket,
                         decoder: Decoder::new(),
                         output: VecDeque::new(),
@@ -185,8 +195,15 @@ impl<E: Execution> Server<E> {
                 Err(e) => return Err(e),
             }
         }
+        let message_limit = self.control.execution.control_message_limit();
         for connection in &mut self.connections {
             if !connection.closing {
+                connection
+                    .decoder
+                    .set_body_limit(message_limit)
+                    .map_err(|error| {
+                        io::Error::other(format!("invalid control message limit: {error}"))
+                    })?;
                 let mut buffer = [0u8; 8192];
                 match connection.socket.read(&mut buffer) {
                     Ok(0) => connection.closing = true,
@@ -203,9 +220,11 @@ impl<E: Execution> Server<E> {
                                         } else {
                                             Some(Instant::now())
                                         };
-                                        let reply = self
-                                            .control
-                                            .handle(message, &mut connection.subscription);
+                                        let reply = self.control.handle_connection(
+                                            connection.id,
+                                            message,
+                                            &mut connection.subscription,
+                                        );
                                         if let Message::Accepted { key } = &reply {
                                             if matches!(
                                                 self.control.ledger.result(key),
@@ -394,6 +413,7 @@ impl<E: Execution> Server<E> {
             if connection.flush() {
                 true
             } else {
+                self.control.execution.connection_closed(connection.id);
                 if let Some(sub) = connection.subscription {
                     self.control.hub.unsubscribe(sub);
                 }
@@ -423,6 +443,7 @@ impl<E: Execution> Server<E> {
             _lock,
             _endpoint,
             connections: _connections,
+            next_connection: _,
         } = self;
         drop(listener);
         // Field order also protects the lock if explicit shutdown unwinds.

@@ -20,6 +20,61 @@ impl Drop for Reap {
 }
 
 #[test]
+fn disabled_autostart_exits_without_a_display() {
+    let temp = support::TempDir::new();
+    let child = Command::new(env!("CARGO_BIN_EXE_wallpaperengine-app"))
+        .arg("--autostart")
+        .env("XDG_CONFIG_HOME", temp.dir("config"))
+        .env_remove("XDG_RUNTIME_DIR")
+        .env_remove("WAYLAND_DISPLAY")
+        .env_remove("DISPLAY")
+        .output()
+        .unwrap();
+    assert!(
+        child.status.success(),
+        "{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
+#[test]
+fn enabled_autostart_starts_the_desktop_daemon() {
+    use wallpaperengine_runtime::settings::{GeneralPatch, SettingsStore};
+    let temp = support::TempDir::new();
+    std::fs::set_permissions(&temp.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let settings = temp.dir("config");
+    SettingsStore::open(settings.join("linux-wallpaperengine"))
+        .unwrap()
+        .update_general(GeneralPatch {
+            autostart: Some(true),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let display = temp.0.join("autostart-display");
+    let _display = UnixListener::bind(&display).unwrap();
+    let endpoint = Endpoint::for_wayland(&temp.0, &display).unwrap();
+    let mut child = Reap(
+        Command::new(env!("CARGO_BIN_EXE_wallpaperengine-app"))
+            .arg("--autostart")
+            .env("XDG_RUNTIME_DIR", &temp.0)
+            .env("WAYLAND_DISPLAY", &display)
+            .env("XDG_CONFIG_HOME", settings)
+            .env_remove("DISPLAY")
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while UnixStream::connect(endpoint.socket()).is_err() {
+        assert!(child.0.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(unsafe { libc::kill(child.0.id() as i32, libc::SIGTERM) }, 0);
+    assert!(child.0.wait().unwrap().success());
+}
+
+#[test]
 fn daemon_signals_exit_through_normal_cleanup_before_audio_initialization() {
     for signal in [libc::SIGTERM, libc::SIGINT] {
         let temp = support::TempDir::new();

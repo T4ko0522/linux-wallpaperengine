@@ -213,6 +213,7 @@ fn camera_zoom_timeline_is_available_without_reopening_scene_json() {
         project_directory: directory,
         assets_directory: directory,
         properties: &[],
+        debug: &Default::default(),
     };
     assert_eq!(
         Plan::create_with_meshes(&options, &packet)
@@ -264,6 +265,7 @@ fn common_zoom_is_available_without_a_camera_object_or_scene_json() {
         project_directory: directory,
         assets_directory: directory,
         properties: &[],
+        debug: &Default::default(),
     };
     assert_eq!(
         Plan::create_with_meshes(&options, &packet)
@@ -402,6 +404,7 @@ fn generated_bloom_image_can_be_planned_after_scene_and_material_inputs_are_remo
         project_directory: directory,
         assets_directory: directory,
         properties: &[],
+        debug: &Default::default(),
     };
     let reference = Plan::create(&options).unwrap();
     fs::remove_file(fixture.0.join("scene.json")).unwrap();
@@ -501,6 +504,7 @@ fn prepares_generated_image_materials_for_property_controlled_passes() {
             project_directory: directory,
             assets_directory: directory,
             properties: &[(Text::new(name).unwrap(), Text::new(value).unwrap())],
+            debug: &Default::default(),
         };
         let error = Plan::create(&options).unwrap_err();
         assert!(error.to_string().contains(path), "{error}");

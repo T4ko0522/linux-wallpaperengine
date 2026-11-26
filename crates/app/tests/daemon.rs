@@ -1103,3 +1103,303 @@ fn product_cli_audio_select_reaches_execution_and_reports_open_failure() {
         SavedIntent::Stopped
     );
 }
+
+#[test]
+fn connection_owned_execution_receives_distinct_owners_and_disconnects() {
+    use std::sync::{Arc, Mutex};
+    use wallpaperengine_app::daemon::{Clock, Execution};
+    use wallpaperengine_runtime::{Dispatch, Ledger, StateHub};
+    #[derive(Default)]
+    struct Owners {
+        admitted: Vec<u64>,
+        closed: Vec<u64>,
+    }
+    struct Boundary(Arc<Mutex<Owners>>);
+    impl Execution for Boundary {
+        fn authorize_connection(&self, connection: u64, _: &Operation) -> Result<(), ErrorCode> {
+            if self.0.lock().unwrap().admitted.contains(&connection) {
+                Err(ErrorCode::NotFound)
+            } else {
+                Ok(())
+            }
+        }
+        fn supports(&self, _: &Operation) -> bool {
+            true
+        }
+        fn admission(&self, _: &Operation) -> Result<(), ErrorCode> {
+            Ok(())
+        }
+        fn state_error(&self) -> Option<ProtocolError> {
+            None
+        }
+        fn admitted(&mut self, _: RequestKey, _: Operation) {
+            panic!("connection identity required");
+        }
+        fn admitted_on_connection(&mut self, connection: u64, _: RequestKey, _: Operation) {
+            self.0.lock().unwrap().admitted.push(connection);
+        }
+        fn connection_closed(&mut self, connection: u64) {
+            self.0.lock().unwrap().closed.push(connection);
+        }
+        fn start(&mut self, _: Dispatch) {}
+        fn tick(
+            &mut self,
+            _: &mut Ledger<Clock>,
+            _: &mut StateHub,
+        ) -> Result<Vec<ValidatedMessage>, ErrorCode> {
+            Ok(vec![])
+        }
+    }
+    let temp = private_temp();
+    let endpoint = Endpoint::new(&temp.0, "connection-owners").unwrap();
+    let owners = Arc::new(Mutex::new(Owners::default()));
+    let mut server = Server::with_execution(&endpoint, Boundary(owners.clone())).unwrap();
+    let mut first = endpoint.connect().unwrap();
+    let mut second = endpoint.connect().unwrap();
+    let mut accepted = Vec::new();
+    for client in [&mut first, &mut second] {
+        client
+            .send(
+                RequestId::new("lease").unwrap(),
+                None,
+                Operation::AcquireClient {},
+            )
+            .unwrap();
+        for _ in 0..4 {
+            server.tick().unwrap();
+        }
+        let Message::Reply {
+            result: QueryResult::Client { lease, .. },
+            ..
+        } = client.receive().unwrap()
+        else {
+            panic!();
+        };
+        client
+            .send(
+                RequestId::new("work").unwrap(),
+                Some(lease.scope),
+                Operation::Stop {
+                    targets: Targets::All {},
+                },
+            )
+            .unwrap();
+        for _ in 0..4 {
+            server.tick().unwrap();
+        }
+        let Message::Accepted { key } = client.receive().unwrap() else {
+            panic!();
+        };
+        accepted.push(key);
+    }
+    // Accepted requests remain replayable after their connection-owned session
+    // can no longer authorize a fresh mutation.
+    first
+        .send(
+            RequestId::new("work").unwrap(),
+            Some(accepted[0].scope.clone()),
+            Operation::Stop {
+                targets: Targets::All {},
+            },
+        )
+        .unwrap();
+    for _ in 0..4 {
+        server.tick().unwrap();
+    }
+    assert!(matches!(first.receive().unwrap(), Message::Accepted { .. }));
+    let ids = owners.lock().unwrap().admitted.clone();
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1]);
+    drop(first);
+    for _ in 0..4 {
+        server.tick().unwrap();
+    }
+    assert_eq!(owners.lock().unwrap().closed, [ids[0]]);
+    second
+        .send(
+            RequestId::new("status").unwrap(),
+            None,
+            Operation::Status {},
+        )
+        .unwrap();
+    for _ in 0..4 {
+        server.tick().unwrap();
+    }
+    assert!(matches!(
+        second.receive().unwrap(),
+        Message::Reply {
+            result: QueryResult::Status { .. },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn dynamic_control_limit_keeps_partial_requests_and_accepted_completions() {
+    use std::{
+        io::Write,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+    };
+    use wallpaperengine_app::daemon::{Clock, Execution, PropertyQueries};
+    use wallpaperengine_runtime::{CompletionToken, Dispatch, Ledger, StateHub};
+    struct Boundary {
+        limit: Arc<AtomicUsize>,
+        release: Arc<AtomicBool>,
+        active: Vec<CompletionToken>,
+    }
+    impl Execution for Boundary {
+        fn control_message_limit(&self) -> usize {
+            self.limit.load(Ordering::Acquire)
+        }
+        fn supports(&self, operation: &Operation) -> bool {
+            matches!(operation, Operation::Stop { .. })
+        }
+        fn admission(&self, _: &Operation) -> Result<(), ErrorCode> {
+            Ok(())
+        }
+        fn state_error(&self) -> Option<ProtocolError> {
+            None
+        }
+        fn admitted(&mut self, _: RequestKey, _: Operation) {}
+        fn start(&mut self, work: Dispatch) {
+            self.active.push(work.token);
+        }
+        fn tick(
+            &mut self,
+            ledger: &mut Ledger<Clock>,
+            _: &mut StateHub,
+        ) -> Result<Vec<ValidatedMessage>, ErrorCode> {
+            if !self.release.load(Ordering::Acquire) {
+                return Ok(vec![]);
+            }
+            Ok(self
+                .active
+                .drain(..)
+                .filter_map(|token| {
+                    ledger.complete(
+                        &token,
+                        TerminalOutcome::Failed {
+                            error: ProtocolError {
+                                code: ErrorCode::LoadFailed,
+                                message: "diagnostic".repeat(64),
+                            },
+                            effect: FailureEffect::Unchanged,
+                        },
+                    )
+                })
+                .collect())
+        }
+    }
+    let temp = private_temp();
+    let endpoint = Endpoint::new(&temp.0, "dynamic-control-limit").unwrap();
+    let limit = Arc::new(AtomicUsize::new(MAX_BODY_BYTES));
+    let release = Arc::new(AtomicBool::new(false));
+    let boundary = Boundary {
+        limit: limit.clone(),
+        release: release.clone(),
+        active: vec![],
+    };
+    let execution = PropertyQueries::new(boundary, None).unwrap();
+    let mut server = Server::with_execution(&endpoint, execution).unwrap();
+    let mut socket = std::os::unix::net::UnixStream::connect(endpoint.socket()).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let request = |id: &str, scope, operation| {
+        encode(
+            &validate(Message::Request {
+                id: RequestId::new(id).unwrap(),
+                scope,
+                operation,
+            })
+            .unwrap(),
+        )
+        .unwrap()
+    };
+    socket
+        .write_all(&request("lease", None, Operation::AcquireClient {}))
+        .unwrap();
+    for _ in 0..4 {
+        server.tick().unwrap();
+    }
+    let Message::Reply {
+        result: QueryResult::Client { lease, .. },
+        ..
+    } = read_message(&mut socket).unwrap().unwrap().into_message()
+    else {
+        panic!()
+    };
+    socket
+        .write_all(&request(
+            "stop",
+            Some(lease.scope),
+            Operation::Stop {
+                targets: Targets::All {},
+            },
+        ))
+        .unwrap();
+    for _ in 0..4 {
+        server.tick().unwrap();
+    }
+    let accepted = read_message(&mut socket).unwrap().unwrap().into_message();
+    let Message::Accepted { key } = accepted else {
+        panic!()
+    };
+    let mut partial = request("partial", None, Operation::Status {});
+    partial.resize(1028, b' ');
+    partial[..4].copy_from_slice(&1024u32.to_be_bytes());
+    socket.write_all(&partial[..1]).unwrap();
+    server.tick().unwrap();
+    limit.store(128, Ordering::Release);
+    release.store(true, Ordering::Release);
+    socket.write_all(&partial[1..]).unwrap();
+    for _ in 0..8 {
+        server.tick().unwrap();
+    }
+    let mut completed = false;
+    let mut replied = false;
+    for _ in 0..2 {
+        let message = read_message(&mut socket).unwrap().unwrap();
+        assert!(encode(&message).unwrap().len() > 132);
+        match message.into_message() {
+            Message::Completed { key: actual, .. } => {
+                assert_eq!(actual, key);
+                completed = true;
+            }
+            Message::Reply {
+                id,
+                result: QueryResult::Status { .. },
+            } => {
+                assert_eq!(id.as_str(), "partial");
+                replied = true;
+            }
+            _ => panic!("unexpected response"),
+        }
+    }
+    assert!(completed && replied);
+    socket.write_all(&256u32.to_be_bytes()).unwrap();
+    for _ in 0..4 {
+        server.tick().unwrap();
+    }
+    assert!(matches!(
+        read_message(&mut socket).unwrap().unwrap().into_message(),
+        Message::Rejected { .. }
+    ));
+    let mut healthy = endpoint.connect().unwrap();
+    healthy
+        .send(RequestId::new("small").unwrap(), None, Operation::Status {})
+        .unwrap();
+    for _ in 0..4 {
+        server.tick().unwrap();
+    }
+    assert!(matches!(
+        healthy.receive().unwrap(),
+        Message::Reply {
+            result: QueryResult::Status { .. },
+            ..
+        }
+    ));
+}
