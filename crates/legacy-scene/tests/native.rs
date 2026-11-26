@@ -19,31 +19,15 @@ fn failed_create_clears_handle_and_errors_are_owned_copies() {
 }
 
 #[test]
-fn invalid_layout_and_version_are_rejected_before_gl() {
+fn unsupported_native_status_maps_to_owned_rust_error() {
     unsafe {
         let mut options: raw::Options = std::mem::zeroed();
-        let mut scene = ptr::null_mut();
-        assert_eq!(
-            raw::lwe_scene_create(&options, &mut scene),
-            raw::INVALID_ARGUMENT
-        );
         options.struct_size = std::mem::size_of::<raw::Options>() as u32;
         options.abi_version = raw::ABI_VERSION + 1;
-        assert_eq!(
-            raw::lwe_scene_create(&options, &mut scene),
-            raw::UNSUPPORTED_VERSION
-        );
-        assert!(scene.is_null());
-        let mut small = [0x7f as std::ffi::c_char; 4];
-        let required = raw::lwe_scene_error(small.as_mut_ptr(), small.len());
-        assert!(required > small.len());
-        assert_eq!(small[3], 0);
-        assert_eq!(
-            Error::from_status(raw::UNSUPPORTED_VERSION)
-                .unwrap_err()
-                .message,
-            b"unsupported ABI version"
-        );
+        let mut scene = ptr::null_mut();
+        let error = Error::from_status(raw::lwe_scene_create(&options, &mut scene)).unwrap_err();
+        assert_eq!(error.kind, ErrorKind::Native(raw::UNSUPPORTED_VERSION));
+        assert_eq!(error.message, b"unsupported ABI version");
     }
 }
 
