@@ -18,6 +18,7 @@ namespace Media {
 }
 
 namespace Render {
+    class AlbumTexture;
     class CWallpaper;
     class TextureCache;
     class TextureProvider;
@@ -43,6 +44,7 @@ namespace Render {
 	[[nodiscard]] const std::vector<const Assets::AssetLocator*>& getAssetLocators () const;
 	[[nodiscard]] void* getProcAddress (const char* name) const;
 	[[nodiscard]] std::shared_ptr<const TextureProvider> resolveTexture (const std::string& name) const;
+	[[nodiscard]] const AlbumTexture& currentAlbumThumbnail () const;
 	[[nodiscard]] const std::map<std::string, std::shared_ptr<CWallpaper>>& getWallpapers () const;
 	[[nodiscard]] Media::MediaSource& getMediaSource () const;
 

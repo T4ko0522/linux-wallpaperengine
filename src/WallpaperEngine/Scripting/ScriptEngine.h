@@ -178,6 +178,8 @@ private:
     JSValue userPropertyValue (Property& property) const;
 
     void notifyMediaUpdate (const Media::MediaSource::MediaInfo& media);
+    void notifyMediaThumbnail ();
+    void dispatchMediaEvent (const char* name, JSValue event);
 
     // Installs globalThis.__layers and related helpers. Called lazily.
     void ensureLayerRegistry ();
@@ -187,6 +189,7 @@ private:
     JSValue m_globalThis = JS_UNDEFINED;
     JSValue m_tickTimers = JS_UNDEFINED;
     Render::Wallpapers::CScene& m_scene;
+    Media::MediaSource::MediaInfo m_mediaInfo;
     std::unique_ptr<EngineObject> m_engineObject;
     std::unique_ptr<InputObject> m_inputObject;
     std::unique_ptr<SceneObject> m_sceneObject;

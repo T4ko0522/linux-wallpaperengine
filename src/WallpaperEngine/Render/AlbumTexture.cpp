@@ -7,6 +7,9 @@
 #include "WallpaperEngine/Media/MediaSource.h"
 #include "stb_image.h"
 
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -15,6 +18,57 @@ using namespace WallpaperEngine::Render;
 using WallpaperEngine::Assets::AssetLoadException;
 using WallpaperEngine::Data::Utils::ScopeGuard;
 using WallpaperEngine::FileSystem::ReadStream;
+
+namespace {
+AlbumTexture::Palette extractPalette (const uint8_t* pixels, size_t width, size_t height) {
+    struct ColorBin {
+	uint32_t weight = 0;
+	glm::uvec3 sum { 0 };
+    };
+    std::array<ColorBin, 4096> bins {};
+    const auto columns = std::min<size_t> (width, 64);
+    const auto rows = std::min<size_t> (height, 64);
+    for (size_t y = 0; y < rows; ++y) {
+	for (size_t x = 0; x < columns; ++x) {
+	    const auto* pixel
+		= pixels + 4 * (((2 * y + 1) * height / (2 * rows)) * width + (2 * x + 1) * width / (2 * columns));
+	    auto& bin = bins[((pixel[0] >> 4) << 8) | ((pixel[1] >> 4) << 4) | (pixel[2] >> 4)];
+	    bin.weight += pixel[3];
+	    bin.sum += glm::uvec3 (pixel[0], pixel[1], pixel[2]) * static_cast<uint32_t> (pixel[3]);
+	}
+    }
+    const auto choose = [&bins] (auto distinct, glm::vec3 fallback) {
+	uint32_t highest = 0;
+	for (const auto& bin : bins) {
+	    if (bin.weight > highest) {
+		const auto color = glm::vec3 (bin.sum) / (255.0f * static_cast<float> (bin.weight));
+		if (distinct (color)) {
+		    highest = bin.weight;
+		    fallback = color;
+		}
+	    }
+	}
+	return fallback;
+    };
+    const auto different = [] (glm::vec3 a, glm::vec3 b) {
+	const auto difference = a - b;
+	return glm::dot (difference, difference) >= (64.0f * 64.0f) / (255.0f * 255.0f);
+    };
+    const auto primary = choose ([] (glm::vec3) { return true; }, glm::vec3 (0.0f));
+    const auto secondary = choose ([&] (glm::vec3 color) { return different (primary, color); }, primary);
+    const auto tertiary = choose (
+	[&] (glm::vec3 color) { return different (primary, color) && different (secondary, color); }, secondary
+    );
+    const auto linear
+	= [] (float value) { return value <= 0.04045f ? value / 12.92f : std::pow ((value + 0.055f) / 1.055f, 2.4f); };
+    const auto luminance = glm::dot (
+	glm::vec3 (linear (primary.r), linear (primary.g), linear (primary.b)), glm::vec3 (0.2126f, 0.7152f, 0.0722f)
+    );
+    const float blackContrast = (luminance + 0.05f) / 0.05f;
+    const float whiteContrast = 1.05f / (luminance + 0.05f);
+    return { primary, secondary, tertiary, glm::vec3 (blackContrast >= whiteContrast ? 0.0f : 1.0f) };
+}
+}
 
 int albumtexture_read (void* user, char* data, int size) {
     auto* stream = static_cast<ReadStream*> (user);
@@ -107,6 +161,7 @@ void AlbumTexture::copyContents (const TextureProvider& other) const {
 void AlbumTexture::load () const {
     this->m_width = 0;
     this->m_height = 0;
+    this->m_palette = {};
 
     for (const auto* locator : this->getContext ().getAssetLocators ()) {
 	try {
@@ -130,6 +185,7 @@ void AlbumTexture::load () const {
 
 	    this->m_width = width;
 	    this->m_height = height;
+	    this->m_palette = extractPalette (dataptr, width, height);
 	    this->m_resolution = glm::vec4 (this->m_width, this->m_height, this->m_width, this->m_height);
 
 	    // setup texture contents

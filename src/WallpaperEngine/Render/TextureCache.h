@@ -35,6 +35,7 @@ public:
      * @return
      */
     std::shared_ptr<const TextureProvider> resolve (const std::string& filename);
+    const AlbumTexture& currentAlbumThumbnail () const { return *m_currentThumbnail; }
     void setImported (
 	std::map<std::string, Data::Assets::TextureUniquePtr> textures, const Assets::AssetLocator& locator
     );

@@ -48,9 +48,11 @@ std::function<void ()> MediaSource::addAlbumArtListener (std::function<void (con
 
 void MediaSource::publishMediaInfo (MediaInfo info) {
     const bool metadataChanged = m_mediaInfo.playbackState != info.playbackState || m_mediaInfo.title != info.title
-	|| m_mediaInfo.artist != info.artist || m_mediaInfo.duration != info.duration
+	|| m_mediaInfo.artist != info.artist || m_mediaInfo.album != info.album || m_mediaInfo.duration != info.duration
 	|| m_mediaInfo.position != info.position || m_mediaInfo.available != info.available;
-    const bool albumArtChanged = m_mediaInfo.album != info.album || m_mediaInfo.url != info.url;
+    const bool albumArtChanged = m_mediaInfo.url != info.url
+	|| (info.url && (m_mediaInfo.trackId != info.trackId || m_mediaInfo.album != info.album
+		|| m_mediaInfo.title != info.title || m_mediaInfo.artist != info.artist));
     m_mediaInfo = std::move (info);
 
     if (metadataChanged) {

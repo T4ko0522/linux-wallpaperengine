@@ -80,6 +80,15 @@ std::string_view stringValue (Value iter) {
     return value;
 }
 
+std::string_view objectPathValue (Value iter) {
+    if (!iter || dbus_message_iter_get_arg_type (&*iter) != DBUS_TYPE_OBJECT_PATH) {
+	return {};
+    }
+    const char* value = nullptr;
+    dbus_message_iter_get_basic (&*iter, &value);
+    return value;
+}
+
 std::optional<dbus_int64_t> integerValue (Value iter) {
     if (!iter || dbus_message_iter_get_arg_type (&*iter) != DBUS_TYPE_INT64) {
 	return std::nullopt;
@@ -128,6 +137,7 @@ void setMetadata (MediaInfo& info, Value metadata) {
     info.title.clear ();
     info.artist.clear ();
     info.album.clear ();
+    info.trackId.clear ();
     info.url.reset ();
     info.duration = 0;
     visitProperties (metadata, [&] (std::string_view key, Value value) {
@@ -137,6 +147,8 @@ void setMetadata (MediaInfo& info, Value metadata) {
 	    info.artist = stringValue (containedValue (value, DBUS_TYPE_ARRAY));
 	} else if (key == "xesam:album") {
 	    info.album = stringValue (value);
+	} else if (key == "mpris:trackid") {
+	    info.trackId = objectPathValue (value);
 	} else if (key == "mpris:artUrl") {
 	    const auto url = stringValue (value);
 	    if (!url.empty ()) {
@@ -289,9 +301,10 @@ private:
 };
 }
 
-DBusMediaSource::DBusMediaSource (std::chrono::milliseconds updateInterval) {
+DBusMediaSource::DBusMediaSource (std::chrono::milliseconds updateInterval, Diagnostic diagnostic) :
+    m_diagnostic (std::move (diagnostic)) {
     if (!dbus_threads_init_default ()) {
-	sLog.error ("MPRIS unavailable: could not initialize D-Bus");
+	m_pendingError = "could not initialize D-Bus";
 	return;
     }
     m_worker = std::jthread ([this, updateInterval] (std::stop_token stop) { run (stop, updateInterval); });
@@ -349,7 +362,9 @@ void DBusMediaSource::run (std::stop_token stop, std::chrono::milliseconds updat
     }
 }
 
-void DBusMediaSource::update () {
+void DBusMediaSource::update () { refresh (); }
+
+bool DBusMediaSource::refresh () {
     std::optional<MediaInfo> info;
     std::optional<std::string> error;
     {
@@ -358,9 +373,14 @@ void DBusMediaSource::update () {
 	error.swap (m_pendingError);
     }
     if (error) {
-	sLog.error ("MPRIS unavailable: ", *error);
+	if (m_diagnostic) {
+	    m_diagnostic (*error);
+	} else {
+	    sLog.error ("MPRIS unavailable: ", *error);
+	}
     }
     if (info) {
 	publishMediaInfo (std::move (*info));
     }
+    return info.has_value ();
 }

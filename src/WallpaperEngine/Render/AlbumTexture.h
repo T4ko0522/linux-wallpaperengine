@@ -3,10 +3,18 @@
 #include "Helpers/ContextAware.h"
 #include "TextureProvider.h"
 #include "WallpaperEngine/Media/MediaSource.h"
+#include <glm/vec3.hpp>
 
 namespace WallpaperEngine::Render {
 class AlbumTexture : public TextureProvider, public Helpers::ContextAware {
 public:
+    struct Palette {
+	glm::vec3 primary { 0.12f };
+	glm::vec3 secondary { 0.0f };
+	glm::vec3 tertiary { 0.25f };
+	glm::vec3 highContrast { 1.0f };
+    };
+
     explicit AlbumTexture (RenderContext& context);
     ~AlbumTexture () override;
 
@@ -32,12 +40,14 @@ public:
     void copyContents (const TextureProvider& other) const;
     void load () const;
     bool isReady () const override;
+    const Palette& palette () const { return m_palette; }
 
 private:
     std::vector<FrameSharedPtr> m_frames;
     mutable glm::vec4 m_resolution;
     mutable uint32_t m_width = 0;
     mutable uint32_t m_height = 0;
+    mutable Palette m_palette;
     GLuint m_textureID = GL_NONE;
 };
 }

@@ -21,6 +21,7 @@ public:
 	std::string title;
 	std::string artist;
 	std::string album;
+	std::string trackId;
 	std::optional<std::string> url;
 	double duration = 0;
 	double position = 0;

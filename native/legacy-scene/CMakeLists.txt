@@ -9,6 +9,8 @@ find_package(FFMPEG REQUIRED)
 find_package(Freetype REQUIRED)
 find_package(Fontconfig REQUIRED)
 find_package(PulseAudio REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(SCENE_DBUS REQUIRED IMPORTED_TARGET dbus-1)
 # Required by MP4/video TEX assets inside a Scene, not by Video wallpaper sessions.
 if(NOT MPV_FOUND)
     find_package(MPV REQUIRED)
@@ -51,7 +53,9 @@ include(shader-toolchain.cmake)
 include(sources.cmake)
 list(TRANSFORM LEGACY_SCENE_SOURCES PREPEND "${PROJECT_SOURCE_DIR}/")
 add_library(legacy-scene SHARED ${LEGACY_SCENE_SOURCES}
+    ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/ABI/Media.cpp
     ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/ABI/Scene.cpp
+    ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Media/DBusMediaSource.cpp
     ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp)
 set_target_properties(legacy-scene PROPERTIES
     LIBRARY_OUTPUT_DIRECTORY "${PROJECT_BINARY_DIR}/lib")
@@ -84,10 +88,11 @@ target_link_libraries(legacy-scene PUBLIC
     glm::glm Threads::Threads ${OPENGL_LIBRARIES} ${SCENE_GLEW_TARGET}
     ${SDL2_LIBRARIES} ${FFMPEG_LIBRARIES} qjs
     PRIVATE ${MPV_LIBRARY} ${ZLIB_LIBRARIES} ${LZ4_LIBRARY} Freetype::Freetype Fontconfig::Fontconfig
-    glslang spirv-cross-core spirv-cross-glsl ${PULSEAUDIO_LIBRARY} kissfft)
+    glslang spirv-cross-core spirv-cross-glsl ${PULSEAUDIO_LIBRARY} kissfft PkgConfig::SCENE_DBUS)
 install(TARGETS legacy-scene LIBRARY DESTINATION lib)
 if(WALLPAPER_SCENE_ONLY)
-    install(FILES ${PROJECT_SOURCE_DIR}/include/wallpaperengine/scene.h DESTINATION include/wallpaperengine)
+    install(FILES ${PROJECT_SOURCE_DIR}/include/wallpaperengine/scene.h
+        ${PROJECT_SOURCE_DIR}/include/wallpaperengine/media.h DESTINATION include/wallpaperengine)
 endif()
 
 # Managed device operations are supplied by the process-main audio service.

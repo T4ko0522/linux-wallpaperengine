@@ -44,6 +44,7 @@ pkgs.stdenv.mkDerivation {
     glm
     gmp
     pulseaudio
+    dbus
   ];
   cmakeFlags = [
     "-GNinja"

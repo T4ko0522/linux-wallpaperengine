@@ -20,6 +20,7 @@ set(LEGACY_SCENE_SOURCES
     src/WallpaperEngine/FileSystem/Adapters/MediaCover.cpp
     src/WallpaperEngine/Audio/Drivers/Recorders/PlaybackRecorder.cpp
     src/WallpaperEngine/Audio/Drivers/Detectors/AudioPlayingDetector.cpp
+    src/WallpaperEngine/Audio/Drivers/Detectors/PulseAudioPlayingDetector.cpp
     src/WallpaperEngine/Audio/Drivers/AudioDriver.cpp
     src/WallpaperEngine/Audio/Drivers/SDLAudioDriver.cpp
     src/WallpaperEngine/Audio/AudioContext.cpp

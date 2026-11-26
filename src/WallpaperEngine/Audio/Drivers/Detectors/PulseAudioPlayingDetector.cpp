@@ -30,20 +30,25 @@ void sinkInputInfoCallback (pa_context* context, const pa_sink_input_info* info,
     // get processid
     const char* value = pa_proplist_gets (info->proplist, PA_PROP_APPLICATION_PROCESS_ID);
 
-    if (value && strtol (value, nullptr, 10) != getpid () && pa_cvolume_avg (&info->volume) != PA_VOLUME_MUTED) {
+    if (value && strtol (value, nullptr, 10) != getpid () && !info->corked && !info->mute
+	&& pa_cvolume_avg (&info->volume) != PA_VOLUME_MUTED) {
 	detector->setIsPlaying (true);
     }
 }
 
-PulseAudioPlayingDetector::PulseAudioPlayingDetector (
-    const bool automute, const Render::Drivers::Detectors::FullScreenDetector& fullscreenDetector
-) : m_automute (automute), m_fullscreenDetector (fullscreenDetector) {
+PulseAudioPlayingDetector::PulseAudioPlayingDetector (const bool automute) : m_automute (automute) {
     if (this->m_automute) {
 	this->m_mainloop.reset (pa_mainloop_new ());
 	if (this->m_mainloop.get ()) {
 	    this->connect ();
 	}
     }
+}
+
+PulseAudioPlayingDetector::PulseAudioPlayingDetector (
+    const bool automute, const Render::Drivers::Detectors::FullScreenDetector& fullscreenDetector
+) : PulseAudioPlayingDetector (automute) {
+    m_fullscreenDetector = &fullscreenDetector;
 }
 
 PulseAudioPlayingDetector::~PulseAudioPlayingDetector () { this->disconnect (); }
@@ -110,7 +115,7 @@ void PulseAudioPlayingDetector::update () {
     if (!this->m_automute) {
 	return this->setIsPlaying (false);
     }
-    if (this->m_fullscreenDetector.anythingFullscreen ()) {
+    if (m_fullscreenDetector && m_fullscreenDetector->anythingFullscreen ()) {
 	return this->setIsPlaying (true);
     }
 

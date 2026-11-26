@@ -12,6 +12,7 @@
 #include "WallpaperEngine/Data/Model/Property.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Logging/Log.h"
+#include "WallpaperEngine/Render/AlbumTexture.h"
 #include "WallpaperEngine/Render/CObject.h"
 #include "WallpaperEngine/Data/Model/UserSetting.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
@@ -270,7 +271,7 @@ ScriptEngine::ScriptEngine (Wallpapers::CScene& scene, Media::MediaSource& media
 	[this] (const Media::MediaSource::MediaInfo& info) { this->notifyMediaUpdate (info); }
     ));
     this->m_albumArtSubscription.emplace (mediaSource.addAlbumArtListener (
-	[this] (const Media::MediaSource::MediaInfo& info) { this->notifyMediaUpdate (info); }
+	[this] (const Media::MediaSource::MediaInfo&) { this->notifyMediaThumbnail (); }
     ));
     rollback.cancel ();
 }
@@ -1270,67 +1271,58 @@ void ScriptEngine::tick () {
 void ScriptEngine::notifyMediaUpdate (const Media::MediaSource::MediaInfo& media) {
     this->m_engineObject->updateAudioBuffers ();
     JSContext* ctx = this->m_context;
+    const bool properties
+	= m_mediaInfo.title != media.title || m_mediaInfo.artist != media.artist || m_mediaInfo.album != media.album;
+    const bool playback = m_mediaInfo.playbackState != media.playbackState;
+    const bool timeline = m_mediaInfo.position != media.position || m_mediaInfo.duration != media.duration;
+    m_mediaInfo = media;
 
-    DynamicValue primaryColorValue (glm::vec3 (0.12f, 0.12f, 0.12f));
-    DynamicValue secondaryColorValue (glm::vec3 (0.0f, 0.0f, 0.0f));
-    DynamicValue tertiaryColorValue (glm::vec3 (0.25f, 0.25f, 0.25f));
-    DynamicValue highContrastColorValue (glm::vec3 (1.0f, 1.0f, 1.0f));
+    if (properties) {
+	const auto event = JS_NewObject (ctx);
+	JS_SetPropertyStr (ctx, event, "title", JS_NewString (ctx, media.title.c_str ()));
+	JS_SetPropertyStr (ctx, event, "artist", JS_NewString (ctx, media.artist.c_str ()));
+	JS_SetPropertyStr (ctx, event, "albumTitle", JS_NewString (ctx, media.album.c_str ()));
+	this->dispatchMediaEvent ("mediaPropertiesChanged", event);
+    }
+    if (playback) {
+	const auto event = JS_NewObject (ctx);
+	JS_SetPropertyStr (ctx, event, "state", JS_NewInt32 (ctx, media.playbackState));
+	this->dispatchMediaEvent ("mediaPlaybackChanged", event);
+    }
+    if (timeline) {
+	const auto event = JS_NewObject (ctx);
+	JS_SetPropertyStr (ctx, event, "position", JS_NewFloat64 (ctx, media.position));
+	JS_SetPropertyStr (ctx, event, "duration", JS_NewFloat64 (ctx, media.duration));
+	this->dispatchMediaEvent ("mediaTimelineChanged", event);
+    }
+}
 
-    // TODO: PROCESS THESE COLORS INSTEAD OF HARDCODING THEM
-    JSValue primaryColor = this->m_adapters.vec3->instantiate (primaryColorValue, true);
-    JSValue secondaryColor = this->m_adapters.vec3->instantiate (secondaryColorValue, true);
-    JSValue tertiaryColor = this->m_adapters.vec3->instantiate (tertiaryColorValue, true);
-    JSValue highContrastColor = this->m_adapters.vec3->instantiate (highContrastColorValue, true);
+void ScriptEngine::notifyMediaThumbnail () {
+    // TextureCache subscribes first and has already prepared the current palette.
+    const auto& texture = m_scene.getContext ().currentAlbumThumbnail ();
+    const auto& palette = texture.palette ();
+    JSContext* ctx = this->m_context;
+    const auto event = JS_NewObject (ctx);
+    const auto color = [this] (glm::vec3 value) {
+	DynamicValue source (value);
+	return this->m_adapters.vec3->instantiate (source, true);
+    };
+    JS_SetPropertyStr (ctx, event, "hasThumbnail", JS_NewBool (ctx, texture.isReady ()));
+    JS_SetPropertyStr (ctx, event, "primaryColor", color (palette.primary));
+    JS_SetPropertyStr (ctx, event, "secondaryColor", color (palette.secondary));
+    JS_SetPropertyStr (ctx, event, "tertiaryColor", color (palette.tertiary));
+    JS_SetPropertyStr (ctx, event, "highContrastColor", color (palette.highContrast));
+    this->dispatchMediaEvent ("mediaThumbnailChanged", event);
+}
 
-    JSValue propertiesEvent = JS_NewObject (ctx);
-
-    // set properties
-    JS_SetPropertyStr (ctx, propertiesEvent, "title", JS_NewString (ctx, media.title.c_str ()));
-    JS_SetPropertyStr (ctx, propertiesEvent, "artist", JS_NewString (ctx, media.artist.c_str ()));
-    JS_SetPropertyStr (ctx, propertiesEvent, "albumTitle", JS_NewString (ctx, media.album.c_str ()));
-
-    JSValue playbackEvent = JS_NewObject (ctx);
-
-    JS_SetPropertyStr (ctx, playbackEvent, "state", JS_NewInt32 (ctx, media.playbackState));
-
-    JSValue mediaTimelineEvent = JS_NewObject (ctx);
-
-    JS_SetPropertyStr (ctx, mediaTimelineEvent, "position", JS_NewFloat64 (ctx, media.position));
-    JS_SetPropertyStr (ctx, mediaTimelineEvent, "duration", JS_NewFloat64 (ctx, media.duration));
-
-    JSValue mediaThumbnailEvent = JS_NewObject (ctx);
-
-    JS_SetPropertyStr (ctx, mediaThumbnailEvent, "hasThumbnail", JS_NewBool (ctx, media.url.has_value ()));
-    JS_SetPropertyStr (ctx, mediaThumbnailEvent, "primaryColor", primaryColor);
-    JS_SetPropertyStr (ctx, mediaThumbnailEvent, "secondaryColor", secondaryColor);
-    JS_SetPropertyStr (ctx, mediaThumbnailEvent, "tertiaryColor", tertiaryColor);
-    JS_SetPropertyStr (ctx, mediaThumbnailEvent, "highContrastColor", highContrastColor);
-
-    JSValue propertiesArgs[] = { propertiesEvent };
-    JSValue playbackArgs[] = { playbackEvent };
-    JSValue mediaTimelineArgs[] = { mediaTimelineEvent };
-    JSValue mediaThumbnailArgs[] = { mediaThumbnailEvent };
-
+void ScriptEngine::dispatchMediaEvent (const char* name, JSValue event) {
     ScopeGuard clearRunningModule ([&] { this->m_runningModule = nullptr; });
     for (auto& module : this->m_scriptModules | std::views::values) {
 	if (JS_IsUndefined (module.module) || module.layerLifetime.expired ()) {
 	    continue;
 	}
 	this->m_runningModule = &module;
-	JSValue result1 = this->call (module.module, 1, propertiesArgs, "mediaPropertiesChanged");
-	JSValue result2 = this->call (module.module, 1, playbackArgs, "mediaPlaybackChanged");
-	JSValue result3 = this->call (module.module, 1, mediaTimelineArgs, "mediaTimelineChanged");
-	JSValue result4 = this->call (module.module, 1, mediaThumbnailArgs, "mediaThumbnailChanged");
-
-	JS_FreeValue (ctx, result1);
-	JS_FreeValue (ctx, result2);
-	JS_FreeValue (ctx, result3);
-	JS_FreeValue (ctx, result4);
+	JS_FreeValue (m_context, this->call (module.module, 1, &event, name));
     }
-
-    // free all created objects as we don't keep a ref to them anymore
-    JS_FreeValue (ctx, propertiesEvent);
-    JS_FreeValue (ctx, playbackEvent);
-    JS_FreeValue (ctx, mediaTimelineEvent);
-    JS_FreeValue (ctx, mediaThumbnailEvent);
+    JS_FreeValue (m_context, event);
 }

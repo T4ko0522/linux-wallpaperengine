@@ -65,10 +65,58 @@ public:
 	}
     }
 
+    std::string trackId = "/fixture/first";
+    void emitMetadataChanged () {
+	auto* signal = dbus_message_new_signal (
+	    "/org/mpris/MediaPlayer2", "org.freedesktop.DBus.Properties", "PropertiesChanged"
+	);
+	DBusMessageIter args, changed, entry, variant, invalidated;
+	dbus_message_iter_init_append (signal, &args);
+	const char* interface = "org.mpris.MediaPlayer2.Player";
+	const char* metadata = "Metadata";
+	dbus_message_iter_append_basic (&args, DBUS_TYPE_STRING, &interface);
+	dbus_message_iter_open_container (&args, DBUS_TYPE_ARRAY, "{sv}", &changed);
+	dbus_message_iter_open_container (&changed, DBUS_TYPE_DICT_ENTRY, nullptr, &entry);
+	dbus_message_iter_append_basic (&entry, DBUS_TYPE_STRING, &metadata);
+	dbus_message_iter_open_container (&entry, DBUS_TYPE_VARIANT, "a{sv}", &variant);
+	appendMetadata (variant);
+	dbus_message_iter_close_container (&entry, &variant);
+	dbus_message_iter_close_container (&changed, &entry);
+	dbus_message_iter_close_container (&args, &changed);
+	dbus_message_iter_open_container (&args, DBUS_TYPE_ARRAY, "s", &invalidated);
+	dbus_message_iter_close_container (&args, &invalidated);
+	dbus_connection_send (m_connection, signal, nullptr);
+	dbus_connection_flush (m_connection);
+	dbus_message_unref (signal);
+    }
+
     PositionReply positionReply = PositionReply::Malformed;
     int positionRequests = 0;
 
 private:
+    void appendMetadata (DBusMessageIter& variant) {
+	DBusMessageIter dict, entry, value;
+	const char* key = "xesam:title";
+	const char* title = "Fixture track";
+	dbus_message_iter_open_container (&variant, DBUS_TYPE_ARRAY, "{sv}", &dict);
+	dbus_message_iter_open_container (&dict, DBUS_TYPE_DICT_ENTRY, nullptr, &entry);
+	dbus_message_iter_append_basic (&entry, DBUS_TYPE_STRING, &key);
+	dbus_message_iter_open_container (&entry, DBUS_TYPE_VARIANT, "s", &value);
+	dbus_message_iter_append_basic (&value, DBUS_TYPE_STRING, &title);
+	dbus_message_iter_close_container (&entry, &value);
+	dbus_message_iter_close_container (&dict, &entry);
+	if (!trackId.empty ()) {
+	    key = "mpris:trackid";
+	    const char* path = trackId.c_str ();
+	    dbus_message_iter_open_container (&dict, DBUS_TYPE_DICT_ENTRY, nullptr, &entry);
+	    dbus_message_iter_append_basic (&entry, DBUS_TYPE_STRING, &key);
+	    dbus_message_iter_open_container (&entry, DBUS_TYPE_VARIANT, "o", &value);
+	    dbus_message_iter_append_basic (&value, DBUS_TYPE_OBJECT_PATH, &path);
+	    dbus_message_iter_close_container (&entry, &value);
+	    dbus_message_iter_close_container (&dict, &entry);
+	}
+	dbus_message_iter_close_container (&variant, &dict);
+    }
     void replyTo (DBusMessage* request) {
 	const char* interface = nullptr;
 	const char* property = nullptr;
@@ -95,18 +143,8 @@ private:
 	    dbus_message_iter_open_container (&args, DBUS_TYPE_VARIANT, "x", &variant);
 	    dbus_message_iter_append_basic (&variant, DBUS_TYPE_INT64, &position);
 	} else if (name == "Metadata") {
-	    DBusMessageIter dict, entry, value;
-	    const char* key = "xesam:title";
-	    const char* title = "Fixture track";
 	    dbus_message_iter_open_container (&args, DBUS_TYPE_VARIANT, "a{sv}", &variant);
-	    dbus_message_iter_open_container (&variant, DBUS_TYPE_ARRAY, "{sv}", &dict);
-	    dbus_message_iter_open_container (&dict, DBUS_TYPE_DICT_ENTRY, nullptr, &entry);
-	    dbus_message_iter_append_basic (&entry, DBUS_TYPE_STRING, &key);
-	    dbus_message_iter_open_container (&entry, DBUS_TYPE_VARIANT, "s", &value);
-	    dbus_message_iter_append_basic (&value, DBUS_TYPE_STRING, &title);
-	    dbus_message_iter_close_container (&entry, &value);
-	    dbus_message_iter_close_container (&dict, &entry);
-	    dbus_message_iter_close_container (&variant, &dict);
+	    appendMetadata (variant);
 	} else {
 	    const char* value = name == "PlaybackStatus" ? "Playing" : "not a numeric position";
 	    dbus_message_iter_open_container (&args, DBUS_TYPE_VARIANT, "s", &variant);
@@ -148,6 +186,18 @@ void testSessionBus () {
     require (source->getMediaInfo ().available && receivedMetadata, "A player starting late was not detected");
     require (source->getMediaInfo ().position == 0, "An invalid position reply changed the published position");
     require (player->positionRequests >= 2 && player->positionRequests <= 4, "Position queries ignored the interval");
+
+    require (source->getMediaInfo ().trackId == "/fixture/first", "The MPRIS object-path track identity was not read");
+    player->trackId = "/fixture/second";
+    player->emitMetadataChanged ();
+    updateFor (150ms);
+    require (
+	source->getMediaInfo ().trackId == "/fixture/second", "A same-title track identity change was not published"
+    );
+    player->trackId.clear ();
+    player->emitMetadataChanged ();
+    updateFor (150ms);
+    require (source->getMediaInfo ().trackId.empty (), "Missing track identity retained the previous track");
 
     player->positionReply = TestPlayer::PositionReply::Normal;
     updateFor (550ms);

@@ -54,6 +54,10 @@ std::shared_ptr<const TextureProvider> RenderContext::resolveTexture (const std:
     return this->m_textureCache->resolve (name);
 }
 
+const AlbumTexture& RenderContext::currentAlbumThumbnail () const {
+    return m_textureCache->currentAlbumThumbnail ();
+}
+
 const std::map<std::string, std::shared_ptr<CWallpaper>>& RenderContext::getWallpapers () const {
     return this->m_wallpapers;
 }
