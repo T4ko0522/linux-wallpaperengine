@@ -15,10 +15,13 @@ class Log {
 public:
     void addOutput (std::ostream* stream);
     void addError (std::ostream* stream);
-
-    template <typename... Data> void out (Data... data) {
-	this->write (this->mOutputs, this->buildBuffer (data...));
+    template <typename... Data> void diagnostic (Data... data) {
+	const auto message = this->buildBuffer (data...);
+	this->write (this->mOutputs, message);
+	this->writeSystem (message);
     }
+
+    template <typename... Data> void out (Data... data) { this->write (this->mOutputs, this->buildBuffer (data...)); }
 
     template <typename... Data> void debug (Data... data) {
 #if (!NDEBUG) && (!ERRORONLY)
@@ -32,9 +35,7 @@ public:
 #endif /* DEBUG */
     }
 
-    template <typename... Data> void error (Data... data) {
-	this->write (this->mErrors, this->buildBuffer (data...));
-    }
+    template <typename... Data> void error (Data... data) { this->write (this->mErrors, this->buildBuffer (data...)); }
 
     template <class EX, typename... Data> [[noreturn]] void exception (Data... data) {
 	std::string str = this->buildBuffer (data...);
@@ -52,6 +53,7 @@ private:
     Log () = default;
 
     void write (const std::vector<std::ostream*>& streams, const std::string& message);
+    void writeSystem (const std::string& message);
 
     template <typename... Data> std::string buildBuffer (Data... data) {
 	// buffer the string first

@@ -605,7 +605,7 @@ void CPass::render () {
 
     const auto& debug = this->getContext ().getSettings ().debug;
     if (debug.passLog) {
-	sLog.out (
+	sLog.diagnostic (
 	    "Render pass object=", this->m_renderable.getId (), " shader=", this->m_pass.shader,
 	    " target=", this->m_target.has_value () ? this->m_target.value ().get () : std::string ("<screen/local>"),
 	    " drawTo=", this->m_drawTo ? this->m_drawTo->getName () : std::string ("<null>"),
@@ -621,13 +621,13 @@ void CPass::render () {
 		case Vector3:
 		    {
 			const auto* v = static_cast<const glm::vec3*> (uniform->second->value);
-			sLog.out ("  uniform ", uniformName, "=", v->x, " ", v->y, " ", v->z);
+			sLog.diagnostic ("  uniform ", uniformName, "=", v->x, " ", v->y, " ", v->z);
 			break;
 		    }
 		case Float:
 		    {
 			const auto* v = static_cast<const float*> (uniform->second->value);
-			sLog.out ("  uniform ", uniformName, "=", *v);
+			sLog.diagnostic ("  uniform ", uniformName, "=", *v);
 			break;
 		    }
 		default:
