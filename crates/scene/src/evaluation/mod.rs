@@ -39,7 +39,7 @@ pub use texture::select_texture_animation_frame;
 pub use transport::{
     AssetLayout, ObjectLayout, OwnedFrameInput, PuppetLayout, TransportError, TransportLimits,
     decode_frame, decode_frame_input, decode_frame_input_for_layout, encode_frame,
-    encode_frame_input,
+    encode_frame_input, encode_frame_into,
 };
 
 pub(crate) mod timeline;

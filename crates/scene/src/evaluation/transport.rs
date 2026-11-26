@@ -318,13 +318,63 @@ pub fn encode_frame(
     limits: TransportLimits,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, TransportError> {
+    let size = frame_encoding_size(frame, layout, expected, limits, cancel)?;
+    let mut packet = reserve(size)?;
+    write_frame(frame, layout, size, cancel, |bytes| {
+        packet.extend_from_slice(bytes);
+    })?;
+    Ok(packet)
+}
+
+/// Encode into caller-owned storage and return the number of bytes written.
+/// A short buffer is left untouched. On other errors the caller must discard
+/// the output, which may contain a partially written packet.
+pub fn encode_frame_into(
+    frame: &EvaluatedFrame,
+    layout: &AssetLayout,
+    expected: FrameKey,
+    limits: TransportLimits,
+    cancel: &AtomicBool,
+    output: &mut [u8],
+) -> Result<usize, TransportError> {
+    let size = frame_encoding_size(frame, layout, expected, limits, cancel)?;
+    let Some(output) = output.get_mut(..size) else {
+        // Preserve validation errors that used to precede the capacity check.
+        write_frame(frame, layout, size, cancel, |_| {})?;
+        return Err(TransportError::Length);
+    };
+    let mut written = 0;
+    write_frame(frame, layout, size, cancel, |bytes| {
+        let end = written + bytes.len();
+        output[written..end].copy_from_slice(bytes);
+        written = end;
+    })?;
+    debug_assert_eq!(written, size);
+    Ok(written)
+}
+
+fn frame_encoding_size(
+    frame: &EvaluatedFrame,
+    layout: &AssetLayout,
+    expected: FrameKey,
+    limits: TransportLimits,
+    cancel: &AtomicBool,
+) -> Result<usize, TransportError> {
     let size = layout.frame_size(limits, cancel)?;
     frame_identity(layout, expected, frame.key(), frame.layout_digest())?;
     if frame.objects().len() != layout.objects.len() {
         return Err(TransportError::WrongLayout);
     }
-    let mut packet = reserve(size)?;
-    let mut write = |bytes: &[u8]| packet.extend_from_slice(bytes);
+    Ok(size)
+}
+
+fn write_frame(
+    frame: &EvaluatedFrame,
+    layout: &AssetLayout,
+    size: usize,
+    cancel: &AtomicBool,
+    mut write: impl FnMut(&[u8]),
+) -> Result<(), TransportError> {
     write_header(&mut write, FRAME, size)?;
     write_frame_key(&mut write, frame.key());
     write(&frame.layout_digest());
@@ -374,8 +424,7 @@ pub fn encode_frame(
         write(&component.to_le_bytes());
     }
     write(&u32::from(frame.camera_selected()).to_le_bytes());
-    checkpoint(cancel)?;
-    Ok(packet)
+    checkpoint(cancel)
 }
 
 /// Validate and copy a packet against the caller's layout and exact frame key.
