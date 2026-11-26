@@ -84,6 +84,7 @@ fn staged_metadata_copies_fit_caller_owned_buffers() {
     use legacy_scene::{Error, ErrorKind, compiler_identity_into, compiler_identity_size, raw};
 
     fn check(size: usize, expected: &str, copy: impl Fn(&mut [u8]) -> Result<usize, Error>) {
+        assert!(!expected.as_bytes().contains(&0));
         assert_eq!(size, expected.len() + 1);
         assert_eq!(
             copy(&mut []).unwrap_err().kind,
@@ -120,104 +121,6 @@ fn staged_metadata_copies_fit_caller_owned_buffers() {
         &legacy_scene::compiler_identity().unwrap(),
         compiler_identity_into,
     );
-}
-
-#[test]
-fn native_identity_short_copy_is_unchanged_and_length_includes_nul() {
-    use legacy_scene::raw;
-    unsafe {
-        let mut required = 0;
-        assert_eq!(
-            raw::lwe_shader_compiler_identity(std::ptr::null_mut(), 0, &mut required),
-            raw::OK
-        );
-        assert!(required > 1);
-        let mut short = vec![0x55_u8; required - 1];
-        assert_eq!(
-            raw::lwe_shader_compiler_identity(
-                short.as_mut_ptr().cast(),
-                short.len(),
-                &mut required
-            ),
-            raw::BUFFER_TOO_SMALL
-        );
-        assert!(short.iter().all(|b| *b == 0x55));
-        let mut full = vec![0_u8; required];
-        assert_eq!(
-            raw::lwe_shader_compiler_identity(full.as_mut_ptr().cast(), full.len(), &mut required),
-            raw::OK
-        );
-        assert_eq!(full.pop(), Some(0));
-        assert_eq!(
-            String::from_utf8(full).unwrap(),
-            legacy_scene::compiler_identity().unwrap()
-        );
-    }
-}
-
-#[test]
-fn variant_and_conversion_use_caller_owned_nul_terminated_copies() {
-    use legacy_scene::raw;
-    use std::{ffi::c_char, ptr};
-    fn copy_contract(mut copy: impl FnMut(*mut c_char, usize, *mut usize) -> i32) -> Vec<u8> {
-        let mut required = 0;
-        assert_eq!(copy(ptr::null_mut(), 0, &mut required), raw::OK);
-        let mut short = vec![0x55_u8; required - 1];
-        assert_eq!(
-            copy(short.as_mut_ptr().cast(), short.len(), &mut required),
-            raw::BUFFER_TOO_SMALL
-        );
-        assert!(short.iter().all(|b| *b == 0x55));
-        let mut full = vec![0; required];
-        assert_eq!(
-            copy(full.as_mut_ptr().cast(), full.len(), &mut required),
-            raw::OK
-        );
-        assert_eq!(full.len(), required);
-        assert_eq!(full.pop(), Some(0));
-        assert!(!full.contains(&0));
-        full
-    }
-    unsafe {
-        let mut handle = ptr::null_mut();
-        {
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../tests/rewrite/fixtures/authored-size");
-            let path = path.to_str().unwrap();
-            let path = raw::StringSlice {
-                data: path.as_ptr().cast(),
-                size: path.len(),
-            };
-            let options = raw::PlanOptions {
-                struct_size: size_of::<raw::PlanOptions>() as u32,
-                abi_version: raw::PLAN_VERSION,
-                generation: 7,
-                project_directory: path,
-                assets_directory: path,
-                properties: ptr::null(),
-                property_count: 0,
-                debug: std::mem::zeroed(),
-            };
-            assert_eq!(raw::lwe_scene_plan_create(&options, &mut handle), raw::OK);
-        }
-        let variant = copy_contract(|b, c, r| raw::lwe_scene_plan_copy_variant(handle, 0, b, c, r));
-        assert!(String::from_utf8(variant).unwrap().contains("variant_id"));
-        let mut conversion = ptr::null_mut();
-        assert_eq!(
-            raw::lwe_scene_plan_convert(handle, 0, &mut conversion),
-            raw::OK
-        );
-        assert_eq!(raw::lwe_scene_plan_destroy(&mut handle), raw::OK);
-        assert!(handle.is_null());
-        let output = copy_contract(|b, c, r| raw::lwe_shader_conversion_copy(conversion, b, c, r));
-        assert_eq!(raw::lwe_shader_conversion_destroy(&mut conversion), raw::OK);
-        assert!(conversion.is_null());
-        assert!(
-            String::from_utf8(output)
-                .unwrap()
-                .contains("compiler_identity")
-        );
-    }
 }
 
 #[test]
