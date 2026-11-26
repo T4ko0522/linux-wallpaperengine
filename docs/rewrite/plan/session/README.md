@@ -1,6 +1,6 @@
 # CLI・セッション・共有資源
 
-CLI は Workshop ID・ローカルパス・プレイリストと Steam／公式アセットの場所を解決し、同じデスクトップセッションの実行プロセスに要求を渡す。CLI は受付済み操作の結果を待って終了する。再生と保存は実行プロセスが所有する。[探索](../../../../crates/app/src/discovery.rs)・[CLI クライアント](../../../../crates/app/src/cli_client.rs)・[通信契約](../../../ARCHITECTURE.md#プロセスと操作契約)
+CLI は Workshop ID・ローカルパス・プレイリストと Steam／公式アセットの場所を解決し、同じデスクトップセッションの実行プロセスに要求を渡す。CLI は受付済み操作の結果を待って終了する。再生と保存は実行プロセスが所有する。[探索](../../../../crates/app/src/discovery.rs)・[CLI クライアント](../../../../crates/app/src/cli_client.rs)・[操作型](../../../../crates/protocol/src/types.rs)
 
 実行プロセスは対象と要求世代を確認し、準備できた壁紙を出力へ渡す。保存済み割当と実際の再生状態を分けて管理し、設定は共有ロック下で更新する。操作の重複・競合、保存の失敗、別セッションの追従と再試行には結合試験がある。[操作・保存](../../../../crates/app/src/daemon/execution.rs)・[設定](../../../../crates/runtime/src/settings/mod.rs)・[結合試験](../../../../crates/app/tests/control_integration)
 

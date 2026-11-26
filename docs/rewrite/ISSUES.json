@@ -146,7 +146,7 @@
       "reproduction": "本文の--screen-root DP-3 --bg 3596485909で起動し、初期再生数と曲遷移を記録。音声制御scriptのinit/updateとplay/pause/stop呼出しを分離確認する。",
       "environment": "Kubuntu 25.10、Hyprland Wayland。",
       "upstream_findings": "ログのscriptはgetChildrenで音声を列挙しstopAllSongs後に1曲をplayする。維持者は当時JS未対応と説明。選定時の旧実装にはSceneScriptはあったがCSoundはScriptableObjectを継承せず、各音声をストリームへ登録していた。SceneObjectのgetLayerはScriptableObjectのみを返すため、音声レイヤーAPIの未対応をJS一般の有無と分けた。現在の実装・検証結果はlocal_verificationを参照する。",
-      "wait_reason": "順次再生・pause/stop・曲送り・ループ設定の受け入れは残る。同一 Sound の複数ファイルは同時登録する。",
+      "wait_reason": "報告作品で順次再生、pause／stop、曲送りとループ設定を確認する。",
       "review_basis": {
         "source_sha256": "318414272710d9abac0cd18da4242f208cff5c8e3685ab0b8bc62128faab8d0d",
         "comment_count": 1,
@@ -166,7 +166,7 @@
       "local_verification": {
         "date": "2026-11-15",
         "status": "partially_resolved",
-        "confirmed": "Sound は ScriptableObject を継承し、play() は通常 CLI のイベントから PCM 出力まで確認済み。",
+        "confirmed": "Sound レイヤーの play／pause／stop／isPlaying と、複数ファイルの順次再生・ループを実装した。タイムラインイベントの操作と PCM 出力は対象 fixture で確認済み。",
         "evidence": [
           "../../src/WallpaperEngine/Render/Objects/CSound.cpp",
           "../../.cache/rewrite/p3-live-timeline/authored-payload-cli.log"
@@ -360,8 +360,8 @@
       "present_in_snapshot": true,
       "reproduction": "スペクトラム反応素材に急な音を入力し、同一時計で音の開始と輝度の30%閾値を測り、30/60fps で捕捉キューと描画時間を比較する。",
       "environment": "Arch/Omarchy 7.1.8、Hyprland Wayland、PipeWire 1.6.8、Focusrite Scarlett 18i16、r627。",
-      "upstream_findings": "報告時のmainloop処理は描画フレームごとに非ブロッキングiterate 1回。現行Capture::updateは最大32回の非ブロッキング反復へ変更済み。fragsizeはpa_bytes_per_second / 10（100ms）、maxlengthはfragsize + pa_bytes_per_second * 750 / 100（合計7.6秒相当）のままで、10ms/750msの受け入れ条件は未達。報告の146ms、fragsizeのみ2287ms、両方30msは報告者の計測であり、現行実装の遅延・backlogは未検証。",
-      "wait_reason": "recorder の100ms・7.6秒設定が残る。10ms/750ms条件と長時間 backlog を測定・是正する。",
+      "upstream_findings": "報告時のmainloop処理は描画フレームごとに非ブロッキングiterate 1回。選定時の Capture::update は最大32回の非ブロッキング反復で、fragsize は100ms、maxlength は7.6秒相当だった。報告の146ms、fragsizeのみ2287ms、両方30msは報告者の計測であり、現行実装の遅延・backlogは未検証。",
+      "wait_reason": "要求値の変更は確認済み。実際の交渉値、長時間再生時のキュー量と反応遅延を測定する。",
       "review_basis": {
         "source_sha256": "73d02d4c83bc66d05cb552ab7c1c4030aa7f377dff762f850ffd2526612ca1f9",
         "comment_count": 0,
@@ -375,14 +375,14 @@
       "selection": {
         "status": "included",
         "category": "reproducible_bug",
-        "reason": "録音バッファとmainloop処理を変えた上流の比較測定がある。現行ではmainloopは上限付き反復へ変更済みだが、fragsize/maxlengthの計算は未修正で、遅延の受け入れ証拠も未取得のため採用を維持する。",
+        "reason": "録音バッファとmainloop処理を変えた上流の比較測定がある。選定時は mainloop の上限付き反復のみ変更済みで、fragsize／maxlength の計算と遅延の受け入れ証拠が残っていた。",
         "basis": "upstream_reproduction_and_current_code",
         "local_reproduction": "not_run_in_this_selection"
       },
       "local_verification": {
         "date": "2026-11-15",
         "status": "unresolved",
-        "confirmed": "通常 CLI の音声反応とキャプチャの切替・解放は確認済みだが、報告された低遅延要件の解消ではない。",
+        "confirmed": "通常 CLI の音声反応とキャプチャの切替・解放は確認済み。10ms／750ms の要求値と読込通知時の待機断片の消化を PulseAudio API 境界の試験で確認した。",
         "evidence": [
           "../../src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp",
           "../../tests/rewrite/test_scene_audio_capture.py"
@@ -557,7 +557,7 @@
       "reproduction": "DBUS_SESSION_BUS_ADDRESS=unix:path=/nonexistent/bus で任意の壁紙を --screen-root 起動し、到達可能な bus でも同じ壁紙を起動する。",
       "environment": "a0ddce5、Arch／Hyprland、または Ubuntu 24.04 コンテナーと headless Sway。",
       "upstream_findings": "修正前はDBusMediaSourceの接続失敗が起動全体へ伝播した。ローカルでは接続処理を専用スレッドへ移し、失敗を診断して空のメディア状態のまま描画を継続する。",
-      "wait_reason": "明示的なバス不在での製品描画を確認する。Rust 通常 CLI に MPRIS 取得・メディア更新と利用不可診断を接続し、実プレーヤーで確認する。",
+      "wait_reason": "明示的なバス不在での製品描画と利用不可診断、実プレーヤー連携を確認する。",
       "related_issues": [
         737
       ],
@@ -572,7 +572,7 @@
       "local_verification": {
         "date": "2026-11-15",
         "status": "partially_resolved",
-        "confirmed": "旧 C++ の D-Bus 不在処理・非同期取得は実装済み。Rust 通常再生は D-Bus アドレス未設定の隔離環境で描画済みだが、バス接続先の不存在を検証した試験ではない。",
+        "confirmed": "Rust 通常 CLI に非同期 MPRIS 取得と利用不可診断を接続した。D-Bus アドレス未設定の隔離環境で描画を確認済み。",
         "evidence": [
           "../../src/WallpaperEngine/Media/DBusMediaSource.cpp",
           "../../src/WallpaperEngine/ABI/Scene.cpp"
@@ -699,7 +699,7 @@
       "reproduction": "Workshop 3651484075／3299228616 を起動する。Vec2/3/4 の add、copy、length、normalize と、型の異なる受け手・引数を SceneScript のテストで実行する。",
       "environment": "a0ddce58、Omarchy／Hyprland Wayland、QuickJS-NG。",
       "upstream_findings": "#688 の差分にはベクトルのプロトタイプ検索と一部の TypeError がある。未マージで、他のネイティブコールバックを含む全経路の修正証拠はない。",
-      "wait_reason": "Vec メソッド取得と原因付き例外を JS 試験で再現・修正する。",
+      "wait_reason": "CPU-only JS 回帰試験は通過。報告作品の通常再生で表示と他レイヤーの更新継続を確認する。",
       "related_issues": [
         733
       ],
@@ -711,11 +711,12 @@
         "local_reproduction": "not_run_in_this_selection"
       },
       "local_verification": {
-        "date": "2026-11-15",
-        "status": "unresolved",
-        "confirmed": "Vec のメソッド登録はあるが、exotic getter が非成分名で undefined を返す経路と、例外生成なしの JS_EXCEPTION が残る。",
+        "date": "2026-11-26",
+        "status": "partially_resolved",
+        "confirmed": "Vec2／3／4 のプロトタイプ探索、既存演算、型の異なる受け手・引数、readonly 設定の原因付き例外と例外後の正常操作を CPU-only JS 試験で確認。報告作品の通常再生は未検証。",
         "evidence": [
-          "../../src/WallpaperEngine/Scripting/Adapters/VectorAdapter.cpp"
+          "../../src/WallpaperEngine/Scripting/Adapters/VectorAdapter.cpp",
+          "../../src/WallpaperEngine/Scripting/Testing/Vector.cpp"
         ]
       }
     },
@@ -786,7 +787,7 @@
       "reproduction": "Position 読取回数を記録する MPRIS サービスを起動し、--fps 30 --window 0x0x320x180 で20秒描画する。返答停止・切断・遅れて起動するプレーヤーも試す。",
       "environment": "a0ddce5、Omarchy 4.5.0／Hyprland 0.56.2 Wayland、D-Bus セッションとテスト用 MPRIS サービス。",
       "upstream_findings": "上流の問い合わせ回数は572回から15回。ローカルでは描画側の同期問い合わせをなくし、専用スレッドでPositionを指定間隔（本番2秒）で取得する。各問い合わせは250ms上限とし、プレーヤーの追加・終了・再起動と不正な返信を扱う。",
-      "wait_reason": "Rust 通常 CLI の MPRIS 更新接続と、実プレーヤーの問い合わせ回数・フレーム時間を検証する。",
+      "wait_reason": "実プレーヤーの問い合わせ回数とフレーム時間を検証する。",
       "related_issues": [
         725
       ],
@@ -801,7 +802,7 @@
       "local_verification": {
         "date": "2026-11-15",
         "status": "partially_resolved",
-        "confirmed": "旧 C++ の2秒間隔の別スレッド取得・250ms問い合わせ期限・fake player 試験は実装済み。",
+        "confirmed": "Rust 通常 CLI は別スレッドの MPRIS 取得を共有する。2秒間隔・250ms の問い合わせ期限と、D-Bus fixture で同一表示情報のトラック ID 切替を確認済み。",
         "evidence": [
           "../../src/WallpaperEngine/Media/DBusMediaSource.cpp",
           "../../src/WallpaperEngine/Testing/MediaSource.cpp",
