@@ -20,6 +20,7 @@ on:
       - 'tools/steam_wallpaper_comparison.py'
       - 'tools/run-steam-wallpaper-comparison.sh'
       - '.github/workflows/rewrite.yml'
+      - '.github/workflows/cmake.yml'
   push:
     branches: [main]
     paths:
@@ -40,6 +41,7 @@ on:
       - 'tools/steam_wallpaper_comparison.py'
       - 'tools/run-steam-wallpaper-comparison.sh'
       - '.github/workflows/rewrite.yml'
+      - '.github/workflows/cmake.yml'
   workflow_dispatch:
 
 permissions:
@@ -105,9 +107,41 @@ jobs:
           nix develop -c ctest --test-dir build/dev -R '^media-' --output-on-failure
       - name: Test scene ABI and audio lifecycle
         run: |
-          nix develop -c cmake --build build/dev --target scene-abi-contract scene-abi-render scene-abi-media scene-script-clock-test scene-abi-lifecycle scene-abi-lifecycle-sanitized audio-playback-test audio-capture-test
-          nix develop .#comparison -c env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ctest --test-dir build/dev -R '^(scene-abi-|scene-script-clock|audio-playback-)' --output-on-failure --no-tests=error
-          nix develop .#comparison -c ctest --test-dir build/dev -R '^audio-capture-' --output-on-failure --no-tests=error
+          cases=(
+            scene-abi-contract:scene-abi-contract
+            scene-abi-render:scene-abi-render
+            scene-abi-media:scene-abi-media
+            scene-abi-particle-evaluation:scene-abi-particle-evaluation
+            scene-abi-lifecycle:scene-abi-lifecycle
+            scene-abi-lifecycle-sanitized:scene-abi-lifecycle-sanitized
+            scene-abi-plan:scene-abi-plan
+            scene-abi-plan-variants:scene-abi-plan-variants
+            scene-abi-plan-oracle:scene-abi-plan-oracle
+            scene-abi-plan-particle-bloom:scene-abi-plan-particle-bloom
+            scene-abi-plan-text:scene-abi-plan-text
+            scene-abi-attach:scene-abi-attach
+            scene-abi-audio-gain:scene-abi-audio-gain
+            scene-managed-audio-contract:scene-managed-audio-contract
+            scene-managed-audio:scene-managed-audio
+            scene-evaluation-contract:scene-evaluation-contract
+            scene-evaluation-abi-contract:scene-evaluation-abi-contract
+            scene-evaluation-live:scene-evaluation-live
+            scene-script-clock-test:scene-script-clock
+            audio-playback-test:audio-playback-lifecycle
+          )
+          targets=()
+          tests=()
+          for entry in "${cases[@]}"; do
+            targets+=("${entry%%:*}")
+            tests+=("${entry#*:}")
+          done
+          pattern=$(IFS='|'; echo "${tests[*]}")
+          nix develop -c cmake --build build/dev --target "${targets[@]}"
+          nix develop .#comparison -c env -u WAYLAND_DISPLAY LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ctest --test-dir build/dev -R "^($pattern)$" --output-on-failure --no-tests=error
+      - name: Test audio capture lifecycle
+        run: |
+          nix develop -c cmake --build build/dev --target audio-capture-test audio-capture-buffer-test
+          nix develop .#comparison -c ctest --test-dir build/dev -R '^audio-capture-(reconnect|buffer)$' --output-on-failure --no-tests=error
       - name: Test issue synchronization
         run: nix develop -c python -m unittest discover -s tests/rewrite_issues -v
       - name: Test comparison fixtures
