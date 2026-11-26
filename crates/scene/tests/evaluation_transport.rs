@@ -11,6 +11,7 @@ use wallpaperengine_scene::{
         FrameEvaluationLimits, FrameKey, FrameObjectInput, FrameSnapshot, HierarchyLimits,
         LocalObjectSnapshot, PuppetLimits, SceneFrameEvaluator, SceneIdentity, TransportError,
         TransportLimits, decode_frame, decode_frame_input, encode_frame, encode_frame_input,
+        encode_frame_into,
     },
     input::{
         AssetName, InputLimits, MdlLimits, ObjectKind, ReadBudget, ResolveLimits, SceneAssetGraph,
@@ -258,6 +259,32 @@ fn export_projection(layout: &AssetLayout, frame: &EvaluatedFrame) -> Value {
 }
 
 #[test]
+fn frame_encoding_into_caller_storage_preserves_packet_and_checks_capacity() {
+    let graph = Fixture::new().graph(Some(2), true, CARD);
+    let cancel = AtomicBool::new(false);
+    let evaluator =
+        SceneFrameEvaluator::compile(&graph, KEY.scene, evaluation_limits(), &cancel).unwrap();
+    let layout = evaluator.assets();
+    let frame = evaluated(&evaluator, &cancel);
+    let limits = transport_limits();
+    let packet = encode_frame(&frame, layout, KEY, limits, &cancel).unwrap();
+    let mut output = vec![0xa5; packet.len() + 1];
+
+    let written = encode_frame_into(&frame, layout, KEY, limits, &cancel, &mut output).unwrap();
+    assert_eq!(written, packet.len());
+    assert_eq!(&output[..written], packet);
+    assert_eq!(output[written], 0xa5);
+
+    let short = &mut output[..written - 1];
+    short.fill(0xa5);
+    assert_eq!(
+        encode_frame_into(&frame, layout, KEY, limits, &cancel, short),
+        Err(TransportError::Length)
+    );
+    assert!(short.iter().all(|byte| *byte == 0xa5));
+}
+
+#[test]
 fn owned_evaluated_frame_round_trips_and_exports_for_cpp() {
     use sha2::{Digest, Sha256};
     let graph = Fixture::new().graph(Some(2), true, CARD);
@@ -267,9 +294,20 @@ fn owned_evaluated_frame_round_trips_and_exports_for_cpp() {
     let layout = evaluator.assets();
     let frame = evaluated(&evaluator, &cancel);
     let mut layout_bytes = layout.encode(transport_limits(), &cancel).unwrap();
-    let mut frame_bytes = encode_frame(&frame, layout, KEY, transport_limits(), &cancel).unwrap();
+    let original_frame = encode_frame(&frame, layout, KEY, transport_limits(), &cancel).unwrap();
+    let mut frame_bytes = vec![0; original_frame.len()];
+    assert_eq!(
+        encode_frame_into(
+            &frame,
+            layout,
+            KEY,
+            transport_limits(),
+            &cancel,
+            &mut frame_bytes,
+        ),
+        Ok(original_frame.len())
+    );
     let original_layout = layout_bytes.clone();
-    let original_frame = frame_bytes.clone();
     let expected = export_projection(layout, &frame);
     if let Some(dir) = std::env::var_os("LWE_EVALUATION_TRANSPORT_FIXTURE_DIR") {
         let path = PathBuf::from(dir);
