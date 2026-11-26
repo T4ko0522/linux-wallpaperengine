@@ -370,8 +370,9 @@ impl<'host> CurrentContext<'host> {
         }
     }
 
-    /// Synchronously load and compile the scene using the current ABI.
+    /// Synchronously load and compile a scene for desktop diagnostics.
     /// Starts at playback gain 1; asynchronous preparation uses `Plan::attach`.
+    #[cfg(feature = "desktop-diagnostics")]
     pub fn create<'context>(
         &'context self,
         options: &Options<'_>,
@@ -591,10 +592,11 @@ impl Default for Frame<'_> {
 /// sync::<Scene<'static, 'static>>();
 /// ```
 /// ```compile_fail
-/// use legacy_scene::{CurrentContext, Options};
-/// let context = unsafe { CurrentContext::borrow_current(|_| std::ptr::null_mut()) };
-/// let _scene = context.create(&Options::default()).unwrap();
-/// drop(context); // callback/context guard cannot be dropped before the session
+/// use legacy_scene::{CurrentContext, Options, Plan, ProgramSet};
+/// fn example(context: CurrentContext<'_>, plan: Plan, programs: ProgramSet<'_>) {
+///     let _scene = plan.attach(&context, &Options::default(), programs).unwrap();
+///     drop(context); // callback/context guard cannot be dropped before the session
+/// }
 /// ```
 pub struct Scene<'context, 'host> {
     native: NativeScene<'host>,
