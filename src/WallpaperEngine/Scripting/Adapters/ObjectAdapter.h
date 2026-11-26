@@ -14,19 +14,18 @@ class ScriptableObject;
 namespace WallpaperEngine::Scripting::Adapters {
 class ObjectAdapter : public Data::Utils::TypeCaster {
 public:
-    explicit ObjectAdapter (ScriptEngine& engine);
+    explicit ObjectAdapter (JSContext* context);
     ~ObjectAdapter () override = default;
 
     virtual JSValue instantiate (ScriptableObject& object);
     virtual JSValue instantiate (Data::Model::DynamicValue& value);
 
-    ScriptEngine& getEngine () const { return m_engine; }
     JSClassID getClassId () const { return m_classId; }
 
 protected:
     void registerType (const JSClassDef& definition);
 
-    ScriptEngine& m_engine;
+    JSContext* m_context;
     JSClassID m_classId;
     JSClassDef m_definition;
 };

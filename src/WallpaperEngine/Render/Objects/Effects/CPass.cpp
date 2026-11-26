@@ -246,21 +246,24 @@ CPass::resolveTextureAnimationState (const std::shared_ptr<const TextureProvider
 
     const auto& frames = texture->getFrames ();
     uint32_t selected = UINT32_MAX;
-    if (const auto& evaluate = m_renderable.getScene ().evaluateTextureAnimation) {
-        if (m_animationTexture.lock () != texture) {
-            m_animationDurations.clear ();
-            for (const auto& frame : frames) {
-                m_animationDurations.push_back (frame->frametime);
-            }
-            m_animationTexture = texture;
+    const double sceneTime = getContext ().getFrame ().time;
+    const bool albedo = texture == m_renderable.getTexture ();
+    const auto& clock = m_renderable.textureAnimation ();
+    const double animationTime = albedo ? clock.time (sceneTime) : sceneTime;
+    const auto forced = albedo ? clock.forcedFrame (sceneTime) : std::nullopt;
+    if (forced && *forced < frames.size ()) {
+	selected = *forced;
+    } else if (const auto& evaluate = m_renderable.getScene ().evaluateTextureAnimation) {
+	if (m_animationTexture.lock () != texture) {
+	    m_animationDurations.clear ();
+	    for (const auto& frame : frames) {
+		m_animationDurations.push_back (frame->frametime);
+	    }
+	    m_animationTexture = texture;
 	}
-	selected = evaluate (
-	    static_cast<double> (getContext ().getFrame ().time), m_renderable.getAnimationDurations (),
-	    m_animationDurations
-	);
+	selected = evaluate (animationTime, m_renderable.getAnimationDurations (), m_animationDurations);
     } else {
-	double remaining
-	    = fmod (static_cast<double> (getContext ().getFrame ().time), m_renderable.getAnimationTime ());
+	double remaining = fmod (animationTime, m_renderable.getAnimationTime ());
 	for (uint32_t index = 0; index < frames.size (); ++index) {
 	    remaining -= frames[index]->frametime;
 	    if (!(remaining > 0.0)) {

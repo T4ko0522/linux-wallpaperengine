@@ -140,7 +140,7 @@ JSValue get_cameraparallaxmouseinfluence (JSContext* ctx, JSValueConst this_val,
 
 JSValue get_layer (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     if (argc != 1) {
-	return JS_EXCEPTION;
+	return JS_ThrowTypeError (ctx, "getLayer requires one numeric ID or string name");
     }
 
     auto* container = get_opaque (this_val);
@@ -189,10 +189,12 @@ JSValue get_layer (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst
 	}
     }
 
-    return JS_EXCEPTION;
+    return JS_ThrowTypeError (ctx, "getLayer requires one numeric ID or string name");
 }
 
-JSValue scene_set_value (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) { return JS_EXCEPTION; }
+JSValue scene_set_value (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    return JS_ThrowTypeError (ctx, "scene property assignment: property is read-only");
+}
 
 namespace {
 JSValue get_camera_transforms (JSContext* ctx, JSValueConst, int, JSValueConst*) {

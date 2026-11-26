@@ -1,5 +1,6 @@
 #pragma once
 #include "WallpaperEngine/Render/CObject.h"
+#include "TextureAnimationClock.h"
 #include "WallpaperEngine/Render/FBOProvider.h"
 #include "WallpaperEngine/Render/Objects/Effects/CPass.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
@@ -21,6 +22,8 @@ public:
     [[nodiscard]] double getAnimationTime () const;
     [[nodiscard]] std::span<const float> getAnimationDurations () const { return m_animationDurations; }
 
+    TextureAnimationClock& textureAnimation () { return m_textureAnimation; }
+    const TextureAnimationClock& textureAnimation () const { return m_textureAnimation; }
     void setup () override;
 
     [[nodiscard]] virtual const float& getBrightness () const = 0;
@@ -33,6 +36,7 @@ public:
 protected:
     void detectTexture ();
 
+    TextureAnimationClock m_textureAnimation;
     std::vector<float> m_animationDurations;
 
     std::shared_ptr<const TextureProvider> m_texture = nullptr;

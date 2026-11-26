@@ -43,7 +43,10 @@ JSValue scriptproperties_property_get (JSContext* ctx, JSValueConst object, JSAt
     }
 }
 
-int scriptproperties_property_set (JSContext*, JSValueConst, JSAtom, JSValueConst, JSValueConst, int) { return -1; }
+int scriptproperties_property_set (JSContext* ctx, JSValueConst, JSAtom, JSValueConst, JSValueConst, int) {
+    JS_ThrowTypeError (ctx, "scriptProperties assignment: properties are read-only");
+    return -1;
+}
 
 JSValue scriptpropertiescreator_add (JSContext* ctx, JSValueConst creator, int, JSValueConst*) {
     // Values are supplied by the wallpaper's DynamicValue. Return the builder for chaining.

@@ -120,3 +120,16 @@ target_compile_options(scene-abi-audio-gain PRIVATE -UNDEBUG)
 set_target_properties(scene-abi-audio-gain PROPERTIES ENABLE_EXPORTS ON)
 add_test(NAME scene-abi-audio-gain COMMAND scene-abi-audio-gain ${CMAKE_CURRENT_SOURCE_DIR})
 set_tests_properties(scene-abi-audio-gain PROPERTIES TIMEOUT 60)
+
+add_executable(scene-script-vector-test
+    ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Scripting/Testing/Vector.cpp)
+target_link_libraries(scene-script-vector-test PRIVATE legacy-scene qjs)
+add_test(NAME scene-script-vector COMMAND scene-script-vector-test)
+set_tests_properties(scene-script-vector PROPERTIES TIMEOUT 15)
+
+add_executable(scene-texture-animation-test
+    ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Scripting/Testing/TextureAnimation.cpp)
+target_include_directories(scene-texture-animation-test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(scene-texture-animation-test PRIVATE -UNDEBUG)
+add_test(NAME scene-texture-animation COMMAND scene-texture-animation-test)
+set_tests_properties(scene-texture-animation PROPERTIES TIMEOUT 15)

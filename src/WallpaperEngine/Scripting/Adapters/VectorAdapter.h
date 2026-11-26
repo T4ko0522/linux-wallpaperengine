@@ -6,7 +6,7 @@
 namespace WallpaperEngine::Scripting::Adapters {
 template <int components> class VectorAdapter : public ObjectAdapter {
 public:
-    explicit VectorAdapter (ScriptEngine& engine);
+    explicit VectorAdapter (JSContext* context);
     ~VectorAdapter () override;
 
     int length () { return components; }

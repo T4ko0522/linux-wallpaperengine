@@ -1,7 +1,7 @@
 #pragma once
 
+#include <cstddef>
 #include <memory>
-#include <vector>
 
 #include "WallpaperEngine/Scripting/ScriptableObject.h"
 
@@ -25,8 +25,15 @@ public:
 
     void render () override;
     void play ();
+    void pause ();
+    void stop ();
+    [[nodiscard]] bool isPlaying () const;
 
 private:
-    std::vector<std::unique_ptr<Audio::AudioStream>> m_audioStreams;
+    void startTrack (std::size_t track);
+
+    std::unique_ptr<Audio::AudioStream> m_stream;
+    std::size_t m_track = 0;
+    bool m_paused = false;
 };
 } // namespace WallpaperEngine::Render::Objects

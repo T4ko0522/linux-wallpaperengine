@@ -1,6 +1,6 @@
 #include "VectorAdapter.h"
 
-#include "../ScriptEngine.h"
+#include "WallpaperEngine/Data/Model/DynamicValue.h"
 #include "WallpaperEngine/Data/Utils/SFINAE.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 
@@ -21,15 +21,29 @@ static constexpr int InvalidVectorInstanceId = 0;
 #define VEC_MAGIC_CHECK_EXCEPTION(container, components)                                                               \
     do {                                                                                                               \
 	if (!container || container->magic != (int)(VEC_OPAQUE_MAGIC + components)) {                                  \
-	    return JS_EXCEPTION;                                                                                       \
+	    return JS_ThrowTypeError (ctx, "Vec%d.%s requires a Vec%d receiver", components, __func__, components);    \
 	}                                                                                                              \
     } while (0)
 #define VEC_MAGIC_CHECK_ERROR(container, components)                                                                   \
     do {                                                                                                               \
 	if (!container || container->magic != (int)(VEC_OPAQUE_MAGIC + components)) {                                  \
+	    JS_ThrowTypeError (ctx, "Vec%d component access requires a Vec%d receiver", components, components);       \
 	    return -1;                                                                                                 \
 	}                                                                                                              \
     } while (0)
+
+#define VEC_CALLBACK(method)                                                                                           \
+    [] (JSContext* ctx, JSValueConst self, int argc, JSValueConst* argv) -> JSValue {                                  \
+	try {                                                                                                          \
+	    return vector_##method<components> (ctx, self, argc, argv);                                                \
+	} catch (const std::exception& error) {                                                                        \
+	    if (JS_HasException (ctx))                                                                                 \
+		return JS_EXCEPTION;                                                                                   \
+	    return JS_ThrowTypeError (ctx, "Vec%d." #method ": %s", components, error.what ());                        \
+	} catch (...) {                                                                                                \
+	    return JS_ThrowInternalError (ctx, "Vec%d." #method ": native callback failed", components);               \
+	}                                                                                                              \
+    }
 
 template <int components> std::map<uint32_t, VectorAdapter<components>&> vectorAdapterInstances;
 
@@ -111,18 +125,27 @@ template <int components> auto vector_get (JSContext* ctx, JSValue source) -> de
 	JSValue y = JS_GetPropertyStr (ctx, source, "y");
 	JSValue z = JS_GetPropertyStr (ctx, source, "z");
 	JSValue w = JS_GetPropertyStr (ctx, source, "w");
+	ScopeGuard release ([&] {
+	    JS_FreeValue (ctx, x);
+	    JS_FreeValue (ctx, y);
+	    JS_FreeValue (ctx, z);
+	    JS_FreeValue (ctx, w);
+	});
+	if (JS_IsException (x) || JS_IsException (y) || JS_IsException (z) || JS_IsException (w)) {
+	    throw std::runtime_error ("vector property access failed");
+	}
 
 	if (!JS_IsNumber (x) || !JS_IsNumber (y)) {
-	    throw std::runtime_error ("Unsupported type conversion for VectorAdapter");
+	    throw std::runtime_error ("expected a number or vector of compatible dimension");
 	}
 
 	// do not accept bigger vectors
 	if (components <= 2 && JS_IsNumber (z)) {
-	    throw std::runtime_error ("Unsupported type conversion for VectorAdapter");
+	    throw std::runtime_error ("expected a number or vector of compatible dimension");
 	}
 
 	if (components <= 3 && JS_IsNumber (w)) {
-	    throw std::runtime_error ("Unsupported type conversion for VectorAdapter");
+	    throw std::runtime_error ("expected a number or vector of compatible dimension");
 	}
 
 	double xVal = 0.0f, yVal = 0.0f, zVal = 0.0f, wVal = 0.0f;
@@ -147,7 +170,7 @@ template <int components> auto vector_get (JSContext* ctx, JSValue source) -> de
 	}
     }
 
-    throw std::runtime_error ("Unsupported type conversion for VectorAdapter");
+    throw std::runtime_error ("expected a number or vector of compatible dimension");
 }
 
 template auto vector_get<2> (JSContext* ctx, JSValue source) -> decltype (auto);
@@ -158,51 +181,38 @@ template auto vector_get<3> (DynamicValue& value) -> decltype (auto);
 template auto vector_get<4> (DynamicValue& value) -> decltype (auto);
 
 template <int components>
-JSValue vector_property_get (JSContext* ctx, JSValueConst obj_val, JSAtom atom, JSValueConst receiver) {
+int vector_property_get (JSContext* ctx, JSPropertyDescriptor* descriptor, JSValueConst obj, JSAtom atom) {
     JSClassID classId = 0;
-
-    auto* container = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (obj_val, &classId));
-
-    VEC_MAGIC_CHECK_EXCEPTION (container, components);
-
+    auto* container = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (obj, &classId));
+    VEC_MAGIC_CHECK_ERROR (container, components);
     const char* name = JS_AtomToCString (ctx, atom);
-
-    if (name == nullptr) {
-	return JS_EXCEPTION;
+    if (!name) {
+	return -1;
     }
-
-    ScopeGuard guard ([=] { JS_FreeCString (ctx, name); });
+    ScopeGuard release ([&] { JS_FreeCString (ctx, name); });
     const auto value = vector_get<components> (container->value);
-
-    if (strcmp (name, "x") == 0) {
-	return JS_NewFloat64 (ctx, value.x);
-    }
-    if (strcmp (name, "y") == 0) {
-	return JS_NewFloat64 (ctx, value.y);
-    }
-    if constexpr (components >= 3) {
-	if (strcmp (name, "z") == 0) {
-	    return JS_NewFloat64 (ctx, value.z);
-	}
-
-	if constexpr (components >= 4) {
-	    if (strcmp (name, "w") == 0) {
-		return JS_NewFloat64 (ctx, value.w);
-	    }
+    int component = -1;
+    for (int index = 0; index < components; ++index) {
+	if (name[0] == "xyzw"[index] && name[1] == 0) {
+	    component = index;
 	}
     }
-
-    return JS_UNDEFINED;
+    if (component < 0) {
+	return 0;
+    }
+    if (descriptor) {
+	descriptor->flags = JS_PROP_WRITABLE | JS_PROP_ENUMERABLE;
+	descriptor->value = JS_NewFloat64 (ctx, value[component]);
+	descriptor->getter = JS_UNDEFINED;
+	descriptor->setter = JS_UNDEFINED;
+    }
+    return 1;
 }
-
-template JSValue vector_property_get<2> (JSContext* ctx, JSValueConst obj_val, JSAtom atom, JSValueConst receiver);
-template JSValue vector_property_get<3> (JSContext* ctx, JSValueConst obj_val, JSAtom atom, JSValueConst receiver);
-template JSValue vector_property_get<4> (JSContext* ctx, JSValueConst obj_val, JSAtom atom, JSValueConst receiver);
 
 template <int components>
 int vector_property_set (
     JSContext* ctx, JSValueConst obj_val, JSAtom atom, JSValueConst val, JSValueConst receiver, int flags
-) {
+) try {
     JSClassID classId = 0;
     auto* container = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (obj_val, &classId));
 
@@ -211,6 +221,7 @@ int vector_property_set (
     int tag = JS_VALUE_GET_TAG (val);
 
     if (tag != JS_TAG_INT && !JS_TAG_IS_FLOAT64 (tag)) {
+	JS_ThrowTypeError (ctx, "Vec%d component assignment requires a number", components);
 	return -1;
     }
 
@@ -257,6 +268,7 @@ int vector_property_set (
     }
 
     if (into == nullptr) {
+	JS_ThrowTypeError (ctx, "Vec%d has no component %s", components, name);
 	return -1;
     }
 
@@ -266,21 +278,29 @@ int vector_property_set (
 	return -1;
     }
     if (!(std::abs (value) <= std::numeric_limits<float>::max ())) {
-	JS_ThrowRangeError (ctx, "Invalid vector component");
+	JS_ThrowRangeError (ctx, "Vec%d component assignment requires a finite float", components);
 	return -1;
     }
     const auto converted = static_cast<float> (value);
     if (into == &vec.x
 	&& (static_cast<double> (converted) < std::numeric_limits<int>::min ()
 	    || static_cast<double> (converted) > std::numeric_limits<int>::max ())) {
-	JS_ThrowRangeError (ctx, "Vector x component is out of range");
+	JS_ThrowRangeError (ctx, "Vec%d x component assignment is out of range", components);
 	return -1;
     }
     *static_cast<float*> (into) = converted;
 
     container->value.update (vec, DynamicValue::UpdateSource::Script);
 
-    return 0;
+    return 1;
+}
+
+catch (const std::exception& error) {
+    JS_ThrowInternalError (ctx, "Vec%d component assignment: %s", components, error.what ());
+    return -1;
+} catch (...) {
+    JS_ThrowInternalError (ctx, "Vec%d component assignment: native callback failed", components);
+    return -1;
 }
 
 template int vector_property_set<2> (
@@ -378,27 +398,45 @@ template JSValue vector_length<2> (JSContext* ctx, JSValueConst this_val, int ar
 template JSValue vector_length<3> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 template JSValue vector_length<4> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
+template <int components> JSValue vector_length_sqr (JSContext* ctx, JSValueConst self, int, JSValueConst*) {
+    JSClassID classId = 0;
+    auto* container = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (self, &classId));
+    VEC_MAGIC_CHECK_EXCEPTION (container, components);
+    const auto vector = vector_get<components> (container->value);
+    return JS_NewFloat64 (ctx, glm::dot (vector, vector));
+}
+
 template <int components>
-JSValue vector_constructor (JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv, int magic) {
+JSValue vector_constructor (JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv, int magic) try {
     if (argc == 0) {
-	return JS_EXCEPTION;
+	return JS_ThrowTypeError (ctx, "Vec%d constructor requires a value and active adapter", components);
     }
 
     auto it = vectorAdapterInstances<components>.find (magic);
 
     if (it == vectorAdapterInstances<components>.end ()) {
-	return JS_EXCEPTION;
+	return JS_ThrowTypeError (ctx, "Vec%d constructor requires a value and active adapter", components);
     }
 
+    const auto value = vector_get<components> (ctx, argv[0]);
     JSValue result = it->second.instantiate ();
     JSClassID classId = 0;
     auto* container = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (result, &classId));
 
     VEC_MAGIC_CHECK_EXCEPTION (container, components);
 
-    container->value.update (vector_get<components> (ctx, argv[0]), DynamicValue::UpdateSource::Initialization);
+    container->value.update (value, DynamicValue::UpdateSource::Initialization);
 
     return result;
+}
+
+catch (const std::exception& error) {
+    if (JS_HasException (ctx)) {
+	return JS_EXCEPTION;
+    }
+    return JS_ThrowTypeError (ctx, "Vec%d constructor: %s", components, error.what ());
+} catch (...) {
+    return JS_ThrowInternalError (ctx, "Vec%d constructor: native callback failed", components);
 }
 
 template JSValue vector_constructor<2> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
@@ -449,7 +487,7 @@ template JSValue vector_normalize<4> (JSContext* ctx, JSValueConst this_val, int
 
 template <int components> JSValue vector_add (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     if (argc != 1) {
-	return JS_UNDEFINED;
+	return JS_ThrowTypeError (ctx, "Vec%d.add requires one argument", components);
     }
 
     JSClassID classId = 0;
@@ -457,14 +495,14 @@ template <int components> JSValue vector_add (JSContext* ctx, JSValueConst this_
 
     VEC_MAGIC_CHECK_EXCEPTION (container, components);
 
+    const auto other = vector_get<components> (ctx, argv[0]);
     JSValue newVector = container->adapter.instantiate ();
     const auto* newContainer = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (newVector, &classId));
 
     VEC_MAGIC_CHECK_EXCEPTION (newContainer, components);
 
     newContainer->value.update (
-	vector_get<components> (ctx, argv[0]) + vector_get<components> (container->value),
-	DynamicValue::UpdateSource::Initialization
+	other + vector_get<components> (container->value), DynamicValue::UpdateSource::Initialization
     );
 
     return newVector;
@@ -477,7 +515,7 @@ template JSValue vector_add<4> (JSContext* ctx, JSValueConst this_val, int argc,
 template <int components>
 JSValue vector_subtract (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     if (argc != 1) {
-	return JS_UNDEFINED;
+	return JS_ThrowTypeError (ctx, "Vec%d.subtract requires one argument", components);
     }
 
     JSClassID classId = 0;
@@ -485,14 +523,14 @@ JSValue vector_subtract (JSContext* ctx, JSValueConst this_val, int argc, JSValu
 
     VEC_MAGIC_CHECK_EXCEPTION (container, components);
 
+    const auto other = vector_get<components> (ctx, argv[0]);
     JSValue newVector = container->adapter.instantiate ();
     const auto* newContainer = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (newVector, &classId));
 
     VEC_MAGIC_CHECK_EXCEPTION (newContainer, components);
 
     newContainer->value.update (
-	vector_get<components> (ctx, argv[0]) - vector_get<components> (container->value),
-	DynamicValue::UpdateSource::Initialization
+	vector_get<components> (container->value) - other, DynamicValue::UpdateSource::Initialization
     );
 
     return newVector;
@@ -505,7 +543,7 @@ template JSValue vector_subtract<4> (JSContext* ctx, JSValueConst this_val, int 
 template <int components>
 JSValue vector_multiply (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     if (argc != 1) {
-	return JS_UNDEFINED;
+	return JS_ThrowTypeError (ctx, "Vec%d.multiply requires one argument", components);
     }
 
     JSClassID classId = 0;
@@ -513,14 +551,14 @@ JSValue vector_multiply (JSContext* ctx, JSValueConst this_val, int argc, JSValu
 
     VEC_MAGIC_CHECK_EXCEPTION (container, components);
 
+    const auto other = vector_get<components> (ctx, argv[0]);
     JSValue newVector = container->adapter.instantiate ();
     const auto* newContainer = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (newVector, &classId));
 
     VEC_MAGIC_CHECK_EXCEPTION (newContainer, components);
 
     newContainer->value.update (
-	vector_get<components> (ctx, argv[0]) * vector_get<components> (container->value),
-	DynamicValue::UpdateSource::Initialization
+	other * vector_get<components> (container->value), DynamicValue::UpdateSource::Initialization
     );
 
     return newVector;
@@ -532,7 +570,7 @@ template JSValue vector_multiply<4> (JSContext* ctx, JSValueConst this_val, int 
 
 template <int components> JSValue vector_divide (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     if (argc != 1) {
-	return JS_UNDEFINED;
+	return JS_ThrowTypeError (ctx, "Vec%d.divide requires one argument", components);
     }
 
     JSClassID classId = 0;
@@ -540,14 +578,14 @@ template <int components> JSValue vector_divide (JSContext* ctx, JSValueConst th
 
     VEC_MAGIC_CHECK_EXCEPTION (container, components);
 
+    const auto other = vector_get<components> (ctx, argv[0]);
     JSValue newVector = container->adapter.instantiate ();
     const auto* newContainer = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (newVector, &classId));
 
     VEC_MAGIC_CHECK_EXCEPTION (newContainer, components);
 
     newContainer->value.update (
-	vector_get<components> (ctx, argv[0]) / vector_get<components> (container->value),
-	DynamicValue::UpdateSource::Initialization
+	vector_get<components> (container->value) / other, DynamicValue::UpdateSource::Initialization
     );
 
     return newVector;
@@ -559,7 +597,7 @@ template JSValue vector_divide<4> (JSContext* ctx, JSValueConst this_val, int ar
 
 template <int components> JSValue vector_dot (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     if (argc != 1) {
-	return JS_UNDEFINED;
+	return JS_ThrowTypeError (ctx, "Vec%d.dot requires one argument", components);
     }
 
     JSClassID classId = 0;
@@ -567,17 +605,8 @@ template <int components> JSValue vector_dot (JSContext* ctx, JSValueConst this_
 
     VEC_MAGIC_CHECK_EXCEPTION (container, components);
 
-    JSValue newVector = container->adapter.instantiate ();
-    const auto* newContainer = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (newVector, &classId));
-
-    VEC_MAGIC_CHECK_EXCEPTION (newContainer, components);
-
-    newContainer->value.update (
-	glm::dot (vector_get<components> (ctx, argv[0]), vector_get<components> (container->value)),
-	DynamicValue::UpdateSource::Initialization
-    );
-
-    return newVector;
+    const auto other = vector_get<components> (ctx, argv[0]);
+    return JS_NewFloat64 (ctx, glm::dot (vector_get<components> (container->value), other));
 }
 
 template JSValue vector_dot<2> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
@@ -586,7 +615,7 @@ template JSValue vector_dot<4> (JSContext* ctx, JSValueConst this_val, int argc,
 
 template <int components> JSValue vector_cross (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     if (argc != 1) {
-	return JS_UNDEFINED;
+	return JS_ThrowTypeError (ctx, "Vec%d.cross requires one argument", components);
     }
 
     JSClassID classId = 0;
@@ -594,14 +623,14 @@ template <int components> JSValue vector_cross (JSContext* ctx, JSValueConst thi
 
     VEC_MAGIC_CHECK_EXCEPTION (container, components);
 
+    const auto other = vector_get<components> (ctx, argv[0]);
     JSValue newVector = container->adapter.instantiate ();
     const auto* newContainer = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (newVector, &classId));
 
     VEC_MAGIC_CHECK_EXCEPTION (newContainer, components);
 
     newContainer->value.update (
-	glm::cross (vector_get<components> (ctx, argv[0]), vector_get<components> (container->value)),
-	DynamicValue::UpdateSource::Initialization
+	glm::cross (vector_get<components> (container->value), other), DynamicValue::UpdateSource::Initialization
     );
 
     return newVector;
@@ -611,11 +640,11 @@ template JSValue vector_cross<3> (JSContext* ctx, JSValueConst this_val, int arg
 
 template <int components> JSValue vector_mix (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     if (argc != 2) {
-	return JS_EXCEPTION;
+	return JS_ThrowTypeError (ctx, "Vec%d.mix requires a vector and numeric amount", components);
     }
 
     if (!JS_IsNumber (argv[1])) {
-	return JS_EXCEPTION;
+	return JS_ThrowTypeError (ctx, "Vec%d.mix requires a vector and numeric amount", components);
     }
 
     double amount = 0.0f;
@@ -627,14 +656,14 @@ template <int components> JSValue vector_mix (JSContext* ctx, JSValueConst this_
 
     VEC_MAGIC_CHECK_EXCEPTION (container, components);
 
+    const auto other = vector_get<components> (ctx, argv[0]);
     JSValue newVector = container->adapter.instantiate ();
     const auto* newContainer = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (newVector, &classId));
 
     VEC_MAGIC_CHECK_EXCEPTION (newContainer, components);
 
     newContainer->value.update (
-	glm::mix (vector_get<components> (ctx, argv[0]), vector_get<components> (container->value), amount),
-	DynamicValue::UpdateSource::Initialization
+	glm::mix (vector_get<components> (container->value), other, amount), DynamicValue::UpdateSource::Initialization
     );
 
     return newVector;
@@ -646,7 +675,7 @@ template JSValue vector_mix<4> (JSContext* ctx, JSValueConst this_val, int argc,
 
 template <int components> JSValue vector_min (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     if (argc != 1) {
-	return JS_UNDEFINED;
+	return JS_ThrowTypeError (ctx, "Vec%d.min requires one argument", components);
     }
 
     JSClassID classId = 0;
@@ -654,14 +683,14 @@ template <int components> JSValue vector_min (JSContext* ctx, JSValueConst this_
 
     VEC_MAGIC_CHECK_EXCEPTION (container, components);
 
+    const auto other = vector_get<components> (ctx, argv[0]);
     JSValue newVector = container->adapter.instantiate ();
     const auto* newContainer = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (newVector, &classId));
 
     VEC_MAGIC_CHECK_EXCEPTION (newContainer, components);
 
     newContainer->value.update (
-	glm::min (vector_get<components> (ctx, argv[0]), vector_get<components> (container->value)),
-	DynamicValue::UpdateSource::Initialization
+	glm::min (other, vector_get<components> (container->value)), DynamicValue::UpdateSource::Initialization
     );
 
     return newVector;
@@ -673,7 +702,7 @@ template JSValue vector_min<4> (JSContext* ctx, JSValueConst this_val, int argc,
 
 template <int components> JSValue vector_max (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     if (argc != 1) {
-	return JS_UNDEFINED;
+	return JS_ThrowTypeError (ctx, "Vec%d.max requires one argument", components);
     }
 
     JSClassID classId = 0;
@@ -681,14 +710,14 @@ template <int components> JSValue vector_max (JSContext* ctx, JSValueConst this_
 
     VEC_MAGIC_CHECK_EXCEPTION (container, components);
 
+    const auto other = vector_get<components> (ctx, argv[0]);
     JSValue newVector = container->adapter.instantiate ();
     const auto* newContainer = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (newVector, &classId));
 
     VEC_MAGIC_CHECK_EXCEPTION (newContainer, components);
 
     newContainer->value.update (
-	glm::max (vector_get<components> (ctx, argv[0]), vector_get<components> (container->value)),
-	DynamicValue::UpdateSource::Initialization
+	glm::max (other, vector_get<components> (container->value)), DynamicValue::UpdateSource::Initialization
     );
 
     return newVector;
@@ -822,11 +851,11 @@ template JSValue vector_toString<3> (JSContext* ctx, JSValueConst this_val, int 
 template JSValue vector_toString<4> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
 template <int components>
-VectorAdapter<components>::VectorAdapter (ScriptEngine& engine) :
-    ObjectAdapter (engine), m_instanceId (++VectorAdapterInstanceId), m_name ("Vec" + std::to_string (components)),
+VectorAdapter<components>::VectorAdapter (JSContext* context) :
+    ObjectAdapter (context), m_instanceId (++VectorAdapterInstanceId), m_name ("Vec" + std::to_string (components)),
     m_exoticMethods (
 	{
-	    .get_property = vector_property_get<components>,
+	    .get_own_property = vector_property_get<components>,
 	    .set_property = vector_property_set<components>,
 	}
     ) {
@@ -840,99 +869,102 @@ VectorAdapter<components>::VectorAdapter (ScriptEngine& engine) :
     );
 
     // build the prototype for the Vector and assign the required methods
-    const JSValue prototype = JS_NewObject (this->m_engine.getContext ());
+    const JSValue prototype = JS_NewObject (this->m_context);
 
     JSValue ctor = JS_NewCFunctionMagic (
-	this->m_engine.getContext (), vector_constructor<components>, this->m_name.c_str (), 1,
-	JS_CFUNC_constructor_magic, this->m_instanceId
+	this->m_context, vector_constructor<components>, this->m_name.c_str (), 1, JS_CFUNC_constructor_magic,
+	this->m_instanceId
     );
 
-    JS_SetConstructor (this->m_engine.getContext (), ctor, prototype);
+    JS_SetConstructor (this->m_context, ctor, prototype);
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "copy",
-	JS_NewCFunction (this->m_engine.getContext (), vector_copy<components>, "copy", 0), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "copy", JS_NewCFunction (this->m_context, VEC_CALLBACK (copy), "copy", 0),
+	JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "equals",
-	JS_NewCFunction (this->m_engine.getContext (), vector_equals<components>, "equals", 1), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "equals", JS_NewCFunction (this->m_context, VEC_CALLBACK (equals), "equals", 1),
+	JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "length",
-	JS_NewCFunction (this->m_engine.getContext (), vector_length<components>, "length", 0), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "length", JS_NewCFunction (this->m_context, VEC_CALLBACK (length), "length", 0),
+	JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "lengthSqr",
-	JS_NewCFunction (this->m_engine.getContext (), vector_length<components>, "lengthSqr", 0), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "lengthSqr",
+	JS_NewCFunction (this->m_context, VEC_CALLBACK (length_sqr), "lengthSqr", 0), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "normalize",
-	JS_NewCFunction (this->m_engine.getContext (), vector_normalize<components>, "normalize", 0), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "normalize",
+	JS_NewCFunction (this->m_context, VEC_CALLBACK (normalize), "normalize", 0), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "add",
-	JS_NewCFunction (this->m_engine.getContext (), vector_add<components>, "add", 1), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "add", JS_NewCFunction (this->m_context, VEC_CALLBACK (add), "add", 1),
+	JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "subtract",
-	JS_NewCFunction (this->m_engine.getContext (), vector_subtract<components>, "subtract", 1), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "subtract",
+	JS_NewCFunction (this->m_context, VEC_CALLBACK (subtract), "subtract", 1), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "multiply",
-	JS_NewCFunction (this->m_engine.getContext (), vector_multiply<components>, "multiply", 1), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "multiply",
+	JS_NewCFunction (this->m_context, VEC_CALLBACK (multiply), "multiply", 1), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "divide",
-	JS_NewCFunction (this->m_engine.getContext (), vector_divide<components>, "divide", 1), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "divide", JS_NewCFunction (this->m_context, VEC_CALLBACK (divide), "divide", 1),
+	JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "dot",
-	JS_NewCFunction (this->m_engine.getContext (), vector_dot<components>, "dot", 1), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "dot", JS_NewCFunction (this->m_context, VEC_CALLBACK (dot), "dot", 1),
+	JS_PROP_ENUMERABLE
     );
     if constexpr (components == 3) {
 	JS_DefinePropertyValueStr (
-	    this->m_engine.getContext (), prototype, "cross",
-	    JS_NewCFunction (this->m_engine.getContext (), vector_cross<components>, "cross", 1), JS_PROP_ENUMERABLE
+	    this->m_context, prototype, "cross", JS_NewCFunction (this->m_context, VEC_CALLBACK (cross), "cross", 1),
+	    JS_PROP_ENUMERABLE
 	);
     }
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "mix",
-	JS_NewCFunction (this->m_engine.getContext (), vector_mix<components>, "mix", 2), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "mix", JS_NewCFunction (this->m_context, VEC_CALLBACK (mix), "mix", 2),
+	JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "min",
-	JS_NewCFunction (this->m_engine.getContext (), vector_min<components>, "min", 1), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "min", JS_NewCFunction (this->m_context, VEC_CALLBACK (min), "min", 1),
+	JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "max",
-	JS_NewCFunction (this->m_engine.getContext (), vector_max<components>, "max", 1), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "max", JS_NewCFunction (this->m_context, VEC_CALLBACK (max), "max", 1),
+	JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "abs",
-	JS_NewCFunction (this->m_engine.getContext (), vector_abs<components>, "abs", 0), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "abs", JS_NewCFunction (this->m_context, VEC_CALLBACK (abs), "abs", 0),
+	JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "sign",
-	JS_NewCFunction (this->m_engine.getContext (), vector_sign<components>, "sign", 0), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "sign", JS_NewCFunction (this->m_context, VEC_CALLBACK (sign), "sign", 0),
+	JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "round",
-	JS_NewCFunction (this->m_engine.getContext (), vector_round<components>, "round", 0), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "round", JS_NewCFunction (this->m_context, VEC_CALLBACK (round), "round", 0),
+	JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "floor",
-	JS_NewCFunction (this->m_engine.getContext (), vector_floor<components>, "floor", 0), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "floor", JS_NewCFunction (this->m_context, VEC_CALLBACK (floor), "floor", 0),
+	JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "ceil",
-	JS_NewCFunction (this->m_engine.getContext (), vector_ceil<components>, "ceil", 0), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "ceil", JS_NewCFunction (this->m_context, VEC_CALLBACK (ceil), "ceil", 0),
+	JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
-	this->m_engine.getContext (), prototype, "toString",
-	JS_NewCFunction (this->m_engine.getContext (), vector_toString<components>, "toString", 0), JS_PROP_ENUMERABLE
+	this->m_context, prototype, "toString",
+	JS_NewCFunction (this->m_context, VEC_CALLBACK (toString), "toString", 0), JS_PROP_ENUMERABLE
     );
 
-    JS_SetClassProto (this->m_engine.getContext (), this->m_classId, prototype);
-    JS_FreeValue (this->m_engine.getContext (), ctor);
+    JS_SetClassProto (this->m_context, this->m_classId, prototype);
+    const auto global = JS_GetGlobalObject (this->m_context);
+    JS_SetPropertyStr (this->m_context, global, this->m_name.c_str (), JS_DupValue (this->m_context, ctor));
+    JS_FreeValue (this->m_context, global);
+    JS_FreeValue (this->m_context, ctor);
 }
 
 template <int components> VectorAdapter<components>::~VectorAdapter () {
@@ -940,7 +972,7 @@ template <int components> VectorAdapter<components>::~VectorAdapter () {
 }
 
 template <int components> JSValue VectorAdapter<components>::instantiate (ScriptableObject& object) {
-    throw new std::runtime_error ("Cannot create a Vector4 instance from a ScriptableObject");
+    throw std::runtime_error ("Cannot create a vector from a ScriptableObject");
 }
 
 template <int components> JSValue VectorAdapter<components>::instantiate (DynamicValue& value) {

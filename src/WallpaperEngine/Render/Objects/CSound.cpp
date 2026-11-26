@@ -4,8 +4,6 @@
 #include "WallpaperEngine/Audio/AudioStream.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
 
-#include <algorithm>
-
 using namespace WallpaperEngine::Render::Objects;
 
 CSound::CSound (Wallpapers::CScene& scene, const Sound& sound) :
@@ -16,26 +14,62 @@ CSound::CSound (Wallpapers::CScene& scene, const Sound& sound) :
 }
 
 void CSound::play () {
-    auto& audio = this->getScene ().getAudioContext ();
-    if (!audio.isPlaybackAvailable ()) {
+    if (m_paused) {
+	m_stream->setPaused (false);
+	m_paused = false;
 	return;
     }
-
-    if (std::ranges::any_of (m_audioStreams, [](const auto& stream) { return !stream->finished (); })) {
-	return;
-    }
-
     const auto& sound = *this->getObject ().as<Sound> ();
-    const bool repeat = sound.playbackmode == "loop";
-    decltype (m_audioStreams) streams;
-    for (const auto& path : sound.sounds) {
-	streams.push_back (
-	    std::make_unique<Audio::AudioStream> (audio, this->getAssetLocator ().read (path), repeat)
-	);
+    if (isPlaying () || sound.sounds.empty () || !getScene ().getAudioContext ().isPlaybackAvailable ()) {
+	return;
     }
-    m_audioStreams = std::move (streams);
+    startTrack (0);
+}
+
+void CSound::startTrack (std::size_t track) {
+    const auto& sound = *this->getObject ().as<Sound> ();
+    m_stream = std::make_unique<Audio::AudioStream> (
+	getScene ().getAudioContext (), getAssetLocator ().read (sound.sounds.at (track)),
+	sound.sounds.size () == 1 && sound.playbackmode == "loop"
+    );
+    m_track = track;
+}
+
+bool CSound::isPlaying () const {
+    if (!m_stream || m_paused) {
+	return false;
+    }
+    const auto& sound = *getObject ().as<Sound> ();
+    return !m_stream->finished () || m_track + 1 < sound.sounds.size ()
+	|| (sound.sounds.size () > 1 && sound.playbackmode == "loop");
+}
+
+void CSound::pause () {
+    if (isPlaying ()) {
+	m_stream->setPaused (true);
+	m_paused = true;
+    }
+}
+
+void CSound::stop () {
+    m_stream.reset ();
+    m_track = 0;
+    m_paused = false;
 }
 
 CSound::~CSound () = default;
 
-void CSound::render () { }
+void CSound::render () {
+    if (!m_stream || m_paused || !m_stream->finished ()) {
+	return;
+    }
+    const auto& sound = *getObject ().as<Sound> ();
+    auto next = m_track + 1;
+    if (next == sound.sounds.size () && sound.playbackmode == "loop" && sound.sounds.size () > 1) {
+	next = 0;
+    }
+    stop ();
+    if (next < sound.sounds.size ()) {
+	startTrack (next);
+    }
+}

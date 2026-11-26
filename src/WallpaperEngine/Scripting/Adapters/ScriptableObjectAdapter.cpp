@@ -3,7 +3,10 @@
 #include <string_view>
 #include <utility>
 
+#include "WallpaperEngine/Render/Objects/CImage.h"
 #include "WallpaperEngine/Render/Objects/CSound.h"
+#include <cmath>
+#include <limits>
 
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Scripting/ScriptEngine.h"
@@ -27,20 +30,171 @@ struct OpaqueScriptableObjectAdapter {
 void scriptableobject_finalizer (JSRuntime* rt, JSValueConst val);
 
 namespace {
-JSValue sound_play (JSContext* ctx, JSValueConst receiver, int, JSValueConst*) {
+JSValue sound_control (JSContext* ctx, JSValueConst receiver, int, JSValueConst*, int operation) {
+    static const char* names[] = { "play", "pause", "stop", "isPlaying" };
     const auto* engine = static_cast<const ScriptEngine*> (JS_GetContextOpaque (ctx));
     auto* target = static_cast<OpaqueScriptableObjectAdapter*> (
 	JS_GetOpaque (receiver, engine->getAdapters ().object->getClassId ())
     );
     if (!target || target->lifetime.expired () || !target->object.is<CSound> ()) {
-	return JS_ThrowTypeError (ctx, "play requires a sound layer");
+	return JS_ThrowTypeError (ctx, "%s requires a live sound layer", names[operation]);
     }
     try {
-	target->object.as<CSound> ()->play ();
+	auto* sound = target->object.as<CSound> ();
+	switch (operation) {
+	    case 0:
+		sound->play ();
+		break;
+	    case 1:
+		sound->pause ();
+		break;
+	    case 2:
+		sound->stop ();
+		break;
+	    case 3:
+		return JS_NewBool (ctx, sound->isPlaying ());
+	}
     } catch (const std::exception& error) {
-	return JS_ThrowInternalError (ctx, "%s", error.what ());
+	return JS_ThrowInternalError (ctx, "%s: %s", names[operation], error.what ());
+    } catch (...) {
+	return JS_ThrowInternalError (ctx, "%s: native callback failed", names[operation]);
     }
     return JS_UNDEFINED;
+}
+
+enum TextureOperation {
+    TexturePlay,
+    TexturePause,
+    TextureStop,
+    TexturePlaying,
+    TextureFrame,
+    TextureSetFrame,
+    TextureJoin,
+    TextureCount,
+    TextureDuration,
+    TextureRate,
+    TextureSetRate
+};
+
+JSValue texture_animation_control (
+    JSContext* ctx, JSValueConst, int argc, JSValueConst* argv, int operation, JSValueConst* data
+) {
+    const auto* engine = static_cast<const ScriptEngine*> (JS_GetContextOpaque (ctx));
+    auto* target = static_cast<OpaqueScriptableObjectAdapter*> (
+	JS_GetOpaque (data[0], engine->getAdapters ().object->getClassId ())
+    );
+    if (!target || target->lifetime.expired () || !target->object.is<WallpaperEngine::Render::Objects::CImage> ()) {
+	return JS_ThrowTypeError (ctx, "texture animation requires a live image layer");
+    }
+    auto* image = target->object.as<WallpaperEngine::Render::Objects::CImage> ();
+    auto& clock = image->textureAnimation ();
+    const double now = image->getScene ().getTime ();
+    const auto durations = image->getAnimationDurations ();
+    switch (operation) {
+	case TexturePlay:
+	    clock.play (now);
+	    break;
+	case TexturePause:
+	    clock.pause (now);
+	    break;
+	case TextureStop:
+	    clock.stop (now);
+	    break;
+	case TexturePlaying:
+	    return JS_NewBool (ctx, clock.playing ());
+	case TextureFrame:
+	    return JS_NewUint32 (ctx, clock.frame (now, durations));
+	case TextureJoin:
+	    clock.join ();
+	    break;
+	case TextureCount:
+	    return JS_NewUint32 (ctx, durations.size ());
+	case TextureDuration:
+	    return JS_NewFloat64 (ctx, image->getAnimationTime ());
+	case TextureRate:
+	    return JS_NewFloat64 (ctx, clock.rate ());
+	case TextureSetRate:
+	case TextureSetFrame:
+	    {
+		double value = 0;
+		if (argc != 1 || !JS_IsNumber (argv[0])) {
+		    return JS_ThrowTypeError (
+			ctx, "texture animation %s requires a number", operation == TextureSetRate ? "rate" : "setFrame"
+		    );
+		}
+		if (JS_ToFloat64 (ctx, &value, argv[0]) < 0) {
+		    return JS_EXCEPTION;
+		}
+		if (!std::isfinite (value)) {
+		    return JS_ThrowRangeError (ctx, "texture animation value must be finite");
+		}
+		if (operation == TextureSetRate) {
+		    clock.setRate (now, value);
+		} else {
+		    if (value < 0 || value > std::numeric_limits<uint32_t>::max () || std::floor (value) != value) {
+			return JS_ThrowRangeError (
+			    ctx, "texture animation setFrame requires a nonnegative frame index"
+			);
+		    }
+		    clock.setFrame (now, static_cast<uint32_t> (value), durations);
+		}
+		break;
+	    }
+    }
+    return JS_UNDEFINED;
+}
+
+JSValue get_texture_animation (JSContext* ctx, JSValueConst receiver, int, JSValueConst*) {
+    const auto* engine = static_cast<const ScriptEngine*> (JS_GetContextOpaque (ctx));
+    auto* target = static_cast<OpaqueScriptableObjectAdapter*> (
+	JS_GetOpaque (receiver, engine->getAdapters ().object->getClassId ())
+    );
+    if (!target || target->lifetime.expired () || !target->object.is<WallpaperEngine::Render::Objects::CImage> ()) {
+	return JS_ThrowTypeError (ctx, "getTextureAnimation requires a live image layer");
+    }
+    const auto* image = target->object.as<WallpaperEngine::Render::Objects::CImage> ();
+    if (!image->getTexture () || !image->getTexture ()->isAnimated ()) {
+	return JS_UNDEFINED;
+    }
+    const auto animation = JS_NewObject (ctx);
+    if (JS_IsException (animation)) {
+	return animation;
+    }
+    ScopeGuard release ([&] { JS_FreeValue (ctx, animation); });
+    JSValue data[] = { receiver };
+    constexpr const char* methods[] = { "play", "pause", "stop", "isPlaying", "getFrame", "setFrame", "join" };
+    for (int index = 0; index < 7; ++index) {
+	auto method = JS_NewCFunctionData2 (
+	    ctx, texture_animation_control, methods[index], index == TextureSetFrame ? 1 : 0, index, 1, data
+	);
+	if (JS_IsException (method) || JS_SetPropertyStr (ctx, animation, methods[index], method) < 0) {
+	    return JS_EXCEPTION;
+	}
+    }
+    constexpr const char* properties[] = { "frameCount", "duration", "rate" };
+    for (int index = 0; index < 3; ++index) {
+	const auto atom = JS_NewAtom (ctx, properties[index]);
+	if (atom == JS_ATOM_NULL) {
+	    return JS_EXCEPTION;
+	}
+	ScopeGuard releaseAtom ([&] { JS_FreeAtom (ctx, atom); });
+	auto getter = JS_NewCFunctionData2 (
+	    ctx, texture_animation_control, properties[index], 0, TextureCount + index, 1, data
+	);
+	auto setter = index == 2
+	    ? JS_NewCFunctionData2 (ctx, texture_animation_control, "rate", 1, TextureSetRate, 1, data)
+	    : JS_UNDEFINED;
+	if (JS_IsException (getter) || JS_IsException (setter)) {
+	    JS_FreeValue (ctx, getter);
+	    JS_FreeValue (ctx, setter);
+	    return JS_EXCEPTION;
+	}
+	if (JS_DefinePropertyGetSet (ctx, animation, atom, getter, setter, JS_PROP_ENUMERABLE) < 0) {
+	    return JS_EXCEPTION;
+	}
+    }
+    release.cancel ();
+    return animation;
 }
 
 JSValue animation_play (JSContext* ctx, JSValueConst, int, JSValueConst*, int, JSValueConst* data) {
@@ -90,7 +244,7 @@ JSValue scriptableobject_property_get (JSContext* ctx, JSValueConst obj_val, JSA
     auto* container = static_cast<OpaqueScriptableObjectAdapter*> (JS_GetAnyOpaque (obj_val, &classId));
 
     if (!container || container->magic != SCRIPTABLE_OPAQUE_MAGIC) {
-	return JS_EXCEPTION;
+	return JS_ThrowTypeError (ctx, "layer property access requires a layer receiver");
     }
 
     if (container->lifetime.expired ()) {
@@ -105,20 +259,33 @@ JSValue scriptableobject_property_get (JSContext* ctx, JSValueConst obj_val, JSA
 
     ScopeGuard guard ([=] { JS_FreeCString (ctx, name); });
 
-    if (std::string_view (name) == "play" && container->object.is<CSound> ()) {
-	return JS_NewCFunction (ctx, sound_play, "play", 0);
+    if (container->object.is<CSound> ()) {
+	constexpr const char* soundMethods[] = { "play", "pause", "stop", "isPlaying" };
+	for (int index = 0; index < 4; ++index) {
+	    if (std::string_view (name) == soundMethods[index]) {
+		return JS_NewCFunctionMagic (ctx, sound_control, name, 0, JS_CFUNC_generic_magic, index);
+	    }
+	}
     }
 
+    if (std::string_view (name) == "getTextureAnimation"
+	&& container->object.is<WallpaperEngine::Render::Objects::CImage> ()) {
+	return JS_NewCFunction (ctx, get_texture_animation, "getTextureAnimation", 0);
+    }
     if (std::string_view (name) == "getAnimation") {
 	return JS_NewCFunction (ctx, get_animation, "getAnimation", 1);
     }
-    try {
-	// find the property inside, otherwise return undefined
-	auto& property = container->object.getProperty (name);
-
-	return container->adapter.getEngine ().dynamicToJs (property);
-    } catch (const std::exception& e) {
+    const auto& properties = container->object.getProperties ();
+    const auto property = properties.find (name);
+    if (property == properties.end ()) {
 	return JS_UNDEFINED;
+    }
+    try {
+	return container->adapter.getEngine ().dynamicToJs (property->second.value);
+    } catch (const std::exception& error) {
+	return JS_ThrowInternalError (ctx, "layer property %s: %s", name, error.what ());
+    } catch (...) {
+	return JS_ThrowInternalError (ctx, "layer property %s: native callback failed", name);
     }
 }
 
@@ -144,14 +311,21 @@ int scriptableobject_property_set (
 	    ctx, receiver, atom, JS_DupValue (ctx, val), JS_PROP_C_W_E | (flags & JS_PROP_THROW)
 	);
     }
-    container->adapter.getEngine ().writeJsValue (val, property->second.value);
+    try {
+	container->adapter.getEngine ().writeJsValue (val, property->second.value);
+    } catch (const std::exception& error) {
+	JS_ThrowTypeError (ctx, "layer property %s assignment: %s", name, error.what ());
+	return -1;
+    } catch (...) {
+	JS_ThrowInternalError (ctx, "layer property %s assignment: native callback failed", name);
+	return -1;
+    }
     return 1;
 }
 
 ScriptableObjectAdapter::ScriptableObjectAdapter (ScriptEngine& engine, std::string name) :
-    ObjectAdapter (engine), m_exoticMethods {
-	.get_property = scriptableobject_property_get, .set_property = scriptableobject_property_set
-    },
+    ObjectAdapter (engine.getContext ()), m_engine (engine),
+    m_exoticMethods { .get_property = scriptableobject_property_get, .set_property = scriptableobject_property_set },
     m_name (std::move (name)) {
     this->registerType (
 	{

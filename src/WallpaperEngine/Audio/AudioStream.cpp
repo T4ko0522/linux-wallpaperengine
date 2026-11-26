@@ -250,6 +250,7 @@ struct AudioStream::Playback {
     std::condition_variable_any space;
     std::deque<std::vector<uint8_t>> pcm;
     bool decoded = false;
+    bool paused = false;
     size_t queued = 0;
     size_t offset = 0;
     std::jthread worker;
@@ -276,10 +277,15 @@ bool AudioStream::finished () const {
     return m_playback->decoded && m_playback->pcm.empty ();
 }
 
+void AudioStream::setPaused (bool paused) {
+    const std::lock_guard lock (m_playback->mutex);
+    m_playback->paused = paused;
+}
+
 void AudioStream::mix (uint8_t* destination, const int length, const int volume) noexcept {
     auto& playback = *this->m_playback;
     const std::unique_lock lock (playback.mutex, std::try_to_lock);
-    if (!lock.owns_lock ()) {
+    if (!lock.owns_lock () || playback.paused) {
 	return;
     }
 
