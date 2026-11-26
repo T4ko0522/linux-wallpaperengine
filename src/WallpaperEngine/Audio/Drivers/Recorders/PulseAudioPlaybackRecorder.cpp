@@ -161,8 +161,8 @@ struct PulseAudioPlaybackRecorder::Capture {
 	monitorName = std::move (monitor);
 	pa_stream_set_read_callback (stream.get (), onRead, this);
 	pa_buffer_attr attributes {};
-	attributes.fragsize = pa_bytes_per_second (&spec) / 10;
-	attributes.maxlength = attributes.fragsize + pa_bytes_per_second (&spec) * 750 / 100;
+	attributes.fragsize = pa_usec_to_bytes (10 * PA_USEC_PER_MSEC, &spec);
+	attributes.maxlength = pa_usec_to_bytes (750 * PA_USEC_PER_MSEC, &spec);
 	if (pa_stream_connect_record (stream.get (), monitorName.c_str (), &attributes, PA_STREAM_ADJUST_LATENCY) < 0) {
 	    stream.reset ();
 	    return false;
@@ -172,18 +172,31 @@ struct PulseAudioPlaybackRecorder::Capture {
 
     static void onRead (pa_stream* stream, size_t, void* userdata) noexcept {
 	auto& capture = *static_cast<Capture*> (userdata);
-	const void* buffer = nullptr;
-	size_t size = 0;
-	if (pa_stream_peek (stream, &buffer, &size) < 0 || size == 0) {
+	// Snapshot the queued byte count so newly arriving audio cannot keep this
+	// nonblocking callback running indefinitely. Only the newest complete FFT
+	// window is retained while draining the backlog.
+	size_t remaining = pa_stream_readable_size (stream);
+	if (remaining == static_cast<size_t> (-1)) {
 	    return;
 	}
-	if (buffer) {
+	while (remaining > 0) {
+	    const void* buffer = nullptr;
+	    size_t size = 0;
+	    if (pa_stream_peek (stream, &buffer, &size) < 0 || size == 0) {
+		return;
+	    }
+	    const size_t consumed = size;
 	    auto* data = static_cast<const uint8_t*> (buffer);
 	    while (size > 0) {
 		const size_t count = std::min (size, captureBufferSize - capture.writePosition);
-		std::memcpy (capture.pending.data () + capture.writePosition, data, count);
+		if (data) {
+		    std::memcpy (capture.pending.data () + capture.writePosition, data, count);
+		    data += count;
+		} else {
+		    // PulseAudio holes contain silence; PA_SAMPLE_U8 is centered at 128.
+		    std::memset (capture.pending.data () + capture.writePosition, 128, count);
+		}
 		capture.writePosition += count;
-		data += count;
 		size -= count;
 		if (capture.writePosition == captureBufferSize) {
 		    capture.audio.swap (capture.pending);
@@ -191,8 +204,11 @@ struct PulseAudioPlaybackRecorder::Capture {
 		    capture.writePosition = 0;
 		}
 	    }
+	    if (pa_stream_drop (stream) < 0) {
+		return;
+	    }
+	    remaining -= std::min (remaining, consumed);
 	}
-	pa_stream_drop (stream);
     }
 
     std::unique_ptr<kiss_fftr_state, decltype (&free)> fft { kiss_fftr_alloc (waveBufferSize, 0, nullptr, nullptr),

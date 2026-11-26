@@ -1,4 +1,13 @@
 find_package(glfw3 REQUIRED)
+add_executable(audio-capture-buffer-test
+    src/WallpaperEngine/Audio/Testing/CaptureBuffer.cpp
+    src/WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.cpp
+    src/WallpaperEngine/Audio/Drivers/Recorders/PlaybackRecorder.cpp
+    src/WallpaperEngine/Logging/Log.cpp)
+target_include_directories(audio-capture-buffer-test PRIVATE ${PROJECT_SOURCE_DIR}/src ${PULSEAUDIO_INCLUDE_DIR})
+target_link_libraries(audio-capture-buffer-test PRIVATE ${PULSEAUDIO_LIBRARY} kissfft)
+target_compile_options(audio-capture-buffer-test PRIVATE -UNDEBUG)
+add_test(NAME audio-capture-buffer COMMAND audio-capture-buffer-test)
 add_executable(scene-abi-contract tests/abi/scene_contract.c)
 set_target_properties(scene-abi-contract PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
 target_link_libraries(scene-abi-contract PRIVATE legacy-scene)
