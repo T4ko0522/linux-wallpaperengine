@@ -55,7 +55,8 @@ public:
     [[nodiscard]] const std::vector<CObject*>& getObjectsByRenderOrder () const;
     [[nodiscard]] const CObject* getObject (int id) const;
 
-    using EvaluateFrame = std::function<std::vector<uint8_t> (const std::vector<uint8_t>&, size_t)>;
+    // Returned bytes remain valid until the next evaluation or callback destruction.
+    using EvaluateFrame = std::function<std::span<const uint8_t> (const std::vector<uint8_t>&, size_t)>;
     void setEvaluator (Evaluation::AssetLayout layout, EvaluateFrame evaluate);
     using EvaluateUniform = std::function<std::optional<std::array<float, 4>> (
 	int32_t, std::string_view, std::string_view, float
