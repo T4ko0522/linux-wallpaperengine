@@ -181,6 +181,7 @@ void CWallpaper::render (
     glPushDebugGroup (GL_DEBUG_SOURCE_APPLICATION, 0, -1, "Rendering scene");
 #endif /* !NDEBUG */
     if (needsSceneRender) {
+	updateUVs (sceneViewport, vflip);
 	glColorMask (GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 	this->renderFrame (sceneViewport);
 	this->m_lastRenderedFrame = currentFrame;
