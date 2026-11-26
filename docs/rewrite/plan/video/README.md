@@ -4,4 +4,4 @@
 
 通常再生・初回フレーム待ち、破損した切替先からの復帰、上下の色が異なる素材の撮影と Xwayland 表示を限定検証した。報告素材 `3314492008` は 0ms PNG と 900ms JPEG を4Kで保存できた。[通常 CLI 試験](../../VALIDATION.md#p2--通常cliの単一出力video接続2026-11-14) · [撮影と低 FPS](../../VALIDATION.md#p2--動画の上下方向撮影併用低fps2026-11-16)
 
-Scene 内の動画 TEX は Rust が符号化ストリームと必要なフレーム情報を用意し、既存 C++ 描画側の libmpv が復号・描画する。通常の Video 壁紙とは移行段階が異なる。[入力・準備](../scene-input/README.md) · [動画 TEX の検証](../../VALIDATION.md#particletex親付き-text-と依存順2026-11-14) · [残作業](TODO.md) · [性能調査](PERF.md) · [全体計画](../../PLAN.md)
+Scene 内の動画 TEX は Rust が符号化ストリームと必要なフレーム情報を用意し、既存 C++ 描画側の libmpv が復号・描画する。[動画 TEX の描画](../../../../src/WallpaperEngine/Render/CTexture.cpp) · [入力・準備](../scene-input/README.md) · [動画 TEX の検証](../../VALIDATION.md#particletex親付き-text-と依存順2026-11-14) · [残作業](TODO.md) · [性能調査](PERF.md) · [全体計画](../../PLAN.md)

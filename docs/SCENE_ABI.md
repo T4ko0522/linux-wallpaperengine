@@ -2,7 +2,7 @@
 
 `include/wallpaperengine/scene.h` を C または Rust FFI から利用する。シンボルは `liblegacy-scene.so`（CMake target `legacy-scene`）が提供する。旧CLIの `linux-wallpaperengine-lib` もこれを共有リンクし、同じ `CScene` を呼ぶ。対象は Scene。Web と Video はこの ABI に含めない。
 
-`WALLPAPER_SCENE_ONLY=ON` でCEF・旧アプリ・出力ドライバーから分離してビルドできる。Scene内のMP4／動画TEXは `GLPlayer`／`MemoryStreamProtocol` を使うためlibmpv依存を暫定保持している。Rust mediaからの動画texture供給への移管と、libmpvの完全分離は未実装である。
+`WALLPAPER_SCENE_ONLY=ON` でCEF・旧アプリ・出力ドライバーから分離してビルドできる。Scene内のMP4／動画TEXは `GLPlayer`／`MemoryStreamProtocol` を使うためlibmpv に依存する。現行の復号を継続する場合と Rust media からフレームを供給する場合の比較条件は [Scene 内動画の計画](rewrite/plan/video/TODO.md)にまとめる。
 
 ## 所有権と呼出順
 

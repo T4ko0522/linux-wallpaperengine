@@ -1,6 +1,6 @@
 # legacy-scene
 
-CPU plan・変換・program-set検証・完成program借用attachを提供する移行用crate。GLコンテキスト・FBO・presentはホストが所有する。`CurrentContext::borrow_current` のunsafe事前条件と `Scene::render` のFBO条件を満たす必要がある。guardはGLを作成・検出しない。全Sceneを破棄してからguardとホストのGLを解放する。
+CPU plan・変換・program-set検証・完成program借用attachを提供し、Rust から C++ Scene を利用するクレート。GLコンテキスト・FBO・presentはホストが所有する。`CurrentContext::borrow_current` のunsafe事前条件と `Scene::render` のFBO条件を満たす必要がある。guardはGLを作成・検出しない。全Sceneを破棄してからguardとホストのGLを解放する。
 
 ビルドには、同じリビジョンの `include/wallpaperengine/scene.h` から別途作った `liblegacy-scene.so` が必須。
 
