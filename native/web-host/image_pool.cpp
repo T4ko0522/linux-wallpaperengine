@@ -8,8 +8,7 @@
 
 namespace web_host {
 namespace {
-    constexpr size_t header = 256;
-    uint32_t* state (uint8_t* data, unsigned slot) { return reinterpret_cast<uint32_t*> (data + 64 + slot * 64); }
+    uint32_t* state (uint8_t* data, size_t slot) { return reinterpret_cast<uint32_t*> (data + 64 + slot * 64); }
     template <class T> T get (const uint8_t* data, size_t offset) {
 	T value;
 	std::memcpy (&value, data + offset, sizeof value);
@@ -24,7 +23,7 @@ ImagePool::ImagePool (int fd) {
     static_assert (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
     struct stat st {};
     const int seals = fcntl (fd, F_GET_SEALS);
-    if (fstat (fd, &st) || st.st_size < static_cast<off_t> (header) || seals < 0
+    if (fstat (fd, &st) || st.st_size < 128 || seals < 0
 	|| (seals & (F_SEAL_SHRINK | F_SEAL_GROW)) != (F_SEAL_SHRINK | F_SEAL_GROW)) {
 	throw std::runtime_error ("invalid sealed image descriptor");
     }
@@ -35,8 +34,12 @@ ImagePool::ImagePool (int fd) {
     }
     data_ = static_cast<uint8_t*> (address);
     capacity_ = get<uint64_t> (data_, 8);
-    if (get<uint32_t> (data_, 0) != 0x5745494d || get<uint32_t> (data_, 4) != 1 || capacity_ == 0 || capacity_ % 64
-	|| capacity_ > (size_ - header) / 3 || header + 3 * capacity_ != size_ || get<uint64_t> (data_, 16) != size_) {
+    slots_ = get<uint32_t> (data_, 24);
+    const bool validRows = slots_ > 0 && slots_ <= (size_ - 64) / 64;
+    header_ = validRows ? (slots_ + 1) * 64 : 0;
+    if (get<uint32_t> (data_, 0) != 0x5745494d || get<uint32_t> (data_, 4) != 2 || capacity_ == 0 || capacity_ % 64
+	|| !validRows || capacity_ > (size_ - header_) / slots_ || header_ + slots_ * capacity_ != size_
+	|| get<uint64_t> (data_, 16) != size_) {
 	munmap (data_, size_);
 	data_ = nullptr;
 	throw std::runtime_error ("invalid image mapping header");
@@ -48,7 +51,7 @@ ImagePool::~ImagePool () {
     }
 }
 bool ImagePool::writable () const {
-    for (unsigned i = 0; i < 3; ++i) {
+    for (size_t i = 0; i < slots_; ++i) {
 	const auto value = __atomic_load_n (state (data_, i), __ATOMIC_ACQUIRE);
 	if (value == 0 || value == 2) {
 	    return true;
@@ -65,26 +68,26 @@ bool ImagePool::publish (const void* pixels, uint32_t width, uint32_t height, ui
 	throw std::runtime_error ("invalid image publication");
     }
     ++frame_;
-    int selected = -1;
+    size_t selected = slots_;
     // Reclaim only unclaimed READY slots; never touch a reader's pixels or metadata.
-    for (unsigned i = 0; i < 3; ++i) {
+    for (size_t i = 0; i < slots_; ++i) {
 	uint32_t expected = 0;
 	if (__atomic_compare_exchange_n (state (data_, i), &expected, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
 	    selected = i;
 	    break;
 	}
     }
-    if (selected < 0) {
+    if (selected == slots_) {
 	uint64_t oldest = UINT64_MAX;
-	int candidate = -1;
-	for (unsigned i = 0; i < 3; ++i) {
+	size_t candidate = slots_;
+	for (size_t i = 0; i < slots_; ++i) {
 	    if (__atomic_load_n (state (data_, i), __ATOMIC_ACQUIRE) == 2
 		&& get<uint64_t> (data_, 64 + i * 64 + 32) < oldest) {
 		oldest = get<uint64_t> (data_, 64 + i * 64 + 32);
 		candidate = i;
 	    }
 	}
-	if (candidate >= 0) {
+	if (candidate < slots_) {
 	    uint32_t expected = 2;
 	    if (__atomic_compare_exchange_n (
 		    state (data_, candidate), &expected, 1, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED
@@ -93,12 +96,12 @@ bool ImagePool::publish (const void* pixels, uint32_t width, uint32_t height, ui
 	    }
 	}
     }
-    if (selected < 0) {
+    if (selected == slots_) {
 	return false;
     }
     const size_t base = 64 + selected * 64;
     const uint64_t len = uint64_t (width) * height * 4;
-    std::memcpy (data_ + header + selected * capacity_, pixels, len);
+    std::memcpy (data_ + header_ + selected * capacity_, pixels, len);
     put<uint32_t> (data_, base + 4, 1);
     put<uint32_t> (data_, base + 8, width);
     put<uint32_t> (data_, base + 12, height);

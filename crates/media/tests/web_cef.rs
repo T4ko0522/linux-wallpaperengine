@@ -441,3 +441,186 @@ fn session_survives_the_calling_thread_and_reaps_through_its_owner() {
     assert_eq!(budget.sessions(), 0);
     assert_eq!(budget.cpu_used(), 0);
 }
+
+#[test]
+#[ignore = "requires the dedicated CEF host"]
+fn listeners_exist_before_page_scripts_and_receive_environment_and_property_differences() {
+    let directory = std::env::temp_dir().join(format!("web-host-api-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(directory.clone());
+    std::fs::write(directory.join("index.html"), r#"<html><body><script>
+    let fps = false, audio = false, media = false, initialized = false, changed = false;
+    function draw() {
+        document.body.style.background = fps && audio && media && initialized ? (changed ? 'rgb(40,80,160)' : 'rgb(40,160,80)') : 'rgb(160,40,80)';
+    }
+    window.wallpaperPropertyListener = {
+        applyGeneralProperties(p) { fps = p.fps === 30; draw(); },
+        applyUserProperties(p) {
+            if (!initialized) initialized = typeof p.enabled?.value === 'boolean' && p.untouched?.value === 7;
+            else { changed = p.enabled?.value === true; if (p.untouched !== undefined) initialized = false; }
+            draw();
+        }
+    };
+    window.wallpaperRegisterAudioListener(a => { audio = a.length === 128 && a[0] === 0.25 && a[64] === 0.75; draw(); });
+    window.wallpaperRegisterMediaPropertiesListener(p => { media = p.title === 'track'; draw(); });
+    </script></body></html>"#).unwrap();
+    let mut cfg = config();
+    cfg.root = directory;
+    cfg.properties = json!({"enabled":{"value":false},"untouched":{"value":7}});
+    let mut session = Session::spawn(cfg, SharedBudget::default()).unwrap();
+    let mut audio = vec![0.25; 128];
+    audio[64] = 0.75;
+    session
+        .set_environment(json!({"audio":audio,"media":{"properties":{"title":"track"}}}))
+        .unwrap();
+    drop(wait_frame(&mut session, [80, 160, 40, 255]));
+    session
+        .set_properties(json!({"enabled":{"value":true}}))
+        .unwrap();
+    drop(wait_frame(&mut session, [160, 80, 40, 255]));
+    session.reload().unwrap();
+    drop(wait_frame(&mut session, [80, 160, 40, 255]));
+    assert_eq!(stop(&mut session).reason, StopReason::Graceful);
+}
+
+#[test]
+#[ignore = "requires the dedicated CEF host"]
+fn pointer_drag_reports_buttons_and_surface_leave() {
+    let directory = std::env::temp_dir().join(format!("web-host-pointer-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(directory.clone());
+    std::fs::write(directory.join("index.html"), r#"<html><body style="margin:0;width:100vw;height:100vh;background:rgb(160,40,80)"><script>
+    document.addEventListener('mousedown', event => {
+        if (event.button === 0 && event.buttons === 1 && event.clientX === 20 && event.clientY === 30)
+            document.body.style.background = 'rgb(40,160,80)';
+    });
+    document.addEventListener('mousemove', event => {
+        if (event.buttons === 1 && event.clientX === 40 && event.clientY === 50)
+            document.body.style.background = 'rgb(40,80,160)';
+    });
+    document.addEventListener('mouseup', event => {
+        if (event.buttons === 0) document.body.style.background = 'rgb(160,160,40)';
+    });
+    document.addEventListener('mouseout', event => {
+        if (!event.relatedTarget) document.body.style.background = 'rgb(160,40,160)';
+    });
+    </script></body></html>"#).unwrap();
+    let mut cfg = config();
+    cfg.root = directory;
+    let mut session = Session::spawn(cfg, SharedBudget::default()).unwrap();
+    drop(wait_frame(&mut session, [80, 40, 160, 255]));
+    session.pointer(20, 30, Some((0, true))).unwrap();
+    drop(wait_frame(&mut session, [80, 160, 40, 255]));
+    session.pointer(40, 50, None).unwrap();
+    drop(wait_frame(&mut session, [160, 80, 40, 255]));
+    session.pointer(40, 50, Some((0, false))).unwrap();
+    drop(wait_frame(&mut session, [40, 160, 160, 255]));
+    session.pointer_leave(40, 50).unwrap();
+    drop(wait_frame(&mut session, [160, 40, 160, 255]));
+    assert_eq!(stop(&mut session).reason, StopReason::Graceful);
+}
+
+#[test]
+#[ignore = "requires the dedicated CEF host"]
+fn paused_page_freezes_timers_and_audio_then_applies_pending_properties() {
+    let directory = std::env::temp_dir().join(format!("web-host-pause-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(directory.clone());
+    std::fs::write(directory.join("index.html"), r#"<html><body style="background:rgb(40,160,80)"><script>
+    let ticks = 0, stoppedTicks = 0, stoppedAudio = 0, resumed = false, timerOK = false, audioOK = false, propertyOK = false;
+    const audio = new AudioContext(); const oscillator = audio.createOscillator(); oscillator.connect(audio.destination); oscillator.start(); audio.resume();
+    setInterval(() => ++ticks,10);
+    function draw() {
+        if (resumed) document.body.style.background = !timerOK ? 'rgb(160,40,80)' : !audioOK ? 'rgb(160,160,40)' : propertyOK ? 'rgb(40,80,160)' : 'rgb(40,160,80)';
+    }
+    window.wallpaperPropertyListener = {
+        setPaused(paused) {
+            if (paused) { stoppedTicks = ticks; stoppedAudio = audio.currentTime; }
+            else { resumed = true; timerOK = ticks <= stoppedTicks + 2; audioOK = audio.currentTime - stoppedAudio < 0.08; draw(); }
+        },
+        applyUserProperties(properties) { if (properties.updated?.value === 123) { propertyOK = true; draw(); } }
+    };
+    </script></body></html>"#).unwrap();
+    let mut cfg = config();
+    cfg.root = directory;
+    let mut session = Session::spawn(cfg, SharedBudget::default()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        session.poll().unwrap();
+        while session.next_pcm().unwrap().is_some() {}
+        if let Some(frame) = session.latest_frame().unwrap() {
+            if frame.pixels()[(48 * 160 + 120) * 4..(48 * 160 + 120) * 4 + 4] == [80, 160, 40, 255]
+            {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "initial audio page frame deadline"
+        );
+        thread::sleep(Duration::from_millis(2));
+    }
+    session.set_paused(true).unwrap();
+    let until = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < until {
+        session.poll().unwrap();
+        while session.next_pcm().unwrap().is_some() {}
+        thread::sleep(Duration::from_millis(2));
+    }
+    session
+        .set_properties(json!({"updated":{"value":123}}))
+        .unwrap();
+    session.set_paused(false).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut pixel = Vec::new();
+    loop {
+        session.poll().unwrap();
+        while session.next_pcm().unwrap().is_some() {}
+        if let Some(frame) = session.latest_frame().unwrap() {
+            pixel = frame.pixels()[(48 * 160 + 120) * 4..(48 * 160 + 120) * 4 + 4].to_vec();
+            if pixel == [160, 80, 40, 255] {
+                break;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "pause did not freeze both clocks: {pixel:?}"
+        );
+        thread::sleep(Duration::from_millis(3));
+    }
+    session.set_paused(true).unwrap();
+    let until = Instant::now() + Duration::from_millis(20);
+    while Instant::now() < until {
+        session.poll().unwrap();
+        while session.next_pcm().unwrap().is_some() {}
+        thread::sleep(Duration::from_millis(2));
+    }
+    assert_eq!(stop(&mut session).reason, StopReason::Graceful);
+}
+
+#[test]
+#[ignore = "requires the dedicated CEF host"]
+fn initially_paused_page_prepares_one_frame_and_stops_gracefully() {
+    let mut session = Session::spawn(config(), SharedBudget::default()).unwrap();
+    session.set_paused(true).unwrap();
+    drop(wait_frame(&mut session, [80, 160, 40, 255]));
+    assert_eq!(stop(&mut session).reason, StopReason::Graceful);
+}

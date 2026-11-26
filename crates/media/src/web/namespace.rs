@@ -420,6 +420,40 @@ fn validate_procfs() -> io::Result<File> {
 mod tests {
     use super::*;
     #[test]
+    fn shutdown_timeout_updates_preserve_an_armed_parent_deadline() {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let process = Process {
+            pid,
+            fd: pidfd(pid).unwrap(),
+            exit: Mutex::new(None),
+            deadline: Mutex::new(None),
+            forced: AtomicBool::new(false),
+        };
+        let budget = crate::web::SharedBudget::default();
+        budget.set_shutdown_timeout_ms(1000);
+        let before = Instant::now();
+        process.stop(Duration::from_millis(
+            budget.shutdown_timeout_ms(5000) as u64
+        ));
+        let after = Instant::now();
+        let first = *process.deadline.lock().unwrap();
+        assert!(first.unwrap() >= before + Duration::from_secs(1));
+        assert!(first.unwrap() <= after + Duration::from_secs(1));
+        for timeout in [10, 10_000] {
+            budget.set_shutdown_timeout_ms(timeout);
+            process.stop(Duration::from_millis(
+                budget.shutdown_timeout_ms(5000) as u64
+            ));
+            assert_eq!(*process.deadline.lock().unwrap(), first);
+        }
+        drop(process);
+        drop(child);
+    }
+    #[test]
     fn unwind_shortens_existing_deadline_and_reaps_the_owned_process() {
         let child = std::process::Command::new("sleep")
             .arg("30")

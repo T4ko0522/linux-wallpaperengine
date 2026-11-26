@@ -15,8 +15,7 @@ use wallpaperengine_resources::{Budget as CpuBudget, Reservation as CpuReservati
 pub const DEFAULT_BUDGET: usize = 256 * 1024 * 1024;
 // Keep in sync with the tmpfs size in native/web-host.
 const PROFILE_BYTES: usize = 64 * 1024 * 1024;
-const HEADER: usize = 256;
-const SLOTS: usize = 3;
+const DEFAULT_SLOTS: usize = 3;
 const MAGIC: u32 = 0x5745494d;
 const FREE: u32 = 0;
 const READY: u32 = 2;
@@ -30,7 +29,9 @@ fn invalid(message: &str) -> io::Error {
 pub struct SharedBudget(Arc<Budget>);
 struct Budget {
     cpu: CpuBudget,
-    image_limit: usize,
+    image_limit: AtomicUsize,
+    image_slots: AtomicUsize,
+    shutdown_timeout_ms: Mutex<Option<u32>>,
     session_limit: usize,
     usage: Mutex<Usage>,
 }
@@ -60,13 +61,43 @@ impl SharedBudget {
     pub fn with_cpu_budget(cpu: CpuBudget, image_limit: usize, sessions: NonZeroUsize) -> Self {
         Self(Arc::new(Budget {
             cpu,
-            image_limit,
+            image_limit: AtomicUsize::new(image_limit),
+            image_slots: AtomicUsize::new(DEFAULT_SLOTS),
+            shutdown_timeout_ms: Mutex::new(None),
             session_limit: sessions.get(),
             usage: Mutex::new(Usage::default()),
         }))
     }
     pub fn sessions(&self) -> usize {
         self.usage().sessions
+    }
+    /// New pools use this slot count. Existing mappings and snapshots stay alive.
+    pub fn set_image_slots(&self, count: NonZeroUsize) {
+        self.0.image_slots.store(count.get(), Ordering::Release);
+    }
+    pub fn image_slots(&self) -> NonZeroUsize {
+        NonZeroUsize::new(self.0.image_slots.load(Ordering::Acquire))
+            .expect("positive configured image count")
+    }
+    /// Existing image reservations remain valid after lowering the limit.
+    pub fn set_image_limit(&self, bytes: usize) {
+        let _usage = self.usage();
+        self.0.image_limit.store(bytes, Ordering::Release);
+    }
+    /// Applies to future stop requests, including sessions that are already running.
+    pub fn set_shutdown_timeout_ms(&self, milliseconds: u32) {
+        *self
+            .0
+            .shutdown_timeout_ms
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(milliseconds);
+    }
+    pub(crate) fn shutdown_timeout_ms(&self, configured_ms: u32) -> u32 {
+        self.0
+            .shutdown_timeout_ms
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or(configured_ms)
     }
     pub(crate) fn reserve_session(&self) -> io::Result<Arc<SessionPermit>> {
         let reservation = self.reserve(Resource::Profile)?;
@@ -98,7 +129,7 @@ impl SharedBudget {
                 let image_bytes = usage
                     .image_bytes
                     .checked_add(size)
-                    .filter(|&bytes| bytes <= self.0.image_limit)
+                    .filter(|&bytes| bytes <= self.0.image_limit.load(Ordering::Acquire))
                     .ok_or_else(|| io::Error::other("shared image budget exhausted"))?;
                 let cpu = self.0.cpu.reserve(size).map_err(io::Error::other)?;
                 usage.image_bytes = image_bytes;
@@ -195,6 +226,8 @@ struct Mapping {
     ptr: NonNull<u8>,
     len: usize,
     capacity: usize,
+    header: usize,
+    slots: usize,
     file: File,
     _reservation: Reservation,
 }
@@ -248,14 +281,20 @@ pub struct ImagePool {
 impl ImagePool {
     /// Capacity per slot, fixed for the session. Resize changes generation within this reservation.
     pub fn new(capacity: usize, budget: SharedBudget) -> io::Result<Self> {
+        let slots = budget.image_slots().get();
+        let encoded_slots = u32::try_from(slots).map_err(|_| invalid("image count exceeds u32"))?;
+        let header = slots
+            .checked_add(1)
+            .and_then(|count| count.checked_mul(64))
+            .ok_or_else(|| invalid("image header size overflow"))?;
         let capacity = capacity
             .checked_add(63)
             .map(|n| n & !63)
             .filter(|&n| n > 0 && n <= isize::MAX as usize)
             .ok_or_else(|| invalid("invalid slot capacity"))?;
         let len = capacity
-            .checked_mul(SLOTS)
-            .and_then(|n| n.checked_add(HEADER))
+            .checked_mul(slots)
+            .and_then(|n| n.checked_add(header))
             .filter(|&n| n <= isize::MAX as usize)
             .ok_or_else(|| invalid("mapping size overflow"))?;
         let reservation = budget.reserve(Resource::Image(len))?;
@@ -296,15 +335,18 @@ impl ImagePool {
         let ptr = NonNull::new(ptr.cast::<u8>()).unwrap();
         unsafe {
             ptr.as_ptr().cast::<u32>().write(MAGIC);
-            ptr.as_ptr().add(4).cast::<u32>().write(1);
+            ptr.as_ptr().add(4).cast::<u32>().write(2);
             ptr.as_ptr().add(8).cast::<u64>().write(capacity as u64);
             ptr.as_ptr().add(16).cast::<u64>().write(len as u64);
+            ptr.as_ptr().add(24).cast::<u32>().write(encoded_slots);
         }
         Ok(Self {
             mapping: Arc::new(Mapping {
                 ptr,
                 len,
                 capacity,
+                header,
+                slots,
                 file,
                 _reservation: reservation,
             }),
@@ -339,8 +381,8 @@ impl ImagePool {
         }
         Ok(())
     }
-    /// Copies the newest valid frame into parent-owned storage. At most three
-    /// snapshots may be held at once, independent of producer slot reuse.
+    /// Copies the newest valid frame into parent-owned storage. The current
+    /// configured image count also bounds held snapshots independently of slot reuse.
     pub fn latest(&mut self, generation: u64, expected: Extent) -> io::Result<Option<Frame>> {
         self.check()?;
         let result = self.latest_inner(generation, expected);
@@ -349,11 +391,11 @@ impl ImagePool {
         result
     }
     fn latest_inner(&mut self, generation: u64, expected: Extent) -> io::Result<Option<Frame>> {
-        if self.readers.load(Ordering::Acquire) >= SLOTS {
+        if self.readers.load(Ordering::Acquire) >= self.budget.image_slots().get() {
             return Ok(None);
         }
         let mut newest: Option<(u64, SlotClaim<'_>)> = None;
-        for slot in 0..SLOTS {
+        for slot in 0..self.mapping.slots {
             let state = self.mapping.state(slot);
             if state
                 .compare_exchange(READY, READING, Ordering::Acquire, Ordering::Relaxed)
@@ -408,7 +450,7 @@ impl ImagePool {
         let mut pixels = Vec::new();
         pixels.try_reserve_exact(len).map_err(io::Error::other)?;
         pixels.resize(len, 0);
-        let offset = HEADER + claim.slot * self.mapping.capacity;
+        let offset = self.mapping.header + claim.slot * self.mapping.capacity;
         self.mapping
             .file
             .read_exact_at(&mut pixels, offset as u64)?;
@@ -461,6 +503,48 @@ impl Drop for FrameReader {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn snapshot_limit_changes_preserve_held_frames_and_apply_to_future_copies() {
+        let budget = SharedBudget::new(4096);
+        budget.set_image_slots(NonZeroUsize::new(2).unwrap());
+        let mut pool = ImagePool::new(64, budget.clone()).unwrap();
+        assert_eq!(budget.used(), 320);
+        let extent = Extent::new(2, 2).unwrap();
+        publish(&pool, 1, 8, 1, 1, 16);
+        let first = pool.latest(1, extent).unwrap().unwrap();
+        publish(&pool, 1, 8, 1, 2, 16);
+        let second = pool.latest(1, extent).unwrap().unwrap();
+        budget.set_image_slots(NonZeroUsize::new(1).unwrap());
+        publish(&pool, 1, 8, 1, 3, 16);
+        assert!(pool.latest(1, extent).unwrap().is_none());
+        assert_eq!(first.pixels(), [0x42; 16]);
+        assert_eq!(second.pixels(), [0x42; 16]);
+        assert_eq!(budget.used(), 352);
+        drop(first);
+        assert!(pool.latest(1, extent).unwrap().is_none());
+        drop(second);
+        let latest = pool.latest(1, extent).unwrap().unwrap();
+        assert_eq!(latest.number(), 3);
+        assert_eq!(budget.used(), 336);
+        drop(pool);
+        assert_eq!(budget.used(), 16);
+        drop(latest);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn lowering_image_limit_keeps_live_storage_and_rejects_new_pools() {
+        let budget = SharedBudget::new(1024);
+        let pool = ImagePool::new(64, budget.clone()).unwrap();
+        budget.set_image_limit(1);
+        assert_eq!(budget.used(), 448);
+        assert!(ImagePool::new(64, budget.clone()).is_err());
+        drop(pool);
+        assert_eq!(budget.used(), 0);
+        budget.set_image_limit(448);
+        assert!(ImagePool::new(64, budget).is_ok());
+    }
+
     #[test]
     fn sessions_cannot_reserve_more_profile_space_than_the_default_cpu_budget() {
         let budget = SharedBudget::with_session_limit(1024, NonZeroUsize::new(33).unwrap());
@@ -530,7 +614,7 @@ mod tests {
             ptr.add(88).cast::<u64>().write(generation);
             ptr.add(96).cast::<u64>().write(number);
             ptr.add(104).cast::<u64>().write(len);
-            ptr.add(256).write_bytes(0x42, 16);
+            ptr.add(pool.mapping.header).write_bytes(0x42, 16);
         }
         pool.mapping.state(0).store(READY, Ordering::Release);
     }

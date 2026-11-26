@@ -21,7 +21,8 @@ pub(crate) struct Reaper {
     worker: Option<Worker>,
     worker_failed: bool,
     process: Option<Arc<Process>>,
-    timeout: Duration,
+    timeout_ms: u32,
+    budget: SharedBudget,
     _lease: ImageLease,
     _permit: Arc<SessionPermit>,
 }
@@ -112,7 +113,8 @@ impl Reaper {
             }),
             worker_failed: false,
             process: None,
-            timeout: Duration::from_secs(5),
+            timeout_ms: 5000,
+            budget: budget.clone(),
             _lease: lease,
             _permit: permit,
         })
@@ -124,6 +126,12 @@ impl Reaper {
         self.worker = Some(worker);
     }
     pub(crate) fn launch(&mut self, launch: Launch, timeout: Duration) -> io::Result<Arc<Process>> {
+        let timeout_ms = u32::try_from(timeout.as_millis()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CEF shutdown timeout exceeds u32 milliseconds",
+            )
+        })?;
         let (reply, receive) = mpsc::sync_channel(1);
         self.send
             .take()
@@ -133,7 +141,7 @@ impl Reaper {
         let process = receive
             .recv()
             .map_err(|_| io::Error::other("reaper failed during launch"))??;
-        self.timeout = timeout;
+        self.timeout_ms = timeout_ms;
         self.process = Some(process.clone());
         Ok(process)
     }
@@ -172,7 +180,9 @@ fn reaper_failure() -> io::Error {
 impl Drop for Reaper {
     fn drop(&mut self) {
         if let Some(process) = &self.process {
-            process.stop(self.timeout);
+            process.stop(Duration::from_millis(
+                self.budget.shutdown_timeout_ms(self.timeout_ms) as u64,
+            ));
         }
         // Dropping an unlaunched sender wakes the thread without a child.
         self.send.take();

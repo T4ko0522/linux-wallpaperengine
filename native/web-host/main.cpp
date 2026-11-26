@@ -1,13 +1,18 @@
+#include "api.h"
 #include "assets.h"
 #include "image_pool.h"
 #include "include/cef_app.h"
 #include "include/cef_audio_handler.h"
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
+#include "include/cef_devtools_message_observer.h"
 #include "include/cef_parser.h"
 #include "include/cef_permission_handler.h"
+#include "include/cef_render_process_handler.h"
 #include "include/cef_resource_handler.h"
 #include "include/cef_scheme.h"
+#include "include/cef_v8.h"
+#include "include/cef_values.h"
 #include "pcm.h"
 #include "supervisor.h"
 #include <algorithm>
@@ -262,8 +267,17 @@ private:
     std::shared_ptr<web_host::AssetRoot> root_;
     IMPLEMENT_REFCOUNTING (Factory);
 };
-class App final : public CefApp {
+class App final : public CefApp, public CefRenderProcessHandler {
 public:
+    CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler () override { return this; }
+    void OnContextCreated (CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, CefRefPtr<CefV8Context> context) override {
+	if (!frame->IsMain ()) {
+	    return;
+	}
+	CefRefPtr<CefV8Value> result;
+	CefRefPtr<CefV8Exception> exception;
+	context->Eval (web_host::api, frame->GetURL (), 1, result, exception);
+    }
     void OnRegisterCustomSchemes (CefRawPtr<CefSchemeRegistrar> registrar) override {
 	registrar->AddCustomScheme (
 	    "wp", CEF_SCHEME_OPTION_STANDARD | CEF_SCHEME_OPTION_SECURE | CEF_SCHEME_OPTION_FETCH_ENABLED
@@ -290,14 +304,15 @@ class Client final : public CefClient,
 		     public CefRenderHandler,
 		     public CefLifeSpanHandler,
 		     public CefLoadHandler,
+		     public CefDevToolsMessageObserver,
 		     public CefPermissionHandler {
 public:
     Client (
 	web_host::ImagePool& images, Channel& channel, std::shared_ptr<web_host::Pcm> pcm, uint32_t width,
-	uint32_t height, Json properties
+	uint32_t height, Json properties, int fps
     ) :
 	images_ (images), channel_ (channel), pcm_ (std::move (pcm)), width_ (width), height_ (height),
-	properties_ (std::move (properties)) { }
+	properties_ (std::move (properties)), fps_ (fps) { }
     CefRefPtr<CefAudioHandler> GetAudioHandler () override { return this; }
     CefRefPtr<CefRenderHandler> GetRenderHandler () override { return this; }
     CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler () override { return this; }
@@ -347,6 +362,10 @@ public:
 	    return;
 	}
 	repaint_pending_ = !images_.publish (buffer, width, height, generation_);
+	if (!repaint_pending_ && !first_frame_) {
+	    first_frame_ = true;
+	    applyPause ();
+	}
     }
     bool OnBeforePopup (
 	CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, int, const CefString&, const CefString&, WindowOpenDisposition,
@@ -355,17 +374,45 @@ public:
     ) override {
 	return true;
     }
-    void OnAfterCreated (CefRefPtr<CefBrowser> browser) override { browser_ = browser; }
+    void OnAfterCreated (CefRefPtr<CefBrowser> browser) override {
+	browser_ = browser;
+	devtools_ = browser_->GetHost ()->AddDevToolsMessageObserver (this);
+    }
+    void
+    OnDevToolsMethodResult (CefRefPtr<CefBrowser>, int id, bool success, const void* result, size_t size) override {
+	if (id != initialization_ || closing_) {
+	    return;
+	}
+	initialization_ = 0;
+	const auto* bytes = static_cast<const char*> (result);
+	const auto value = Json::parse (bytes, bytes + size);
+	if (!success || value.contains ("exceptionDetails")) {
+	    channel_.send ({ { "event", "error" }, { "message", "Web initialization failed" } });
+	    close ();
+	    return;
+	}
+	if (!pending_properties_.empty ()) {
+	    const auto changed = std::exchange (pending_properties_, Json::object ());
+	    initializePage (changed, false);
+	    return;
+	}
+	loaded_ = true;
+	browser_->GetHost ()->Invalidate (PET_VIEW);
+	channel_.send ({ { "event", "loaded" } });
+    }
     void OnBeforeClose (CefRefPtr<CefBrowser>) override {
 	if (stop_requested_) {
 	    pcm_->beginClose ();
 	}
+	devtools_ = nullptr;
 	browser_ = nullptr;
 	closed_ = true;
     }
     void OnLoadStart (CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, TransitionType) override {
 	if (frame->IsMain ()) {
 	    loaded_ = false;
+	    initialization_ = 0;
+	    first_frame_ = false;
 	    channel_.send ({ { "event", "loading" } });
 	}
     }
@@ -378,10 +425,8 @@ public:
 	    return;
 	}
 	pcm_->traceLoaded ();
-	apply ();
-	loaded_ = true;
-	browser->GetHost ()->Invalidate (PET_VIEW);
-	channel_.send ({ { "event", "loaded" } });
+	pending_properties_.clear ();
+	initializePage (properties_, true);
     }
     void OnLoadError (
 	CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, ErrorCode code, const CefString&, const CefString&
@@ -412,14 +457,47 @@ public:
 	    browser_->GetHost ()->WasResized ();
 	    browser_->GetHost ()->Invalidate (PET_VIEW);
 	} else if (op == "reload") {
+	    if (pause_applied_) {
+		lifecycle (false);
+		pause_applied_ = false;
+		browser_->GetHost ()->WasHidden (false);
+	    }
 	    browser_->Reload ();
+	} else if (op == "pause") {
+	    if (!value.contains ("paused") || !value["paused"].is_boolean ()) {
+		throw std::runtime_error ("invalid pause state");
+	    }
+	    paused_ = value["paused"].get<bool> ();
+	    browser_->GetHost ()->SetAudioMuted (paused_);
+	    applyPause ();
 	} else if (op == "properties") {
 	    if (!value.contains ("properties") || !value["properties"].is_object ()) {
 		throw std::runtime_error ("invalid properties");
 	    }
-	    properties_ = value["properties"];
-	    if (loaded_) {
-		apply ();
+	    properties_.update (value["properties"]);
+	    if (loaded_ && !pause_applied_) {
+		apply (value["properties"]);
+	    } else {
+		pending_properties_.update (value["properties"]);
+	    }
+	} else if (op == "environment") {
+	    if (!value.contains ("environment") || !value["environment"].is_object ()) {
+		throw std::runtime_error ("invalid environment");
+	    }
+	    auto update = value["environment"];
+	    if (update.contains ("media")) {
+		if (!update["media"].is_object ()) {
+		    throw std::runtime_error ("invalid media environment");
+		}
+		if (!environment_.contains ("media")) {
+		    environment_["media"] = Json::object ();
+		}
+		environment_["media"].update (update["media"]);
+		update.erase ("media");
+	    }
+	    environment_.update (update);
+	    if (loaded_ && !pause_applied_) {
+		dispatchEnvironment ();
 	    }
 	} else if (op == "pointer") {
 	    if (!value.contains ("x") || !value.contains ("y") || !value["x"].is_number_integer ()
@@ -433,16 +511,22 @@ public:
 	    CefMouseEvent event;
 	    event.x = std::clamp<int64_t> (x, 0, width_ - 1);
 	    event.y = std::clamp<int64_t> (y, 0, height_ - 1);
+	    event.modifiers = mouse_buttons_;
 	    if (value.contains ("button") && !value["button"].is_null ()) {
 		auto button = integer (value, "button", 2);
 		if (!value.contains ("down") || !value["down"].is_boolean ()) {
 		    throw std::runtime_error ("pointer down invalid");
 		}
+		const std::array<uint32_t, 3> flags { EVENTFLAG_LEFT_MOUSE_BUTTON, EVENTFLAG_MIDDLE_MOUSE_BUTTON,
+						      EVENTFLAG_RIGHT_MOUSE_BUTTON };
+		const bool down = value["down"].get<bool> ();
+		mouse_buttons_ = down ? mouse_buttons_ | flags[button] : mouse_buttons_ & ~flags[button];
+		event.modifiers = mouse_buttons_;
 		browser_->GetHost ()->SendMouseClickEvent (
-		    event, static_cast<cef_mouse_button_type_t> (button), !value["down"].get<bool> (), 1
+		    event, static_cast<cef_mouse_button_type_t> (button), !down, 1
 		);
 	    } else {
-		browser_->GetHost ()->SendMouseMoveEvent (event, false);
+		browser_->GetHost ()->SendMouseMoveEvent (event, value.value ("leave", false));
 	    }
 	} else {
 	    throw std::runtime_error ("unknown control operation");
@@ -460,14 +544,87 @@ public:
     bool closed () const { return closed_; }
 
 private:
+    void lifecycle (bool paused) {
+	auto params = CefDictionaryValue::Create ();
+	params->SetString ("state", paused ? "frozen" : "active");
+	if (!browser_->GetHost ()->ExecuteDevToolsMethod (0, "Page.setWebLifecycleState", params)) {
+	    throw std::runtime_error ("cannot update Web lifecycle");
+	}
+    }
+    void pauseCallback (bool paused) {
+	auto params = CefDictionaryValue::Create ();
+	params->SetString (
+	    "expression",
+	    std::string (
+		"(()=>{if(location.protocol+'//'+location.host!=='wp://root')return;const "
+		"p=window.wallpaperPropertyListener;if(typeof p?.setPaused==='function')p.setPaused("
+	    ) + (paused ? "true" : "false")
+		+ ");})();"
+	);
+	browser_->GetHost ()->ExecuteDevToolsMethod (0, "Runtime.evaluate", params);
+    }
+    void applyPause () {
+	if (!loaded_ || !first_frame_ || paused_ == pause_applied_) {
+	    return;
+	}
+	if (paused_) {
+	    pauseCallback (true);
+	}
+	lifecycle (paused_);
+	browser_->GetHost ()->WasHidden (paused_);
+	pause_applied_ = paused_;
+	if (!paused_) {
+	    pauseCallback (false);
+	    if (!pending_properties_.empty ()) {
+		apply (pending_properties_);
+		pending_properties_.clear ();
+	    }
+	    dispatchEnvironment ();
+	    browser_->GetHost ()->Invalidate (PET_VIEW);
+	}
+    }
     void close () {
 	if (!closing_) {
+	    if (pause_applied_) {
+		lifecycle (false);
+		pause_applied_ = false;
+	    }
 	    closing_ = true;
 	    browser_->GetHost ()->CloseBrowser (true);
 	}
     }
-    void apply () {
-	const auto literal = Json (properties_.dump (-1, ' ', true)).dump (-1, ' ', true);
+    void dispatchEnvironment () {
+	const auto literal = Json (environment_.dump (-1, ' ', true)).dump (-1, ' ', true);
+	browser_->GetMainFrame ()->ExecuteJavaScript (
+	    "(()=>{if(location.protocol+'//'+location.host!=='wp://"
+	    "root')return;window.__wallpaperEngineDispatch?.(JSON.parse("
+		+ literal + "));})();",
+	    browser_->GetMainFrame ()->GetURL (), 1
+	);
+    }
+    void initializePage (const Json& values, bool initial) {
+	const auto properties = Json (values.dump (-1, ' ', true)).dump (-1, ' ', true);
+	const auto environment = Json (environment_.dump (-1, ' ', true)).dump (-1, ' ', true);
+	std::string expression = "(()=>{if(location.protocol+'//'+location.host!=='wp://root')return;const "
+				 "p=window.wallpaperPropertyListener;";
+	if (initial) {
+	    expression += "try{if(typeof p?.applyGeneralProperties==='function')p.applyGeneralProperties({fps:"
+		+ std::to_string (fps_) + "});}catch(e){console.error(e)}";
+	}
+	expression += "try{if(typeof p?.applyUserProperties==='function')p.applyUserProperties(JSON.parse(" + properties
+	    + "));}catch(e){console.error(e)}"
+	      "window.__wallpaperEngineDispatch?.(JSON.parse("
+	    + environment + "));return window.__wallpaperEngineReady();})()";
+	auto params = CefDictionaryValue::Create ();
+	params->SetString ("expression", expression);
+	params->SetBool ("awaitPromise", true);
+	initialization_ = browser_->GetHost ()->ExecuteDevToolsMethod (0, "Runtime.evaluate", params);
+	if (!initialization_) {
+	    throw std::runtime_error ("cannot initialize Web frame");
+	}
+    }
+    void apply (const Json& properties) {
+	const auto literal = Json (properties.dump (-1, ' ', true)).dump (-1, ' ', true);
 	browser_->GetMainFrame ()->ExecuteJavaScript (
 	    "(()=>{if(location.protocol+'//'+location.host!=='wp://root')return;const "
 	    "p=window.wallpaperPropertyListener;if(typeof "
@@ -482,7 +639,14 @@ private:
     uint32_t width_, height_;
     uint64_t generation_ = 1;
     Json properties_;
+    Json environment_ = Json::object ();
+    Json pending_properties_ = Json::object ();
+    bool paused_ = false, pause_applied_ = false, first_frame_ = false;
+    int fps_;
+    uint32_t mouse_buttons_ = 0;
     CefRefPtr<CefBrowser> browser_;
+    CefRefPtr<CefRegistration> devtools_;
+    int initialization_ = 0;
     bool loaded_ = false, closing_ = false, closed_ = false, repaint_pending_ = false, stop_requested_ = false;
     IMPLEMENT_REFCOUNTING (Client);
 };
@@ -533,7 +697,7 @@ int worker (int argc, char** argv) {
     }
     auto context = CefRequestContext::CreateContext (CefRequestContextSettings (), nullptr);
     context->RegisterSchemeHandlerFactory ("wp", "root", new Factory (root));
-    CefRefPtr<Client> client = new Client (images, channel, pcm, width, height, (*init)["properties"]);
+    CefRefPtr<Client> client = new Client (images, channel, pcm, width, height, (*init)["properties"], fps);
     CefWindowInfo window;
     window.SetAsWindowless (0);
     CefBrowserSettings browser_settings;

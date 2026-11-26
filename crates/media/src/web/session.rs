@@ -110,6 +110,7 @@ pub struct Session {
     stopping: bool,
     complete: bool,
     timeout_ms: u32,
+    budget: SharedBudget,
     loaded: bool,
     ready: bool,
     failure: Option<String>,
@@ -200,6 +201,7 @@ impl Session {
             stopping: false,
             complete: false,
             timeout_ms,
+            budget,
             loaded: false,
             ready: false,
             failure: None,
@@ -246,11 +248,20 @@ impl Session {
         self.loaded = false;
         Ok(())
     }
+    pub fn set_paused(&mut self, paused: bool) -> io::Result<()> {
+        self.enqueue(json!({"op":"pause", "paused":paused}))
+    }
     pub fn set_properties(&mut self, properties: Value) -> io::Result<()> {
         if !properties.is_object() {
             return Err(invalid("properties must be an object"));
         }
         self.enqueue(json!({"op":"properties","properties":properties}))
+    }
+    pub fn set_environment(&mut self, environment: Value) -> io::Result<()> {
+        if !environment.is_object() {
+            return Err(invalid("environment must be an object"));
+        }
+        self.enqueue(json!({"op":"environment", "environment":environment}))
     }
     /// Coordinates are in view pixels; button is 0=left, 1=middle, 2=right.
     pub fn pointer(&mut self, x: i32, y: i32, button: Option<(u8, bool)>) -> io::Result<()> {
@@ -258,6 +269,9 @@ impl Session {
             return Err(invalid("invalid pointer button"));
         }
         self.enqueue(json!({"op":"pointer", "x":x,"y":y,"button":button.map(|b| b.0),"down":button.map(|b| b.1)}))
+    }
+    pub fn pointer_leave(&mut self, x: i32, y: i32) -> io::Result<()> {
+        self.enqueue(json!({"op":"pointer", "x":x, "y":y, "leave":true}))
     }
     fn enqueue(&mut self, value: Value) -> io::Result<()> {
         if self.stopping {
@@ -273,13 +287,20 @@ impl Session {
         self.outgoing.extend(bytes);
         Ok(())
     }
-    pub fn request_stop(&mut self) -> io::Result<()> {
+    fn begin_stop(&mut self) -> bool {
         if self.stopping {
-            return Ok(());
+            return false;
         }
+        self.timeout_ms = self.budget.shutdown_timeout_ms(self.timeout_ms);
         self.stopping = true;
         if let Some(process) = &self.process {
             process.stop(Duration::from_millis(self.timeout_ms as u64));
+        }
+        true
+    }
+    pub fn request_stop(&mut self) -> io::Result<()> {
+        if !self.begin_stop() {
+            return Ok(());
         }
         self.loaded = false;
         self.supervisor_out.push_back(b'S');
@@ -302,10 +323,7 @@ impl Session {
         let result = self.poll_inner();
         if let Err(error) = &result {
             self.failure.get_or_insert_with(|| error.to_string());
-            self.stopping = true;
-            if let Some(process) = &self.process {
-                process.stop(Duration::from_millis(self.timeout_ms as u64));
-            }
+            self.begin_stop();
             // Half-close requests forced cleanup while retaining the completion proof from the supervisor.
             self.control.take();
             self.supervisor_out.clear();
@@ -628,6 +646,60 @@ fn read_available(stream: &mut UnixStream, buffer: &mut Vec<u8>, limit: usize) -
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn shutdown_timeout_updates_live_sessions_and_latches_the_first_stop() {
+        let budget = SharedBudget::default();
+        assert_eq!(
+            budget.shutdown_timeout_ms(15),
+            15,
+            "creation settings apply before an owner policy"
+        );
+        let (control, _worker) = UnixStream::pair().unwrap();
+        let (supervision, mut supervisor) = UnixStream::pair().unwrap();
+        let mut session = Session {
+            control: Some(control),
+            supervision: Some(supervision),
+            process: None,
+            pool: None,
+            pcm: None,
+            pcm_status: PcmStatus::default(),
+            reaper: None,
+            extent: Extent::new(2, 2).unwrap(),
+            generation: 1,
+            outgoing: VecDeque::new(),
+            supervisor_out: VecDeque::new(),
+            incoming: Vec::new(),
+            status: Vec::new(),
+            worker_pid: None,
+            report: None,
+            stopping: false,
+            complete: false,
+            timeout_ms: 5000,
+            loaded: true,
+            ready: true,
+            failure: None,
+            budget: budget.clone(),
+        };
+        budget.set_shutdown_timeout_ms(777);
+        session.request_stop().unwrap();
+        let mut command = [0; 5];
+        supervisor.read_exact(&mut command).unwrap();
+        assert_eq!(command[0], b'S');
+        assert_eq!(u32::from_le_bytes(command[1..].try_into().unwrap()), 777);
+        budget.set_shutdown_timeout_ms(10);
+        session.request_stop().unwrap();
+        assert_eq!(session.timeout_ms, 777, "a started stop keeps its policy");
+        supervisor.set_nonblocking(true).unwrap();
+        assert_eq!(
+            supervisor.read(&mut command).unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            budget.shutdown_timeout_ms(5000),
+            10,
+            "new stops use the latest policy"
+        );
+    }
     #[test]
     fn early_spawn_failure_returns_only_its_reservations() {
         let budget = SharedBudget::default();
