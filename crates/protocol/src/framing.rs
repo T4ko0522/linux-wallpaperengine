@@ -3,17 +3,42 @@ use std::io::{ErrorKind, Read, Write};
 
 /// Incremental parser retaining at most one bounded frame. After an error,
 /// close the connection; the decoder deliberately cannot recover by guessing.
-#[derive(Default)]
 pub struct Decoder {
     prefix: [u8; 4],
     prefix_len: usize,
     body: Vec<u8>,
     expected: Option<usize>,
     poisoned: bool,
+    body_limit: usize,
+    frame_limit: usize,
+}
+impl Default for Decoder {
+    fn default() -> Self {
+        Self {
+            prefix: [0; 4],
+            prefix_len: 0,
+            body: Vec::new(),
+            expected: None,
+            poisoned: false,
+            body_limit: MAX_BODY_BYTES,
+            frame_limit: MAX_BODY_BYTES,
+        }
+    }
 }
 impl Decoder {
     pub fn new() -> Self {
         Self::default()
+    }
+    /// Changes the limit for frames whose first prefix byte has not arrived.
+    /// A partially read prefix or body retains its original limit.
+    pub fn set_body_limit(&mut self, bytes: usize) -> Result<(), Error> {
+        if bytes == 0 || bytes > MAX_BODY_BYTES {
+            return Err(Error::Invalid(
+                "body limit must be between 1 byte and 1 MiB",
+            ));
+        }
+        self.body_limit = bytes;
+        Ok(())
     }
     /// Consumes up to one frame. Process the returned message before feeding
     /// the unconsumed suffix. Empty input is not EOF; call `finish` for EOF.
@@ -31,6 +56,9 @@ impl Decoder {
     fn feed_inner(&mut self, input: &[u8]) -> Result<(usize, Option<ValidatedMessage>), Error> {
         let mut consumed = 0;
         if self.expected.is_none() {
+            if self.prefix_len == 0 && !input.is_empty() {
+                self.frame_limit = self.body_limit;
+            }
             let count = (4 - self.prefix_len).min(input.len());
             self.prefix[self.prefix_len..self.prefix_len + count].copy_from_slice(&input[..count]);
             self.prefix_len += count;
@@ -41,6 +69,9 @@ impl Decoder {
             let length = u32::from_be_bytes(self.prefix) as usize;
             if length > MAX_BODY_BYTES {
                 return Err(Error::Oversized(length));
+            }
+            if length > self.frame_limit {
+                return Err(Error::Invalid("frame exceeds configured body limit"));
             }
             self.expected = Some(length);
         }

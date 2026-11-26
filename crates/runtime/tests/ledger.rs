@@ -35,6 +35,67 @@ fn success() -> TerminalOutcome {
         },
     }
 }
+
+#[test]
+fn dynamic_admission_limits_keep_pending_work_results_and_execution_marks() {
+    let clock = Clock::default();
+    let mut runtime = Ledger::new(BootId::new("boot").unwrap(), clock.clone());
+    let lease = runtime.acquire_client().unwrap();
+    let first = request(&lease, "first", resume());
+    let second = request(&lease, "second", resume());
+    let first_key = runtime.submit(first.clone()).unwrap();
+    let second_key = runtime.submit(second.clone()).unwrap();
+    runtime.configure_admission(1, 1, 100).unwrap();
+
+    assert_eq!(runtime.submit(first.clone()).unwrap(), first_key);
+    assert_eq!(runtime.submit(second.clone()).unwrap(), second_key);
+    assert_eq!(
+        runtime.submit(request(&lease, "third", resume())),
+        Err(ErrorCode::CapacityExceeded)
+    );
+    for expected in [&first_key, &second_key] {
+        let work = runtime.next_dispatch().unwrap();
+        assert_eq!(&work.key, expected);
+        assert!(runtime.complete(&work.token, success()).is_some());
+        assert_eq!(
+            runtime.result(expected),
+            ResultState::Terminal { outcome: success() }
+        );
+    }
+    assert!(runtime.next_dispatch().is_none());
+    assert_eq!(runtime.submit(first).unwrap(), first_key);
+    assert_eq!(runtime.submit(second).unwrap(), second_key);
+    assert!(runtime.next_dispatch().is_none());
+
+    runtime.configure_admission(1, 4, 100).unwrap();
+    runtime.submit(request(&lease, "third", resume())).unwrap();
+    assert_eq!(
+        runtime.submit(request(&lease, "fourth", resume())),
+        Err(ErrorCode::CapacityExceeded)
+    );
+}
+
+#[test]
+fn lease_duration_changes_apply_only_to_newly_issued_clients() {
+    let clock = Clock::default();
+    let mut runtime = Ledger::new(BootId::new("boot").unwrap(), clock.clone());
+    let original = runtime.acquire_client().unwrap();
+    runtime.configure_admission(64, 4096, 100).unwrap();
+    let short = runtime.acquire_client().unwrap();
+    assert_eq!(short.expires_at, BootTimeMs(100));
+    assert_eq!(original.expires_at, BootTimeMs(600_000));
+    clock.0.set(101);
+    assert_eq!(
+        runtime.submit(request(&short, "expired", resume())),
+        Err(ErrorCode::ClientExpired)
+    );
+    assert!(
+        runtime
+            .submit(request(&original, "existing", resume()))
+            .is_ok()
+    );
+}
+
 #[test]
 fn retransmission_dispatches_once_and_completion_is_final() {
     let mut runtime = Ledger::new(BootId::new("boot").unwrap(), Clock::default());

@@ -204,6 +204,23 @@ impl<C: MonotonicClock> Ledger<C> {
             result_bytes: 0,
         }
     }
+    /// Apply admission settings without changing accepted work, retained
+    /// execution marks/results, or the expiry of already issued client leases.
+    /// Lower bounds reject new admissions until existing usage falls below them.
+    pub fn configure_admission(
+        &mut self,
+        queued: usize,
+        history: usize,
+        lease_ms: u64,
+    ) -> Result<(), ErrorCode> {
+        if queued == 0 || history == 0 || lease_ms == 0 {
+            return Err(ErrorCode::InvalidArgument);
+        }
+        self.limits.queued = queued;
+        self.limits.history = history;
+        self.limits.lease_ms = lease_ms;
+        Ok(())
+    }
     fn prune(&mut self) {
         let now = self.clock.now();
         self.clients.retain(|_, expires| *expires > now);

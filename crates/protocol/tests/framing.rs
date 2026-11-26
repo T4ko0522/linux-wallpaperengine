@@ -26,6 +26,30 @@ fn every_split_and_consecutive_frames_preserve_message_boundaries() {
 }
 
 #[test]
+fn changing_body_limit_preserves_started_frames_and_limits_the_next_frame() {
+    let message = decode(STATUS).unwrap();
+    let frame = encode(&message).unwrap();
+    for split in 1..frame.len() {
+        let mut decoder = Decoder::new();
+        decoder.feed(&frame[..split]).unwrap();
+        decoder.set_body_limit(STATUS.len() - 1).unwrap();
+        assert_eq!(
+            decoder.feed(&frame[split..]).unwrap().1,
+            Some(message.clone())
+        );
+        assert!(decoder.feed(&frame[..4]).is_err());
+        assert!(matches!(decoder.feed(&[]), Err(Error::Poisoned)));
+    }
+    let mut decoder = Decoder::new();
+    decoder.set_body_limit(STATUS.len()).unwrap();
+    assert_eq!(decoder.feed(&frame).unwrap().1, Some(message.clone()));
+    decoder.set_body_limit(MAX_BODY_BYTES).unwrap();
+    assert_eq!(decoder.feed(&frame).unwrap().1, Some(message));
+    assert!(decoder.set_body_limit(0).is_err());
+    assert!(decoder.set_body_limit(MAX_BODY_BYTES + 1).is_err());
+}
+
+#[test]
 fn eof_distinguishes_clean_close_from_short_prefix_or_body() {
     let frame = encode(&decode(STATUS).unwrap()).unwrap();
     assert!(read_message(&mut Cursor::new([])).unwrap().is_none());
