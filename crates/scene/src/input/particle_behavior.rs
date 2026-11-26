@@ -43,7 +43,7 @@ pub enum ParticleInitializer {
         control_point: UserSetting,
         count: UserSetting,
         speed_min: UserSetting,
-        speed_max: UserSetting,
+        speed_max: Box<UserSetting>,
     },
 }
 
@@ -123,7 +123,7 @@ pub enum ParticleOperator {
         scale_max: UserSetting,
         phase_min: UserSetting,
         phase_max: UserSetting,
-        mask: UserSetting,
+        mask: Box<UserSetting>,
     },
 }
 
@@ -221,7 +221,7 @@ pub(super) fn parse_initializer(
             control_point: data.setting("controlpoint", SettingValue::Int(0))?,
             count: data.setting("count", SettingValue::Int(1))?,
             speed_min: data.setting("speedmin", SettingValue::Vec3(Vec3::ZERO))?,
-            speed_max: data.setting("speedmax", SettingValue::Vec3(Vec3::splat(100.0)))?,
+            speed_max: Box::new(data.setting("speedmax", SettingValue::Vec3(Vec3::splat(100.0)))?),
         },
         _ => return Ok(None),
     };
@@ -338,7 +338,7 @@ pub(super) fn parse_operator(
             scale_max: data.setting("scalemax", SettingValue::Float(10.0))?,
             phase_min: data.setting("phasemin", SettingValue::Float(0.0))?,
             phase_max: data.setting("phasemax", SettingValue::Float(TAU))?,
-            mask: data.setting("mask", SettingValue::Vec3(Vec3::new(1.0, 1.0, 0.0)))?,
+            mask: Box::new(data.setting("mask", SettingValue::Vec3(Vec3::new(1.0, 1.0, 0.0)))?),
         },
         _ => return Ok(None),
     };
