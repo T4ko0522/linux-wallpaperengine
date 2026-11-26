@@ -566,7 +566,7 @@ namespace {
 	return descriptor.puppet ? descriptor.puppet->vertexCount : 0;
     }
 
-    FrameObject readFrameRow (Reader& reader, size_t slot, const ObjectLayout& descriptor) {
+    template <bool Validate> FrameObject readFrameRow (Reader& reader, size_t slot, const ObjectLayout& descriptor) {
 	const auto actualSlot = reader.unsignedValue<uint32_t> ();
 	const auto id = reader.i32 ();
 	const auto origin = reader.vec3 ();
@@ -575,11 +575,13 @@ namespace {
 	const auto flags = reader.take (4);
 	const auto count = reader.unsignedValue<uint32_t> ();
 	const auto alpha = reader.f32 ();
-	if (actualSlot != slot || id != descriptor.id || flags[0] > 1
-	    || flags[1] != static_cast<uint8_t> (descriptor.puppet.has_value ()) || flags[2] != 0 || flags[3] != 0
-	    || count != vertexCount (descriptor) || !finite (origin) || !finite (scale) || !std::isfinite (angle)
-	    || !std::isfinite (alpha)) {
-	    throw std::runtime_error ("invalid evaluation frame object at slot " + std::to_string (slot));
+	if constexpr (Validate) {
+	    if (actualSlot != slot || id != descriptor.id || flags[0] > 1
+		|| flags[1] != static_cast<uint8_t> (descriptor.puppet.has_value ()) || flags[2] != 0 || flags[3] != 0
+		|| count != vertexCount (descriptor) || !finite (origin) || !finite (scale) || !std::isfinite (angle)
+		|| !std::isfinite (alpha)) {
+		throw std::runtime_error ("invalid evaluation frame object at slot " + std::to_string (slot));
+	    }
 	}
 	return { id, origin, scale, angle, flags[0] == 1, {}, alpha };
     }
@@ -2020,7 +2022,7 @@ EvaluatedFrame decodeFrame (
     auto checked = reader;
     for (size_t slot = 0; slot < count; ++slot) {
 	const auto& descriptor = layout.objects ()[slot];
-	readFrameRow (checked, slot, descriptor);
+	readFrameRow<true> (checked, slot, descriptor);
 	for (size_t vertex = 0; vertex < vertexCount (descriptor); ++vertex) {
 	    const auto position = checked.vec3 ();
 	    if (!finite (position) || position.z != 0.0f) {
@@ -2050,7 +2052,7 @@ EvaluatedFrame decodeFrame (
     frame.objects.reserve (count);
     for (size_t slot = 0; slot < count; ++slot) {
 	const auto& descriptor = layout.objects ()[slot];
-	auto object = readFrameRow (reader, slot, descriptor);
+	auto object = readFrameRow<false> (reader, slot, descriptor);
 	const auto vertices = vertexCount (descriptor);
 	object.positions.reserve (vertices);
 	for (size_t vertex = 0; vertex < vertices; ++vertex) {
