@@ -99,8 +99,12 @@ impl FrameGate {
     }
 }
 
+mod pointer;
+pub use pointer::PointerInput;
 mod client;
+mod fullscreen;
 pub use client::{Event, Output, OutputKey};
+pub use smithay_client_toolkit::shell::wlr_layer::Layer;
 mod egl;
 mod host;
 pub use host::{GpuResources, RenderContext, WaylandHost};

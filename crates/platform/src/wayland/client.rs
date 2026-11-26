@@ -68,6 +68,8 @@ pub(crate) struct Surface {
     pub retired: bool,
     pub configuration: SurfaceConfiguration,
     pub requested: Option<(u32, u32)>,
+    pub current_layer: Layer,
+    pub pointer: super::pointer::PointerQueue,
 }
 pub(crate) struct Client {
     registry: RegistryState,
@@ -79,8 +81,10 @@ pub(crate) struct Client {
     pointers: Vec<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
     pub events: Vec<Event>,
     pub presentation: Presentation,
+    pub(super) fullscreen: super::fullscreen::Fullscreen,
     pub advertised: Vec<(String, u32)>,
     fps: u32,
+    input_sequence: u64,
 }
 impl Client {
     pub fn connect(fps: u32) -> Result<(Connection, EventQueue<Self>, Self)> {
@@ -112,7 +116,9 @@ impl Client {
             shell: LayerShell::bind(&globals, &qh)?,
             surfaces: BTreeMap::new(),
             pointers: vec![],
+            input_sequence: 0,
             events: vec![],
+            fullscreen: super::fullscreen::Fullscreen::new(&globals, &qh),
             presentation: Presentation::new(globals),
             advertised,
             fps,
@@ -191,6 +197,8 @@ impl Client {
                 retired: false,
                 configuration: SurfaceConfiguration::default(),
                 requested,
+                current_layer: Layer::Background,
+                pointer: super::pointer::PointerQueue::default(),
             },
         );
         Ok(key)
@@ -205,6 +213,32 @@ impl Client {
         self.presentation
             .request(key, token, &surface.output, surface.layer.wl_surface(), qh)
     }
+    pub fn validate_layer(&self, layer: Layer) -> Result<()> {
+        if layer != Layer::Background
+            && !self
+                .advertised
+                .iter()
+                .any(|(name, version)| name == "zwlr_layer_shell_v1" && *version >= 2)
+        {
+            return Err("changing output layers requires zwlr_layer_shell_v1 v2".into());
+        }
+        Ok(())
+    }
+    pub fn set_layer(&mut self, key: OutputKey, layer: Layer) -> Result<()> {
+        self.validate_layer(layer)?;
+        let surface = self
+            .surfaces
+            .get_mut(&key)
+            .filter(|surface| !surface.retired)
+            .ok_or("output is absent or retired")?;
+        if surface.current_layer != layer {
+            surface.layer.set_layer(layer);
+            surface.layer.commit();
+            surface.current_layer = layer;
+        }
+        Ok(())
+    }
+
     pub fn retire(&mut self, key: OutputKey) {
         if let Some(s) = self.surfaces.get_mut(&key) {
             if s.retired {
@@ -455,6 +489,10 @@ impl SeatHandler for Client {
 }
 impl Client {
     fn remove_pointer(&mut self, seat: &wl_seat::WlSeat) {
+        self.input_sequence = self.input_sequence.saturating_add(1);
+        for surface in self.surfaces.values_mut() {
+            surface.pointer.release(self.input_sequence);
+        }
         self.pointers.retain(|(s, p)| {
             if s == seat {
                 if p.version() >= 3 {
@@ -477,6 +515,20 @@ impl PointerHandler for Client {
     ) {
         for event in events {
             if let Some(output) = self.key(&event.surface) {
+                let button = match event.kind {
+                    PointerEventKind::Press { button, .. } => Some((button, true)),
+                    PointerEventKind::Release { button, .. } => Some((button, false)),
+                    _ => None,
+                };
+                self.input_sequence = self.input_sequence.saturating_add(1);
+                if let Some(surface) = self.surfaces.get_mut(&output) {
+                    surface.pointer.push(
+                        self.input_sequence,
+                        event.position,
+                        !matches!(event.kind, PointerEventKind::Leave { .. }),
+                        button,
+                    );
+                }
                 self.events.push(Event::Input {
                     output,
                     position: event.position,
@@ -496,7 +548,7 @@ impl ProvidesRegistryState for Client {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry
     }
-    registry_handlers![OutputState, SeatState];
+    registry_handlers![OutputState, SeatState, super::fullscreen::Fullscreen];
 }
 
 #[cfg(test)]

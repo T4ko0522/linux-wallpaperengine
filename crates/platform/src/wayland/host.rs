@@ -91,11 +91,30 @@ impl<R: GpuResources> WaylandHost<R> {
             _thread: PhantomData,
         })
     }
+    pub fn fullscreen_supported(&self) -> bool {
+        self.client.fullscreen.supported()
+    }
+    pub fn fullscreen_pause_requested(
+        &self,
+        only_active: bool,
+        ignored_app_ids: &[String],
+    ) -> bool {
+        self.client
+            .fullscreen
+            .should_pause(only_active, ignored_app_ids)
+    }
     pub fn advertised_protocols(&self) -> &[(String, u32)] {
         &self.client.advertised
     }
     pub fn outputs(&self) -> Vec<smithay_client_toolkit::output::OutputInfo> {
         self.client.enumerate()
+    }
+    pub fn validate_layer(&self, layer: super::Layer) -> Result<()> {
+        self.client.validate_layer(layer)
+    }
+    pub fn set_layer(&mut self, key: OutputKey, layer: super::Layer) -> Result<()> {
+        self.client.set_layer(key, layer)?;
+        self.flush()
     }
     pub fn open_output(&mut self, name: &str) -> Result<OutputKey> {
         self.open(name, None)
@@ -166,6 +185,13 @@ impl<R: GpuResources> WaylandHost<R> {
         }
         self.flush()?;
         Ok(self.drain_events())
+    }
+    /// Consume this surface's input independently of other playback owners polling events.
+    pub fn take_pointer_input(&mut self, key: OutputKey) -> Vec<super::PointerInput> {
+        self.client
+            .surfaces
+            .get_mut(&key)
+            .map_or_else(Vec::new, |surface| surface.pointer.take())
     }
     /// Also available after a transport error so lifecycle notifications are not lost.
     pub fn drain_events(&mut self) -> Vec<Event> {
