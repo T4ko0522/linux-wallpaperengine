@@ -715,21 +715,22 @@ fn decode_input(
     let mut checked = reader;
     for (slot, descriptor) in layout.objects.iter().enumerate() {
         checkpoint(cancel)?;
-        checked.input_row(slot, descriptor)?;
+        checked.input_row::<true>(slot, descriptor)?;
         for layer in 0..descriptor.layer_additive.len() {
             checkpoint(cancel)?;
-            checked.input_layer(slot, layer)?;
+            checked.input_layer::<true>(slot, layer)?;
         }
     }
+    // The immutable packet has passed field validation before any allocation.
     let mut objects = reserve(count)?;
     for (slot, descriptor) in layout.objects.iter().enumerate() {
         checkpoint(cancel)?;
         let (local, origin_timeline_time, script_wrote_origin, object_tracks) =
-            reader.input_row(slot, descriptor)?;
+            reader.input_row::<false>(slot, descriptor)?;
         let mut layers = reserve(descriptor.layer_additive.len())?;
         for layer in 0..descriptor.layer_additive.len() {
             checkpoint(cancel)?;
-            layers.push(reader.input_layer(slot, layer)?);
+            layers.push(reader.input_layer::<false>(slot, layer)?);
         }
         objects.push(OwnedInputObject {
             local,
@@ -982,7 +983,7 @@ impl<'a> Reader<'a> {
         }
         Ok((transform, alpha))
     }
-    fn input_row(
+    fn input_row<const VALIDATE: bool>(
         &mut self,
         slot: usize,
         descriptor: &ObjectLayout,
@@ -1008,27 +1009,28 @@ impl<'a> Reader<'a> {
             angles,
             visible: visible == 1,
         };
-        if actual_slot != slot
-            || id != descriptor.id
-            || visible > 1
-            || has_time > 1
-            || script_wrote_origin > 1
-            || writes > 31
-            || !alpha.is_finite()
-            || !zoom.is_finite()
-            || [
-                scale_time,
-                angles_time,
-                visibility_time,
-                alpha_time,
-                zoom_time,
-            ]
-            .iter()
-            .any(|&time| time != -1.0 && validate_time(time).is_err())
-            || (has_time == 0 && timeline_time.to_bits() != 0)
-            || validate_time(timeline_time).is_err()
-            || count != descriptor.layer_additive.len()
-            || !finite_local(&local)
+        if VALIDATE
+            && (actual_slot != slot
+                || id != descriptor.id
+                || visible > 1
+                || has_time > 1
+                || script_wrote_origin > 1
+                || writes > 31
+                || !alpha.is_finite()
+                || !zoom.is_finite()
+                || [
+                    scale_time,
+                    angles_time,
+                    visibility_time,
+                    alpha_time,
+                    zoom_time,
+                ]
+                .iter()
+                .any(|&time| time != -1.0 && validate_time(time).is_err())
+                || (has_time == 0 && timeline_time.to_bits() != 0)
+                || validate_time(timeline_time).is_err()
+                || count != descriptor.layer_additive.len()
+                || !finite_local(&local))
         {
             return Err(TransportError::InvalidObject { slot });
         }
@@ -1053,7 +1055,7 @@ impl<'a> Reader<'a> {
         ))
     }
 
-    fn input_layer(
+    fn input_layer<const VALIDATE: bool>(
         &mut self,
         slot: usize,
         layer: usize,
@@ -1063,13 +1065,14 @@ impl<'a> Reader<'a> {
         let blend = self.f32()?;
         let [visible, has_clip_time, b, c] = self.take()?;
         let clip_time = self.f32()?;
-        if !rate.is_finite()
-            || !blend.is_finite()
-            || visible > 1
-            || has_clip_time > 1
-            || [b, c] != [0; 2]
-            || !clip_time.is_finite()
-            || (has_clip_time == 0 && clip_time != 0.0)
+        if VALIDATE
+            && (!rate.is_finite()
+                || !blend.is_finite()
+                || visible > 1
+                || has_clip_time > 1
+                || [b, c] != [0; 2]
+                || !clip_time.is_finite()
+                || (has_clip_time == 0 && clip_time != 0.0))
         {
             return Err(TransportError::InvalidLayer { slot, layer });
         }
