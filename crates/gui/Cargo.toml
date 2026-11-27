@@ -7,7 +7,7 @@ license-file.workspace = true
 
 [dependencies]
 gpui = { version = "=0.2.2", default-features = false, features = ["wayland", "x11"] }
-image = { version = "0.25", default-features = false }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 smallvec = "1"
 serde_json.workspace = true
 wallpaperengine-app = { path = "../app" }

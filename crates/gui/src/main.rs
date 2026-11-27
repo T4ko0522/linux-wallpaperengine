@@ -4,7 +4,7 @@ use controller::{Catalog, Preview, Project};
 use gpui::{
     App, Application, Bounds, Context, FontWeight, ObjectFit, PathPromptOptions, Render,
     RenderImage, SharedString, Task, Window, WindowBounds, WindowOptions, div, img, prelude::*, px,
-    rgb, size,
+    rgb, size, uniform_list,
 };
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 use wallpaperengine_protocol::{
@@ -12,12 +12,44 @@ use wallpaperengine_protocol::{
     RawProperty,
 };
 
-const CANVAS: u32 = 0x19242c;
-const SIDEBAR: u32 = 0x121a20;
-const INK: u32 = 0xe6edf1;
-const MUTED: u32 = 0xaabcc7;
-const SELECTED: u32 = 0x345064;
-const ACTION: u32 = 0x287787;
+const CANVAS: u32 = 0x171e2a;
+const SURFACE: u32 = 0x202a39;
+const PREVIEW: u32 = 0x101722;
+const BORDER: u32 = 0x354254;
+const INK: u32 = 0xf2f5fa;
+const MUTED: u32 = 0xaab8ca;
+const SELECTED: u32 = 0x293d4e;
+const ACTION: u32 = 0x99e4dc;
+const ACTION_INK: u32 = 0x15312e;
+const GALLERY_PADDING: f32 = 24.;
+const GALLERY_GAP: f32 = 16.;
+const INSPECTOR_PADDING: f32 = 20.;
+
+struct Gallery {
+    columns: usize,
+    card_width: f32,
+}
+
+impl Gallery {
+    fn new(width: f32, inspecting: bool) -> Self {
+        let reserved = if inspecting {
+            inspector_width(width)
+        } else {
+            0.
+        };
+        let width = (width - reserved - 2. * GALLERY_PADDING).max(1.);
+        let columns = (((width + GALLERY_GAP) / (166. + GALLERY_GAP)) as usize).max(1);
+        let card_width = ((width - (columns - 1) as f32 * GALLERY_GAP) / columns as f32).floor();
+        Self {
+            columns,
+            card_width,
+        }
+    }
+}
+
+fn inspector_width(width: f32) -> f32 {
+    (width * 0.34).clamp(264., 344.)
+}
 
 #[derive(Default)]
 struct Library {
@@ -35,37 +67,43 @@ struct Library {
 }
 
 impl Library {
+    fn load_catalog(&mut self, result: Result<Catalog, String>) {
+        let Catalog {
+            mut projects,
+            outputs,
+            autostart,
+        } = match result {
+            Ok(catalog) => catalog,
+            Err(error) => {
+                self.error = Some(error);
+                return;
+            }
+        };
+        for project in self.projects.drain(..) {
+            if !projects
+                .iter()
+                .any(|candidate| candidate.path == project.path)
+            {
+                projects.push(project);
+            }
+        }
+        controller::sort_projects(&mut projects);
+        self.projects = projects;
+        self.output = self
+            .output
+            .take()
+            .filter(|id| outputs.contains(id))
+            .or_else(|| outputs.first().cloned());
+        self.outputs = outputs;
+        self.autostart = autostart;
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let work = cx.background_spawn(async { controller::discover() });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                match result {
-                    Ok(Catalog {
-                        projects,
-                        outputs,
-                        autostart,
-                    }) => {
-                        for project in projects {
-                            if !this
-                                .projects
-                                .iter()
-                                .any(|candidate| candidate.path == project.path)
-                            {
-                                this.projects.push(project);
-                            }
-                        }
-                        this.projects.sort_by(|a, b| a.title.cmp(&b.title));
-                        this.output = this
-                            .output
-                            .take()
-                            .filter(|id| outputs.contains(id))
-                            .or_else(|| outputs.first().cloned());
-                        this.outputs = outputs;
-                        this.autostart = autostart;
-                    }
-                    Err(error) => this.error = Some(error),
-                }
+                this.load_catalog(result);
                 cx.notify();
             });
         })
@@ -100,7 +138,7 @@ impl Library {
                     Ok(project) => {
                         if !this.projects.iter().any(|item| item.path == project.path) {
                             this.projects.push(project.clone());
-                            this.projects.sort_by(|a, b| a.title.cmp(&b.title));
+                            controller::sort_projects(&mut this.projects);
                         }
                         this.select(project, window, cx);
                     }
@@ -120,6 +158,16 @@ impl Library {
         self.edits.clear();
         self.properties.clear();
         self.preview(window, cx);
+    }
+
+    fn close_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview.take();
+        if let Some(image) = self.image.take() {
+            let _ = window.drop_image(image);
+        }
+        self.selected = None;
+        self.error = None;
+        cx.notify();
     }
 
     fn edit(&mut self, name: PropertyName, value: String, window: &Window, cx: &mut Context<Self>) {
@@ -254,8 +302,9 @@ impl Library {
                     .flex()
                     .justify_between()
                     .items_center()
+                    .flex_wrap()
                     .gap_3()
-                    .child(label.to_owned());
+                    .child(div().min_w(px(0.)).line_clamp(2).child(label.to_owned()));
                 match (&property.constraints, &property.current) {
                     (_, Some(PropertyValue::Bool { value })) => {
                         let next = (!value).to_string();
@@ -325,8 +374,9 @@ impl Library {
                             div()
                                 .flex()
                                 .items_center()
+                                .flex_wrap()
                                 .gap_2()
-                                .child(value.clone())
+                                .child(div().min_w(px(0.)).line_clamp(2).child(value.clone()))
                                 .child(
                                     button(("property-paste", index), "Paste value", false)
                                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -348,8 +398,9 @@ impl Library {
 }
 
 fn preview_size(window: &Window) -> Dimensions {
-    let available = f32::from(window.viewport_size().width) - 320.;
-    let width = (available.clamp(320., 1280.) / 32.) as u32 * 32;
+    let available =
+        inspector_width(f32::from(window.viewport_size().width)) - 2. * INSPECTOR_PADDING;
+    let width = (available.max(320.) / 32.).ceil() as u32 * 32;
     Dimensions {
         width: NonZeroU32::new(width).expect("positive preview width"),
         height: NonZeroU32::new(width * 9 / 16).expect("positive preview height"),
@@ -363,50 +414,157 @@ fn button(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
-        .bg(rgb(if accent { ACTION } else { SELECTED }))
-        .rounded_sm()
+        .bg(rgb(if accent { ACTION } else { SURFACE }))
+        .text_color(rgb(if accent { ACTION_INK } else { INK }))
+        .border_1()
+        .border_color(rgb(if accent { ACTION } else { BORDER }))
+        .rounded_md()
         .px_3()
-        .py_1()
+        .py_1p5()
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
-        .hover(|button| button.opacity(0.85))
+        .hover(|button| button.opacity(0.82))
         .child(label.into())
 }
 
-impl Render for Library {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let project_list = div()
-            .id("wallpapers")
-            .flex_1()
-            .overflow_y_scroll()
+fn image_placeholder(label: &'static str) -> gpui::Div {
+    div()
+        .size_full()
+        .flex()
+        .justify_center()
+        .items_center()
+        .text_xs()
+        .text_color(rgb(MUTED))
+        .child(label)
+}
+
+impl Library {
+    fn wallpaper_card(
+        &self,
+        index: usize,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let project = self.projects[index].clone();
+        let active = self
+            .selected
+            .as_ref()
+            .is_some_and(|selected| selected.path == project.path);
+        let cover = project.thumbnail_source();
+        div()
+            .id(("wallpaper", index))
+            .w(px(width))
+            .flex_none()
+            .rounded_lg()
+            .overflow_hidden()
+            .bg(rgb(if active { SELECTED } else { CANVAS }))
+            .cursor_pointer()
+            .hover(|card| card.bg(rgb(SURFACE)))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(width * 9. / 16.))
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .border_1()
+                    .border_color(rgb(if active { ACTION } else { BORDER }))
+                    .bg(rgb(PREVIEW))
+                    .child(if let Some(source) = cover {
+                        img(source)
+                            .size_full()
+                            .object_fit(ObjectFit::Cover)
+                            .with_fallback(|| image_placeholder("No thumbnail").into_any_element())
+                            .into_any_element()
+                    } else {
+                        image_placeholder("No thumbnail").into_any_element()
+                    }),
+            )
+            .child(
+                div()
+                    .h(px(49.))
+                    .px_1()
+                    .pt_2()
+                    .text_size(px(14.))
+                    .line_height(px(18.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .line_clamp(2)
+                    .child(project.title.clone()),
+            )
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.select(project.clone(), window, cx);
+            }))
+    }
+
+    fn gallery(&self, layout: Gallery, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let count = self.projects.len();
+        div()
             .flex()
             .flex_col()
-            .gap_1()
-            .children(self.projects.iter().enumerate().map(|(index, project)| {
-                let active = self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|selected| selected.path == project.path);
-                let project = project.clone();
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .px(px(GALLERY_PADDING))
+            .child(
                 div()
-                    .id(("wallpaper", index))
-                    .rounded_sm()
-                    .px_3()
-                    .py_2()
-                    .cursor_pointer()
-                    .when(active, |row| row.bg(rgb(SELECTED)))
-                    .hover(|row| row.bg(rgb(SELECTED)))
-                    .child(project.title.clone())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select(project.clone(), window, cx);
-                    }))
-            }))
-            .when(self.projects.is_empty(), |list| {
-                list.text_color(rgb(MUTED)).child("No wallpapers found")
-            });
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .pt_5()
+                    .pb_4()
+                    .child(
+                        div()
+                            .text_size(px(24.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Wallpapers"),
+                    )
+                    .when(count > 0, |heading| {
+                        heading.child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(MUTED))
+                                .child(count.to_string()),
+                        )
+                    }),
+            )
+            .when(count == 0, |gallery| {
+                gallery.child(
+                    div()
+                        .py_8()
+                        .text_color(rgb(MUTED))
+                        .child("Open a wallpaper folder to add it to your library."),
+                )
+            })
+            .when(count > 0, |gallery| {
+                gallery.child(
+                    uniform_list(
+                        "wallpaper-gallery",
+                        count.div_ceil(layout.columns),
+                        cx.processor(move |this, rows: std::ops::Range<usize>, _, cx| {
+                            rows.map(|row| {
+                                let start = row * layout.columns;
+                                let end = (start + layout.columns).min(this.projects.len());
+                                div().w_full().flex().gap(px(GALLERY_GAP)).pb_4().children(
+                                    (start..end).map(|index| {
+                                        this.wallpaper_card(index, layout.card_width, cx)
+                                    }),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                        }),
+                    )
+                    .flex_1()
+                    .min_h(px(0.))
+                    .w_full(),
+                )
+            })
+    }
 
-        let output_list = div()
+    fn display_settings(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let mut settings = div()
             .flex()
             .flex_wrap()
+            .items_center()
             .gap_2()
             .children(self.outputs.iter().enumerate().map(|(index, output)| {
                 let output = output.clone();
@@ -421,126 +579,215 @@ impl Render for Library {
                 }))
             }))
             .when(self.outputs.is_empty(), |list| {
-                list.text_color(rgb(MUTED)).child("No displays found")
-            });
-
-        let preview_size = preview_size(window);
-        let preview = div()
-            .w_full()
-            .h(px(preview_size.height.get() as f32))
-            .bg(rgb(SIDEBAR))
-            .flex()
-            .items_center()
-            .justify_center()
-            .when_some(self.image.clone(), |surface, image| {
-                surface.child(img(image).size_full().object_fit(ObjectFit::Contain))
+                list.child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child("No displays found"),
+                )
             })
-            .when(self.image.is_none(), |surface| {
-                surface
-                    .text_color(rgb(MUTED))
-                    .child(if self.selected.is_some() {
-                        "Waiting for preview"
-                    } else {
-                        "Choose a wallpaper"
-                    })
-            });
-
-        let mut controls = div().flex().items_center().gap_2().child(
-            button("refresh", "Refresh displays", false)
-                .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
-        );
-        if let Some(output) = &self.output {
-            let stop_output = output.clone();
-            controls = controls.child(button("stop", "Stop", false).on_click(cx.listener(
+            .child(
+                button("refresh", "Refresh displays", false)
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+            );
+        if let Some(output) = self.output.clone() {
+            settings = settings.child(button("stop", "Stop", false).on_click(cx.listener(
                 move |this, _, _, cx| {
-                    let output = stop_output.clone();
+                    let output = output.clone();
                     this.action(cx, move || controller::stop(output).map(|()| None));
                 },
             )));
-            if let Some(project) = &self.selected {
-                let output = output.clone();
-                let wallpaper = project.wallpaper(self.edits.clone());
-                controls = controls.child(button("apply", "Apply wallpaper", true).on_click(
-                    cx.listener(move |this, _, _, cx| {
-                        let output = output.clone();
-                        let wallpaper = wallpaper.clone();
-                        this.action(cx, move || {
-                            controller::apply(output, wallpaper).map(|()| None)
-                        });
-                    }),
-                ));
-            }
         }
-        div()
+        settings
+    }
+
+    fn inspector(
+        &self,
+        project: &Project,
+        width: f32,
+        displays: gpui::Div,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let preview = if let Some(image) = self.image.clone() {
+            img(image)
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element()
+        } else if let Some(source) = project.thumbnail_source() {
+            img(source)
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+                .with_fallback(|| image_placeholder("Waiting for preview").into_any_element())
+                .into_any_element()
+        } else {
+            image_placeholder("Waiting for preview").into_any_element()
+        };
+        let mut content = div()
+            .id("wallpaper-inspector")
+            .w(px(width))
+            .flex_none()
+            .min_h(px(0.))
+            .border_l_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(SURFACE))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .p(px(INSPECTOR_PADDING))
+            .gap_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::MEDIUM)
+                            .child("Preview"),
+                    )
+                    .child(button("close-preview", "Close", false).on_click(
+                        cx.listener(|this, _, window, cx| this.close_inspector(window, cx)),
+                    )),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px((width - 2. * INSPECTOR_PADDING) * 9. / 16.))
+                    .flex_none()
+                    .rounded_lg()
+                    .overflow_hidden()
+                    .bg(rgb(PREVIEW))
+                    .child(preview),
+            )
+            .child(
+                div()
+                    .text_size(px(18.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(project.title.clone()),
+            )
+            .child(displays);
+
+        if let Some(output) = self.output.clone() {
+            let wallpaper = project.wallpaper(self.edits.clone());
+            content = content.child(button("apply", "Apply wallpaper", true).on_click(
+                cx.listener(move |this, _, _, cx| {
+                    let output = output.clone();
+                    let wallpaper = wallpaper.clone();
+                    this.action(cx, move || {
+                        controller::apply(output, wallpaper).map(|()| None)
+                    });
+                }),
+            ));
+        }
+
+        content.when(!self.properties.is_empty(), |content| {
+            content
+                .child(
+                    div()
+                        .pt_3()
+                        .border_t_1()
+                        .border_color(rgb(BORDER))
+                        .text_sm()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Properties"),
+                )
+                .child(self.properties(cx))
+        })
+    }
+}
+
+impl Render for Library {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let width = f32::from(window.viewport_size().width);
+        let layout = Gallery::new(width, self.selected.is_some());
+        let displays = self.display_settings(cx);
+        let mut body = div()
+            .flex()
+            .flex_1()
+            .min_h(px(0.))
+            .child(self.gallery(layout, cx));
+        let mut root = div()
             .size_full()
             .flex()
+            .flex_col()
             .bg(rgb(CANVAS))
             .text_color(rgb(INK))
             .child(
                 div()
-                    .w(px(278.))
                     .flex_none()
                     .flex()
-                    .flex_col()
-                    .bg(rgb(SIDEBAR))
-                    .p_4()
-                    .gap_4()
+                    .items_center()
+                    .justify_between()
+                    .gap_3()
+                    .px(px(GALLERY_PADDING))
+                    .py_3()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .bg(rgb(SURFACE))
                     .child(
                         div()
-                            .text_xl()
+                            .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Wallpapers"),
+                            .child("Linux Wallpaper Engine"),
                     )
-                    .child(button("open", "Open folder", false).on_click(
-                        cx.listener(|this, _, window, cx| this.choose_folder(window, cx)),
-                    ))
-                    .child(project_list)
                     .child(
-                        button(
-                            "autostart",
-                            if self.autostart {
-                                "Start at login · On"
-                            } else {
-                                "Start at login · Off"
-                            },
-                            false,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| this.set_autostart(cx))),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(button("open", "Open folder", false).on_click(
+                                cx.listener(|this, _, window, cx| this.choose_folder(window, cx)),
+                            ))
+                            .child(
+                                button(
+                                    "autostart",
+                                    if self.autostart {
+                                        "Start at login: On"
+                                    } else {
+                                        "Start at login: Off"
+                                    },
+                                    false,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.set_autostart(cx))),
+                            ),
                     ),
             )
-            .child(
-                div()
-                    .id("details")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .p_5()
-                    .gap_4()
-                    .when_some(self.selected.as_ref(), |panel, project| {
-                        panel.child(
-                            div()
-                                .text_xl()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(project.title.clone()),
-                        )
-                    })
-                    .child(preview)
-                    .child(output_list)
-                    .child(controls)
-                    .when(self.busy, |panel| {
-                        panel.text_color(rgb(MUTED)).child("Applying changes…")
-                    })
-                    .when_some(self.error.clone(), |panel, error| {
-                        panel.child(div().text_color(rgb(0xffbdad)).child(error))
-                    })
-                    .child(self.properties(cx)),
-            )
+            .when_some(self.error.clone(), |root, error| {
+                root.child(
+                    div()
+                        .px(px(GALLERY_PADDING))
+                        .py_2()
+                        .text_sm()
+                        .text_color(rgb(0xffbdad))
+                        .child(error),
+                )
+            })
+            .when(self.busy, |root| {
+                root.child(
+                    div()
+                        .px(px(GALLERY_PADDING))
+                        .py_2()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child("Applying changes…"),
+                )
+            });
+
+        if let Some(project) = &self.selected {
+            body = body.child(self.inspector(project, inspector_width(width), displays, cx));
+        } else {
+            root = root.child(div().px(px(GALLERY_PADDING)).pt_3().child(displays));
+        }
+        root.child(body)
     }
 }
 
 fn main() {
-    Application::new().run(|cx: &mut App| {
+    let mut library = Library::default();
+    library.load_catalog(controller::discover());
+    Application::new().run(move |cx: &mut App| {
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -555,13 +802,9 @@ fn main() {
                 app_id: Some("linux-wallpaperengine".to_owned()),
                 ..Default::default()
             },
-            |window, cx| {
+            move |window, cx| {
                 window.set_window_title("Linux Wallpaper Engine");
-                cx.new(|cx| {
-                    let mut library = Library::default();
-                    library.refresh(cx);
-                    library
-                })
+                cx.new(|_| library)
             },
         );
         if let Err(error) = window {
@@ -571,4 +814,18 @@ fn main() {
             cx.activate(true);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gallery_fits_more_columns_with_the_inspector_closed() {
+        let open = Gallery::new(935., true);
+        let closed = Gallery::new(935., false);
+        assert_eq!(closed.columns, 4);
+        assert_eq!(open.columns, 3);
+        assert_eq!(Gallery::new(660., true).columns, 2);
+    }
 }
