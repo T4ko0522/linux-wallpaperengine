@@ -14,6 +14,9 @@
 namespace WallpaperEngine::Render {
 class Camera;
 class CObject;
+namespace Objects {
+    class CImage;
+}
 namespace Planning {
 class BorrowedPrograms;
 }
@@ -137,5 +140,6 @@ private:
     std::shared_ptr<const CFBO> _rt_8FrameBuffer = nullptr;
     std::shared_ptr<const CFBO> _rt_Bloom = nullptr;
     std::shared_ptr<const CFBO> _rt_shadowAtlas = nullptr;
+    std::vector<Objects::CImage*> m_puppetClockImages;
 };
 } // namespace WallpaperEngine::Render::Wallpaper

@@ -368,16 +368,23 @@
           "name": "default"
         },
         {
+          "name": "fixed",
+          "width": 256,
+          "height": 128
+        },
+        {
           "name": "",
           "format": "",
           "scale": 0.5,
-          "unique": true
+          "unique": true,
+          "fit": 512
         },
         {
           "name": "nulls",
           "format": null,
           "scale": null,
-          "unique": null
+          "unique": null,
+          "fit": null
         },
         {
           "name": "integer",

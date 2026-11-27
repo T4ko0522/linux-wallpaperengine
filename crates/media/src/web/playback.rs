@@ -1,9 +1,12 @@
 //! Render-independent ownership of a CEF session. No GL work occurs here.
 use super::audio_output::{AudioDrainProgress, AudioDrainReceipt};
+use super::dma::{DmaChild, DmaReceiver};
+use super::image::FrameRequest;
+use super::wake::{Wake, WakeSender};
 use super::{
     AudioCallbackStats, AudioGain, AudioGainSample, AudioInput, AudioOutput, AudioProgress,
-    AudioReceipt, AudioStream, Extent, Frame, PcmPacket, PcmStatus, Session, SessionConfig,
-    SessionStartProgress, SessionStartReceipt, SharedBudget, Shutdown,
+    AudioReceipt, AudioStream, Extent, FrameId, FrameUpdate, PcmPacket, PcmStatus, Session,
+    SessionConfig, SessionStartProgress, SessionStartReceipt, SharedBudget, Shutdown,
 };
 use crate::audio_runtime::AudioClient;
 use std::{
@@ -11,7 +14,7 @@ use std::{
     num::NonZeroU64,
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
-        Arc, Mutex, TryLockError,
+        Arc, Mutex, OnceLock, TryLockError,
         atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread::{self, JoinHandle},
@@ -132,7 +135,23 @@ pub struct PlaybackSinkStats {
 pub struct PlaybackFrame {
     pub request: RequestIdentity,
     pub resize_epoch: u64,
-    pub frame: Frame,
+    pub frame: FrameUpdate,
+}
+impl PlaybackFrame {
+    fn needs_full(&self, request: FrameRequest) -> bool {
+        match &self.frame {
+            FrameUpdate::Full(_) => false,
+            FrameUpdate::Patch(patch) => !request
+                .uploaded
+                .is_some_and(|base| patch.id().follows(base)),
+            FrameUpdate::Mapped(frame) => {
+                !request.direct_upload
+                    || !request
+                        .uploaded
+                        .is_some_and(|base| base.generation == frame.id().generation)
+            }
+        }
+    }
 }
 struct Mailbox {
     desired: (u64, Extent),
@@ -143,17 +162,22 @@ struct Mailbox {
     artwork: (u64, String),
     pointer: std::collections::VecDeque<(i32, i32, u8, bool)>,
     latest: Option<PlaybackFrame>,
+    frame_request: FrameRequest,
     status: PlaybackStatus,
 }
 struct Shared {
+    wake: WakeSender,
+    render_wakeup: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     stop: AtomicBool,
     cleanup: AtomicBool,
     failure: AtomicU8,
     mailbox: Mutex<Mailbox>,
 }
 impl Shared {
-    fn new(request: RequestIdentity, extent: Extent, audio: &PlaybackAudio) -> Self {
+    fn new(request: RequestIdentity, extent: Extent, audio: &PlaybackAudio, wake: &Wake) -> Self {
         Self {
+            wake: wake.sender(),
+            render_wakeup: OnceLock::new(),
             stop: AtomicBool::new(false),
             cleanup: AtomicBool::new(false),
             failure: AtomicU8::new(0),
@@ -166,6 +190,7 @@ impl Shared {
                 artwork: (0, String::new()),
                 pointer: std::collections::VecDeque::new(),
                 latest: None,
+                frame_request: FrameRequest::default(),
                 status: PlaybackStatus {
                     request,
                     image_ready: false,
@@ -185,15 +210,45 @@ impl Shared {
         }
     }
     fn fail(&self, failure: PlaybackFailure) {
-        let _ =
-            self.failure
-                .compare_exchange(0, failure as u8, Ordering::AcqRel, Ordering::Acquire);
-        self.stop.store(true, Ordering::Release);
+        let first_failure = self
+            .failure
+            .compare_exchange(0, failure as u8, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok();
+        if !self.begin_stop() && first_failure {
+            self.notify_render();
+        }
+    }
+    fn begin_stop(&self) -> bool {
+        let was_running = !self.stop.swap(true, Ordering::AcqRel);
+        if was_running {
+            self.notify_render();
+        }
+        was_running
+    }
+    fn notify_render(&self) {
+        if let Some(wake) = self.render_wakeup.get()
+            && let Err(payload) = catch_unwind(AssertUnwindSafe(|| wake()))
+        {
+            // Dropping an arbitrary panic payload may also panic.
+            std::mem::forget(payload);
+        }
     }
     fn lock(&self) -> std::sync::MutexGuard<'_, Mailbox> {
         self.mailbox.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
+struct StopOnExit<'a>(&'a Shared);
+
+impl Drop for StopOnExit<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            self.0.fail(PlaybackFailure::OwnerPanic);
+        } else {
+            self.0.begin_stop();
+        }
+    }
+}
+
 /// Retains the actual worker handle without joining on the caller. Cleanup
 /// success is independent of playback failure. Unverified means a worker/reaper
 /// exited without cleanup proof; it is never a fabricated successful stop.
@@ -260,18 +315,46 @@ impl Playback {
         budget: SharedBudget,
         audio: PlaybackAudio,
     ) -> io::Result<Self> {
+        Self::start_with_paint(request, config, budget, audio, None)
+    }
+
+    /// Start a GPU-backed CEF session. Collect paints on the render owner
+    /// while Playback continues to run control, resizing and PCM independently.
+    pub fn start_dmabuf(
+        request: RequestIdentity,
+        config: SessionConfig,
+        budget: SharedBudget,
+        audio: PlaybackAudio,
+        display: std::path::PathBuf,
+    ) -> io::Result<(Self, DmaReceiver)> {
+        let (receiver, child) = DmaReceiver::pair()?;
+        let playback =
+            Self::start_with_paint(request, config, budget, audio, Some((child, display)))?;
+        Ok((playback, receiver))
+    }
+
+    fn start_with_paint(
+        request: RequestIdentity,
+        config: SessionConfig,
+        budget: SharedBudget,
+        audio: PlaybackAudio,
+        paint: Option<(DmaChild, std::path::PathBuf)>,
+    ) -> io::Result<Self> {
         let sink_budget = budget.clone();
-        let extent = config.extent;
         let capacity = config.slot_capacity;
-        Self::start_with(
-            request,
-            extent,
+        let wake = Wake::new()?;
+        let shared = Arc::new(Shared::new(request, config.extent, &audio, &wake));
+        let native_wake = wake.clone();
+        Self::launch(
+            shared,
+            wake,
             capacity,
-            move |receipt| Session::spawn_tracked(config, budget, receipt),
+            move |receipt| Session::spawn_with_paint(config, budget, receipt, paint, native_wake),
             audio,
             sink_budget,
         )
     }
+    #[cfg(test)]
     fn start_with<S: Source>(
         request: RequestIdentity,
         extent: Extent,
@@ -280,11 +363,13 @@ impl Playback {
         audio: PlaybackAudio,
         budget: SharedBudget,
     ) -> io::Result<Self> {
-        let shared = Arc::new(Shared::new(request, extent, &audio));
-        Self::launch(shared, capacity, spawn, audio, budget)
+        let wake = Wake::new()?;
+        let shared = Arc::new(Shared::new(request, extent, &audio, &wake));
+        Self::launch(shared, wake, capacity, spawn, audio, budget)
     }
     fn launch<S: Source>(
         shared: Arc<Shared>,
+        wake: Wake,
         capacity: usize,
         spawn: impl FnOnce(&mut SessionStartReceipt) -> io::Result<S> + Send + 'static,
         audio: PlaybackAudio,
@@ -295,6 +380,7 @@ impl Playback {
         let worker = thread::Builder::new()
             .name("web-playback".into())
             .spawn(move || {
+                let _stop_on_exit = StopOnExit(&owner);
                 if owner.stop.load(Ordering::Acquire) {
                     owner.lock().status.audio = PlaybackAudioState::Stopped;
                     if catch_unwind(AssertUnwindSafe(|| drop(spawn))).is_ok() {
@@ -307,7 +393,8 @@ impl Playback {
                 let mut startup = SessionStartReceipt::default();
                 let mut source = match catch_unwind(AssertUnwindSafe(|| spawn(&mut startup))) {
                     Ok(Ok(source)) => source,
-                    Ok(Err(_)) => {
+                    Ok(Err(error)) => {
+                        eprintln!("web playback startup: {error}");
                         owner.fail(PlaybackFailure::Startup);
                         finish_startup(&owner, &startup);
                         return;
@@ -321,7 +408,7 @@ impl Playback {
                 let mut artwork = super::artwork::Artwork::new(budget.clone());
                 let mut sink = Sink::new(audio, budget);
                 if catch_unwind(AssertUnwindSafe(|| {
-                    run(&owner, &mut source, &mut sink, &mut artwork)
+                    run(&owner, &wake, &mut source, &mut sink, &mut artwork)
                 }))
                 .is_err()
                 {
@@ -354,9 +441,24 @@ impl Playback {
     pub fn stop_receipt(&self) -> PlaybackReceipt {
         self.receipt.clone()
     }
+    /// Register the render owner's nonblocking wake callback once. Notify it
+    /// immediately so it also sees work published before registration.
+    pub fn set_render_wakeup(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        assert!(
+            self.receipt.shared.render_wakeup.set(wake).is_ok(),
+            "Web render wake callback is already registered"
+        );
+        self.receipt.shared.notify_render();
+    }
     pub fn stop(&self) -> PlaybackReceipt {
-        self.receipt.shared.stop.store(true, Ordering::Release);
+        if self.receipt.shared.begin_stop() {
+            self.receipt.shared.wake.notify();
+        }
         self.stop_receipt()
+    }
+    /// Whether playback is stopping, independently of when cleanup finishes.
+    pub fn is_stopping(&self) -> bool {
+        self.receipt.shared.stop.load(Ordering::Acquire)
     }
     pub fn poll(&self) -> io::Result<PlaybackStatus> {
         self.receipt.status()
@@ -374,21 +476,33 @@ impl Playback {
             .desired
             .0
             .checked_add(1)
+            .filter(|&epoch| epoch < u64::MAX)
             .ok_or_else(|| io::Error::other("resize epoch exhausted"))?;
         mailbox.desired = (epoch, extent);
+        mailbox.frame_request.uploaded = None;
         mailbox.status.image_ready = false;
+        drop(mailbox);
+        self.receipt.shared.wake.notify();
         Ok(epoch)
     }
     pub fn set_gain(&mut self, gain: AudioGain) -> io::Result<()> {
         let mut mailbox = self.try_mailbox()?;
         self.accepting()?;
-        mailbox.gain = gain;
+        if mailbox.gain != gain {
+            mailbox.gain = gain;
+            drop(mailbox);
+            self.receipt.shared.wake.notify();
+        }
         Ok(())
     }
     pub fn set_paused(&mut self, paused: bool) -> io::Result<()> {
         let mut mailbox = self.try_mailbox()?;
         self.accepting()?;
-        mailbox.paused = paused;
+        if mailbox.paused != paused {
+            mailbox.paused = paused;
+            drop(mailbox);
+            self.receipt.shared.wake.notify();
+        }
         Ok(())
     }
     /// Queue surface-pixel movement and a complete left/right/middle button mask.
@@ -419,6 +533,8 @@ impl Playback {
             ));
         }
         mailbox.pointer.push_back((x, y, buttons, inside));
+        drop(mailbox);
+        self.receipt.shared.wake.notify();
         Ok(())
     }
     /// Keep the latest spectrum and media snapshot when the host is busy.
@@ -491,6 +607,8 @@ impl Playback {
             mailbox.artwork = artwork;
         }
         mailbox.environment = Some(merged);
+        drop(mailbox);
+        self.receipt.shared.wake.notify();
         Ok(())
     }
     /// Merge pending property differences while keeping the control mailbox bounded.
@@ -512,9 +630,32 @@ impl Playback {
             ));
         }
         mailbox.properties = merged;
+        drop(mailbox);
+        self.receipt.shared.wake.notify();
         Ok(())
     }
-    pub fn latest_frame(&mut self) -> io::Result<Option<PlaybackFrame>> {
+    /// Pass the last successfully uploaded frame for this resize epoch to
+    /// receive patches. Without an uploaded frame the worker reads a full image.
+    pub fn latest_frame(&mut self, uploaded: Option<FrameId>) -> io::Result<Option<PlaybackFrame>> {
+        self.latest_for(FrameRequest {
+            uploaded,
+            direct_upload: false,
+        })
+    }
+
+    /// Take a paint for immediate GPU upload. Whole paints can hold a shared
+    /// slot instead of a pixel copy after an upload in the current generation.
+    pub fn latest_frame_for_upload(
+        &mut self,
+        uploaded: Option<FrameId>,
+    ) -> io::Result<Option<PlaybackFrame>> {
+        self.latest_for(FrameRequest {
+            uploaded,
+            direct_upload: true,
+        })
+    }
+
+    fn latest_for(&mut self, request: FrameRequest) -> io::Result<Option<PlaybackFrame>> {
         let mut mailbox = self.try_mailbox()?;
         if self.receipt.shared.stop.load(Ordering::Acquire)
             || mailbox
@@ -524,7 +665,60 @@ impl Playback {
         {
             return Ok(None);
         }
-        Ok(mailbox.latest.take())
+        let changed = mailbox.frame_request != request;
+        let permission_changed = mailbox.frame_request.direct_upload != request.direct_upload;
+        mailbox.frame_request = request;
+        let needs_full = mailbox
+            .latest
+            .as_ref()
+            .is_some_and(|frame| frame.needs_full(request));
+        let frame = if needs_full {
+            None
+        } else {
+            mailbox.latest.take()
+        };
+        drop(mailbox);
+        if permission_changed || (changed && needs_full) {
+            self.receipt.shared.wake.notify();
+        }
+        Ok(frame)
+    }
+    /// Publish a successful GPU upload without taking a queued frame. An
+    /// upload from an older resize epoch cannot seed a patch for the new size.
+    pub fn acknowledge_upload(&self, id: FrameId) -> io::Result<()> {
+        let mut mailbox = self.try_mailbox()?;
+        self.accepting()?;
+        if id.generation != mailbox.desired.0 + 1 || mailbox.frame_request.uploaded == Some(id) {
+            return Ok(());
+        }
+        mailbox.frame_request.uploaded = Some(id);
+        if mailbox
+            .latest
+            .as_ref()
+            .is_some_and(|frame| frame.needs_full(mailbox.frame_request))
+        {
+            drop(mailbox);
+            self.receipt.shared.wake.notify();
+        }
+        Ok(())
+    }
+    /// Give an unapplied shared paint back to the worker for a complete read.
+    /// Its slot stays held, so recovery does not need a new paint.
+    pub fn request_full_frame(&mut self, pending: &mut Option<PlaybackFrame>) -> io::Result<()> {
+        let mut mailbox = self.try_mailbox()?;
+        self.accepting()?;
+        if let Some(frame) = pending.take()
+            && frame.request == mailbox.status.request
+            && frame.resize_epoch == mailbox.desired.0
+        {
+            mailbox.frame_request.uploaded = None;
+            if mailbox.latest.is_none() {
+                mailbox.latest = Some(frame);
+            }
+            drop(mailbox);
+            self.receipt.shared.wake.notify();
+        }
+        Ok(())
     }
     fn accepting(&self) -> io::Result<()> {
         if self.receipt.shared.stop.load(Ordering::Acquire) {
@@ -564,7 +758,7 @@ trait Source: Send + 'static {
     fn poll(&mut self) -> io::Result<Option<Shutdown>>;
     fn stop(&mut self) -> io::Result<()>;
     fn pause(&mut self, paused: bool) -> io::Result<()>;
-    fn resize(&mut self, extent: Extent) -> io::Result<()>;
+    fn resize(&mut self, extent: Extent, generation: u64) -> io::Result<()>;
     fn properties(&mut self, properties: serde_json::Value) -> io::Result<()>;
     fn environment(&mut self, environment: serde_json::Value) -> io::Result<()>;
     fn pointer(
@@ -574,13 +768,14 @@ trait Source: Send + 'static {
         button: Option<(u8, bool)>,
         leave: bool,
     ) -> io::Result<()>;
-    fn frame(&mut self) -> io::Result<Option<Frame>>;
+    fn frame(&mut self, request: FrameRequest) -> io::Result<Option<FrameUpdate>>;
     fn pcm(&mut self) -> io::Result<Option<PcmPacket>>;
     fn pcm_status(&self) -> PcmStatus;
     fn loaded(&self) -> bool;
     fn failed(&self) -> bool;
     fn discard_pcm(&mut self) -> io::Result<bool>;
     fn cleanup_unverified(&self) -> bool;
+    fn wait_for_activity(&self, wake: &Wake, retry: Option<Duration>) -> io::Result<()>;
 }
 impl Source for Session {
     fn poll(&mut self) -> io::Result<Option<Shutdown>> {
@@ -592,8 +787,8 @@ impl Source for Session {
     fn pause(&mut self, paused: bool) -> io::Result<()> {
         self.set_paused(paused)
     }
-    fn resize(&mut self, extent: Extent) -> io::Result<()> {
-        self.resize(extent)
+    fn resize(&mut self, extent: Extent, generation: u64) -> io::Result<()> {
+        self.resize_generation(extent, generation)
     }
     fn pointer(
         &mut self,
@@ -614,8 +809,8 @@ impl Source for Session {
     fn properties(&mut self, properties: serde_json::Value) -> io::Result<()> {
         self.set_properties(properties)
     }
-    fn frame(&mut self) -> io::Result<Option<Frame>> {
-        self.latest_frame()
+    fn frame(&mut self, request: FrameRequest) -> io::Result<Option<FrameUpdate>> {
+        self.latest_update(request)
     }
     fn pcm(&mut self) -> io::Result<Option<PcmPacket>> {
         self.next_pcm()
@@ -635,9 +830,19 @@ impl Source for Session {
     fn cleanup_unverified(&self) -> bool {
         self.cleanup_unverified()
     }
+    fn wait_for_activity(&self, _: &Wake, retry: Option<Duration>) -> io::Result<()> {
+        self.wait_for_activity(retry)
+    }
 }
+enum Work {
+    Wait,
+    MorePcm,
+    Stop,
+}
+
 fn run(
     shared: &Shared,
+    wake: &Wake,
     source: &mut impl Source,
     sink: &mut Sink,
     artwork: &mut super::artwork::Artwork,
@@ -647,17 +852,20 @@ fn run(
     let mut artwork_generation = 0;
     let mut applied_pause = None;
     while !shared.stop.load(Ordering::Acquire) {
-        let result = (|| -> io::Result<bool> {
+        let result = (|| -> io::Result<Work> {
+            // Drain the shared counter before observing any producer's state.
+            // A concurrent publication either appears below or leaves the FD readable.
+            wake.clear()?;
             if let Some(shutdown) = source.poll()? {
                 shared.lock().status.shutdown = Some(shutdown);
                 if shutdown.reason != super::StopReason::Graceful {
                     shared.fail(PlaybackFailure::Session);
                 }
-                return Ok(false);
+                return Ok(Work::Stop);
             }
             if source.failed() {
                 shared.fail(PlaybackFailure::Session);
-                return Ok(false);
+                return Ok(Work::Stop);
             }
             let paused = shared.lock().paused;
             if applied_pause != Some(paused) {
@@ -705,8 +913,13 @@ fn run(
             sink.publish(&mut m.status);
             drop(m);
             if shared.stop.load(Ordering::Acquire) {
-                return Ok(false);
+                return Ok(Work::Stop);
             }
+            let next = if pcm_drained {
+                Work::Wait
+            } else {
+                Work::MorePcm
+            };
             {
                 let mut mailbox = shared.lock();
                 if !mailbox.properties.is_empty() {
@@ -796,9 +1009,23 @@ fn run(
                     }
                 }
             }
-            let desired = shared.lock().desired;
+            let (desired, request, recover) = {
+                let mut mailbox = shared.lock();
+                let mut request = mailbox.frame_request;
+                request.uploaded = request.uploaded.filter(|_| mailbox.desired.0 == applied);
+                let recover = mailbox.latest.as_ref().is_some_and(|frame| {
+                    frame.resize_epoch == mailbox.desired.0 && frame.needs_full(request)
+                });
+                (
+                    mailbox.desired,
+                    request,
+                    if recover { mailbox.latest.take() } else { None },
+                )
+            };
             if desired.0 != applied {
-                match source.resize(desired.1) {
+                // Pressure on the control queue can coalesce several requests.
+                // The producer still tags its next paint with the chosen epoch.
+                match source.resize(desired.1, desired.0 + 1) {
                     Ok(()) => {
                         applied = desired.0;
                         let mut m = shared.lock();
@@ -806,31 +1033,53 @@ fn run(
                         m.status.image_ready = false;
                         m.status.resize_epoch = applied;
                     }
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(next),
                     Err(e) => return Err(e),
                 }
             }
-            if let Some(frame) = source.frame()? {
+            let frame = if let Some(frame) = recover {
+                Some(FrameUpdate::Full(frame.frame.into_full()?))
+            } else {
+                source.frame(request)?
+            };
+            if let Some(frame) = frame {
                 let mut m = shared.lock();
                 if m.desired.0 == applied && !shared.stop.load(Ordering::Acquire) {
-                    m.latest = Some(PlaybackFrame {
+                    let frame = PlaybackFrame {
                         request: m.status.request,
                         resize_epoch: applied,
                         frame,
-                    });
+                    };
+                    let needs_full = frame.needs_full(m.frame_request);
+                    m.latest = Some(frame);
                     m.status.image_ready = true;
+                    drop(m);
+                    if needs_full {
+                        wake.notify();
+                    } else {
+                        shared.notify_render();
+                    }
                 }
             }
-            Ok(true)
+            Ok(next)
         })();
         match result {
-            Ok(true) => {}
-            Ok(false) => {
-                shared.stop.store(true, Ordering::Release);
+            Ok(Work::Wait) if !shared.stop.load(Ordering::Acquire) => {
+                let retry = sink
+                    .retry_after()
+                    .into_iter()
+                    .chain(artwork.retry_after())
+                    .min();
+                if source.wait_for_activity(wake, retry).is_err() {
+                    shared.fail(PlaybackFailure::Session);
+                }
+            }
+            Ok(Work::Wait | Work::MorePcm) => {}
+            Ok(Work::Stop) => {
+                shared.begin_stop();
             }
             Err(_) => shared.fail(PlaybackFailure::Session),
         }
-        thread::sleep(Duration::from_millis(2));
     }
 }
 fn cleanup(shared: &Shared, source: &mut impl Source, sink: &mut Sink) -> bool {
@@ -913,6 +1162,11 @@ impl Sink {
             pcm: None,
             retired: None,
         }
+    }
+    fn retry_after(&self) -> Option<Duration> {
+        // SDL open, drain and callback progress are observed through receipts.
+        // They do not send events to this worker.
+        (self.active.is_some() || self.closing.is_some()).then_some(Duration::from_millis(2))
     }
     fn reclaimed(&mut self) -> bool {
         if let Some((receipt, stats)) = &self.closing {

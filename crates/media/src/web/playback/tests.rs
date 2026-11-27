@@ -1,6 +1,11 @@
 use super::*;
-use crate::web::{ImagePool, StopReason};
-use std::{fs::OpenOptions, os::unix::fs::FileExt, sync::mpsc, time::Instant};
+use crate::web::{Frame, ImagePool, StopReason};
+use std::{
+    fs::OpenOptions,
+    os::{fd::AsRawFd, unix::fs::FileExt},
+    sync::mpsc,
+    time::Instant,
+};
 
 fn wait(mut done: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -19,6 +24,7 @@ struct Fake {
     generation: u64,
     number: u64,
     stopping: bool,
+    graceful_shutdown: Option<mpsc::Receiver<()>>,
     panic_once: bool,
     panic_on_drop: bool,
     failure: Arc<AtomicBool>,
@@ -26,6 +32,12 @@ struct Fake {
     properties: Option<mpsc::Sender<serde_json::Value>>,
     environment: Option<mpsc::Sender<serde_json::Value>>,
     pauses: Option<mpsc::Sender<bool>>,
+    resizes: Option<mpsc::Sender<(Extent, u64)>>,
+    paints: Option<mpsc::Receiver<()>>,
+    damage_on_second_paint: bool,
+    mapped_gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
+    waiting: Option<mpsc::Sender<()>>,
+    pcm_remaining: usize,
     drop_gate: Option<(mpsc::Sender<()>, mpsc::Receiver<()>)>,
 }
 impl Fake {
@@ -36,6 +48,7 @@ impl Fake {
             generation: 1,
             number: 0,
             stopping: false,
+            graceful_shutdown: None,
             panic_once: false,
             panic_on_drop: false,
             failure: Arc::new(AtomicBool::new(false)),
@@ -43,6 +56,12 @@ impl Fake {
             properties: None,
             environment: None,
             pauses: None,
+            resizes: None,
+            paints: None,
+            damage_on_second_paint: true,
+            mapped_gate: None,
+            waiting: None,
+            pcm_remaining: 0,
             drop_gate: None,
         }
     }
@@ -58,7 +77,12 @@ impl Drop for Fake {
 }
 impl Source for Fake {
     fn poll(&mut self) -> io::Result<Option<Shutdown>> {
-        if self.failure.load(Ordering::Acquire) {
+        if self.failure.load(Ordering::Acquire)
+            || self
+                .graceful_shutdown
+                .as_ref()
+                .is_some_and(|shutdown| shutdown.try_recv().is_ok())
+        {
             self.stopping = true;
         }
         if std::mem::take(&mut self.panic_once) {
@@ -81,9 +105,12 @@ impl Source for Fake {
         }
         Ok(())
     }
-    fn resize(&mut self, extent: Extent) -> io::Result<()> {
+    fn resize(&mut self, extent: Extent, generation: u64) -> io::Result<()> {
         self.extent = extent;
-        self.generation += 1;
+        self.generation = generation;
+        if let Some(sender) = &self.resizes {
+            sender.send((extent, generation)).unwrap();
+        }
         Ok(())
     }
     fn pointer(
@@ -110,8 +137,13 @@ impl Source for Fake {
         }
         Ok(())
     }
-    fn frame(&mut self) -> io::Result<Option<Frame>> {
-        if self.stopping {
+    fn frame(&mut self, request: FrameRequest) -> io::Result<Option<FrameUpdate>> {
+        if self.stopping
+            || self
+                .paints
+                .as_ref()
+                .is_some_and(|gate| gate.try_recv().is_err())
+        {
             return Ok(None);
         }
         self.number += 1;
@@ -131,10 +163,28 @@ impl Source for Fake {
         for value in [self.generation, self.number, self.extent.byte_len() as u64] {
             metadata.extend(u64::to_le_bytes(value));
         }
+        let mut pixels = vec![42; self.extent.byte_len()];
+        if self.paints.is_some() && self.damage_on_second_paint && self.number == 2 {
+            for value in [1u32, 1, 1, 1] {
+                metadata.extend(value.to_le_bytes());
+            }
+            pixels[20..24].fill(99);
+        } else {
+            metadata.extend([0; 16]);
+        }
         file.write_all_at(&metadata, 68)?;
-        file.write_all_at(&vec![42; self.extent.byte_len()], 256)?;
+        file.write_all_at(&pixels, 256)?;
         file.write_all_at(&2u32.to_le_bytes(), 64)?;
-        self.pool.latest(self.generation, self.extent)
+        let frame = self
+            .pool
+            .latest_update(self.generation, self.extent, request)?;
+        if matches!(&frame, Some(FrameUpdate::Mapped(_)))
+            && let Some((entered, gate)) = self.mapped_gate.take()
+        {
+            entered.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(3)).unwrap();
+        }
+        Ok(frame)
     }
     fn pcm(&mut self) -> io::Result<Option<PcmPacket>> {
         Ok(None)
@@ -149,10 +199,31 @@ impl Source for Fake {
         self.failure.load(Ordering::Acquire)
     }
     fn discard_pcm(&mut self) -> io::Result<bool> {
-        Ok(false)
+        let available = self.pcm_remaining != 0;
+        self.pcm_remaining = self.pcm_remaining.saturating_sub(1);
+        Ok(available)
     }
     fn cleanup_unverified(&self) -> bool {
         false
+    }
+    fn wait_for_activity(&self, wake: &Wake, retry: Option<Duration>) -> io::Result<()> {
+        let retry = if let Some(waiting) = &self.waiting {
+            waiting.send(()).unwrap();
+            retry
+        } else {
+            // Existing fake producers use in-process test gates instead of an FD.
+            Some(Duration::from_millis(2))
+        };
+        let timeout = retry.map_or(-1, |retry| i32::try_from(retry.as_millis()).unwrap());
+        let mut fd = libc::pollfd {
+            fd: wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut fd, 1, timeout) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
     }
 }
 static TEST_ADMISSION: Mutex<()> = Mutex::new(());
@@ -172,11 +243,241 @@ fn start(spawn: impl FnOnce() -> io::Result<Fake> + Send + 'static) -> Playback 
 fn take(playback: &mut Playback) -> PlaybackFrame {
     let mut frame = None;
     wait(|| {
-        frame = playback.latest_frame().unwrap_or(None);
+        frame = playback.latest_frame(None).unwrap_or(None);
         frame.is_some()
     });
     frame.unwrap()
 }
+fn full(frame: &PlaybackFrame) -> &Frame {
+    let FrameUpdate::Full(frame) = &frame.frame else {
+        panic!("no upload base was supplied");
+    };
+    frame
+}
+
+fn notified_image(playback: &mut Playback, uploaded: Option<FrameId>) -> PlaybackFrame {
+    let mut frame = None;
+    wait(|| match playback.latest_frame(uploaded) {
+        Ok(image) => {
+            frame = Some(image.expect("the notified image must be available"));
+            true
+        }
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => false,
+        Err(error) => panic!("cannot take the notified image: {error}"),
+    });
+    frame.unwrap()
+}
+
+#[test]
+fn render_wakeup_follows_image_publication() {
+    let (paint, gate) = mpsc::channel();
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.paints = Some(gate);
+    let mut playback = start(move || Ok(fake));
+    let (wake, events) = mpsc::channel();
+    playback.set_render_wakeup(Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    events.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    paint.send(()).unwrap();
+    events.recv_timeout(Duration::from_secs(3)).unwrap();
+    let frame = notified_image(&mut playback, None);
+    assert_eq!(full(&frame).pixels(), &[42; 64]);
+    let receipt = playback.stop();
+    drop(frame);
+    wait(|| receipt.poll() == StopProgress::Completed);
+}
+
+#[test]
+fn render_wakeup_exposes_natural_shutdown_before_worker_exit() {
+    let (_paint, paints) = mpsc::channel();
+    let (drop_started, dropping) = mpsc::channel();
+    let (release, gate) = mpsc::channel();
+    let (shutdown, requested) = mpsc::channel();
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.paints = Some(paints);
+    fake.drop_gate = Some((drop_started, gate));
+    fake.graceful_shutdown = Some(requested);
+    let playback = start(move || Ok(fake));
+    let receipt = playback.stop_receipt();
+    let (wake, events) = mpsc::channel();
+    playback.set_render_wakeup(Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    events.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(!playback.is_stopping());
+
+    shutdown.send(()).unwrap();
+    events.recv_timeout(Duration::from_secs(3)).unwrap();
+    dropping.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(playback.is_stopping());
+    assert_eq!(receipt.failure(), None);
+    assert_eq!(receipt.poll(), StopProgress::Pending);
+    release.send(()).unwrap();
+    wait(|| receipt.poll() == StopProgress::Completed);
+}
+
+#[test]
+fn acknowledged_upload_is_used_as_damage_base_without_another_poll() {
+    let (paint, gate) = mpsc::channel();
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.paints = Some(gate);
+    let mut playback = start(move || Ok(fake));
+    let (wake, events) = mpsc::channel();
+    playback.set_render_wakeup(Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    events.recv_timeout(Duration::from_secs(3)).unwrap();
+
+    paint.send(()).unwrap();
+    events.recv_timeout(Duration::from_secs(3)).unwrap();
+    let first = notified_image(&mut playback, None);
+    let base = first.frame.id();
+    wait(|| playback.acknowledge_upload(base).is_ok());
+    drop(first);
+
+    paint.send(()).unwrap();
+    events.recv_timeout(Duration::from_secs(3)).unwrap();
+    let next = notified_image(&mut playback, Some(base));
+    let FrameUpdate::Patch(patch) = &next.frame else {
+        panic!("continuous paint must use the explicitly acknowledged upload");
+    };
+    assert!(patch.id().follows(base));
+    assert_eq!(patch.pixels(), [99; 4]);
+    let receipt = playback.stop();
+    drop(next);
+    wait(|| receipt.poll() == StopProgress::Completed);
+}
+
+#[test]
+fn rejected_patch_recovers_the_same_paint_without_waiting_for_a_new_one() {
+    let budget = SharedBudget::new(1024 + 64);
+    let (paint, gate) = mpsc::channel();
+    let mut fake = Fake::new(budget.clone());
+    fake.paints = Some(gate);
+    let mut playback = start(move || Ok(fake));
+    paint.send(()).unwrap();
+    let first = take(&mut playback);
+    let base = first.frame.id();
+    drop(first);
+    wait(|| matches!(playback.latest_frame(Some(base)), Ok(None)));
+
+    paint.send(()).unwrap();
+    let mut pending = None;
+    wait(|| {
+        pending = playback.latest_frame(Some(base)).unwrap_or(None);
+        pending.is_some()
+    });
+    let FrameUpdate::Patch(patch) = &pending.as_ref().unwrap().frame else {
+        panic!("a continuous paint with damage should produce a patch");
+    };
+    let id = patch.id();
+    assert!(id.follows(base));
+    assert_eq!(patch.pixels(), [99; 4]);
+    assert_eq!(budget.used(), 1024 + 4);
+
+    wait(|| playback.request_full_frame(&mut pending).is_ok());
+    assert!(pending.is_none());
+    let recovered = take(&mut playback);
+    assert_eq!(recovered.frame.id(), id);
+    let mut expected = [42; 64];
+    expected[20..24].fill(99);
+    assert_eq!(full(&recovered).pixels(), expected);
+    drop(recovered);
+    let receipt = playback.stop();
+    wait(|| receipt.poll() == StopProgress::Completed);
+    assert_eq!(budget.used(), 0);
+}
+
+#[test]
+fn mapped_paint_is_copied_when_the_consumer_changes_before_publication() {
+    let (paint, gate) = mpsc::channel();
+    let (entered, reading) = mpsc::channel();
+    let (resume, publishing) = mpsc::channel();
+    let (waiting, _waits) = mpsc::channel();
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.paints = Some(gate);
+    fake.waiting = Some(waiting);
+    fake.damage_on_second_paint = false;
+    fake.mapped_gate = Some((entered, publishing));
+    let mut playback = start(move || Ok(fake));
+    paint.send(()).unwrap();
+    playback.receipt.shared.wake.notify();
+    let first = take(&mut playback);
+    let base = first.frame.id();
+    drop(first);
+    wait(|| matches!(playback.latest_frame_for_upload(Some(base)), Ok(None)));
+
+    paint.send(()).unwrap();
+    playback.receipt.shared.wake.notify();
+    reading.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(matches!(playback.latest_frame(Some(base)), Ok(None)));
+    resume.send(()).unwrap();
+    let mut recovered = None;
+    wait(|| {
+        recovered = playback.latest_frame(Some(base)).unwrap_or(None);
+        recovered.is_some()
+    });
+    let recovered = recovered.unwrap();
+    assert!(recovered.frame.id().follows(base));
+    assert_eq!(full(&recovered).pixels(), &[42; 64]);
+    drop(recovered);
+    let receipt = playback.stop();
+    wait(|| receipt.poll() == StopProgress::Completed);
+}
+
+#[test]
+fn lost_upload_target_recovers_mapped_paint_and_stop_releases_the_next_slot() {
+    let budget = SharedBudget::default();
+    let (paint, gate) = mpsc::channel();
+    let mut fake = Fake::new(budget.clone());
+    fake.paints = Some(gate);
+    fake.damage_on_second_paint = false;
+    let mut playback = start(move || Ok(fake));
+    paint.send(()).unwrap();
+    let first = take(&mut playback);
+    let base = first.frame.id();
+    drop(first);
+    wait(|| matches!(playback.latest_frame_for_upload(Some(base)), Ok(None)));
+    paint.send(()).unwrap();
+    let mut pending = None;
+    wait(|| {
+        pending = playback.latest_frame_for_upload(Some(base)).unwrap_or(None);
+        pending.is_some()
+    });
+    let Some(PlaybackFrame {
+        frame: FrameUpdate::Mapped(mapped),
+        ..
+    }) = pending.as_ref()
+    else {
+        panic!("expected a paint with a held slot");
+    };
+    let id = mapped.id();
+    wait(|| playback.request_full_frame(&mut pending).is_ok());
+    assert!(pending.is_none());
+    let recovered = take(&mut playback);
+    assert_eq!(recovered.frame.id(), id);
+    assert_eq!(full(&recovered).pixels(), &[42; 64]);
+    drop(recovered);
+
+    wait(|| matches!(playback.latest_frame_for_upload(Some(id)), Ok(None)));
+    paint.send(()).unwrap();
+    wait(|| {
+        pending = playback.latest_frame_for_upload(Some(id)).unwrap_or(None);
+        pending.is_some()
+    });
+    assert!(matches!(
+        pending.as_ref().unwrap().frame,
+        FrameUpdate::Mapped(_)
+    ));
+    let receipt = playback.stop();
+    assert_eq!(receipt.poll(), StopProgress::Pending);
+    drop(pending);
+    wait(|| receipt.poll() == StopProgress::Completed);
+    assert_eq!(budget.used(), 0);
+}
+
 #[test]
 fn held_frame_delays_cleanup_independently_of_unrelated_budget() {
     let budget = SharedBudget::default();
@@ -189,7 +490,7 @@ fn held_frame_delays_cleanup_independently_of_unrelated_budget() {
     thread::sleep(Duration::from_millis(30));
     assert_eq!(receipt.poll(), StopProgress::Pending);
     assert!(!receipt.worker_finished());
-    assert_eq!(frame.frame.pixels(), &[42; 64]);
+    assert_eq!(full(&frame).pixels(), &[42; 64]);
     drop(frame);
     wait(|| receipt.poll() == StopProgress::Completed);
     let status = receipt.status().unwrap();
@@ -256,7 +557,7 @@ fn resize_acceptance_invalidates_readiness_and_old_frame_immediately() {
     let frame = take(&mut playback);
     assert_eq!(frame.resize_epoch, epoch);
     assert_eq!(frame.request.get(), 17);
-    assert_eq!(frame.frame.extent(), target);
+    assert_eq!(full(&frame).extent(), target);
     drop(frame);
     let receipt = playback.stop();
     wait(|| receipt.poll() == StopProgress::Completed);
@@ -266,7 +567,9 @@ fn resize_acceptance_invalidates_readiness_and_old_frame_immediately() {
 fn thousands_of_resizes_coalesce_while_start_is_blocked() {
     let (entered, ready) = mpsc::channel();
     let (release, gate) = mpsc::channel();
-    let fake = Fake::new(SharedBudget::default());
+    let (resizes, received) = mpsc::channel();
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.resizes = Some(resizes);
     let mut playback = start(move || {
         entered.send(()).unwrap();
         gate.recv().unwrap();
@@ -286,10 +589,15 @@ fn thousands_of_resizes_coalesce_while_start_is_blocked() {
     release.send(()).unwrap();
     let frame = take(&mut playback);
     assert_eq!(frame.resize_epoch, 1000);
-    assert_eq!(frame.frame.extent(), Extent::new(8, 8).unwrap());
+    assert_eq!(full(&frame).extent(), Extent::new(8, 8).unwrap());
     assert_eq!(
-        frame.frame.generation(),
-        2,
+        frame.frame.id().generation,
+        1001,
+        "the frame generation must encode the accepted resize epoch"
+    );
+    assert_eq!(
+        received.try_iter().collect::<Vec<_>>(),
+        [(Extent::new(8, 8).unwrap(), 1001)],
         "only latest resize must reach native session"
     );
     drop(frame);
@@ -315,15 +623,27 @@ fn session_receipt_does_not_complete_before_worker_destructor_returns() {
 
 #[test]
 fn session_failure_is_published_before_external_frame_release() {
-    let fake = Fake::new(SharedBudget::default());
+    let (paint, gate) = mpsc::channel();
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.paints = Some(gate);
     let failure = fake.failure.clone();
-    let mut playback = start(|| Ok(fake));
-    let frame = take(&mut playback);
+    let mut playback = start(move || Ok(fake));
+    let (wake, events) = mpsc::channel();
+    playback.set_render_wakeup(Arc::new(move || {
+        let _ = wake.send(());
+    }));
+    events.recv_timeout(Duration::from_secs(3)).unwrap();
+    paint.send(()).unwrap();
+    events.recv_timeout(Duration::from_secs(3)).unwrap();
+    let frame = notified_image(&mut playback, None);
     // Leave another latest frame inside the worker mailbox.
-    wait(|| playback.receipt.shared.lock().latest.is_some());
-    failure.store(true, Ordering::Release);
+    paint.send(()).unwrap();
+    events.recv_timeout(Duration::from_secs(3)).unwrap();
     let receipt = playback.stop_receipt();
-    wait(|| receipt.failure() == Some(PlaybackFailure::Session));
+    failure.store(true, Ordering::Release);
+    events.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert!(playback.is_stopping());
+    assert_eq!(receipt.failure(), Some(PlaybackFailure::Session));
     assert_eq!(receipt.poll(), StopProgress::Pending);
     drop(frame);
     wait(|| receipt.poll() == StopProgress::Completed);
@@ -443,16 +763,19 @@ fn cancellation_before_native_start_drops_capture_and_detects_drop_panic() {
         fake.panic_on_drop = panic_on_drop;
         let called = Arc::new(AtomicBool::new(false));
         let native_called = called.clone();
+        let wake = Wake::new().unwrap();
         let shared = Arc::new(Shared::new(
             RequestIdentity::new(21).unwrap(),
             Extent::new(4, 4).unwrap(),
             &PlaybackAudio::Silent,
+            &wake,
         ));
         shared.stop.store(true, Ordering::Release);
         let playback = {
             let _admission = TEST_ADMISSION.lock().unwrap();
             Playback::launch(
                 shared,
+                wake,
                 256,
                 move |_| {
                     native_called.store(true, Ordering::Release);
@@ -475,6 +798,30 @@ fn cancellation_before_native_start_drops_capture_and_detects_drop_panic() {
             assert_eq!(receipt.poll(), StopProgress::Completed);
         }
     }
+}
+
+#[test]
+fn idle_owner_waits_for_changes_and_exhausts_coalesced_pcm_before_waiting() {
+    let (waiting, entered_wait) = mpsc::channel();
+    let (pauses, changed_pause) = mpsc::channel();
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.waiting = Some(waiting);
+    fake.pauses = Some(pauses);
+    fake.pcm_remaining = 19;
+    let mut playback = start(move || Ok(fake));
+    entered_wait.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(changed_pause.try_recv(), Ok(false));
+    assert_eq!(playback.poll().unwrap().pcm_packets, 19);
+    playback.set_gain(AudioGain::default()).unwrap();
+    assert_eq!(
+        entered_wait.recv_timeout(Duration::from_millis(15)),
+        Err(mpsc::RecvTimeoutError::Timeout)
+    );
+    playback.set_paused(true).unwrap();
+    assert_eq!(changed_pause.recv_timeout(Duration::from_secs(3)), Ok(true));
+    entered_wait.recv_timeout(Duration::from_secs(3)).unwrap();
+    let receipt = playback.stop();
+    wait(|| receipt.poll() == StopProgress::Completed);
 }
 
 #[test]
@@ -675,7 +1022,7 @@ fn stale_artwork_is_discarded_while_frames_continue_during_download() {
     });
     ready.recv_timeout(Duration::from_secs(3)).unwrap();
     let frame = take(&mut playback);
-    assert_eq!(frame.frame.pixels()[0], 42);
+    assert_eq!(full(&frame).pixels()[0], 42);
     drop(frame);
     use base64::Engine;
     let latest = format!(

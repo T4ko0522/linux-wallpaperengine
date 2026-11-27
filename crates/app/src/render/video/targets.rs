@@ -1,10 +1,12 @@
 //! Private video targets. Native Pending/Failed renders never replace front.
+use crate::render::compositor::texture_wrap;
 use glow::{HasContext, NativeFramebuffer, NativeTexture};
 use std::{num::NonZeroU32, rc::Rc};
 use wallpaperengine_platform::{
     Result,
     wayland::{NativeLifetime, RenderContext},
 };
+use wallpaperengine_protocol::Clamp;
 use wallpaperengine_resources::{Budget, Reservation};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,7 +70,7 @@ struct Target {
 }
 
 impl Target {
-    fn new(owner: Rc<GlOwner>, extent: RgbaExtent, budget: &Budget) -> Result<Self> {
+    fn new(owner: Rc<GlOwner>, extent: RgbaExtent, budget: &Budget, clamp: Clamp) -> Result<Self> {
         let mut target = Self {
             owner,
             extent,
@@ -100,6 +102,15 @@ impl Target {
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
             gl.bind_buffer(glow::PIXEL_UNPACK_BUFFER, None);
+            let wrap = texture_wrap(clamp);
+            for (parameter, value) in [
+                (glow::TEXTURE_MIN_FILTER, glow::LINEAR),
+                (glow::TEXTURE_MAG_FILTER, glow::LINEAR),
+                (glow::TEXTURE_WRAP_S, wrap),
+                (glow::TEXTURE_WRAP_T, wrap),
+            ] {
+                gl.tex_parameter_i32(glow::TEXTURE_2D, parameter, value as i32);
+            }
             gl.tex_image_2d(
                 glow::TEXTURE_2D,
                 0,
@@ -136,32 +147,6 @@ impl Target {
             return Err(format!("video framebuffer incomplete: {status:#x}").into());
         }
         Ok(target)
-    }
-
-    fn clear(&self) -> Result<()> {
-        let gl = &self.owner.gl;
-        let (old_draw, scissor, mask) = unsafe {
-            (
-                gl.get_parameter_framebuffer(glow::DRAW_FRAMEBUFFER_BINDING),
-                gl.is_enabled(glow::SCISSOR_TEST),
-                gl.get_parameter_bool_array::<4>(glow::COLOR_WRITEMASK),
-            )
-        };
-        unsafe {
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, self.framebuffer);
-            gl.disable(glow::SCISSOR_TEST);
-            gl.color_mask_draw_buffer(0, true, true, true, true);
-            gl.clear_buffer_f32_slice(glow::COLOR, 0, &[0.0, 0.0, 0.0, 1.0]);
-        }
-        let cleared = self.owner.check("clear video candidate");
-        unsafe {
-            gl.color_mask_draw_buffer(0, mask[0], mask[1], mask[2], mask[3]);
-            if scissor {
-                gl.enable(glow::SCISSOR_TEST);
-            }
-            gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, old_draw);
-        }
-        cleared
     }
 }
 
@@ -214,12 +199,18 @@ impl<T> Frames<T> {
 pub struct VideoTargets {
     owner: Rc<GlOwner>,
     gpu: Budget,
+    clamp: Clamp,
     max_texture_size: i32,
     frames: Frames<Target>,
 }
 
 impl VideoTargets {
-    pub fn new(proof: &RenderContext<'_>, native: Rc<NativeLifetime>, gpu: Budget) -> Result<Self> {
+    pub fn new(
+        proof: &RenderContext<'_>,
+        native: Rc<NativeLifetime>,
+        gpu: Budget,
+        clamp: Clamp,
+    ) -> Result<Self> {
         native.validate(proof)?;
         let binding = proof.binding();
         let gl = unsafe { glow::Context::from_loader_function(|name| binding.resolve(name)) };
@@ -229,12 +220,14 @@ impl VideoTargets {
         Ok(Self {
             owner,
             gpu,
+            clamp,
             max_texture_size,
             frames: Frames::new(),
         })
     }
 
-    /// Clear and prepare the scratch FBO. Only commit after a Complete render.
+    /// Prepare the private scratch FBO. The renderer initializes all pixels
+    /// before returning Complete, the only result that can be committed.
     pub fn prepare(&mut self, proof: &RenderContext<'_>, width: i32, height: i32) -> Result<u32> {
         self.owner.native.validate(proof)?;
         self.frames.candidate = false;
@@ -249,10 +242,14 @@ impl VideoTargets {
             drop(self.frames.back.take());
         }
         if self.frames.back.is_none() {
-            self.frames.back = Some(Target::new(self.owner.clone(), extent, &self.gpu)?);
+            self.frames.back = Some(Target::new(
+                self.owner.clone(),
+                extent,
+                &self.gpu,
+                self.clamp,
+            )?);
         }
         let back = self.frames.back.as_ref().unwrap();
-        back.clear()?;
         self.frames.candidate = true;
         Ok(back.framebuffer.unwrap().0.get())
     }
@@ -270,14 +267,18 @@ impl VideoTargets {
         self.frames.front.is_some()
     }
 
-    pub fn clear_candidate(&mut self, proof: &RenderContext<'_>) -> Result<()> {
+    pub(super) fn front_texture(&self) -> Option<(&NativeTexture, (i32, i32))> {
+        let front = self.frames.front.as_ref()?;
+        Some((
+            front.texture.as_ref()?,
+            (front.extent.width, front.extent.height),
+        ))
+    }
+
+    pub fn discard_candidate(&mut self, proof: &RenderContext<'_>) -> Result<()> {
         self.owner.native.validate(proof)?;
         self.frames.candidate = false;
-        self.owner.check("before discarding video candidate")?;
-        if let Some(back) = &self.frames.back {
-            back.clear()?;
-        }
-        Ok(())
+        self.owner.check("discard video candidate")
     }
 
     /// Copy the completed front to a caller-owned color target. FBO zero means

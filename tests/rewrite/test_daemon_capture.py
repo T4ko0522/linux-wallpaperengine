@@ -26,6 +26,9 @@ class DaemonCaptureTest(unittest.TestCase):
         self.env = dict(os.environ, XDG_RUNTIME_DIR=str(self.root), WAYLAND_DISPLAY=str(outer),
                         XDG_CONFIG_HOME=str(self.root / "config"), XDG_SESSION_ID="capture-test")
         self.env.pop("WAYLAND_SOCKET", None)
+        self.presentation_trace = self.root / "presentation.jsonl"
+        if os.getenv("WALLPAPERENGINE_CAPTURE_TEST_OUTPUTS"):
+            self.env["LWE_PRESENTATION_TRACE"] = str(self.presentation_trace)
         self.assets = self.root / "assets"
         self.assets.mkdir()
         self.log_path = self.root / "daemon.log"
@@ -130,6 +133,55 @@ class DaemonCaptureTest(unittest.TestCase):
                 groups = [[output] for output in outputs] if mode == "independent" else [outputs]
                 for group in groups:
                     self.mutate({"op": "stop", "targets": {"kind": "outputs", "outputs": group}})
+
+    @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_OUTPUTS"),
+                         "set comma-separated output names on a dedicated Wayland session")
+    @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_MEDIA"), "enable patched mpv")
+    def test_span_video_submits_only_new_frames_on_each_output(self):
+        self.assert_span_video_cadence(source_fps=8, wallpaper_fps=60)
+
+    @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_OUTPUTS"),
+                         "set comma-separated output names on a dedicated Wayland session")
+    @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_MEDIA"), "enable patched mpv")
+    def test_span_video_resumes_at_each_outputs_wallpaper_deadline(self):
+        self.assert_span_video_cadence(source_fps=30, wallpaper_fps=5)
+
+    def assert_span_video_cadence(self, source_fps, wallpaper_fps):
+        outputs = os.environ["WALLPAPERENGINE_CAPTURE_TEST_OUTPUTS"].split(",")
+        self.assertGreaterEqual(len(set(outputs)), 2)
+        project = self.root / "video"
+        project.mkdir()
+        (project / "project.json").write_text('{"title":"Span Video","type":"video","file":"clip.mp4"}')
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i",
+            f"testsrc2=size=160x96:rate={source_fps}:duration=8",
+            "-c:v", "mpeg4", project / "clip.mp4",
+        ], check=True, timeout=10)
+        self.cli("--screen-span", ",".join(outputs), "./video", "--assets-dir", "assets",
+                 "--scaling", "stretch", "--layer", "background", "--silent",
+                 "--no-fullscreen-pause", "--fps", str(wallpaper_fps), "--hwdec", "no")
+        time.sleep(1)
+        start = time.monotonic_ns()
+        time.sleep(3)
+        end = time.monotonic_ns()
+        self.stop_daemon()
+        trace = [json.loads(line) for line in self.presentation_trace.read_text().splitlines()]
+        self.assertEqual(trace[-1], {"kind": "end", "queue_dropped": 0})
+        submissions = {}
+        presented = set()
+        for entry in trace:
+            if entry["kind"] == "submission" and start <= entry["before_ns"] < end:
+                submissions.setdefault(entry["output"], set()).add(entry["sequence"])
+            if entry["kind"] == "feedback" and entry["outcome"] == "presented":
+                presented.add((entry["output"], entry["sequence"]))
+        self.assertEqual(len(submissions), len(outputs))
+        duration = (end - start) / 1e9
+        expected_fps = min(source_fps, wallpaper_fps)
+        for output, sequences in submissions.items():
+            with self.subTest(output=output):
+                observed = sum((output, sequence) in presented for sequence in sequences)
+                self.assertGreaterEqual(observed / duration, expected_fps - 1)
+                self.assertLessEqual(len(sequences) / duration, expected_fps + 1)
 
     def test_scene_saves_and_reclaims_after_errors_and_client_disconnect(self):
         project = self.root / "scene"

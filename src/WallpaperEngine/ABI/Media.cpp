@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <string_view>
 #include <syslog.h>
+#include <thread>
 
 using namespace std::chrono_literals;
 
@@ -55,6 +56,16 @@ int32_t lwe_media_monitor_poll (lwe_media_monitor* monitor, lwe_media_snapshot* 
 void lwe_media_monitor_destroy (lwe_media_monitor* monitor) { delete monitor; }
 
 struct lwe_audio_activity {
+    lwe_audio_activity (lwe_audio_activity_wake notify, const void* context) : notify (notify), context (context) { }
+
+    void publish (bool value) {
+	if (playing.exchange (value, std::memory_order_release) != value) {
+	    notify (context);
+	}
+    }
+
+    const lwe_audio_activity_wake notify;
+    const void* const context;
     std::atomic<bool> playing = false;
     std::jthread worker { [this] (std::stop_token stop) {
 	std::mutex mutex;
@@ -64,25 +75,28 @@ struct lwe_audio_activity {
 	    WallpaperEngine::Audio::Drivers::Detectors::PulseAudioPlayingDetector detector (true);
 	    while (!stop.stop_requested ()) {
 		detector.update ();
-		playing.store (detector.anythingPlaying (), std::memory_order_relaxed);
+		publish (detector.anythingPlaying ());
 		wake.wait_for (lock, stop, 250ms, [] { return false; });
 	    }
 	} catch (...) {
-	    playing.store (false, std::memory_order_relaxed);
+	    publish (false);
 	}
     } };
 };
 
-lwe_audio_activity* lwe_audio_activity_create () {
+lwe_audio_activity* lwe_audio_activity_create_with_wakeup (lwe_audio_activity_wake wake, const void* context) {
+    if (!wake) {
+	return nullptr;
+    }
     try {
-	return new lwe_audio_activity;
+	return new lwe_audio_activity (wake, context);
     } catch (...) {
 	return nullptr;
     }
 }
 
 uint32_t lwe_audio_activity_playing (const lwe_audio_activity* activity) {
-    return activity && activity->playing.load (std::memory_order_relaxed);
+    return activity && activity->playing.load (std::memory_order_acquire);
 }
 
 void lwe_audio_activity_destroy (lwe_audio_activity* activity) { delete activity; }

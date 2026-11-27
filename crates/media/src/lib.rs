@@ -18,7 +18,11 @@ use libmpv2::{
 pub use preparation::{VideoPreparation, VideoPreparer};
 use std::{ffi::c_void, marker::PhantomData, rc::Rc};
 use std::{
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread::JoinHandle,
     time::Duration,
 };
@@ -102,8 +106,19 @@ struct Loader {
     data: *const c_void,
     resolve: unsafe fn(*const c_void, &str) -> *mut c_void,
 }
-fn wake_video(wake: &VideoWake) {
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
+#[derive(Clone)]
+struct VideoNotifications {
+    pending: Arc<AtomicBool>,
+    wake: Option<VideoWake>,
+}
+
+impl VideoNotifications {
+    fn signal(&self) {
+        self.pending.store(true, Ordering::Release);
+        if let Some(wake) = &self.wake {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()));
+        }
+    }
 }
 fn resolve(loader: &Loader, name: &str) -> *mut c_void {
     unsafe { (loader.resolve)(loader.data, name) }
@@ -115,7 +130,7 @@ pub struct PreparedVideo {
     shutdown: mpsc::Sender<()>,
     cleanup: StopReceipt,
     mix: AudioMix,
-    wake: Option<VideoWake>,
+    notifications: VideoNotifications,
     accounted: bool,
 }
 
@@ -249,9 +264,12 @@ fn prepare_core_with_wakeup(
     }
     let accounted = asset.is_accounted();
     unsafe { stream::register(&mut mpv, asset) }?;
-    if let Some(wake) = wake.clone() {
-        mpv.set_wakeup_callback(move || wake_video(&wake));
-    }
+    let notifications = VideoNotifications {
+        pending: Arc::new(AtomicBool::new(true)),
+        wake,
+    };
+    let notify = notifications.clone();
+    mpv.set_wakeup_callback(move || notify.signal());
     let mpv = Arc::new(mpv);
     let (mpv, shutdown, reaper) = spawn_shutdown(mpv, permit, |task| {
         std::thread::Builder::new()
@@ -263,7 +281,7 @@ fn prepare_core_with_wakeup(
         shutdown,
         cleanup: StopReceipt::new(reaper),
         mix,
-        wake,
+        notifications,
         accounted,
     })
 }
@@ -329,7 +347,7 @@ pub struct VideoSession<'host> {
     controls: Queue,
     frame_seen: bool,
     frame_probe_sent: bool,
-    wake: Option<VideoWake>,
+    notifications: VideoNotifications,
     _host: PhantomData<&'host ()>,
     _thread: PhantomData<Rc<()>>,
 }
@@ -471,13 +489,12 @@ impl PreparedVideo {
         if let Some(error) = session.compiler_error() {
             return Err(session.attach_failure(error));
         }
-        if let Some(wake) = session.wake.clone() {
-            session
-                .renderer
-                .as_mut()
-                .unwrap()
-                .set_update_callback(move || wake_video(&wake));
-        }
+        let notify = session.notifications.clone();
+        session
+            .renderer
+            .as_mut()
+            .unwrap()
+            .set_update_callback(move || notify.signal());
         match session.load() {
             Ok(()) => Ok(session),
             Err(error) => Err(session.attach_failure(error)),
@@ -506,7 +523,7 @@ impl<'host> VideoSession<'host> {
             controls: Queue::default(),
             frame_seen: false,
             frame_probe_sent: false,
-            wake: prepared.wake,
+            notifications: prepared.notifications,
             _host: PhantomData,
             _thread: PhantomData,
         }
@@ -599,8 +616,26 @@ impl<'host> VideoSession<'host> {
             }
         })
     }
+    fn frame_requested(&self) -> bool {
+        self.loaded && (self.frame_pending || self.frame_status == FrameStatus::Pending)
+    }
+
+    /// Whether native notifications, a pending frame, or an error need service.
+    /// This only inspects Rust state and does not require a current GL context.
+    pub fn needs_update(&self) -> bool {
+        self.notifications.pending.load(Ordering::Acquire)
+            || self.frame_requested()
+            || matches!(self.state, State::Failed | State::Stopping | State::Stopped)
+    }
+
     /// Drain queued events without waiting. FileLoaded alone never signals Ready.
     pub fn update(&mut self) -> Result<bool> {
+        self.active()?;
+        // Clear before calling mpv so a callback during either drain remains
+        // pending for the next tick.
+        if !self.notifications.pending.swap(false, Ordering::AcqRel) {
+            return Ok(self.frame_requested());
+        }
         const MAX_EVENTS: usize = 256;
         for index in 0..MAX_EVENTS {
             let mut volume = None;
@@ -679,8 +714,8 @@ impl<'host> VideoSession<'host> {
                 Some(Ok(signal)) => self.handle_signal(signal)?,
                 Some(Err(e)) => return self.checked(Err(e)),
             }
-            if let (true, Some(wake)) = (index == MAX_EVENTS - 1, &self.wake) {
-                wake_video(wake);
+            if index == MAX_EVENTS - 1 {
+                self.notifications.signal();
             }
         }
         if let Some(renderer) = &self.renderer {
@@ -696,7 +731,7 @@ impl<'host> VideoSession<'host> {
                 .transpose();
             self.frame_seen = self.checked(info)?.flatten().is_some();
         }
-        Ok(self.loaded && (self.frame_pending || self.frame_status == FrameStatus::Pending))
+        Ok(self.frame_requested())
     }
     fn handle_signal(&mut self, signal: u8) -> Result<()> {
         match signal {
@@ -983,17 +1018,23 @@ mod tests {
             "null",
         )
         .unwrap();
+        // Advance the renderer's reported state without a fresh native wake.
+        session.loaded = true;
+        session.notifications.pending = Arc::new(AtomicBool::new(false));
         assert_eq!(
             session.apply_frame_status(FrameStatus::Pending).unwrap(),
             FrameStatus::Pending
         );
         assert_eq!(session.state(), State::Loading);
+        assert!(session.needs_update());
+        assert!(session.update().unwrap());
         assert!(!session.take_present_credit());
         assert_eq!(
             session.apply_frame_status(FrameStatus::Complete).unwrap(),
             FrameStatus::Complete
         );
         assert_eq!(session.state(), State::Ready);
+        assert!(!session.needs_update());
         assert!(session.take_present_credit());
         assert!(!session.take_present_credit());
         session.state = State::Running;
@@ -1085,6 +1126,15 @@ mod tests {
                 .unwrap();
             session.update().unwrap();
         }
+        session.set_audio(0.5, 1.0, false).unwrap();
+        session.request_volume().unwrap();
+        while session.observed_volume().is_none() {
+            notifications
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .unwrap();
+            session.update().unwrap();
+        }
+        assert_eq!(session.observed_volume(), Some(50.0));
         session.begin_stop().unwrap();
         session.begin_stop().unwrap();
         assert_eq!(session.state(), State::Stopping);

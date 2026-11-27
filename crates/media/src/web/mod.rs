@@ -5,13 +5,19 @@
     target_has_atomic = "32"
 )))]
 compile_error!("web image IPC requires little-endian Linux with lock-free 32-bit atomics");
+mod dma;
+pub use dma::{DmaPaint, DmaReceiver};
 mod image;
 mod pcm;
 pub use pcm::{PcmGain, PcmPacket, PcmStatus};
 mod namespace;
 mod reaper;
 mod session;
-pub use image::{Extent, Frame, ImagePool, SharedBudget};
+mod wake;
+pub use image::{
+    DamageRect, Extent, Frame, FrameId, FramePatch, FrameUpdate, ImagePool, MappedFrame,
+    SharedBudget,
+};
 pub use session::{
     Session, SessionConfig, SessionStartProgress, SessionStartReceipt, Shutdown, StopReason,
 };

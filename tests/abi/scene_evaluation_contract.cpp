@@ -18,23 +18,23 @@ namespace {
 using namespace WallpaperEngine::Render::Evaluation;
 
 constexpr std::array<uint8_t, 36> emptyLayout {
-    'L', 'W', 'E', 'T', 1, 0, 1, 0, 36, 0, 0, 0, 0, 0, 0, 0, 17, 0,
+    'L', 'W', 'E', 'T', 2, 0, 1, 0, 36, 0, 0, 0, 0, 0, 0, 0, 17, 0,
     0,   0,   0,   0,   0, 0, 5, 0, 0,  0, 0, 0, 0, 0, 0, 0, 0,  0,
 };
 constexpr Sha256Digest emptyDigest {
-    0x44, 0x29, 0x9b, 0x16, 0x4c, 0x42, 0x06, 0x1e, 0x1c, 0xcb, 0xb5, 0xc4, 0x22, 0x03, 0x74, 0x43,
-    0x66, 0x44, 0xae, 0x42, 0x31, 0x47, 0x9b, 0x3b, 0x14, 0x74, 0xe0, 0x36, 0xd6, 0x40, 0x21, 0x60,
+    0x64, 0x0b, 0x97, 0x60, 0x6f, 0xcf, 0x38, 0x99, 0x4e, 0xee, 0x2d, 0xf5, 0x6e, 0x0f, 0x1d, 0x99,
+    0xba, 0xc9, 0xca, 0x9b, 0x63, 0x84, 0x32, 0xa2, 0x0a, 0xd3, 0xc9, 0x69, 0x4a, 0x6a, 0xd2, 0xad,
 };
 
 constexpr std::string_view fixedLayoutHex
-    = "4c574554010001008e000000000000008070605040302010112233445566778802000000f9ffffff01010100"
+    = "4c574554020001008e000000000000008070605040302010112233445566778802000000f9ffffff01010100"
       "0200000002000000000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f00000000"
       "0100000000000400000000000000000000000000000000000000000000000000000000000000000000000000"
       "00000000000000000000";
 
 constexpr std::string_view fixedFrameHex
-    = "4c57455406000200f0000000000000008070605040302010112233445566778800efbeadde0000008877"
-      "665544332211fdbf4523427ed36de92cde87426401befbbd347c806cbfa1a0e3eec3be1ecf7802000000"
+    = "4c57455407000200f0000000000000008070605040302010112233445566778800efbeadde0000008877"
+      "6655443322117d0787e3c9cfeb6dc76c577c9366bfc35af00486e0de972e841e87da2a99ae4c02000000"
       "00000000f9ffffff0000a03f000000c00000404000000000000080bf00000040000000bf000100000200"
       "00000000803e000000c00000803f00000000000040400000804000000080010000000000000000000000"
       "00000000000000000000803f0000803f0000803f0000000001000000000000000000403f0000c03f0000"
@@ -84,8 +84,8 @@ void checkImportedPuppetMeshes () {
 
 void checkEmptyFrame () {
     constexpr std::string_view packetHex
-	= "4c5745540600020078000000000000001100000000000000050000000000000006000000000000000200"
-	  "00000000000044299b164c42061e1ccbb5c4220374436644ae4231479b3b1474e036d640216000000000"
+	= "4c5745540700020078000000000000001100000000000000050000000000000006000000000000000200"
+	  "000000000000640b97606fcf38994eee2df56e0f1d99bac9ca9b638432a20ad3c9694a6ad2ad00000000"
 	  "0000803f0000000000000000000000000000000000000000000000000000803f00000000";
     constexpr FrameKey key { { 17, 5 }, 6, 2 };
     const auto frame = decodeFrame (unhex (packetHex), decodeAssetLayout (emptyLayout), key);
@@ -96,7 +96,7 @@ void checkEmptyFrame () {
 void checkEmptyInput () {
     constexpr std::string_view expectedHex
 	= "4c57455407000300580000000000000011000000000000000500000000000000060000000000000002000000"
-	  "0000000044299b164c42061e1ccbb5c4220374436644ae4231479b3b1474e036d64021600000204000000000";
+	  "00000000640b97606fcf38994eee2df56e0f1d99bac9ca9b638432a20ad3c9694a6ad2ad0000204000000000";
     const auto layout = decodeAssetLayout (emptyLayout);
     const auto packet = encodeInputSnapshot (layout, { { 17, 5 }, 6, 2 }, 2.5f, {});
     require (packet == unhex (expectedHex), "empty input packet bytes");
@@ -154,8 +154,8 @@ void checkOwnedPuppetFrame () {
 void checkRejectedLayouts () {
     const auto layout = unhex (fixedLayoutHex);
     const std::array invalidFields {
-	std::tuple { 0, 0, "magic" },      std::tuple { 4, 2, "version" },    std::tuple { 6, 2, "kind" },
-	std::tuple { 8, 0, "length" },     std::tuple { 40, 7, "at slot 0" }, std::tuple { 41, 2, "at slot 0" },
+	std::tuple { 0, 0, "magic" },      std::tuple { 4, 1, "version" },    std::tuple { 6, 2, "kind" },
+	std::tuple { 8, 0, "length" },     std::tuple { 40, 7, "at slot 0" }, std::tuple { 41, 3, "at slot 0" },
 	std::tuple { 42, 2, "at slot 0" }, std::tuple { 43, 1, "at slot 0" }, std::tuple { 44, 255, "truncated" },
 	std::tuple { 48, 0, "at slot 0" }, std::tuple { 88, 2, "at slot 0" }, std::tuple { 138, 1, "at slot 1" },
     };
@@ -714,7 +714,7 @@ Json projectFrame (const AssetLayout& layout, const EvaluatedFrame& frame) {
 	Json positions = nullptr;
 	if (descriptor.puppet) {
 	    positions = Json::array ();
-	    for (const auto& value : object.positions) {
+	    for (const auto& value : object.puppetPositions ()) {
 		positions.push_back (vec3Json (value));
 	    }
 	}

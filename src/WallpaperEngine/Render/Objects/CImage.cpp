@@ -6,10 +6,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <iterator>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <utility>
 
 #include <glm/glm.hpp>
@@ -30,6 +32,52 @@
 using namespace WallpaperEngine;
 using namespace WallpaperEngine::Render::Objects;
 using namespace WallpaperEngine::Render::Objects::Effects;
+
+template <size_t Count>
+void CImage::allocateGeometryBuffer (
+    GLuint& buffer, const GLfloat (&vertices)[Count], UploadedGeometry<Count>& uploaded
+) {
+    glGenBuffers (1, &buffer);
+    if (buffer == GL_NONE) {
+	throw std::runtime_error ("could not create Image geometry buffer");
+    }
+    glBindBuffer (GL_ARRAY_BUFFER, buffer);
+    glBufferData (GL_ARRAY_BUFFER, sizeof (vertices), vertices, GL_STATIC_DRAW);
+    GLint allocated = 0;
+    glGetBufferParameteriv (GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &allocated);
+    if (allocated != static_cast<GLint> (sizeof (vertices))) {
+	throw std::runtime_error ("could not allocate Image geometry buffer storage");
+    }
+    uploaded = { std::to_array (vertices), true };
+}
+
+template <size_t Count>
+void CImage::uploadChangedGeometry (
+    GLuint buffer, const GLfloat (&vertices)[Count], UploadedGeometry<Count>& previous
+) {
+    if (std::memcmp (previous.vertices.data (), vertices, sizeof (vertices)) != 0) {
+	// Replacing the store keeps moving geometry on the ordinary upload path.
+	previous = { std::to_array (vertices), false };
+	glBindBuffer (GL_ARRAY_BUFFER, buffer);
+	glBufferData (GL_ARRAY_BUFFER, sizeof (vertices), vertices, GL_DYNAMIC_DRAW);
+	return;
+    }
+    if (previous.confirmed) {
+	return;
+    }
+    // Verify an unchanged update before relying on it in later frames.
+    glBindBuffer (GL_ARRAY_BUFFER, buffer);
+    void* mapped
+	= glMapBufferRange (GL_ARRAY_BUFFER, 0, sizeof (vertices), GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT);
+    if (!mapped) {
+	throw std::runtime_error ("could not map Image geometry buffer");
+    }
+    std::memcpy (mapped, vertices, sizeof (vertices));
+    if (glUnmapBuffer (GL_ARRAY_BUFFER) != GL_TRUE) {
+	throw std::runtime_error ("could not unmap Image geometry buffer");
+    }
+    previous.confirmed = true;
+}
 
 CImage::CImage (
     Wallpapers::CScene& scene, const Image& image, std::optional<Planning::ImagePlan> plan, bool deferResources
@@ -219,22 +267,16 @@ void CImage::prepareResources () {
 
     WallpaperEngine::Data::Utils::ScopeGuard rollback ([this] { this->releaseBuffers (); });
     // bind vertex list to the openGL buffers
-    glGenBuffers (1, &this->m_sceneSpacePosition);
-    glBindBuffer (GL_ARRAY_BUFFER, this->m_sceneSpacePosition);
-    glBufferData (GL_ARRAY_BUFFER, sizeof (sceneSpacePosition), sceneSpacePosition, GL_STATIC_DRAW);
+    allocateGeometryBuffer (this->m_sceneSpacePosition, sceneSpacePosition, m_uploadedScenePositions);
 
-    glGenBuffers (1, &this->m_copySpacePosition);
-    glBindBuffer (GL_ARRAY_BUFFER, this->m_copySpacePosition);
-    glBufferData (GL_ARRAY_BUFFER, sizeof (copySpacePosition), copySpacePosition, GL_STATIC_DRAW);
+    allocateGeometryBuffer (this->m_copySpacePosition, copySpacePosition, m_uploadedCopyPositions);
 
     // bind pass' vertex list to the openGL buffers
     glGenBuffers (1, &this->m_passSpacePosition);
     glBindBuffer (GL_ARRAY_BUFFER, this->m_passSpacePosition);
     glBufferData (GL_ARRAY_BUFFER, sizeof (passSpacePosition), passSpacePosition, GL_STATIC_DRAW);
 
-    glGenBuffers (1, &this->m_texcoordCopy);
-    glBindBuffer (GL_ARRAY_BUFFER, this->m_texcoordCopy);
-    glBufferData (GL_ARRAY_BUFFER, sizeof (texcoordCopy), texcoordCopy, GL_STATIC_DRAW);
+    allocateGeometryBuffer (this->m_texcoordCopy, texcoordCopy, m_uploadedCopyUV);
 
     glGenBuffers (1, &this->m_texcoordPass);
     glBindBuffer (GL_ARRAY_BUFFER, this->m_texcoordPass);
@@ -295,6 +337,7 @@ void CImage::uploadPuppetMesh () {
 	texcoords.push_back (vertex.uv);
     }
     glGenBuffers (1, &this->m_puppetSpacePosition);
+    this->m_cliplessPuppetUploaded = false;
     glGenBuffers (1, &this->m_puppetTexCoord);
     glBindBuffer (GL_ARRAY_BUFFER, this->m_puppetTexCoord);
     glBufferData (GL_ARRAY_BUFFER, texcoords.size () * sizeof (glm::vec2), texcoords.data (), GL_STATIC_DRAW);
@@ -329,7 +372,7 @@ void CImage::updatePuppetPositions () {
 }
 
 std::optional<float> CImage::puppetClipTime (size_t layer, uint32_t clipId) const {
-    if (m_puppet.mesh.clips.empty () && m_puppet.eventTracks.empty ()) {
+    if (!this->hasPuppetClock ()) {
 	return std::nullopt;
     }
     if (layer < m_puppetClocks.size () && m_puppetClocks[layer] && m_puppetClocks[layer]->clipId == clipId) {
@@ -339,7 +382,7 @@ std::optional<float> CImage::puppetClipTime (size_t layer, uint32_t clipId) cons
 }
 
 void CImage::collectPuppetEvents (std::vector<Evaluation::CrossedPuppetEvent>& events, size_t limit) {
-    if (m_puppet.mesh.clips.empty () && m_puppet.eventTracks.empty ()) {
+    if (!this->hasPuppetClock ()) {
 	return;
     }
     const auto frame = getScene ().getContext ().getFrame ().number;
@@ -613,8 +656,9 @@ void CImage::render () {
     }
 
     const auto* evaluated = this->getScene ().evaluatedObject (this->getImage ());
+    const auto positions = evaluated ? evaluated->puppetPositions () : std::span<const glm::vec3> {};
     m_renderAlpha = evaluated ? evaluated->alpha : m_image.alpha->value->getFloat ();
-    if (this->m_puppet.imported && (!evaluated || evaluated->positions.size () != this->m_puppet.mesh.vertices.size ())) {
+    if (this->m_puppet.imported && positions.size () != this->m_puppet.mesh.vertices.size ()) {
 	throw std::runtime_error ("imported puppet mesh requires a matching evaluated pose");
     }
     if (!(evaluated ? evaluated->visible : this->getImage ().visible->value->getBool ())) {
@@ -630,8 +674,10 @@ void CImage::render () {
     // Always update screen transform (handles rotation + parallax dynamically)
     this->updateScreenSpacePosition ();
     if (evaluated) {
-        if (!evaluated->positions.empty ()) {
-            this->uploadPuppetPositions (evaluated->positions, GL_DYNAMIC_DRAW);
+        const bool clipless = static_cast<bool> (evaluated->cliplessPositions);
+        if (!positions.empty () && (!clipless || !this->m_cliplessPuppetUploaded)) {
+            this->uploadPuppetPositions (positions, clipless ? GL_STATIC_DRAW : GL_DYNAMIC_DRAW);
+            this->m_cliplessPuppetUploaded = clipless;
         }
     } else if (!this->m_puppet.mesh.vertices.empty ()
 	       && (this->m_puppetPositions.empty () || !this->m_puppet.mesh.clips.empty ())) {
@@ -765,12 +811,9 @@ void CImage::uploadGeometryBuffers (const glm::vec2& size) {
     GLfloat copySpacePosition[] = { realX,     realHeight, 0.0f, realX, realY, 0.0f, realWidth, realHeight, 0.0f,
 				    realWidth, realHeight, 0.0f, realX, realY, 0.0f, realWidth, realY,      0.0f };
 
-    glBindBuffer (GL_ARRAY_BUFFER, this->m_sceneSpacePosition);
-    glBufferData (GL_ARRAY_BUFFER, sizeof (sceneSpacePosition), sceneSpacePosition, GL_DYNAMIC_DRAW);
-    glBindBuffer (GL_ARRAY_BUFFER, this->m_copySpacePosition);
-    glBufferData (GL_ARRAY_BUFFER, sizeof (copySpacePosition), copySpacePosition, GL_DYNAMIC_DRAW);
-    glBindBuffer (GL_ARRAY_BUFFER, this->m_texcoordCopy);
-    glBufferData (GL_ARRAY_BUFFER, sizeof (texcoordCopy), texcoordCopy, GL_DYNAMIC_DRAW);
+    uploadChangedGeometry (this->m_sceneSpacePosition, sceneSpacePosition, m_uploadedScenePositions);
+    uploadChangedGeometry (this->m_copySpacePosition, copySpacePosition, m_uploadedCopyPositions);
+    uploadChangedGeometry (this->m_texcoordCopy, texcoordCopy, m_uploadedCopyUV);
 
     this->m_sceneCenter
 	= glm::vec3 ((this->m_pos.x + this->m_pos.z) / 2.0f, (this->m_pos.y + this->m_pos.w) / 2.0f, 0.0f);

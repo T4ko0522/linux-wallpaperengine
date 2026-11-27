@@ -1,6 +1,8 @@
 #include "EffectParser.h"
 #include "MaterialParser.h"
 
+#include <limits>
+
 #include "WallpaperEngine/Data/Model/DynamicValue.h"
 #include "WallpaperEngine/Data/Model/Effect.h"
 #include "WallpaperEngine/Data/Model/Material.h"
@@ -131,12 +133,26 @@ std::vector<FBOUniquePtr> EffectParser::parseFBOs (const JSON& it) {
     }
 
     for (const auto& cur : it) {
+	const auto pixelCount = [] (const JSON& value, const std::string& field) {
+	    const auto pixels = value.is_number_integer () ? value.get<uint64_t> () : 0;
+	    if (pixels == 0 || pixels > std::numeric_limits<int32_t>::max ()) {
+		throw std::runtime_error ("FBO " + field + " must be a positive pixel count");
+	    }
+	    return static_cast<uint32_t> (pixels);
+	};
+	const auto width = cur.optional ("width");
+	const auto height = cur.optional ("height");
+	const auto fit = cur.optional ("fit");
 	result.push_back (
 	    std::make_unique<FBO> (FBO {
 		.name = cur.require<std::string> ("name", "FBO must have a name"),
 		.format = cur.optional<std::string> ("format", "rgba8888"),
 		.scale = cur.optional ("scale", 1.0f),
 		.unique = cur.optional ("unique", false),
+		.fit = fit ? std::optional { pixelCount (*fit, "fit") } : std::nullopt,
+		.extent = width && height
+		    ? std::optional { std::array { pixelCount (*width, "width"), pixelCount (*height, "height") } }
+		    : std::nullopt,
 	    })
 	);
     }

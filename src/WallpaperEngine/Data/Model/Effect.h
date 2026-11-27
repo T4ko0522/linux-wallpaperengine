@@ -1,5 +1,7 @@
 #pragma once
 
+#include <array>
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -13,6 +15,8 @@ struct FBO {
     std::string format;
     float scale;
     bool unique;
+    std::optional<uint32_t> fit;
+    std::optional<std::array<uint32_t, 2>> extent;
 };
 
 struct EffectPass {

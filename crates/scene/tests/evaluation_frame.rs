@@ -641,6 +641,62 @@ fn requires_complete_finite_layers_even_for_an_image_without_a_puppet() {
 }
 
 #[test]
+fn clipless_instances_share_positions_across_frames_and_own_their_snapshot() {
+    let fixture = puppet_fixture(
+        &json!([]),
+        "crates/scene/tests/fixtures/evaluation_puppet/mesh-only.mdl",
+        2,
+    );
+    let graph = fixture.graph();
+    let cancel = AtomicBool::new(false);
+    let evaluator = SceneFrameEvaluator::compile(&graph, identity(), limits(), &cancel).unwrap();
+    let input = |x, visible| FrameObjectInput {
+        origin_timeline_time: None,
+        script_wrote_origin: false,
+        object_tracks: Default::default(),
+        local: local(x, visible),
+        layers: &[],
+    };
+    let evaluate = |frame_id, time, x| {
+        evaluator
+            .evaluate(
+                FrameSnapshot {
+                    key: FrameKey {
+                        scene: identity(),
+                        frame_id,
+                        revision: 0,
+                    },
+                    time,
+                    objects: &[input(x, true), input(-x, false)],
+                },
+                &cancel,
+            )
+            .unwrap()
+    };
+    let first = evaluate(1, 1.0, 2.0);
+    let second = evaluate(2, 0.25, 4.0);
+    let first_visible = &first.objects()[0];
+    let second_visible = &second.objects()[0];
+    assert_eq!(first_visible.transform().origin.x, 2.0);
+    assert_eq!(second_visible.transform().origin.x, 4.0);
+    assert!(!second.objects()[1].transform().visible);
+    let positions = first_visible.puppet_positions().unwrap();
+    assert_eq!(positions, second_visible.puppet_positions().unwrap());
+    assert!(std::ptr::eq(
+        positions,
+        second_visible.puppet_positions().unwrap()
+    ));
+    assert!(std::ptr::eq(
+        positions,
+        first.objects()[1].puppet_positions().unwrap()
+    ));
+    drop(evaluator);
+    drop(graph);
+    assert_eq!(positions.len(), 3);
+    assert!(positions.iter().all(|position| position.z == 0.0));
+}
+
+#[test]
 fn owned_evaluator_moves_between_threads_after_graph_drop() {
     use std::sync::Arc;
     use wallpaperengine_scene::{

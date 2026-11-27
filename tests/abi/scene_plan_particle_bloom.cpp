@@ -295,19 +295,34 @@ void checkImportedEffect (const fs::path& directory) {
     name ("rgba8888");
     word (std::bit_cast<uint32_t> (0.5f));
     word (1);
+    const auto fitOffset = packet.size ();
     word (1);
     const auto route = packet.size ();
     word (25); // Copy with both endpoints.
     name ("_rt_FullFrameBuffer");
     name ("history");
     word (0);
-    const auto bytes = static_cast<uint32_t> (packet.size ());
-    for (unsigned shift = 0; shift < 32; shift += 8) {
-	packet[8 + shift / 8] = static_cast<uint8_t> (bytes >> shift);
-    }
+    const auto setSize = [] (std::vector<uint8_t>& data) {
+	for (unsigned shift = 0; shift < 32; shift += 8) {
+	    data[8 + shift / 8] = static_cast<uint8_t> (data.size () >> shift);
+	}
+    };
+    setSize (packet);
     const auto plan = createPlan (directory, nullptr, packet);
     assert (plan.size () == 3);
     assert (plan[2].at ("shader") == "commands/copy");
+
+    auto fitted = packet;
+    fitted[7] |= 1 << 6; // FBO fit entries.
+    fitted.insert (fitted.begin () + fitOffset, { 0, 2, 0, 0 }); // fit: 512.
+    setSize (fitted);
+    assert (createPlan (directory, nullptr, fitted) == plan);
+
+    auto fixed = fitted;
+    fixed[7] |= 1 << 7; // Explicit FBO dimensions.
+    fixed.insert (fixed.begin () + fitOffset + 4, { 13, 0, 0, 0, 7, 0, 0, 0 });
+    setSize (fixed);
+    assert (createPlan (directory, nullptr, fixed) == plan);
 
     const auto directoryName = directory.string ();
     const lwe_scene_plan_options options {
@@ -324,6 +339,18 @@ void checkImportedEffect (const fs::path& directory) {
     char message[1024];
     lwe_scene_error (message, sizeof message);
     assert (std::string_view (message).find ("invalid imported Effect route") != std::string_view::npos);
+
+    fitted[fitOffset + 3] = 0x80;
+    assert (lwe_scene_plan_create_with_meshes_v1 (&options, fitted.data (), fitted.size (), &rejected) == LWE_FAILED);
+    assert (rejected == nullptr);
+    lwe_scene_error (message, sizeof message);
+    assert (std::string_view (message).find ("invalid imported Effect FBO") != std::string_view::npos);
+
+    fixed[fitOffset + 8] = 0; // An extent cannot have just one non-zero axis.
+    assert (lwe_scene_plan_create_with_meshes_v1 (&options, fixed.data (), fixed.size (), &rejected) == LWE_FAILED);
+    assert (rejected == nullptr);
+    lwe_scene_error (message, sizeof message);
+    assert (std::string_view (message).find ("invalid imported Effect FBO") != std::string_view::npos);
     scene["objects"][0].erase ("effects");
     writeJson (directory / "scene.json", scene);
 }

@@ -1,4 +1,5 @@
 #include "pcm.h"
+#include "session_wake.h"
 
 #include <algorithm>
 #include <array>
@@ -161,8 +162,9 @@ private:
     std::atomic_flag truncated_;
 };
 
-Pcm::Pcm (int fd, uint64_t session, bool trace_enabled) :
-    data_ (nullptr), session_ (session), trace_ (trace_enabled ? std::make_unique<Trace> () : nullptr) {
+Pcm::Pcm (int fd, uint64_t session, bool trace_enabled, std::shared_ptr<WakeSignal> wake) :
+    data_ (nullptr), session_ (session), trace_ (trace_enabled ? std::make_unique<Trace> () : nullptr),
+    wake_ (std::move (wake)) {
     struct stat st {};
     const int seals = fcntl (fd, F_GET_SEALS);
     if (!session || fstat (fd, &st) || st.st_size != bytes || seals < 0
@@ -206,6 +208,9 @@ void Pcm::fail (Error code) noexcept {
     const bool first_error = __atomic_compare_exchange_n (
 	word (data_, error_offset), &expected, code, false, __ATOMIC_RELEASE, __ATOMIC_RELAXED
     );
+    if (first_error && wake_) {
+        wake_->notify ();
+    }
     if (trace_ && first_error) {
 	trace_->event (Trace::Failure, 0, 0, code);
     }
@@ -224,6 +229,9 @@ void Pcm::start (int actual_channels, int actual_rate, int actual_frames) noexce
 	trace_->event (Trace::Start, generation_);
     }
     __atomic_store_n (word (data_, active_offset), 1, __ATOMIC_RELEASE);
+    if (wake_) {
+        wake_->notify ();
+    }
     if (actual_channels != channels || actual_rate != rate || actual_frames != frames) {
 	fail (Invalid);
     }
@@ -273,6 +281,9 @@ void Pcm::packet (const float* const* data, int actual_frames, int64_t pts) noex
 	std::memcpy (slot + 64 + channel * frames * sizeof (float), data[channel], frames * sizeof (float));
     }
     __atomic_store_n (word (slot, 0), ready, __ATOMIC_RELEASE);
+    if (wake_) {
+        wake_->notify ();
+    }
     if (trace_packet) {
 	trace_->packet (mono_ns, generation_, sequence_, pts, data);
     }
@@ -294,6 +305,9 @@ void Pcm::stop () noexcept {
 	__atomic_store_n (count, stopped + 1, __ATOMIC_RELAXED);
     }
     __atomic_store_n (word (data_, active_offset), 0, __ATOMIC_RELEASE);
+    if (wake_) {
+        wake_->notify ();
+    }
     if (trace_) {
 	trace_->event (Trace::Stop, generation_, sequence_);
     }

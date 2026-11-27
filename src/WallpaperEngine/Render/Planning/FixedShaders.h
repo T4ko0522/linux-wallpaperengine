@@ -5,10 +5,12 @@ inline constexpr const char* textVertex = R"glsl(
 layout(location = 0) in vec2 aPos;
 layout(location = 1) in vec2 aUV;
 uniform mat4 uMVP;
+uniform sampler2D uTexture;
 out vec2 vUV;
 void main() {
     vUV = aUV;
-    gl_Position = uMVP * vec4(aPos, 0.0, 1.0);
+    vec2 position = aPos * vec2(textureSize(uTexture, 0));
+    gl_Position = uMVP * vec4(position, 0.0, 1.0);
 }
 )glsl";
 

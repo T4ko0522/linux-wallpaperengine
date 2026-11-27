@@ -34,12 +34,10 @@ public:
     [[nodiscard]] bool acceptsEvaluation () const;
 
 private:
-    // Rebuilds the glyph texture (and matching quad VBO) from the given string.
-    // Reuses existing GL handles if already allocated, so this is safe to call
-    // every time the rendered text changes.
-    void rebuildTextureFrom (const std::string& text);
+    // Updates the glyph mask whenever the rendered text or font size changes.
+    void rebuildTextureFrom (const std::string& text, bool retainGlyphs);
     void compileProgram ();
-    void uploadQuadVertices ();
+    void setupQuad ();
 
     // setup() helpers (kept small to keep the setup flow linear).
     unsigned int pixelSize () const;
@@ -51,6 +49,8 @@ private:
     Scripting::ScriptLayerHandle m_layerHandle = Scripting::kInvalidLayerHandle;
 
     std::unique_ptr<Planning::TextFont> m_font;
+    struct Glyphs;
+    std::unique_ptr<Glyphs> m_glyphs;
 
     GLuint m_texture = 0;
     GLuint m_program = 0;
@@ -65,7 +65,6 @@ private:
     GLint m_samplerDefault = 0;
 
     glm::ivec2 m_textureSize = { 0, 0 };
-    glm::vec2 m_quadSize = { 0.0f, 0.0f };
 
     bool m_valid = false;
 };

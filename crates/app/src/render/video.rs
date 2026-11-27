@@ -3,6 +3,7 @@
 mod programs;
 #[path = "video/targets.rs"]
 mod targets;
+use super::compositor::TextureView;
 pub use programs::VideoPrograms;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use targets::VideoTargets;
@@ -11,6 +12,7 @@ use wallpaperengine_platform::{
     Result,
     wayland::{BufferSize, GpuResources, NativeLifetime, OutputKey, RenderBinding, RenderContext},
 };
+use wallpaperengine_protocol::Clamp;
 
 #[derive(Default)]
 struct CleanupState {
@@ -132,6 +134,16 @@ impl OwnedVideo {
         cleanup: VideoCleanup,
         programs: VideoPrograms,
     ) -> Result<Self> {
+        Self::attach_with_clamp(proof, prepared, cleanup, programs, Clamp::Clamp)
+    }
+
+    pub(super) fn attach_with_clamp(
+        proof: &RenderContext<'_>,
+        prepared: PreparedVideo,
+        cleanup: VideoCleanup,
+        programs: VideoPrograms,
+        clamp: Clamp,
+    ) -> Result<Self> {
         let binding = proof.binding();
         if let Err(e) = binding
             .validate(proof)
@@ -174,6 +186,7 @@ impl OwnedVideo {
             proof,
             native,
             video.programs.gpu_budget(),
+            clamp,
         )?);
         Ok(video)
     }
@@ -219,6 +232,13 @@ impl OwnedVideo {
             self.programs.cancel();
         }
         result.map_err(Into::into)
+    }
+    pub(super) fn can_skip_update(&self, generation: u64) -> bool {
+        self.binding.generation() == generation
+            && self
+                .session
+                .as_ref()
+                .is_some_and(|video| !video.needs_update())
     }
     pub fn update(&mut self, proof: &RenderContext<'_>) -> Result<bool> {
         self.call(proof, VideoSession::update)
@@ -288,18 +308,28 @@ impl OwnedVideo {
                 Ok(true)
             }
             Ok(_) => {
-                targets.clear_candidate(proof)?;
+                targets.discard_candidate(proof)?;
                 Ok(false)
             }
             Err(error) => {
                 // Observe GL loss before returning the original native error.
-                let _ = targets.clear_candidate(proof);
+                let _ = targets.discard_candidate(proof);
                 Err(error)
             }
         }
     }
     pub fn has_frame(&self) -> bool {
         self.targets.as_ref().is_some_and(VideoTargets::has_front)
+    }
+    pub(super) fn texture(&self) -> Option<TextureView<'_>> {
+        let (name, pixels) = self.targets.as_ref()?.front_texture()?;
+        Some(TextureView {
+            binding: &self.binding,
+            name,
+            pixels,
+            top_left: !self.front_flip,
+            read_format: glow::RGBA,
+        })
     }
     /// Draw the retained frame into another output without advancing libmpv.
     pub fn copy_output(&self, proof: &RenderContext<'_>, size: BufferSize) -> Result<bool> {

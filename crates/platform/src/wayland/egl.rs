@@ -2,6 +2,7 @@ use super::BufferSize;
 use crate::{CONTEXT, Egl, Result, egl, load_gl};
 use glow::HasContext;
 use std::{
+    cell::OnceCell,
     ffi::c_void,
     path::Path,
     rc::Rc,
@@ -21,6 +22,7 @@ pub(super) struct Gpu {
     pub context: Option<egl::Context>,
     pub cleanup: Option<egl::Surface>,
     pub gl: Option<glow::Context>,
+    pub dma_import: OnceCell<Option<super::dma_copy::DmaImport>>,
     pub generation: u64,
     pub library: String,
 }
@@ -59,6 +61,7 @@ impl Gpu {
             context: None,
             cleanup: None,
             gl: None,
+            dma_import: OnceCell::new(),
             generation: crate::NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             library,
         };

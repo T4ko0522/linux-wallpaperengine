@@ -1,9 +1,10 @@
+use super::wake::Wake;
 use std::{
     ffi::CString,
     fs::File,
     io::{self, Write},
     os::{
-        fd::{AsRawFd, FromRawFd, OwnedFd},
+        fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
     path::Path,
@@ -70,6 +71,27 @@ impl Launch {
             observed: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
         })
     }
+
+    pub(crate) fn use_wayland_display(&mut self, path: &Path) -> io::Result<()> {
+        if !path.is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "CEF Wayland display must be an absolute socket path",
+            ));
+        }
+        let mut entry = b"WAYLAND_DISPLAY=".to_vec();
+        entry.extend(path.as_os_str().as_bytes());
+        let entry =
+            CString::new(entry).map_err(|_| io::Error::other("NUL in Wayland socket path"))?;
+        // The worker has its own connection. An inherited WAYLAND_SOCKET FD
+        // would have been closed at the namespace boundary.
+        self.environment.retain(|value| {
+            let name = value.to_bytes();
+            !name.starts_with(b"WAYLAND_DISPLAY=") && !name.starts_with(b"WAYLAND_SOCKET=")
+        });
+        self.environment.push(entry);
+        Ok(())
+    }
 }
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Exit {
@@ -83,10 +105,12 @@ pub(crate) struct Process {
     fd: OwnedFd,
     exit: Mutex<Option<Exit>>,
     deadline: Mutex<Option<Instant>>,
+    stop_wake: Wake,
     pub(crate) forced: AtomicBool,
 }
 impl Process {
     pub(crate) fn spawn(launch: Launch) -> io::Result<Self> {
+        let stop_wake = Wake::new()?;
         let procfs = validate_procfs()?;
         let mut pipes = [-1; 2];
         if unsafe {
@@ -138,6 +162,7 @@ impl Process {
             fd: unsafe { OwnedFd::from_raw_fd(raw_fd) },
             exit: Mutex::new(None),
             deadline: Mutex::new(None),
+            stop_wake,
             forced: AtomicBool::new(false),
         };
         #[cfg(test)]
@@ -196,10 +221,63 @@ impl Process {
         Ok(process)
     }
     pub(crate) fn stop(&self, timeout: Duration) {
-        self.deadline
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(|| Instant::now() + timeout);
+        let mut deadline = self.deadline.lock().unwrap_or_else(|e| e.into_inner());
+        if deadline.is_none() {
+            *deadline = Some(Instant::now() + timeout);
+            self.stop_wake.notify();
+        }
+    }
+    pub(crate) fn poll_fd(&self) -> BorrowedFd<'_> {
+        self.fd.as_fd()
+    }
+    /// Wait for this exact process or a newly armed stop deadline. Clearing
+    /// precedes the deadline read so a concurrent stop is observed by either
+    /// its state or the still-readable notification.
+    pub(crate) fn wait(&self) -> io::Result<()> {
+        if self.exit().is_some() {
+            return Ok(());
+        }
+        self.stop_wake.clear()?;
+        loop {
+            let deadline = *self.deadline.lock().unwrap_or_else(|e| e.into_inner());
+            let timeout = if self.forced.load(Ordering::Acquire) {
+                -1
+            } else {
+                deadline.map_or(-1, |deadline| {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    i32::try_from(
+                        remaining.as_millis()
+                            + u128::from(remaining.subsec_nanos() % 1_000_000 != 0),
+                    )
+                    .unwrap_or(i32::MAX)
+                })
+            };
+            let mut events = [
+                libc::pollfd {
+                    fd: self.fd.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: self.stop_wake.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+            ];
+            if unsafe { libc::poll(events.as_mut_ptr(), events.len() as _, timeout) } >= 0 {
+                if events
+                    .iter()
+                    .any(|event| event.revents & (libc::POLLERR | libc::POLLNVAL) != 0)
+                {
+                    return Err(io::Error::other("invalid Web reaper wait descriptor"));
+                }
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
     }
     pub(crate) fn exit(&self) -> Option<Exit> {
         *self.exit.lock().unwrap_or_else(|e| e.into_inner())
@@ -281,10 +359,15 @@ impl Process {
     }
     pub(crate) fn reclaim(&self) {
         *self.deadline.lock().unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        self.stop_wake.notify();
         loop {
             match self.tick() {
                 Ok(true) => return,
-                Ok(false) => {}
+                Ok(false) => {
+                    if self.wait().is_ok() {
+                        continue;
+                    }
+                }
                 Err(e) => {
                     let _ = writeln!(
                         std::io::stderr(),
@@ -419,6 +502,86 @@ fn validate_procfs() -> io::Result<File> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn sleeping_process() -> (std::process::Child, Process) {
+        let child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let process = Process {
+            pid,
+            fd: pidfd(pid).unwrap(),
+            exit: Mutex::new(None),
+            deadline: Mutex::new(None),
+            stop_wake: Wake::new().unwrap(),
+            forced: AtomicBool::new(false),
+        };
+        (child, process)
+    }
+
+    #[test]
+    fn idle_reaper_wait_wakes_for_stop_and_preserves_its_deadline() {
+        let (child, process) = sleeping_process();
+        let process = std::sync::Arc::new(process);
+        let waiter = process.clone();
+        let (entered, ready) = std::sync::mpsc::channel();
+        let (completed, result) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            assert!(!waiter.tick().unwrap());
+            entered.send(()).unwrap();
+            waiter.wait().unwrap();
+            completed.send(()).unwrap();
+        });
+        ready.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(result.recv_timeout(Duration::from_millis(30)).is_err());
+        process.stop(Duration::from_millis(80));
+        result.recv_timeout(Duration::from_secs(1)).unwrap();
+        thread.join().unwrap();
+        let first = *process.deadline.lock().unwrap();
+        process.stop(Duration::ZERO);
+        assert_eq!(*process.deadline.lock().unwrap(), first);
+        while !process.tick().unwrap() {
+            process.wait().unwrap();
+        }
+        assert!(process.forced.load(Ordering::Acquire));
+        assert!(!std::path::Path::new(&format!("/proc/{}", child.id())).exists());
+    }
+
+    #[test]
+    fn pidfd_exit_wakes_idle_reaper_without_a_stop_request() {
+        let (mut child, process) = sleeping_process();
+        child.kill().unwrap();
+        process.wait().unwrap();
+        assert!(process.tick().unwrap());
+        assert!(!process.forced.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn dma_worker_reopens_the_renderers_named_wayland_socket() -> io::Result<()> {
+        let (stream, _peer) = std::os::unix::net::UnixStream::pair()?;
+        let mut launch = Launch::new(
+            &std::env::current_exe()?,
+            stream.as_raw_fd(),
+            stream.as_raw_fd(),
+            stream.as_raw_fd(),
+        )?;
+        launch.environment = vec![
+            c"WAYLAND_SOCKET=8".to_owned(),
+            c"WAYLAND_DISPLAY=wayland-other".to_owned(),
+            c"XDG_RUNTIME_DIR=/isolated".to_owned(),
+        ];
+        launch.use_wayland_display(Path::new("/isolated/wayland-renderer"))?;
+        assert_eq!(
+            launch.environment,
+            [
+                c"XDG_RUNTIME_DIR=/isolated".to_owned(),
+                c"WAYLAND_DISPLAY=/isolated/wayland-renderer".to_owned(),
+            ]
+        );
+        assert!(launch.use_wayland_display(Path::new("relative")).is_err());
+        Ok(())
+    }
+
     #[test]
     fn shutdown_timeout_updates_preserve_an_armed_parent_deadline() {
         let child = std::process::Command::new("sleep")
@@ -431,6 +594,7 @@ mod tests {
             fd: pidfd(pid).unwrap(),
             exit: Mutex::new(None),
             deadline: Mutex::new(None),
+            stop_wake: Wake::new().unwrap(),
             forced: AtomicBool::new(false),
         };
         let budget = crate::web::SharedBudget::default();
@@ -465,6 +629,7 @@ mod tests {
             fd: pidfd(pid).unwrap(),
             exit: Mutex::new(None),
             deadline: Mutex::new(None),
+            stop_wake: Wake::new().unwrap(),
             forced: AtomicBool::new(false),
         };
         process.stop(Duration::from_secs(60));

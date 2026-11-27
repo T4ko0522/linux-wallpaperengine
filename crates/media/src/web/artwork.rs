@@ -141,6 +141,16 @@ impl Artwork {
         self.pending
             .then(|| json!({"media":{"thumbnail":self.current.value}}))
     }
+    pub fn retry_after(&self) -> Option<Duration> {
+        if self.job.is_some() {
+            Some(Duration::from_millis(2))
+        } else if self.completed != self.desired {
+            self.retry_at
+                .map(|retry| retry.saturating_duration_since(Instant::now()))
+        } else {
+            None
+        }
+    }
     pub fn submitted(&mut self) {
         self.pending = false;
     }

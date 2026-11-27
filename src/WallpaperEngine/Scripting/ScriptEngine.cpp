@@ -225,6 +225,12 @@ ScriptEngine::ScriptEngine (Wallpapers::CScene& scene, Media::MediaSource& media
 
     JS_SetContextOpaque (this->m_context, this);
     this->m_globalThis = JS_GetGlobalObject (this->m_context);
+    for (size_t i = 0; i < s_atomNames.size (); ++i) {
+	this->m_atoms[i] = JS_NewAtom (this->m_context, s_atomNames[i]);
+	if (this->m_atoms[i] == JS_ATOM_NULL) {
+	    sLog.exception ("ScriptEngine: Failed to intern property name ", s_atomNames[i]);
+	}
+    }
 
     this->m_adapters = {
 	.vec4 = std::unique_ptr<Adapters::VectorAdapter<4>> (new Adapters::VectorAdapter<4> (this->m_context)),
@@ -289,6 +295,9 @@ void ScriptEngine::releaseScript () {
     if (this->m_context) {
 	JS_FreeValue (this->m_context, this->m_tickTimers);
 	JS_FreeValue (this->m_context, this->m_globalThis);
+	for (const auto name : this->m_atoms) {
+	    JS_FreeAtom (this->m_context, name);
+	}
     }
 
     this->m_consoleObject.reset ();
@@ -297,6 +306,7 @@ void ScriptEngine::releaseScript () {
     this->m_sceneObject.reset ();
     this->m_scriptPropertiesObject.reset ();
     this->m_modules.clear ();
+    this->m_scriptLayerOrder.clear ();
     this->m_layerUpdates.clear ();
     this->m_scriptModules.clear ();
 
@@ -377,9 +387,7 @@ void ScriptEngine::ensureLayerRegistry () {
 	return;
     }
     JSContext* ctx = this->m_context;
-    JSValue globalObj = JS_GetGlobalObject (ctx);
-    JS_SetPropertyStr (ctx, globalObj, "__textLayers", JS_NewObject (ctx));
-    JS_FreeValue (ctx, globalObj);
+    JS_SetProperty (ctx, this->m_globalThis, atom (Atom::TextLayers), JS_NewObject (ctx));
     this->m_layerRegistryReady = true;
 }
 
@@ -504,7 +512,7 @@ ScriptLayerHandle ScriptEngine::createLayerScript (
     JS_FreeValue (ctx, result);
 
     this->m_layers.emplace (id, LayerState { .layerId = object.getId () });
-    this->m_layerUpdates[object.getId ()].properties.emplace ("text", id);
+    this->scheduleLayer (object.getId ()).properties.emplace ("text", id);
     return id;
 }
 
@@ -513,20 +521,17 @@ void ScriptEngine::tickLayer (ScriptLayerHandle handle) {
 	return;
     }
     JSContext* ctx = this->m_context;
-    JSValue globalObj = JS_GetGlobalObject (ctx);
-
-    JSValue layers = JS_GetPropertyStr (ctx, globalObj, "__textLayers");
+    JSValue layers = JS_GetProperty (ctx, this->m_globalThis, atom (Atom::TextLayers));
     JSValue layerObj = JS_GetPropertyUint32 (ctx, layers, static_cast<uint32_t> (handle));
     JS_FreeValue (ctx, layers);
 
     if (JS_IsUndefined (layerObj) || JS_IsNull (layerObj)) {
 	JS_FreeValue (ctx, layerObj);
-	JS_FreeValue (ctx, globalObj);
 	return;
     }
 
-    auto callHook = [&] (const char* prop, const char* tag) {
-	JSValue fn = JS_GetPropertyStr (ctx, layerObj, prop);
+    auto callHook = [&] (Atom prop, const char* tag) {
+	JSValue fn = JS_GetProperty (ctx, layerObj, atom (prop));
 	if (JS_IsFunction (ctx, fn)) {
 	    JSValue ret = JS_Call (ctx, fn, layerObj, 0, nullptr);
 	    if (JS_IsException (ret)) {
@@ -539,13 +544,12 @@ void ScriptEngine::tickLayer (ScriptLayerHandle handle) {
 
     auto it = this->m_layers.find (handle);
     if (it != this->m_layers.end () && !it->second.initialized) {
-	callHook ("_init", "layer.init");
+	callHook (Atom::Init, "layer.init");
 	it->second.initialized = true;
     }
-    callHook ("_tick", "layer.update");
+    callHook (Atom::Tick, "layer.update");
 
     JS_FreeValue (ctx, layerObj);
-    JS_FreeValue (ctx, globalObj);
 }
 
 std::string ScriptEngine::layerText (ScriptLayerHandle handle) {
@@ -553,14 +557,13 @@ std::string ScriptEngine::layerText (ScriptLayerHandle handle) {
 	return {};
     }
     JSContext* ctx = this->m_context;
-    JSValue globalObj = JS_GetGlobalObject (ctx);
-    JSValue layers = JS_GetPropertyStr (ctx, globalObj, "__textLayers");
+    JSValue layers = JS_GetProperty (ctx, this->m_globalThis, atom (Atom::TextLayers));
     JSValue layerObj = JS_GetPropertyUint32 (ctx, layers, static_cast<uint32_t> (handle));
 
     std::string result;
     if (!JS_IsUndefined (layerObj) && !JS_IsNull (layerObj)) {
-	JSValue thisLayer = JS_GetPropertyStr (ctx, layerObj, "thisLayer");
-	JSValue textVal = JS_GetPropertyStr (ctx, thisLayer, "text");
+	JSValue thisLayer = JS_GetProperty (ctx, layerObj, atom (Atom::ThisLayer));
+	JSValue textVal = JS_GetProperty (ctx, thisLayer, atom (Atom::Text));
 	if (!JS_IsUndefined (textVal) && !JS_IsNull (textVal)) {
 	    const char* cstr = JS_ToCString (ctx, textVal);
 	    if (cstr) {
@@ -574,7 +577,6 @@ std::string ScriptEngine::layerText (ScriptLayerHandle handle) {
 
     JS_FreeValue (ctx, layerObj);
     JS_FreeValue (ctx, layers);
-    JS_FreeValue (ctx, globalObj);
     return result;
 }
 
@@ -583,12 +585,11 @@ void ScriptEngine::destroyLayer (ScriptLayerHandle handle) {
 	return;
     }
     JSContext* ctx = this->m_context;
-    JSValue globalObj = JS_GetGlobalObject (ctx);
-    JSValue layers = JS_GetPropertyStr (ctx, globalObj, "__textLayers");
+    JSValue layers = JS_GetProperty (ctx, this->m_globalThis, atom (Atom::TextLayers));
     JSValue layerObj = JS_GetPropertyUint32 (ctx, layers, static_cast<uint32_t> (handle));
 
     if (!JS_IsUndefined (layerObj) && !JS_IsNull (layerObj)) {
-	JSValue fn = JS_GetPropertyStr (ctx, layerObj, "_destroy");
+	JSValue fn = JS_GetProperty (ctx, layerObj, atom (Atom::Destroy));
 	if (JS_IsFunction (ctx, fn)) {
 	    JSValue ret = JS_Call (ctx, fn, layerObj, 0, nullptr);
 	    if (JS_IsException (ret)) {
@@ -600,7 +601,6 @@ void ScriptEngine::destroyLayer (ScriptLayerHandle handle) {
     }
     JS_FreeValue (ctx, layerObj);
     JS_FreeValue (ctx, layers);
-    JS_FreeValue (ctx, globalObj);
 
     // Remove the entry from globalThis.__textLayers so GC can reclaim its closures.
     const std::string delScript = "delete globalThis.__textLayers[" + std::to_string (handle) + "];";
@@ -613,6 +613,7 @@ void ScriptEngine::destroyLayer (ScriptLayerHandle handle) {
     if (const auto layer = this->m_layers.find (handle); layer != this->m_layers.end ()) {
 	this->m_layerUpdates.at (layer->second.layerId).properties.erase ("text");
 	this->m_layers.erase (layer);
+	this->m_layerOrderDirty = true;
     }
 }
 
@@ -751,14 +752,15 @@ void ScriptEngine::queueScript (
 	logJSException (ctx, "read SceneScript exports");
 	module.module = JS_UNDEFINED;
     } else if (target == Target::Effect) {
-	this->m_layerUpdates[object.getId ()].effects.push_back (&module);
+	this->scheduleLayer (object.getId ()).effects.push_back (&module);
     } else {
-	this->m_layerUpdates[object.getId ()].properties.emplace (entry->first, &module);
+	this->scheduleLayer (object.getId ()).properties.emplace (entry->first, &module);
     }
 }
 
 void ScriptEngine::userPropertyChanged (const std::string& name) {
     this->m_userPropertyRevisions[name] = ++this->m_propertyRevision;
+    this->m_userPropertiesPending = true;
 }
 
 JSValue ScriptEngine::userPropertyValue (Property& property) const {
@@ -1005,25 +1007,54 @@ std::optional<float> ScriptEngine::timelineElapsed (uint32_t id) const {
     return clock && clock->started ? std::optional { std::max (0.0f, m_scene.getTime () - *clock->started) } : std::nullopt;
 }
 
-template<typename VisitModule, typename VisitText>
-void ScriptEngine::visitLayerScripts (int layerId, const VisitModule& visitModule, const VisitText& visitText) {
-    const auto updates = this->m_layerUpdates.find (layerId);
-    if (updates == this->m_layerUpdates.end ()) {
+ScriptEngine::LayerUpdates& ScriptEngine::scheduleLayer (int layerId) {
+    this->m_layerOrderDirty = true;
+    // A new script still needs its initial properties at the current revision.
+    this->m_userPropertiesPending = true;
+    return this->m_layerUpdates[layerId];
+}
+
+void ScriptEngine::refreshLayerOrder () {
+    if (!this->m_layerOrderDirty) {
 	return;
     }
+    this->m_scriptLayerOrder.clear ();
+    this->m_scriptLayerOrder.reserve (this->m_layerUpdates.size ());
+    for (const auto& object : this->m_scene.getScene ().objects) {
+	const auto entry = this->m_layerUpdates.find (object->id);
+	if (entry != this->m_layerUpdates.end ()
+	    && (!entry->second.properties.empty () || !entry->second.effects.empty ())) {
+	    this->m_scriptLayerOrder.push_back (&entry->second);
+	}
+    }
+    this->m_layerOrderDirty = false;
+}
+
+template<typename VisitModule, typename VisitText>
+void ScriptEngine::visitLayerScripts (int layerId, const VisitModule& visitModule, const VisitText& visitText) {
+    const auto entry = this->m_layerUpdates.find (layerId);
+    if (entry != this->m_layerUpdates.end ()) {
+	this->visitLayerScripts (entry->second, visitModule, visitText);
+    }
+}
+
+template <typename VisitModule, typename VisitText>
+void ScriptEngine::visitLayerScripts (
+    const LayerUpdates& updates, const VisitModule& visitModule, const VisitText& visitText
+) {
     const auto visitLiveModule = [&] (LoadedModule* module) {
 	if (!module->layerLifetime.expired ()) {
 	    visitModule (*module);
 	}
     };
-    for (const auto& script : updates->second.properties | std::views::values) {
+    for (const auto& script : updates.properties | std::views::values) {
 	if (const auto* module = std::get_if<LoadedModule*> (&script)) {
 	    visitLiveModule (*module);
 	} else {
 	    visitText (std::get<ScriptLayerHandle> (script));
 	}
     }
-    for (auto* module : updates->second.effects) {
+    for (auto* module : updates.effects) {
 	visitLiveModule (module);
     }
 }
@@ -1111,7 +1142,7 @@ void ScriptEngine::dispatchTimelineEvents () {
 
     auto* ctx = m_context;
     std::map<int, std::vector<ScheduledScript>> listeners;
-    const auto textLayers = m_layers.empty () ? JS_UNDEFINED : JS_GetPropertyStr (ctx, m_globalThis, "__textLayers");
+    const auto textLayers = m_layers.empty () ? JS_UNDEFINED : JS_GetProperty (ctx, m_globalThis, atom (Atom::TextLayers));
     ScopeGuard releaseTextLayers ([&] { JS_FreeValue (ctx, textLayers); });
     const auto dispatchEvent = [&] (int layerId, JSValueConst event) {
 	const auto dispatch = [&] (JSValue listener, JSValue value) {
@@ -1163,9 +1194,9 @@ void ScriptEngine::dispatchTimelineEvents () {
 	    }
 	    const auto script = JS_GetPropertyUint32 (ctx, textLayers, static_cast<uint32_t> (handle));
 	    ScopeGuard releaseScript ([&] { JS_FreeValue (ctx, script); });
-	    const auto thisLayer = JS_GetPropertyStr (ctx, script, "thisLayer");
+	    const auto thisLayer = JS_GetProperty (ctx, script, atom (Atom::ThisLayer));
 	    ScopeGuard releaseLayer ([&] { JS_FreeValue (ctx, thisLayer); });
-	    dispatch (script, JS_GetPropertyStr (ctx, thisLayer, "text"));
+	    dispatch (script, JS_GetProperty (ctx, thisLayer, atom (Atom::Text)));
 	}
     };
     constexpr size_t maxPayloadPerSource = 1024 * 1024;
@@ -1210,39 +1241,42 @@ void ScriptEngine::tick () {
     JS_FreeValue (this->m_context, timerResult);
 
     const auto visitSceneScripts = [this] (const auto& visitModule, const auto& visitText) {
-	if (this->m_layerUpdates.empty ()) {
-	    return;
-	}
-	for (const auto& object : this->m_scene.getScene ().objects) {
-	    this->visitLayerScripts (object->id, visitModule, visitText);
+	this->refreshLayerOrder ();
+	for (const auto* updates : this->m_scriptLayerOrder) {
+	    this->visitLayerScripts (*updates, visitModule, visitText);
 	}
     };
     {
 	auto* ctx = this->m_context;
-	const auto layers = this->m_layers.empty () ? JS_UNDEFINED : JS_GetPropertyStr (ctx, this->m_globalThis, "__textLayers");
+	const auto layers = this->m_layers.empty ()
+	    ? JS_UNDEFINED : JS_GetProperty (ctx, this->m_globalThis, atom (Atom::TextLayers));
 	ScopeGuard releaseLayers ([&] { JS_FreeValue (ctx, layers); });
-	visitSceneScripts (
-	    [this] (LoadedModule& module) {
-		this->m_runningModule = &module;
-		ScopeGuard clearRunningModule ([this] { this->m_runningModule = nullptr; });
-		this->applyUserProperties (module.module, module.propertyRevision);
-	    },
-	    [&] (ScriptLayerHandle handle) {
-		auto& revision = this->m_layers.at (handle).propertyRevision;
-		if (revision != this->m_propertyRevision) {
-		    const auto script = JS_GetPropertyUint32 (ctx, layers, static_cast<uint32_t> (handle));
-		    ScopeGuard releaseScript ([&] { JS_FreeValue (ctx, script); });
-		    this->applyUserProperties (script, revision);
+	if (std::exchange (this->m_userPropertiesPending, false)) {
+	    ScopeGuard retryProperties ([this] { this->m_userPropertiesPending = true; });
+	    visitSceneScripts (
+		[this] (LoadedModule& module) {
+		    this->m_runningModule = &module;
+		    ScopeGuard clearRunningModule ([this] { this->m_runningModule = nullptr; });
+		    this->applyUserProperties (module.module, module.propertyRevision);
+		},
+		[&] (ScriptLayerHandle handle) {
+		    auto& revision = this->m_layers.at (handle).propertyRevision;
+		    if (revision != this->m_propertyRevision) {
+			const auto script = JS_GetPropertyUint32 (ctx, layers, static_cast<uint32_t> (handle));
+			ScopeGuard releaseScript ([&] { JS_FreeValue (ctx, script); });
+			this->applyUserProperties (script, revision);
+		    }
 		}
-	    }
-	);
+	    );
+	    retryProperties.cancel ();
+	}
     }
     dispatchTimelineEvents ();
 
     const auto updateProperty = [this] (LoadedModule& module) {
 	this->m_runningModule = &module;
 	ScopeGuard clearPropertyModule ([this] { this->m_runningModule = nullptr; });
-	JSValue update = JS_GetPropertyStr (this->m_context, module.module, "update");
+	JSValue update = JS_GetProperty (this->m_context, module.module, atom (Atom::Update));
 	ScopeGuard releaseUpdate ([&] { JS_FreeValue (this->m_context, update); });
 	if (!JS_IsFunction (this->m_context, update)) {
 	    return;

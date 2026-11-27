@@ -1,5 +1,6 @@
 //! One CPU evaluation of frame inputs, including authored transform timelines.
 use super::camera_path::{CameraPathTrack, CameraPaths, CameraPose};
+use super::puppet::PuppetPositions;
 use super::{
     AssetLayout, HierarchyError, HierarchyLimits, LocalObjectSnapshot, ObjectLayout,
     PreparedPuppet, PreparedTimeline, PuppetError, PuppetLayer, PuppetLayout, PuppetLimits,
@@ -159,7 +160,7 @@ pub struct FrameObjectOutput {
     slot: usize,
     id: i32,
     transform: ResolvedObjectSnapshot,
-    puppet_positions: Option<Vec<Vec3>>,
+    puppet_positions: Option<PuppetPositions>,
     alpha: f32,
 }
 impl FrameObjectOutput {
@@ -167,7 +168,7 @@ impl FrameObjectOutput {
         slot: usize,
         id: i32,
         transform: ResolvedObjectSnapshot,
-        puppet_positions: Option<Vec<Vec3>>,
+        puppet_positions: Option<PuppetPositions>,
         alpha: f32,
     ) -> Self {
         Self {
@@ -188,7 +189,9 @@ impl FrameObjectOutput {
         &self.transform
     }
     pub fn puppet_positions(&self) -> Option<&[Vec3]> {
-        self.puppet_positions.as_deref()
+        self.puppet_positions
+            .as_ref()
+            .map(PuppetPositions::as_slice)
     }
     pub fn alpha(&self) -> f32 {
         self.alpha
@@ -525,6 +528,9 @@ impl<'a> SceneFrameEvaluator<'a> {
                 parent: object.common.parent,
                 layer_additive: additive,
                 puppet: puppet.map(|(_, descriptor)| descriptor),
+                clipless_positions: puppet
+                    .and_then(|(index, _)| puppets[index].clipless_positions())
+                    .cloned(),
             });
         }
         checkpoint(cancel)?;

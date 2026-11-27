@@ -49,7 +49,7 @@ impl AudioStream {
 }
 /// Source samples already include author/script volume. `volume` is the user's
 /// additional volume; `session` is the runtime fade gain. Mute wins over both.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct AudioGain {
     volume: f32,
     session: f32,

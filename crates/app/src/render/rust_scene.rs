@@ -118,6 +118,7 @@ enum LayerInput {
 
 pub(super) struct PreparedRustScene {
     pub(super) artifacts: Vec<Arc<ProgramArtifact>>,
+    pub(super) time_dependent: bool,
     images: Vec<PreparedLayer>,
     properties: Vec<(String, bool)>,
     effect_timelines: Vec<EffectVisibility>,
@@ -862,13 +863,15 @@ impl PreparedRustScene {
                     .unwrap()
             })
             .collect();
+        let time_dependent = animated || !effect_timelines.is_empty();
         let frame_inputs =
-            (reevaluate_objects || !effect_timelines.is_empty()).then_some(ImageFrameInputs {
+            (time_dependent || !visibility_properties.is_empty()).then_some(ImageFrameInputs {
                 objects: inputs,
                 visibility_properties,
             });
         Ok(Some(Self {
             artifacts,
+            time_dependent,
             images,
             properties,
             effect_timelines,
@@ -1034,6 +1037,12 @@ struct DrawLayer {
     puppet_projection: [f32; 16],
     particle: Option<ParticleClock>,
     particle_visible: bool,
+    local_passes: Option<LocalPassCache>,
+}
+
+struct LocalPassCache {
+    uses_opacity: bool,
+    valid: bool,
 }
 
 pub(super) struct RustScene {
@@ -1091,6 +1100,9 @@ impl RustScene {
                 bytes.extend(vertices.into_iter().flatten().flat_map(f32::to_ne_bytes));
                 bytes.resize(vertex_start + IMAGE_VERTEX_BYTES, 0);
             }
+            let reuse_local_passes = image.particle_vertices.is_none()
+                && matches!(image.geometry, LayerGeometry::Image { .. })
+                && image_passes::has_reusable_local_passes(&image.passes);
             let passes = image
                 .passes
                 .into_iter()
@@ -1099,6 +1111,16 @@ impl RustScene {
                     DrawPass::new(proof, &binding, lease, route)
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let local_passes = reuse_local_passes.then(|| LocalPassCache {
+                uses_opacity: passes[..passes.len() - 1].iter().any(|pass| {
+                    pass.text_color.is_some()
+                        || pass
+                            .style_uniforms
+                            .iter()
+                            .any(|(style, _)| matches!(style, StyleUniform::Opacity))
+                }),
+                valid: false,
+            });
             let puppet_projection = if image.puppet.is_some() {
                 puppet_projection(scene, projection, image.transform.scale)
             } else {
@@ -1125,6 +1147,7 @@ impl RustScene {
                     .particle_vertices
                     .map(|_| ParticleClock::new(image.transform.visible)),
                 particle_visible: false,
+                local_passes,
             });
         }
         if material_leases.next().is_some() {
@@ -1340,6 +1363,11 @@ impl RustScene {
             }
             if image.style.opacity != object.alpha() {
                 image.style.opacity = object.alpha();
+                if let Some(cache) = &mut image.local_passes
+                    && cache.uses_opacity
+                {
+                    cache.valid = false;
+                }
                 changed = true;
             }
             if let Some(puppet) = &mut image.puppet {
@@ -1427,7 +1455,7 @@ impl RustScene {
     }
 
     pub(super) fn draw(
-        &self,
+        &mut self,
         proof: &RenderContext<'_>,
         target: &compositor::Target,
     ) -> Result<()> {
@@ -1440,13 +1468,20 @@ impl RustScene {
             gl.clear_buffer_f32_slice(glow::COLOR, 0, &self.color);
             gl.bind_vertex_array(Some(vao));
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(buffer));
-            for image in self.images.iter().filter(|image| {
+            for image in self.images.iter_mut().filter(|image| {
                 image.transform.visible && (image.particle.is_none() || image.particle_visible)
             }) {
+                let skip = image
+                    .local_passes
+                    .as_ref()
+                    .filter(|cache| cache.valid)
+                    .map_or(0, |_| image.passes.len() - 1);
                 for route in image_passes::route_passes(
                     image.passes.iter().map(|pass| &pass.route),
                     |binding| effect_enabled(binding, &self.properties, &self.effect_timelines),
-                ) {
+                )
+                .skip(skip)
+                {
                     let route = route.expect("validated Image route");
                     let pass = &image.passes[route.program];
                     let destination = match route.target {
@@ -1556,6 +1591,9 @@ impl RustScene {
                         gl.draw_arrays(glow::TRIANGLES, 0, 6);
                     }
                 }
+                if let Some(cache) = &mut image.local_passes {
+                    cache.valid = true;
+                }
             }
             gl.color_mask(true, true, true, true);
             gl.disable(glow::BLEND);
@@ -1579,7 +1617,17 @@ impl RustScene {
             gl.use_program(None);
             gl.bind_framebuffer(glow::FRAMEBUFFER, None);
         }
-        compositor::check_gl(gl, "draw static Image")
+        let result = compositor::check_gl(gl, "draw static Image");
+        if result.is_err() {
+            for cache in self
+                .images
+                .iter_mut()
+                .filter_map(|image| image.local_passes.as_mut())
+            {
+                cache.valid = false;
+            }
+        }
+        result
     }
 
     pub(super) fn release(mut self, proof: &RenderContext<'_>) {

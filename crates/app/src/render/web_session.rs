@@ -1,27 +1,32 @@
-//! Web CPU ownership and the render-owned upload handoff. No fade clock here.
+//! Web playback and the render-owned upload handoff.
 use super::scene::{SceneHost, WebUpload};
 use std::{
     io,
+    os::fd::{AsFd, BorrowedFd},
+    path::PathBuf,
     rc::Rc,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use wallpaperengine_media::{
     audio_runtime::AudioClient,
     web::{
-        self, Extent, PlaybackFrame, PlaybackReceipt, RequestIdentity, SessionConfig, SharedBudget,
-        StopProgress,
+        self, Extent, FrameId, FrameUpdate, PlaybackFrame, PlaybackReceipt, RequestIdentity,
+        SessionConfig, SharedBudget, StopProgress,
     },
 };
 use wallpaperengine_platform::{Result, wayland::OutputKey};
 use wallpaperengine_runtime::session::SessionId;
 use wallpaperengine_scene::Budget;
 
+const ENVIRONMENT_INTERVAL: Duration = Duration::from_millis(33);
+
 pub(super) struct WebSession {
     playback: web::Playback,
     request: RequestIdentity,
     extent: Extent,
     epoch: u64,
-    pending: Option<PlaybackFrame>,
+    paint: Paint,
     readiness: Readiness,
     gain_accepted: GainAcceptance,
     refused_resize: Option<Extent>,
@@ -32,6 +37,19 @@ pub(super) struct WebSession {
     last_environment: Option<Instant>,
     last_media: Option<Rc<legacy_scene::media::Snapshot>>,
 }
+
+enum Paint {
+    Shared {
+        pending: Option<PlaybackFrame>,
+        uploaded: Option<FrameId>,
+        retry: bool,
+    },
+    Dma {
+        receiver: web::DmaReceiver,
+        first_frame_due: Instant,
+    },
+}
+
 impl WebSession {
     pub(super) fn start(
         config: SessionConfig,
@@ -39,15 +57,39 @@ impl WebSession {
         budget: SharedBudget,
         audio: Option<AudioClient>,
         properties: WebProperties,
+        accelerated_display: Option<PathBuf>,
+        wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Result<Self> {
         let extent = config.extent;
         let mode = audio.map_or(web::PlaybackAudio::Silent, web::PlaybackAudio::Enabled);
+        let (playback, paint) = if let Some(display) = accelerated_display {
+            let (playback, receiver) =
+                web::Playback::start_dmabuf(request, config, budget, mode, display)?;
+            let first_frame_due = Instant::now() + Duration::from_secs(30);
+            (
+                playback,
+                Paint::Dma {
+                    receiver,
+                    first_frame_due,
+                },
+            )
+        } else {
+            (
+                web::Playback::start(request, config, budget, mode)?,
+                Paint::Shared {
+                    pending: None,
+                    uploaded: None,
+                    retry: false,
+                },
+            )
+        };
+        playback.set_render_wakeup(wake);
         Ok(Self {
-            playback: web::Playback::start(request, config, budget, mode)?,
+            playback,
             request,
             extent,
             epoch: 0,
-            pending: None,
+            paint,
             readiness: Readiness::default(),
             gain_accepted: GainAcceptance::default(),
             refused_resize: None,
@@ -140,12 +182,6 @@ impl WebSession {
         bands: Option<legacy_scene::AudioBands>,
         media: Rc<legacy_scene::media::Snapshot>,
     ) -> io::Result<()> {
-        if self
-            .last_environment
-            .is_some_and(|last| now.duration_since(last) < Duration::from_millis(33))
-        {
-            return Ok(());
-        }
         let artwork_changed = artwork_identity_changed(self.last_media.as_deref(), &media);
         let artwork_url = artwork_changed.then_some(if media.available {
             media.artwork_url.as_str()
@@ -180,6 +216,37 @@ impl WebSession {
             Err(error) => Err(error),
         }
     }
+    pub(super) fn environment_deadline(&self) -> Option<Instant> {
+        self.last_environment
+            .map(|last| last + ENVIRONMENT_INTERVAL)
+    }
+    pub(super) fn wait_hint(
+        &self,
+        extent: Extent,
+        paused: bool,
+        volume: u8,
+        gain: f32,
+    ) -> Option<(Instant, Option<BorrowedFd<'_>>)> {
+        if !self.current_frame()
+            || (extent != self.extent && self.refused_resize != Some(extent))
+            || self.paused != Some(paused)
+            || !self.gain_accepted_for(volume, gain)
+            || !self.pending_pointer.is_empty()
+        {
+            return None;
+        }
+        let deadline = self.environment_deadline()?;
+        let source = match &self.paint {
+            Paint::Shared {
+                pending: None,
+                retry: false,
+                ..
+            } => None,
+            Paint::Shared { .. } => return None,
+            Paint::Dma { receiver, .. } => Some(receiver.as_fd()),
+        };
+        (deadline > Instant::now()).then_some((deadline, source))
+    }
     pub(super) fn ready(&self) -> bool {
         self.readiness.ready
     }
@@ -189,10 +256,16 @@ impl WebSession {
     pub(super) fn gain_accepted_for(&self, volume: u8, gain: f32) -> bool {
         self.gain_accepted.matches(volume, gain)
     }
+    pub(super) fn image_revision(&self) -> u64 {
+        self.readiness.image_revision
+    }
     pub(super) fn current_frame(&self) -> bool {
         self.readiness.uploaded
     }
     pub(super) fn update_gain(&mut self, volume: u8, gain: f32) -> Result<()> {
+        if self.gain_accepted_for(volume, gain) {
+            return Ok(());
+        }
         self.gain_accepted.begin();
         match self
             .playback
@@ -219,7 +292,7 @@ impl WebSession {
         if let Some(failure) = receipt.failure() {
             return Err(format!("Web session failed: {failure:?}").into());
         }
-        if receipt.poll() != StopProgress::Pending {
+        if self.playback.is_stopping() || receipt.poll() != StopProgress::Pending {
             return Err("Web session ended unexpectedly".into());
         }
         if extent != self.extent && self.refused_resize != Some(extent) {
@@ -228,7 +301,13 @@ impl WebSession {
                     self.readiness.resize();
                     self.epoch = epoch;
                     self.extent = extent;
-                    self.pending.take();
+                    if let Paint::Shared {
+                        pending, uploaded, ..
+                    } = &mut self.paint
+                    {
+                        pending.take();
+                        *uploaded = None;
+                    }
                     self.refused_resize = None;
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
@@ -241,27 +320,31 @@ impl WebSession {
             }
         }
         self.flush_pointer()?;
-        match self.playback.latest_frame() {
-            Ok(Some(frame))
-                if frame.request == self.request && frame.resize_epoch == self.epoch =>
+        if let Paint::Dma {
+            receiver,
+            first_frame_due,
+        } = &mut self.paint
+        {
+            if let Some(paint) = receiver.receive(self.epoch + 1, self.extent)? {
+                match host.upload_web_dmabuf(key, id, paint, gpu)? {
+                    WebUpload::Uploaded => self.readiness.frame_uploaded()?,
+                    WebUpload::Retained if preserve_resize => {}
+                    WebUpload::Retained => {
+                        return Err("Web target budget exhausted before presentation".into());
+                    }
+                    WebUpload::NeedsFull => {
+                        return Err("DMA-BUF upload did not contain a complete image".into());
+                    }
+                }
+            }
+            if !self.readiness.uploaded
+                && !self.readiness.ready
+                && Instant::now() >= *first_frame_due
             {
-                self.pending = Some(frame);
+                return Err("Web GPU did not produce its first frame within 30 seconds".into());
             }
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
-            Err(e) => return Err(e.into()),
-        }
-        if let Some(frame) = &self.pending {
-            match host.upload_web(key, id, &frame.frame, gpu)? {
-                WebUpload::Uploaded => {
-                    self.pending.take();
-                    self.readiness.uploaded = true;
-                }
-                WebUpload::Retained if preserve_resize => {}
-                WebUpload::Retained => {
-                    return Err("Web target budget exhausted before presentation".into());
-                }
-            }
+        } else {
+            self.update_shared_frame(host, key, id, gpu, preserve_resize)?;
         }
         if self.readiness.uploaded && !self.readiness.ready {
             match self.playback.poll() {
@@ -274,9 +357,72 @@ impl WebSession {
         }
         Ok(())
     }
-    pub(super) fn stop(mut self) -> PlaybackReceipt {
-        self.pending.take();
-        self.playback.stop()
+
+    fn update_shared_frame(
+        &mut self,
+        host: &mut SceneHost,
+        key: OutputKey,
+        id: SessionId,
+        gpu: &Budget,
+        preserve_resize: bool,
+    ) -> Result<()> {
+        let Paint::Shared {
+            pending,
+            uploaded,
+            retry,
+        } = &mut self.paint
+        else {
+            return Ok(());
+        };
+        *retry = false;
+        match self.playback.latest_frame_for_upload(*uploaded) {
+            Ok(Some(frame))
+                if frame.request == self.request && frame.resize_epoch == self.epoch =>
+            {
+                *pending = Some(frame);
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => *retry = true,
+            Err(e) => return Err(e.into()),
+        }
+        if let Some(frame) = pending.as_ref() {
+            let upload = match &frame.frame {
+                FrameUpdate::Full(frame) => host.upload_web(key, id, frame, gpu)?,
+                FrameUpdate::Patch(patch) => host.upload_web_patch(key, id, patch)?,
+                FrameUpdate::Mapped(frame) => host.upload_web_mapped(key, id, frame)?,
+            };
+            match upload {
+                WebUpload::Uploaded => {
+                    let image = frame.frame.id();
+                    *uploaded = Some(image);
+                    pending.take();
+                    self.readiness.frame_uploaded()?;
+                    match self.playback.acknowledge_upload(image) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => *retry = true,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+                WebUpload::Retained if preserve_resize => {}
+                WebUpload::Retained => {
+                    return Err("Web target budget exhausted before presentation".into());
+                }
+                WebUpload::NeedsFull => {
+                    *uploaded = None;
+                    match self.playback.request_full_frame(pending) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(e.into()),
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn stop(self) -> PlaybackReceipt {
+        let receipt = self.playback.stop();
+        drop(self.paint);
+        receipt
     }
 }
 
@@ -300,10 +446,19 @@ impl GainAcceptance {
 
 #[derive(Default)]
 struct Readiness {
+    image_revision: u64,
     uploaded: bool,
     ready: bool,
 }
 impl Readiness {
+    fn frame_uploaded(&mut self) -> io::Result<()> {
+        self.image_revision = self
+            .image_revision
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("Web image revision exhausted"))?;
+        self.uploaded = true;
+        Ok(())
+    }
     fn resize(&mut self) {
         self.uploaded = false;
     }
@@ -429,6 +584,20 @@ fn media_environment(media: &legacy_scene::media::Snapshot) -> serde_json::Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_revision_advances_after_each_uploaded_frame_and_survives_resize() {
+        let mut state = Readiness::default();
+        assert_eq!(state.image_revision, 0);
+        state.frame_uploaded().unwrap();
+        assert_eq!(state.image_revision, 1);
+        state.resize();
+        assert_eq!(state.image_revision, 1);
+        assert!(!state.uploaded);
+        state.frame_uploaded().unwrap();
+        assert_eq!(state.image_revision, 2);
+        assert!(state.uploaded);
+    }
 
     #[test]
     fn artwork_identity_detects_track_ids_with_identical_display_metadata() {

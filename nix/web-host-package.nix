@@ -19,13 +19,21 @@ pkgs.stdenv.mkDerivation {
   cmakeDir = "../native/web-host";
   cmakeFlags = [
     "-GNinja"
+    "-DBUILD_TESTING=ON"
     "-DCEF_ROOT=${cef}"
   ];
 
   buildPhase = ''
     runHook preBuild
-    cmake --build . --target wallpaperengine-web-host -j2
+    cmake --build . --target wallpaperengine-web-host web-image-pool-test web-dma-paint-test web-environment-test web-session-wake-test -j2
     runHook postBuild
+  '';
+
+  doCheck = true;
+  checkPhase = ''
+    runHook preCheck
+    ctest --output-on-failure -R '^web-(image-pool|dma-paint|environment|session-wake)-test$'
+    runHook postCheck
   '';
 
   # CEF re-execs this ELF for both the worker and Chromium subprocesses.
@@ -38,7 +46,7 @@ pkgs.stdenv.mkDerivation {
     for resource in chrome_100_percent.pak chrome_200_percent.pak resources.pak locales; do
       ln -s "${cef}/Resources/$resource" "$out/bin/$resource"
     done
-    for binary in libcef.so libEGL.so libGLESv2.so libvk_swiftshader.so vk_swiftshader_icd.json; do
+    for binary in libcef.so libvk_swiftshader.so libvulkan.so.1 vk_swiftshader_icd.json; do
       ln -s "${cef}/Release/$binary" "$out/bin/$binary"
     done
     runHook postInstall

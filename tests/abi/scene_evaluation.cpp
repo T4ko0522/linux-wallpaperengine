@@ -228,7 +228,7 @@ class WirePacket {
 public:
     explicit WirePacket (uint16_t kind) {
 	bytes = { 'L', 'W', 'E', 'T' };
-	integer (static_cast<uint16_t> (kind == 2 ? 6 : 1));
+	integer (static_cast<uint16_t> (kind == 2 ? 7 : 2));
 	integer (kind);
 	integer (uint64_t { 0 }); // Filled once the packet is complete.
     }
@@ -272,7 +272,9 @@ Bytes assetLayout (std::span<const Eval::ObjectLayout> objects, Eval::SceneIdent
     for (const auto& object : objects) {
 	packet.id (object.id);
 	packet.integer (static_cast<uint8_t> (object.kind));
-	packet.integer (static_cast<uint8_t> (object.puppet.has_value ()));
+	packet.integer (static_cast<uint8_t> (
+	    object.puppet && object.puppet->cliplessPositions ? 2 : object.puppet.has_value ()
+	));
 	packet.integer (static_cast<uint8_t> (object.parent.has_value ()));
 	packet.integer (uint8_t { 0 });
 	packet.integer (static_cast<uint32_t> (object.layerAdditive.size ()));
@@ -281,6 +283,11 @@ Bytes assetLayout (std::span<const Eval::ObjectLayout> objects, Eval::SceneIdent
 	packet.id (object.parent.value_or (0));
 	for (bool additive : object.layerAdditive) {
 	    packet.integer (static_cast<uint8_t> (additive));
+	}
+	if (object.puppet && object.puppet->cliplessPositions) {
+	    for (const auto& position : *object.puppet->cliplessPositions) {
+		packet.vec (position);
+	    }
 	}
     }
     return packet.finish ();
@@ -462,6 +469,65 @@ void checkTextureAnimation (const fs::path& root, const GlContext& gl) {
     state.selected = UINT32_MAX;
     scene.update (2.5f);
     expectStatus (lwe_scene_render (scene.handle, &gl.target));
+}
+
+void checkScriptTextureAnimation (const fs::path& root, const GlContext& gl) {
+    const auto assets = root / "tests/rewrite/fixtures/authored-size";
+    TemporaryProject project (assets);
+    fs::copy_file (
+	root / "crates/scene/tests/fixtures/input_tex/original-compiler-two-sequences.tex",
+	project.path / "materials/rectangle.tex", fs::copy_options::overwrite_existing
+    );
+    const auto scenePath = project.path / "scene.json";
+    auto sceneJson = nlohmann::json::parse (std::ifstream (scenePath));
+    sceneJson["objects"][0]["visible"] = { { "value", true }, { "script", R"JS(
+let next = true;
+export let update = function first(value) {
+    const a = thisLayer.getTextureAnimation();
+    const b = thisLayer.getTextureAnimation();
+    const expected = 'play,pause,stop,isPlaying,getFrame,setFrame,join,frameCount,duration,rate';
+    if (a === b || a.setFrame === b.setFrame || Object.keys(a).join(',') !== expected)
+        return false;
+    if (a.setFrame.name !== 'setFrame' || a.setFrame.length !== 1 || !a.isPlaying() || a.frameCount !== 3)
+        return false;
+    const method = Object.getOwnPropertyDescriptor(a, 'setFrame');
+    const rate = Object.getOwnPropertyDescriptor(a, 'rate');
+    const count = Object.getOwnPropertyDescriptor(a, 'frameCount');
+    if (!method.enumerable || !method.configurable || !method.writable ||
+        rate.configurable || !rate.enumerable || typeof rate.set !== 'function' ||
+        count.set !== undefined || count.configurable)
+        return false;
+    const detached = a.setFrame;
+    detached(1);
+    a.setFrame = () => {};
+    if (b.getFrame() !== 1)
+        return false;
+    a.rate = 2;
+    if (b.rate !== 2)
+        return false;
+    update = function later() {
+        next = !next;
+        detached(2);
+        return next && b.getFrame() === 2;
+    };
+    return true;
+};
+)JS" } };
+    std::ofstream (scenePath) << sceneJson;
+    std::ofstream (project.path / "shaders/rectangle.frag") << R"GLSL(
+void main () { gl_FragColor = vec4 (0.25, 0.5, 0.75, 1.0); }
+)GLSL";
+    const Scene scene (project.path, assets);
+    const auto renderVisible = [&] (float time) {
+	scene.update (time);
+	gl.clearTarget ();
+	expectStatus (lwe_scene_render (scene.handle, &gl.target));
+	const auto pixel = gl.pixel (80, 48);
+	return pixel != background;
+    };
+    require (renderVisible (0.25f), "texture handle identity, own descriptors or detached invocation changed");
+    require (!renderVisible (0.50f), "reassigned module update was not called");
+    require (renderVisible (0.75f), "saved texture handle did not retain its layer");
 }
 
 void checkImageAndFrames (const fs::path& project, const fs::path& assets, const GlContext& gl) {
@@ -724,6 +790,50 @@ void checkScriptPropertyNotifications (const fs::path& project, const fs::path& 
     }
 }
 
+void checkTextChangesAndPixelSize (const fs::path& project, const GlContext& gl) {
+    const TemporaryProject animated (project);
+    const TemporaryProject expected (project);
+    const auto path = animated.path / "scene.json";
+    const auto authored = nlohmann::json::parse (std::ifstream (path));
+    const std::array<std::pair<const char*, int>, 7> frames { {
+	{ "F", 16 }, { "FF", 16 }, { "F F", 16 }, { "FéF", 16 }, { "", 16 }, { "FF", 24 }, { "F", 16 },
+    } };
+    auto texts = nlohmann::json::array ();
+    auto sizes = nlohmann::json::array ();
+    for (const auto& [text, size] : frames) {
+	texts.push_back (text);
+	sizes.push_back (size);
+    }
+    auto animatedScene = authored;
+    auto& layer = animatedScene["objects"][1];
+    layer["text"] = { { "value", "F" }, { "script", "export function update() { return " + texts.dump ()
+	+ "[Math.floor(engine.time)]; }" } };
+    layer["pointsize"] = { { "value", 16 }, { "script", "export function update() { return " + sizes.dump ()
+	+ "[Math.floor(engine.runtime)]; }" } };
+    std::ofstream (path) << animatedScene;
+
+    const Scene scene (animated.path, animated.path);
+    for (size_t frame = 0; frame < frames.size (); ++frame) {
+	const auto& [text, size] = frames[frame];
+	auto staticScene = authored;
+	staticScene["objects"][1]["text"] = {
+	    { "value", "F" }, { "script", "export function update() { return " + nlohmann::json (text).dump () + "; }" },
+	};
+	staticScene["objects"][1]["pointsize"] = size;
+	std::ofstream (expected.path / "scene.json") << staticScene;
+	std::vector<Pixel> reference;
+	{
+	    const Scene fresh (expected.path, expected.path);
+	    fresh.update (static_cast<float> (frame));
+	    expectStatus (lwe_scene_render (fresh.handle, &gl.target));
+	    reference = gl.readTarget ();
+	}
+	scene.update (static_cast<float> (frame));
+	expectStatus (lwe_scene_render (scene.handle, &gl.target));
+	require (gl.readTarget () == reference, "Text changes diverged from a fresh scene at frame " + std::to_string (frame));
+    }
+}
+
 void checkTextScriptWritesBeforeEvaluation (
     const fs::path& project, const fs::path& assets, const fs::path& fonts, const GlContext& gl
 ) {
@@ -823,6 +933,12 @@ void checkPuppet (const fs::path& project, const GlContext& gl) {
     const auto scenePath = temporary.path / "scene.json";
     auto sceneInput = nlohmann::json::parse (std::ifstream (scenePath));
     sceneInput["objects"][0]["animationlayers"][0]["rate"] = { { "value", 1 }, { "user", "rate" } };
+    auto hiddenImage = sceneInput["objects"][1];
+    hiddenImage["id"] = 3;
+    hiddenImage["origin"] = "20 48 0";
+    hiddenImage["visible"] = false;
+    hiddenImage["animationlayers"][0]["visible"] = true;
+    sceneInput["objects"].push_back (std::move (hiddenImage));
     std::ofstream (scenePath) << sceneInput;
     const auto projectPath = temporary.path / "project.json";
     auto projectInput = nlohmann::json::parse (std::ifstream (projectPath));
@@ -833,9 +949,10 @@ void checkPuppet (const fs::path& project, const GlContext& gl) {
     const auto initialLegacyCalls = legacySkinCalls;
     const Scene scene (temporary.path, temporary.path);
     require (fs::remove (mdlPath), "could not remove loaded puppet asset");
-    const std::array<Eval::ObjectLayout, 2> objects { {
+    const std::array<Eval::ObjectLayout, 3> objects { {
 	{ 1, Eval::ObjectKind::Image, {}, mdl, { false, false } },
 	{ 2, Eval::ObjectKind::Image, {}, mdl, { false } },
+	{ 3, Eval::ObjectKind::Image, {}, mdl, { false } },
     } };
     const auto packet = assetLayout (objects);
     Callback callback {
@@ -844,10 +961,12 @@ void checkPuppet (const fs::path& project, const GlContext& gl) {
         .objects = {
             {1, {80, 48, 0}, {1, 1, 1}, 0, true, {{30, 12, 0}, {54, 12, 0}, {54, -12, 0}, {30, -12, 0}}},
             {2, {40, 48, 0}, {1, 1, 1}, 0, false, {{-12, 12, 0}, {12, 12, 0}, {12, -12, 0}, {-12, -12, 0}}},
+            {3, {20, 48, 0}, {1, 1, 1}, 0, false, {{-12, 12, 0}, {12, 12, 0}, {12, -12, 0}, {-12, -12, 0}}},
         },
         .expectedInputs = {
             {{80, 48, 0}, {1, 1, 1}, {0, 0, 0}, true, {{7, 1, 0.5f, true, 1.0f / 60}, {256, 1, 0.5f, true, 1.0f / 60}}},
             {{40, 48, 0}, {1, 1, 1}, {0, 0, 0}, true, {{7, 1, 1, false, 0.0f}}},
+            {{20, 48, 0}, {1, 1, 1}, {0, 0, 0}, false, {{7, 1, 1, true, 1.0f / 60}}},
         },
         .time = 0.25f,
         .failure = {},
@@ -874,11 +993,13 @@ void checkPuppet (const fs::path& project, const GlContext& gl) {
     require (legacySkinCalls == initialLegacyCalls, "external puppet used native skinning");
 
     auto& layers = callback.expectedInputs[0].layers;
+    auto& hiddenLayers = callback.expectedInputs[2].layers;
     expectStatus (lwe_scene_set_property (scene.handle, text ("rate"), text ("0")));
     callback.time = 4.0f;
     callback.expectedFrame = 2;
     layers[0].rate = 0.0f;
     layers[1].clipTime = 2.0f / 60.0f;
+    hiddenLayers[0].clipTime = 2.0f / 60.0f;
     scene.update (callback.time);
     render (scene, gl, callback);
 
@@ -888,6 +1009,7 @@ void checkPuppet (const fs::path& project, const GlContext& gl) {
     layers[0].rate = -1.0f;
     layers[0].clipTime = 0.0f;
     layers[1].clipTime = *layers[1].clipTime + 1.0f / 60.0f;
+    hiddenLayers[0].clipTime = *hiddenLayers[0].clipTime + 1.0f / 60.0f;
     scene.update (callback.time);
     render (scene, gl, callback);
 
@@ -900,6 +1022,7 @@ void checkPuppet (const fs::path& project, const GlContext& gl) {
     expectStatus (lwe_scene_set_property (scene.handle, text ("rate"), text ("0")));
     layers[0].rate = 0.0f;
     layers[1].clipTime = *layers[1].clipTime + 1.0f / 60.0f;
+    hiddenLayers[0].clipTime = *hiddenLayers[0].clipTime + 1.0f / 60.0f;
     scene.update (callback.time);
     render (scene, gl, callback);
     require (
@@ -1585,18 +1708,89 @@ void checkLegacyStaticPuppet (const fs::path& project, const GlContext& gl) {
     require (gl.pixel (80, 48) != background, "legacy static puppet lost its uploaded vertices");
     require (legacySkinCalls == initialLegacyCalls + 2, "legacy static puppet must skin once per visible Image");
 }
+
+void checkRegisteredCliplessPuppet (const fs::path& project, const GlContext& gl) {
+    const TemporaryProject temporary (project);
+    const auto scenePath = temporary.path / "scene.json";
+    auto sceneInput = nlohmann::json::parse (std::ifstream (scenePath));
+    sceneInput["objects"][1]["visible"] = false;
+    for (auto& object : sceneInput["objects"]) {
+	object.erase ("animationlayers");
+    }
+    std::ofstream (scenePath) << sceneInput;
+    const auto mdlPath = temporary.path / "models/card.mdl";
+    {
+	std::ifstream file (mdlPath, std::ios::binary);
+	const std::string bytes { std::istreambuf_iterator<char> (file), std::istreambuf_iterator<char> () };
+	const auto rig = bytes.find ("MDLS0003");
+	require (rig != std::string::npos, "fixture rig marker missing");
+	fs::resize_file (mdlPath, rig);
+    }
+    const Scene scene (temporary.path, temporary.path);
+    const auto pose = std::make_shared<const std::vector<glm::vec3>> (
+	std::initializer_list<glm::vec3> { {-12, 12, 0}, {12, 12, 0}, {12, -12, 0}, {-12, -12, 0} }
+    );
+    const Eval::PuppetLayout mdl { 4, readMdlDigest (mdlPath), pose };
+    const std::array<Eval::ObjectLayout, 2> objects { {
+	{ 1, Eval::ObjectKind::Image, {}, mdl, {} },
+	{ 2, Eval::ObjectKind::Image, {}, mdl, {} },
+    } };
+    const auto packet = assetLayout (objects);
+    Callback callback {
+	.layout = Eval::decodeAssetLayout (packet),
+	.scene = scene.handle,
+	.objects = {
+	    { 1, {80, 48, 0}, {1, 1, 1}, 0, true, {} },
+	    { 2, {40, 48, 0}, {1, 1, 1}, 0, false, {} },
+	},
+	.expectedInputs = {
+	    { {80, 48, 0}, {1, 1, 1}, {}, true, {} },
+	    { {40, 48, 0}, {1, 1, 1}, {}, false, {} },
+	},
+	.time = 0.25f,
+	.failure = {},
+    };
+    const auto initialLegacyCalls = legacySkinCalls;
+    expectStatus (install (scene, packet, callback));
+    require (Eval::frameEncodedSize (callback.layout) == 216, "clipless poses belong to the asset layout");
+    scene.update (callback.time);
+    render (scene, gl, callback);
+    const auto card = gl.pixel (80, 48);
+    require (card != background && gl.pixel (40, 48) == background, "initial clipless pose and hidden instance");
+
+    callback.expectedFrame = 2;
+    callback.time = 0.5f;
+    callback.reply = Reply::WrongDigest;
+    scene.update (callback.time);
+    render (scene, gl, callback, LWE_FAILED, "digest");
+
+    callback.expectedFrame = 3;
+    callback.time = 0.75f;
+    callback.reply = Reply::Valid;
+    callback.objects[1].visible = true;
+    scene.update (callback.time);
+    render (scene, gl, callback);
+    require (gl.pixel (80, 48) == card && gl.pixel (40, 48) == card,
+	"registered pose survives failure and draws the newly visible instance");
+    require (legacySkinCalls == initialLegacyCalls, "registered clipless puppet used native skinning");
+    require (glGetError () == GL_NO_ERROR, "OpenGL error after registered clipless Puppet evaluation");
+}
 } // namespace
 
 int main (int argc, char** argv) {
     try {
 	const std::string_view test = argc == 3 ? argv[2] : "";
 	require (argc == 2 || (argc == 3 && (test == "texture-animation" || test == "timeline-sound" ||
-		 test == "property-batch" || test == "album-art")),
-		 "usage: scene-evaluation-live REPOSITORY_ROOT [texture-animation|timeline-sound|property-batch|album-art]");
+		 test == "property-batch" || test == "album-art" || test == "clipless-puppet")),
+		 "usage: scene-evaluation-live REPOSITORY_ROOT [texture-animation|timeline-sound|property-batch|album-art|clipless-puppet]");
 	const fs::path root = argv[1];
 	const auto assets = root / "tests/rewrite/fixtures";
 	const auto projects = root / "tests/abi/fixtures/evaluation";
 	const GlContext gl;
+	if (test == "clipless-puppet") {
+	    checkRegisteredCliplessPuppet (assets / "puppet-effects", gl);
+	    return EXIT_SUCCESS;
+	}
 	if (test == "property-batch") {
 	    checkScriptPropertyNotifications (projects / "property-script", assets / "authored-size", gl);
 	    return EXIT_SUCCESS;
@@ -1611,6 +1805,7 @@ int main (int argc, char** argv) {
 	    return EXIT_SUCCESS;
 	}
 	checkTextureAnimation (root, gl);
+	checkScriptTextureAnimation (root, gl);
 	if (argc == 3) {
 	    std::cout << "external TEX frame selection and invalid frame recovery verified\n";
 	    return EXIT_SUCCESS;
@@ -1618,6 +1813,7 @@ int main (int argc, char** argv) {
 	checkEffectThumbnail (assets / "authored-size", projects.parent_path () / "media/cover.ppm", gl);
 	checkImageAndFrames (projects / "scripted-image", assets / "authored-size", gl);
 	checkText (assets / "parented-text", gl);
+	checkTextChangesAndPixelSize (assets / "parented-text", gl);
 	checkTextScriptWritesBeforeEvaluation (projects / "scripted-text", assets / "authored-size", assets / "parented-text", gl);
 	checkScriptPropertyNotifications (projects / "property-script", assets / "authored-size", gl);
 	checkScriptAudioBuffers (projects / "property-script", assets / "authored-size", gl);
@@ -1639,6 +1835,7 @@ int main (int argc, char** argv) {
 	checkEffectVisibility (assets / "puppet-effects", gl);
 	checkEvaluatedAlpha (assets / "authored-size", gl);
 	checkLegacyStaticPuppet (assets / "puppet-effects", gl);
+	checkRegisteredCliplessPuppet (assets / "puppet-effects", gl);
 	checkNonDrawingParent (assets / "authored-size", gl, false);
 	checkNonDrawingParent (assets / "authored-size", gl, true);
 	require (glGetError () == GL_NO_ERROR, "OpenGL error after evaluation tests");

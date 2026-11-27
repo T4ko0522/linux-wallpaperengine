@@ -23,7 +23,7 @@ use std::{
     path::PathBuf,
 };
 use wallpaperengine_media::{
-    AudioOutput, VideoDecoder, VideoPreparation, VideoPreparer,
+    AudioOutput, VideoDecoder, VideoPreparation, VideoPreparer, VideoWake,
     audio_runtime::AudioClient,
     web::{Extent, PlaybackReceipt, RequestIdentity, SessionConfig, SharedBudget, StopProgress},
 };
@@ -116,7 +116,9 @@ enum Phase<'a> {
     Video {
         programs: VideoPrograms,
         cleanup: VideoCleanup,
-        ready: bool,
+        frame_revision: Option<u64>,
+        needs_present: bool,
+        wait: Option<video_session::VideoWait>,
     },
     VideoCleanup {
         programs: VideoPrograms,
@@ -150,6 +152,7 @@ struct Slot<'a> {
     phase: Phase<'a>,
     evaluation: Option<PreparedEvaluation>,
     scene_properties: Vec<wallpaperengine_scene::input::PropertyDefinition>,
+    static_rust_scene: bool,
     audio_monitor: Option<Rc<RefCell<SharedAudioMonitor>>>,
     stopping: bool,
     failed: bool,
@@ -252,7 +255,8 @@ pub struct SceneBackend<'a> {
     lost_group_released: bool,
     retry_open: bool,
     reopen_missing: bool,
-    last_present: BTreeMap<OutputKey, Instant>,
+    last_frame_start: BTreeMap<OutputKey, Instant>,
+    last_unblended_presentations: BTreeMap<OutputKey, UnblendedPresentation>,
     pointer: CanvasPointer,
     pointer_origin: Option<(OutputId, (f64, f64))>,
     av_trace: Option<av_trace::AvTrace>,
@@ -262,6 +266,26 @@ pub struct SceneBackend<'a> {
 struct OutputGeometry {
     position: (i32, i32),
     size: BufferSize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum UnblendedImage {
+    StaticScene,
+    Video(u64),
+    Web(u64),
+}
+
+#[derive(Default)]
+pub(crate) struct ActivityWait<'a> {
+    pub deadline: Option<Instant>,
+    pub frame_source: Option<std::os::fd::BorrowedFd<'a>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct UnblendedPresentation {
+    image: UnblendedImage,
+    session: NativeId,
+    layer: Layer,
 }
 
 #[derive(Clone, Copy)]
@@ -398,6 +422,7 @@ pub struct SharedSceneHost(Rc<RefCell<SharedSceneState>>);
 
 struct SharedSceneState {
     host: SceneHost,
+    wake: VideoWake,
     compositor_generation: Option<u64>,
     compositor: Option<ProgramRequest>,
     compositor_ready: bool,
@@ -418,13 +443,16 @@ struct SharedAudioMonitor {
 }
 
 impl SharedAudioMonitor {
+    const SAMPLE_INTERVAL: Duration = Duration::from_millis(15);
+
+    fn next_sample(&self) -> Option<Instant> {
+        self.last.map(|last| last + Self::SAMPLE_INTERVAL)
+    }
+
     fn sample(&mut self, now: Instant) -> AudioBands {
         // Independent outputs can render in the same tick. Advance the shared
         // spectrum once per interval, including during a crossfade.
-        if self
-            .last
-            .is_none_or(|last| now.duration_since(last) >= Duration::from_millis(15))
-        {
+        if self.next_sample().is_none_or(|deadline| deadline <= now) {
             self.last = Some(now);
             self.bands = self.source.poll().unwrap_or_default();
         }
@@ -440,9 +468,11 @@ impl SharedSceneHost {
         host.configure_program_cache(limits)?;
         let presentation_trace = super::presentation_trace::PresentationTrace::from_environment()?;
         let render = std::thread::current();
-        host.set_program_wakeup(std::sync::Arc::new(move || render.unpark()));
+        let wake: VideoWake = std::sync::Arc::new(move || render.unpark());
+        host.set_program_wakeup(wake.clone());
         Ok(Self(Rc::new(RefCell::new(SharedSceneState {
             host,
+            wake,
             compositor_generation: None,
             compositor: None,
             compositor_ready: false,
@@ -477,6 +507,31 @@ impl SharedSceneHost {
 
     pub(crate) fn configure_cache(&self, limits: CacheLimits) -> Result<()> {
         self.0.borrow_mut().host.configure_program_cache(limits)
+    }
+
+    pub(crate) fn dispatch_revision(&self) -> u64 {
+        self.0.borrow().host.dispatch_revision()
+    }
+
+    pub(crate) fn set_wakeup(&self, wake: VideoWake) {
+        let mut shared = self.0.borrow_mut();
+        shared.host.set_program_wakeup(wake.clone());
+        shared.wake = wake;
+    }
+
+    pub(crate) fn wait_for_activity(
+        &self,
+        notification: std::os::fd::BorrowedFd<'_>,
+        previous_dispatch: Option<u64>,
+        deadline: Option<Instant>,
+        frame_sources: &[std::os::fd::BorrowedFd<'_>],
+    ) -> Result<Option<bool>> {
+        self.0.borrow_mut().host.wait_for_activity(
+            notification,
+            previous_dispatch,
+            deadline,
+            frame_sources,
+        )
     }
 
     pub(crate) fn configure_web(
@@ -678,7 +733,8 @@ impl<'a> SceneBackend<'a> {
             lost_group_released: true,
             retry_open: false,
             reopen_missing: false,
-            last_present: BTreeMap::new(),
+            last_frame_start: BTreeMap::new(),
+            last_unblended_presentations: BTreeMap::new(),
             pointer: CanvasPointer::default(),
             pointer_origin: None,
             av_trace: av_trace::optional("render"),
@@ -757,7 +813,11 @@ impl<'a> SceneBackend<'a> {
             if slot.stopping
                 || !(matches!(
                     slot.phase,
-                    Phase::Live { .. } | Phase::Video { ready: true, .. }
+                    Phase::Live { .. }
+                        | Phase::Video {
+                            frame_revision: Some(_),
+                            ..
+                        }
                 ) || matches!(&slot.phase, Phase::Web(web) if web.ready()))
             {
                 return Ok(None);
@@ -1190,6 +1250,7 @@ impl<'a> SceneBackend<'a> {
                         phase: Phase::Project(ticket),
                         evaluation: None,
                         scene_properties: Vec::new(),
+                        static_rust_scene: false,
                         audio_monitor: None,
                         stopping: false,
                         failed: false,
@@ -1301,7 +1362,6 @@ impl<'a> SceneBackend<'a> {
                                     } else {
                                         AudioOutput::Null
                                     };
-                                    let render = std::thread::current();
                                     match self.videos.start_with_wakeup(
                                         asset,
                                         f64::from(playback.volume.get()) / 128.,
@@ -1312,7 +1372,7 @@ impl<'a> SceneBackend<'a> {
                                             HardwareDecoder::NvdecCopy => VideoDecoder::NvdecCopy,
                                             HardwareDecoder::No => VideoDecoder::No,
                                         },
-                                        std::sync::Arc::new(move || render.unpark()),
+                                        shared.0.borrow().wake.clone(),
                                     ) {
                                         Ok(ticket) => Phase::VideoPreparing(ticket),
                                         Err(error) => {
@@ -1369,12 +1429,22 @@ impl<'a> SceneBackend<'a> {
                                         } else {
                                             None
                                         };
+                                        let accelerated_display = if std::env::var("LWE_WEB_DMABUF")
+                                            .as_deref()
+                                            == Ok("1")
+                                        {
+                                            shared.0.borrow().host.web_dma_display()
+                                        } else {
+                                            None
+                                        };
                                         WebSession::start(
                                             config,
                                             RequestIdentity::new(slot.generation.current())?,
                                             self.web_budget.clone(),
                                             audio,
                                             properties,
+                                            accelerated_display,
+                                            shared.0.borrow().wake.clone(),
                                         )
                                     })();
                                     match result {
@@ -1435,7 +1505,9 @@ impl<'a> SceneBackend<'a> {
                                 Ok(()) => Phase::Video {
                                     programs,
                                     cleanup,
-                                    ready: false,
+                                    frame_revision: None,
+                                    needs_present: true,
+                                    wait: None,
                                 },
                                 Err(error) => {
                                     self.video_failed(id, slot, error);
@@ -1459,10 +1531,12 @@ impl<'a> SceneBackend<'a> {
             Phase::Video {
                 programs,
                 cleanup,
-                mut ready,
+                frame_revision,
+                ..
             } => {
-                let result = (|| -> Result<bool> {
-                    if !ready && slot.started.elapsed() >= Duration::from_secs(30) {
+                let result = (|| -> Result<video_session::VideoUpdate> {
+                    if frame_revision.is_none() && slot.started.elapsed() >= Duration::from_secs(30)
+                    {
                         return Err(
                             "Video did not produce its first frame within 30 seconds".into()
                         );
@@ -1487,15 +1561,16 @@ impl<'a> SceneBackend<'a> {
                     )
                 })();
                 match result {
-                    Ok(frame_ready) => {
-                        if frame_ready && !ready {
-                            ready = true;
+                    Ok(update) => {
+                        if update.frame_revision.is_some() && frame_revision.is_none() {
                             self.events.push_back(BackendEvent::Ready { session: id });
                         }
                         Phase::Video {
                             programs,
                             cleanup,
-                            ready,
+                            frame_revision: update.frame_revision.or(frame_revision),
+                            needs_present: update.needs_present,
+                            wait: update.wait,
                         }
                     }
                     Err(error) => {
@@ -1577,7 +1652,12 @@ impl<'a> SceneBackend<'a> {
                         .audio_monitor
                         .as_ref()
                         .map(|monitor| monitor.borrow_mut().sample(now));
-                    web.update_environment(now, bands, shared.media_snapshot())?;
+                    if web
+                        .environment_deadline()
+                        .is_none_or(|deadline| deadline <= now)
+                    {
+                        web.update_environment(now, bands, shared.media_snapshot())?;
+                    }
                     web.update(
                         &mut shared.0.borrow_mut().host,
                         key,
@@ -1904,6 +1984,7 @@ impl<'a> SceneBackend<'a> {
                     request: request.take(),
                 });
             }
+            let static_scene = !image.time_dependent;
             host.attach_rust_scene(
                 self.key.unwrap(),
                 id,
@@ -1912,6 +1993,7 @@ impl<'a> SceneBackend<'a> {
                 self.canvas()?,
                 &self.gpu,
             )?;
+            slot.static_rust_scene = static_scene;
             let now = Instant::now();
             slot.started = now;
             slot.last = now;
@@ -2019,6 +2101,7 @@ impl<'a> SceneBackend<'a> {
         }
         if changed && self.geometry.len() == self.outputs.len() {
             self.layout = Some(OutputLayout::new(&self.geometry)?);
+            self.last_unblended_presentations.clear();
         }
         self.key = self
             .surfaces
@@ -2041,7 +2124,8 @@ impl<'a> SceneBackend<'a> {
     }
 
     fn retire_surface(&mut self) -> Result<()> {
-        self.last_present.clear();
+        self.last_frame_start.clear();
+        self.last_unblended_presentations.clear();
         self.pointer = CanvasPointer::default();
         self.pointer_origin = None;
         let previous_key = self.key.take();
@@ -2110,7 +2194,9 @@ impl<'a> SceneBackend<'a> {
             }
             if active < self.surfaces.len() {
                 self.surfaces.retain(|_, key| host.snapshot(*key).is_some());
-                self.last_present
+                self.last_frame_start
+                    .retain(|key, _| self.surfaces.values().any(|value| value == key));
+                self.last_unblended_presentations
                     .retain(|key, _| self.surfaces.values().any(|value| value == key));
                 for slot in self.slots.values_mut() {
                     if let Some(presented) = &mut slot.present {
@@ -2298,6 +2384,7 @@ impl<'a> SceneBackend<'a> {
         let Some(key) = self.key else { return Ok(()) };
         if !self.slots.values().any(|slot| {
             !slot.stopping
+                && !slot.static_rust_scene
                 && slot.wallpaper.playback.audio_enabled
                 && slot.wallpaper.playback.automute
         }) {
@@ -2307,7 +2394,7 @@ impl<'a> SceneBackend<'a> {
         let external = shared
             .external_audio
             .get_or_init(|| {
-                let activity = media::AudioActivity::new();
+                let activity = media::AudioActivity::new(shared.wake.clone());
                 if activity.is_none() {
                     eprintln!("Automute unavailable: could not start the audio activity monitor");
                 }
@@ -2316,6 +2403,9 @@ impl<'a> SceneBackend<'a> {
             .as_ref()
             .is_some_and(media::AudioActivity::playing);
         for (id, slot) in &mut self.slots {
+            if slot.static_rust_scene {
+                continue;
+            }
             let playback = &slot.wallpaper.playback;
             let muted = playback.automute
                 && playback.audio_enabled
@@ -2336,6 +2426,198 @@ impl<'a> SceneBackend<'a> {
             }
         }
         Ok(())
+    }
+
+    fn unblended_presentation(&self) -> Option<UnblendedPresentation> {
+        if self.offscreen || self.slots.len() != 1 {
+            return None;
+        }
+        let (&session, slot) = self.slots.first_key_value()?;
+        if slot.stopping || slot.mix.opacity != 1.0 {
+            return None;
+        }
+        let image = match &slot.phase {
+            Phase::Video {
+                frame_revision: Some(revision),
+                ..
+            } => UnblendedImage::Video(*revision),
+            Phase::Live {
+                awaiting_audio: None,
+            } if self.outputs.len() == 1 && slot.static_rust_scene => UnblendedImage::StaticScene,
+            Phase::Web(web) if web.ready() => UnblendedImage::Web(web.image_revision()),
+            _ => return None,
+        };
+        Some(UnblendedPresentation {
+            image,
+            session,
+            layer: self.layer,
+        })
+    }
+
+    pub(crate) fn activity_wait(&self) -> Option<ActivityWait<'_>> {
+        if !self.compositing
+            || self.transport_failed
+            || !self.events.is_empty()
+            || self.monitor.0.borrow().read_pixels
+        {
+            return None;
+        }
+        let surface = self.key?;
+        let Some(current) = self.unblended_presentation() else {
+            return self.scene_activity_wait();
+        };
+        let last = self.last_unblended_presentations.get(&surface)?;
+        if current.session != last.session || current.layer != last.layer {
+            return None;
+        }
+        let slot = self.slots.get(&current.session)?;
+        match (last.image, current.image, &slot.phase) {
+            (UnblendedImage::StaticScene, UnblendedImage::StaticScene, _)
+                if slot.displayed && slot.present.is_none() =>
+            {
+                Some(ActivityWait::default())
+            }
+            (UnblendedImage::Video(_), UnblendedImage::Video(_), _) => {
+                self.video_activity_wait(slot, current)
+            }
+            (UnblendedImage::Web(_), UnblendedImage::Web(_), Phase::Web(web))
+                if slot.displayed && slot.present.is_none() =>
+            {
+                let playback = &slot.wallpaper.playback;
+                let (environment, frame_source) = web.wait_hint(
+                    self.web_extent().ok()?,
+                    slot.paused,
+                    playback.volume.get(),
+                    slot.playback_gain(),
+                )?;
+                let audio = slot
+                    .audio_monitor
+                    .as_ref()
+                    .and_then(|monitor| monitor.borrow().next_sample());
+                let deadline = self
+                    .submission_deadline(playback.fps.get(), |surface| {
+                        self.needs_unblended_submission(surface, current, false)
+                    })
+                    .into_iter()
+                    .chain(audio)
+                    .fold(environment, Instant::min);
+                Some(ActivityWait {
+                    deadline: Some(deadline),
+                    frame_source,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn scene_activity_wait(&self) -> Option<ActivityWait<'_>> {
+        if self.offscreen || self.slots.len() != 1 {
+            return None;
+        }
+        let (_, slot) = self.slots.first_key_value()?;
+        if !matches!(
+            slot.phase,
+            Phase::Live {
+                awaiting_audio: None
+            }
+        ) || slot.stopping
+            || slot.failed
+            || !slot.displayed
+            || slot.present.is_some()
+            || slot.mix.opacity != 1.0
+        {
+            return None;
+        }
+        // A live Scene evaluates its scripts, samples audio and updates any
+        // embedded video as part of drawing for a ready output.
+        Some(ActivityWait {
+            deadline: self.submission_deadline(slot.wallpaper.playback.fps.get(), |_| true),
+            frame_source: None,
+        })
+    }
+
+    fn video_activity_wait(
+        &self,
+        slot: &Slot<'_>,
+        image: UnblendedPresentation,
+    ) -> Option<ActivityWait<'_>> {
+        let Phase::Video {
+            wait,
+            programs,
+            needs_present,
+            ..
+        } = &slot.phase
+        else {
+            return None;
+        };
+        if !slot.displayed || slot.present.is_some() || programs.pending() {
+            return None;
+        }
+        let next_frame = match (*wait)? {
+            video_session::VideoWait::Frame(deadline) => Some(deadline),
+            video_session::VideoWait::Notification | video_session::VideoWait::Presentation => None,
+        };
+        let deadline = next_frame
+            .into_iter()
+            .chain(
+                self.submission_deadline(slot.wallpaper.playback.fps.get(), |surface| {
+                    self.needs_unblended_submission(surface, image, *needs_present)
+                }),
+            )
+            .min();
+        Some(ActivityWait {
+            deadline,
+            frame_source: None,
+        })
+    }
+
+    fn submission_deadline(
+        &self,
+        fps: u32,
+        needs_submission: impl Fn(OutputKey) -> bool,
+    ) -> Option<Instant> {
+        let state = self.host.0.borrow();
+        let interval = self.additional_frame_interval(fps);
+        let now = Instant::now();
+        let mut deadline: Option<Instant> = None;
+        // A slower output can still owe a swap after the primary submits.
+        for &surface in self.surfaces.values() {
+            if !needs_submission(surface) {
+                continue;
+            }
+            let Some(mut due) = state.host.frame_deadline(surface) else {
+                continue;
+            };
+            if let Some(interval) = interval
+                && let Some(last) = self.last_frame_start.get(&surface)
+            {
+                due = due.max(*last + interval);
+            }
+            if due <= now {
+                // The output can become ready during the tick. Retry without
+                // repeatedly polling a past deadline or delaying the mpv timer.
+                due = now + Duration::from_millis(1);
+            }
+            deadline = Some(deadline.map_or(due, |earliest| earliest.min(due)));
+        }
+        deadline
+    }
+
+    fn needs_unblended_submission(
+        &self,
+        surface: OutputKey,
+        image: UnblendedPresentation,
+        needs_primary_swap: bool,
+    ) -> bool {
+        // mpv's presentation credit follows the primary surface, even
+        // when that surface showed the image before becoming primary.
+        (needs_primary_swap && self.key == Some(surface))
+            || self.last_unblended_presentations.get(&surface) != Some(&image)
+    }
+
+    fn additional_frame_interval(&self, fps: u32) -> Option<Duration> {
+        (self.catalog.product_rates && fps != self.catalog.fps)
+            .then(|| Duration::from_secs_f64(1. / f64::from(fps)))
     }
 
     fn tick_inner(&mut self) -> Result<()> {
@@ -2411,21 +2693,63 @@ impl<'a> SceneBackend<'a> {
             self.events.push_back(BackendEvent::Released { session });
         }
         let read_pixels = self.monitor.0.borrow().read_pixels;
-        let ready = if self.compositing {
+        let mut ready = if self.compositing {
             self.host.0.borrow().host.ready_outputs()
         } else {
             Vec::new()
         };
+        let unblended = self.unblended_presentation();
+        if !read_pixels
+            && let Some(image) = unblended
+            && let Some(slot) = self.slots.get(&image.session)
+            && slot.displayed
+            && slot.present.is_none()
+        {
+            let needs_primary_swap = matches!(
+                slot.phase,
+                Phase::Video {
+                    needs_present: true,
+                    ..
+                }
+            );
+            ready.retain(|surface| {
+                self.needs_unblended_submission(*surface, image, needs_primary_swap)
+            });
+        }
+        let now = Instant::now();
+        if self.catalog.product_rates && !ready.is_empty() {
+            let fps = self
+                .slots
+                .values()
+                .filter(|slot| !slot.stopping && slot.mix.opacity > 0.)
+                .map(|slot| slot.wallpaper.playback.fps.get())
+                .max()
+                .unwrap_or(self.catalog.fps);
+            if let Some(interval) = self.additional_frame_interval(fps) {
+                // A Wayland frame callback can leave a surface ready across
+                // many ticks before the wallpaper's own deadline arrives.
+                ready.retain(|surface| {
+                    self.last_frame_start
+                        .get(surface)
+                        .is_none_or(|last| now.duration_since(*last) >= interval)
+                });
+            }
+        }
         if let Some(key) = self.key.filter(|_| self.compositing)
             && (read_pixels || self.surfaces.values().any(|key| ready.contains(key)))
         {
-            let now = Instant::now();
             let frames: Vec<_> = self
                 .slots
                 .iter_mut()
                 .filter(|(_, s)| {
                     (matches!(s.phase, Phase::Live { .. })
-                        || matches!(s.phase, Phase::Video { ready: true, .. })
+                        || matches!(
+                            s.phase,
+                            Phase::Video {
+                                frame_revision: Some(_),
+                                ..
+                            }
+                        )
                         || matches!(&s.phase, Phase::Web(web) if web.ready()))
                         && !s.stopping
                 })
@@ -2475,14 +2799,6 @@ impl<'a> SceneBackend<'a> {
             }
             let visible =
                 !self.catalog.dynamic || frames.iter().any(|frame| frame.mix.opacity > 0.);
-            let fps = self
-                .slots
-                .values()
-                .filter(|slot| !slot.stopping && slot.mix.opacity > 0.)
-                .map(|slot| slot.wallpaper.playback.fps.get())
-                .max()
-                .unwrap_or(self.catalog.fps);
-            let submitted_at = Instant::now();
             let mut submitted = BTreeSet::new();
             let mut pixel = None;
             let mut configured = BTreeSet::new();
@@ -2499,6 +2815,10 @@ impl<'a> SceneBackend<'a> {
                 .filter(|frame| !report.failed.contains(&frame.session))
                 .cloned()
                 .collect();
+            let presented_image = unblended.filter(|image| {
+                matches!(image.image, UnblendedImage::Web(_))
+                    || report.current_size.contains(&image.session)
+            });
             for (name, &surface) in &self.surfaces {
                 if host
                     .snapshot(surface)
@@ -2508,17 +2828,8 @@ impl<'a> SceneBackend<'a> {
                     continue;
                 }
                 configured.insert(surface);
-                let pacing_ready = !self.catalog.product_rates
-                    || fps == self.catalog.fps
-                    || self.last_present.get(&surface).is_none_or(|last| {
-                        submitted_at.duration_since(*last)
-                            >= Duration::from_secs_f64(1. / fps as f64)
-                    });
-                let can_present = visible
-                    && !frame_failed
-                    && !self.failed_frame
-                    && pacing_ready
-                    && ready.contains(&surface);
+                let can_present =
+                    visible && !frame_failed && !self.failed_frame && ready.contains(&surface);
                 // Keep diagnostics sampling the render while the frame gate waits.
                 if can_present || read_pixels && surface == key {
                     if can_present {
@@ -2540,7 +2851,7 @@ impl<'a> SceneBackend<'a> {
                 }
                 let presented = if let Some(trace) = presentation_trace.as_ref() {
                     let before = super::presentation_trace::clock_ns(libc::CLOCK_MONOTONIC);
-                    let submission = host.present_with_feedback(surface)?;
+                    let submission = host.present_frame(surface, now, true)?;
                     let after = super::presentation_trace::clock_ns(libc::CLOCK_MONOTONIC);
                     if let Some(submission) = submission {
                         trace.submitted(submission, before, after);
@@ -2556,14 +2867,19 @@ impl<'a> SceneBackend<'a> {
                     }
                     submission.is_some()
                 } else {
-                    let presented = host.present(surface)?;
+                    let presented = host.present_frame(surface, now, false)?.is_some();
                     if presented && let Some(trace) = &mut self.av_trace {
                         trace.record("swap_mix", || av_trace::frame_mixes(&frames));
                     }
                     presented
                 };
                 if presented {
-                    self.last_present.insert(surface, submitted_at);
+                    self.last_frame_start.insert(surface, now);
+                    if let Some(image) = presented_image {
+                        self.last_unblended_presentations.insert(surface, image);
+                    } else {
+                        self.last_unblended_presentations.remove(&surface);
+                    }
                     submitted.insert(surface);
                 }
             }
@@ -2574,6 +2890,13 @@ impl<'a> SceneBackend<'a> {
                     .any(|slot| matches!(slot.phase, Phase::Video { .. }))
             {
                 host.report_video_presented(key, &frames, &report.current_size)?;
+                // The update before this submission may have consumed an mpv
+                // notification for the next frame while the slot held a credit.
+                for slot in self.slots.values_mut() {
+                    if let Phase::Video { wait, .. } = &mut slot.phase {
+                        *wait = None;
+                    }
+                }
             }
             let presented = !submitted.is_empty();
             let mut gains_accepted = self.slots.values().all(|slot| {
@@ -2692,7 +3015,13 @@ impl<'a> SceneBackend<'a> {
                         self.owner_lost();
                         return;
                     }
-                    result.map_err(|error| {
+                    if result.as_ref().is_ok_and(|changed| *changed)
+                        && slot.static_rust_scene
+                        && !slot.paused
+                    {
+                        self.last_unblended_presentations.clear();
+                    }
+                    result.map(|_| ()).map_err(|error| {
                         let code = match error.downcast_ref::<legacy_scene::Error>().map(|e| e.kind)
                         {
                             Some(legacy_scene::ErrorKind::InvalidText)
@@ -2812,6 +3141,11 @@ impl Backend for SceneBackend<'_> {
                 {
                     slot.paused = paused;
                     slot.last = Instant::now();
+                    // A property change or resize may have left a paused Scene
+                    // showing its previous image until the first resumed draw.
+                    if !paused && slot.static_rust_scene {
+                        self.last_unblended_presentations.clear();
+                    }
                     if let Some(key) = self.key
                         && matches!(slot.phase, Phase::Live { .. })
                     {
@@ -3204,9 +3538,150 @@ mod tests {
         // Downsampling the named copy affects the outer seam.
         assert_eq!(sample(&copied, 66), [212, 86, 39, 255]);
 
+        // The image is 32×32, so fitting to 16 should match a scale of two.
+        effect["fbos"][1] = json!({"name": "_rt_half", "fit": 16});
+        write("effects/chain.json", &effect);
+        assert!(
+            capture(project) == copied,
+            "fit must set the named FBO extent"
+        );
+
         effect["passes"][2]["bind"] = json!([{"index": 0, "name": "previous"}]);
         write("effects/chain.json", &effect);
         assert_eq!(capture(project), multipass);
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn effect_fbo_uses_authored_dimensions_on_both_renderers() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        project.dir("effects");
+        project.dir("materials");
+        project.dir("shaders");
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        fs::copy(
+            assets.join("shaders/rectangle.vert"),
+            project.0.join("shaders/extent.vert"),
+        )
+        .unwrap();
+        fs::write(
+            project.0.join("shaders/extent.frag"),
+            "uniform vec4 g_Texture0Resolution;\n\
+             uniform sampler2D g_Texture0;\n\
+             varying vec2 v_TexCoord;\n\
+             void main() {\n\
+                 float blue = texSample2D(g_Texture0, v_TexCoord).b;\n\
+                 gl_FragColor = vec4(g_Texture0Resolution.xy / 255.0, blue, 1.0);\n\
+             }\n",
+        )
+        .unwrap();
+        fs::write(
+            project.0.join("materials/extent.json"),
+            r#"{"passes":[{"shader":"extent"}]}"#,
+        )
+        .unwrap();
+        let mut scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        scene["objects"][0]["effects"] = json!([{"id": 1, "file": "effects/extent.json"}]);
+
+        for rust in [true, false] {
+            if !rust {
+                scene["objects"][0]["brightness"] = json!({
+                    "value": 1, "script": "export function update(value) { return value; }"
+                });
+            }
+            for (size, definition, expected) in [
+                ("64 36", json!({"fit": 16}), [16, 9]),
+                ("36 64", json!({"fit": 16}), [9, 16]),
+                ("64 36", json!({"fit": 128}), [64, 36]),
+                ("64 36", json!({"fit": 32, "scale": 4}), [16, 9]),
+                ("64 2", json!({"fit": 16}), [16, 1]),
+                ("64 36", json!({"width": 13, "height": 7}), [13, 7]),
+                (
+                    "36 64",
+                    json!({"width": 13, "height": 7, "fit": 4, "scale": 2}),
+                    [13, 7],
+                ),
+            ] {
+                scene["objects"][0]["size"] = json!(size);
+                fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+                let mut fbo = definition.clone();
+                fbo["name"] = json!("_rt_probe");
+                let effect = json!({
+                    "fbos": [
+                        fbo,
+                        {"name": "_rt_other"},
+                    ],
+                    "passes": [
+                        {"material": "materials/rectangle.json", "target": "_rt_probe"},
+                        {"material": "materials/extent.json"}
+                    ]
+                });
+                fs::write(project.0.join("effects/extent.json"), effect.to_string()).unwrap();
+                let rgba = with_scene_backend(&project.0, &assets, rust, read_rust_scene);
+                let center = (48 * 160 + 80) * 4;
+                assert_eq!(
+                    &rgba[center..center + 2],
+                    expected.as_slice(),
+                    "{size}, {definition}, rust={rust}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn native_effect_receives_the_step_duration_in_seconds() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        project.dir("shaders");
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        fs::copy(
+            assets.join("shaders/rectangle.vert"),
+            project.0.join("shaders/rectangle.vert"),
+        )
+        .unwrap();
+        fs::write(
+            project.0.join("shaders/rectangle.frag"),
+            "uniform float g_Frametime;\n\
+             void main() { gl_FragColor = vec4(g_Frametime * 1000.0 / 255.0, 0.0, 0.0, 1.0); }\n",
+        )
+        .unwrap();
+        let mut scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        scene["objects"][0]["brightness"] = json!({
+            "value": 1, "script": "export function update(value) { return value; }"
+        });
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+
+        with_scene_backend(&project.0, &assets, false, |backend, id| {
+            for (time, step) in [(200, 16), (250, 32)] {
+                let frame = backend
+                    .capture_frame(
+                        id,
+                        Duration::from_millis(time),
+                        Duration::from_millis(step),
+                        true,
+                    )
+                    .unwrap()
+                    .unwrap();
+                let rgba = normalize_scene_image(frame);
+                assert_eq!(rgba[(48 * 160 + 80) * 4], step as u8);
+            }
+        });
     }
 
     #[test]

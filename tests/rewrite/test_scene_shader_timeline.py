@@ -4,6 +4,7 @@ import math
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import tempfile
 import time
@@ -111,6 +112,83 @@ export function update() { return showLabel; }
 """,
     }
     scene["objects"].append(vector_cue)
+    write_json(project / "scene.json", scene)
+
+
+def make_script_order_scene(project):
+    shutil.copytree(ASSETS, project)
+    metadata = json.loads((project / "project.json").read_text())
+    metadata.setdefault("general", {})["properties"] = {
+        "go": {"type": "bool", "value": False},
+    }
+    write_json(project / "project.json", metadata)
+
+    scene = json.loads((project / "scene.json").read_text())
+    base = scene["objects"][0]
+    first = dict(base, id=200, name="Hidden first", origin="45 48 0", size="22 22")
+    last = dict(base, id=2, name="Ordered cue", origin="115 48 0", size="22 22")
+    visibility = track(False, name="hidden-clock", startpaused=True, length=15,
+                       events=[{"frame": 0, "name": "started"}])
+    visibility["script"] = """
+export function applyUserProperties(p) {
+    if (typeof p.go !== 'boolean') return;
+    shared.propertyTime = engine.runtime;
+    shared.propertyValue = p.go;
+    if (p.go) thisLayer.getAnimation('hidden-clock').play();
+}
+export function animationEvent(event) {
+    if (event.frame === 0 && event.name === 'started') shared.eventTime = engine.runtime;
+}
+export function update() {
+    shared.updateTime = engine.runtime;
+    return false;
+}
+"""
+    first["visible"] = visibility
+    last["visible"] = {"value": False, "script": """
+let enabled = false;
+let eventWasSameFrame = false;
+export function applyUserProperties(p) {
+    if (typeof p.go !== 'boolean') return;
+    enabled = p.go && shared.propertyTime === engine.runtime && shared.propertyValue === p.go;
+}
+export function update() {
+    if (shared.eventTime === engine.runtime) eventWasSameFrame = true;
+    return enabled && eventWasSameFrame && shared.updateTime === engine.runtime;
+}
+"""}
+    # Layer IDs deliberately disagree with authored order, with unscripted
+    # layers between the two scripts.
+    unscripted = [dict(base, id=300 + i, name=f"Unscripted {i}", visible=False)
+                  for i in range(16)]
+    scene["objects"] = [first, *unscripted, last]
+    write_json(project / "scene.json", scene)
+
+
+def make_markerless_puppet_scene(project):
+    shutil.copytree(ASSETS.parent / "puppet-effects", project)
+    mdl_path = project / "models/card.mdl"
+    mdl = mdl_path.read_bytes()
+    static_key = struct.pack("<9f", 40, 0, 0, 0, 0, 0, 1, 1, 1)
+    initial_key = struct.pack("<9f", 0, 0, 0, 0, 0, 0, 1, 1, 1)
+    assert mdl.count(static_key * 2) == 1
+    mdl_path.write_bytes(mdl.replace(static_key * 2, initial_key + static_key, 1))
+
+    metadata = json.loads((project / "project.json").read_text())
+    metadata.setdefault("general", {})["properties"] = {
+        "rate": {"type": "slider", "value": 0, "min": 0, "max": 1},
+    }
+    write_json(project / "project.json", metadata)
+
+    scene = json.loads((project / "scene.json").read_text())
+    image = scene["objects"][0]
+    image["animationlayers"] = [{
+        "id": 1, "animation": 7, "blend": 1, "visible": True,
+        "rate": {"value": 0, "user": "rate"},
+    }]
+    image["effects"] = []
+    image["visible"] = {"value": True, "script": "export function update() { return true; }"}
+    scene["objects"] = [image]
     write_json(project / "scene.json", scene)
 
 
@@ -592,6 +670,12 @@ class SceneShaderTimelineTest(unittest.TestCase):
     def test_running_image_script_keeps_authored_property_strings(self):
         self.check_scene(material_children=False, script_properties=True)
 
+    def test_hidden_scripts_keep_authored_order_after_timeline_events_and_property_updates(self):
+        self.check_scene(material_children=False, script_order=True)
+
+    def test_markerless_puppet_moves_and_holds_after_live_rate_change(self):
+        self.check_scene(material_children=False, puppet_clock=True)
+
     def test_fragment_can_assign_a_narrower_varying_to_a_local_vector(self):
         self.check_scene(material_children=False, varying_width="mixed")
 
@@ -635,7 +719,8 @@ class SceneShaderTimelineTest(unittest.TestCase):
         self.check_scene(material_children=False, fractional_text_scale=True)
 
     def check_scene(self, material_children, *, workshop_alpha=False, camera=None,
-                    script_properties=False, varying_width=None, effect_visibility=None,
+                    script_properties=False, script_order=False, puppet_clock=False,
+                    varying_width=None, effect_visibility=None,
                     system_font=False, text_utf8=False, fractional_text_scale=False):
         binary = Path(BINARY).resolve()
         outer = Path(os.environ["WAYLAND_DISPLAY"])
@@ -659,6 +744,10 @@ class SceneShaderTimelineTest(unittest.TestCase):
                 make_varying_width_scene(project, inactive_declaration=varying_width == "inactive")
             elif script_properties:
                 make_script_properties_scene(project)
+            elif script_order:
+                make_script_order_scene(project)
+            elif puppet_clock:
+                make_markerless_puppet_scene(project)
             elif workshop_alpha:
                 make_workshop_alpha_scene(project)
             else:
@@ -866,6 +955,35 @@ class SceneShaderTimelineTest(unittest.TestCase):
                 points = ((30, 48), (60, 48), (100, 48), (130, 48))
                 expect_pixels(points, (BACKGROUND, (255, 0, 0), (0, 255, 0), BACKGROUND),
                               "the fragment receives the authored XY coordinates")
+                daemon.terminate()
+                self.assertEqual(daemon.wait(timeout=10), 0)
+                return
+
+            if puppet_clock:
+                points = ((74, 48), (105, 48))
+                expect_pixels(points, (RECTANGLE, BACKGROUND), "the paused puppet starts at its first key")
+                run_cli("--set-property", "rate=1")
+                expect_pixels(points, (BACKGROUND, RECTANGLE), "the markerless puppet advances to its second key")
+                run_cli("--set-property", "rate=0")
+                time.sleep(0.15)
+                stopped = pixels(points)
+                time.sleep(0.2)
+                self.assertEqual(pixels(points), stopped, "the puppet moved after its clock was paused")
+                daemon.terminate()
+                self.assertEqual(daemon.wait(timeout=10), 0)
+                return
+
+            if script_order:
+                points = ((45, 48), (115, 48))
+                resting = (BACKGROUND, BACKGROUND)
+                expect_pixels(points, resting, "both scripted images are initially hidden")
+                run_cli("--set-property", "go=true")
+                expect_pixels(points, (BACKGROUND, RECTANGLE),
+                              "hidden timeline event and authored-order updates reach the same frame")
+                run_cli("--set-property", "go=false")
+                expect_pixels(points, resting, "the live property update hides the cue")
+                run_cli("--set-property", "go=true")
+                expect_pixels(points, (BACKGROUND, RECTANGLE), "the live property update restores the cue")
                 daemon.terminate()
                 self.assertEqual(daemon.wait(timeout=10), 0)
                 return

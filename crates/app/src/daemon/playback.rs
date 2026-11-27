@@ -2,15 +2,18 @@
 use super::playback_capture::{self, Capture, CaptureEvent, CaptureJob};
 use super::playback_preview::{self, ActivePreview, PreviewEvent, PreviewJob, Previews};
 use super::playback_window::{ActiveWindow, WindowEvent, WindowJob};
-use super::threaded_backend::{RenderWorker, ShutdownReceipt, ShutdownState, ThreadedBackend};
+use super::threaded_backend::{
+    RenderWake, RenderWorker, ShutdownReceipt, ShutdownState, ThreadedBackend,
+};
 use super::{Backend, BackendCommand, BackendEvent, Clock, Execution, SettingsExecution};
 use crate::render::scene_backend::{
-    SceneBackend, SceneCatalog, SharedSceneHost,
+    ActivityWait, SceneBackend, SceneCatalog, SharedSceneHost,
     av_trace::{self, AvTrace},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
     io,
+    os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -381,7 +384,7 @@ impl Playback {
                 .windows
                 .try_send((job, self.snapshot.general.clone()))
                 .map_err(|_| io::Error::other("window renderer unavailable"))?;
-            registration.thread.unpark();
+            (registration.wake)();
             Ok(())
         });
         if let Err(error) = result {
@@ -494,7 +497,7 @@ impl Playback {
                 .capture
                 .try_send((job, self.snapshot.general.clone()))
                 .map_err(|_| io::Error::other("screenshot render worker unavailable"))?;
-            renderer.thread.unpark();
+            (renderer.wake)();
             Ok(())
         });
         if let Err(error) = result {
@@ -997,7 +1000,7 @@ impl Execution for Playback {
                     .previews
                     .try_send((job, settings))
                     .map_err(|_| "preview renderer unavailable")?;
-                registration.thread.unpark();
+                (registration.wake)();
                 Ok(())
             });
             return;
@@ -1292,10 +1295,52 @@ struct RenderGroup {
     worker: RenderWorker,
 }
 
+struct RenderSignal(OwnedFd);
+
+impl RenderSignal {
+    fn new() -> io::Result<Self> {
+        let fd = unsafe { libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
+
+    fn notify(&self) {
+        while unsafe { libc::eventfd_write(self.0.as_raw_fd(), 1) } < 0 {
+            if io::Error::last_os_error().kind() != io::ErrorKind::Interrupted {
+                // A full eventfd is already readable.
+                break;
+            }
+        }
+    }
+
+    fn clear(&self) -> io::Result<()> {
+        let mut count = 0;
+        while unsafe { libc::eventfd_read(self.0.as_raw_fd(), &mut count) } < 0 {
+            let error = io::Error::last_os_error();
+            match error.kind() {
+                io::ErrorKind::Interrupted => (),
+                io::ErrorKind::WouldBlock => return Ok(()),
+                _ => return Err(error),
+            }
+        }
+        Ok(())
+    }
+
+    fn wake(self: &Arc<Self>, thread: std::thread::Thread) -> RenderWake {
+        let signal = self.clone();
+        Arc::new(move || {
+            signal.notify();
+            thread.unpark();
+        })
+    }
+}
+
 #[derive(Clone)]
 struct RenderRegistration {
     settings: Arc<Mutex<settings::GeneralSettings>>,
-    thread: std::thread::Thread,
+    wake: RenderWake,
     sender: mpsc::SyncSender<RenderGroup>,
     capture: mpsc::SyncSender<(CaptureJob, settings::GeneralSettings)>,
     windows: mpsc::SyncSender<(WindowJob, settings::GeneralSettings)>,
@@ -1322,9 +1367,12 @@ impl RenderOwner {
         )>(playback_preview::MAX_PREVIEWS);
         let health_lost = Arc::new(AtomicBool::new(false));
         let render_lost = health_lost.clone();
+        let signal = Arc::new(RenderSignal::new()?);
+        let wait_signal = signal.clone();
         let join = std::thread::Builder::new()
             .name("wayland-render".into())
             .spawn(move || {
+                let wake = wait_signal.wake(std::thread::current());
                 let configuration = std::cell::OnceCell::<RenderConfiguration>::new();
                 let mut groups = Vec::<(LazyScene<'_>, RenderWorker)>::new();
                 let mut disconnected = false;
@@ -1333,6 +1381,7 @@ impl RenderOwner {
                 let mut active_previews = Vec::new();
                 let mut applied_limits = None;
                 loop {
+                    let mut poll_soon = false;
                     let settings = render_settings
                         .lock()
                         .unwrap_or_else(|p| p.into_inner())
@@ -1349,7 +1398,10 @@ impl RenderOwner {
                             Ok(()) => (),
                             Err(error)
                                 if error.downcast_ref::<wallpaperengine_scene::Error>()
-                                    == Some(&wallpaperengine_scene::Error::Busy) => {}
+                                    == Some(&wallpaperengine_scene::Error::Busy) =>
+                            {
+                                poll_soon = true;
+                            }
                             Err(error) => {
                                 eprintln!("render resource configuration failed: {error}");
                                 render_lost.store(true, Ordering::Release);
@@ -1357,20 +1409,35 @@ impl RenderOwner {
                         }
                     }
                     match incoming.try_recv() {
-                        Ok(group) => groups.push((
-                            LazyScene {
-                                audio: group.audio,
-                                configuration: &configuration,
-                                backend: None,
-                                target: group.target,
-                                settings: render_settings.clone(),
-                                events: VecDeque::new(),
-                            },
-                            group.worker,
-                        )),
+                        Ok(group) => {
+                            poll_soon = true;
+                            groups.push((
+                                LazyScene {
+                                    audio: group.audio,
+                                    configuration: &configuration,
+                                    backend: None,
+                                    target: group.target,
+                                    settings: render_settings.clone(),
+                                    wake: wake.clone(),
+                                    events: VecDeque::new(),
+                                },
+                                group.worker,
+                            ));
+                        }
                         Err(mpsc::TryRecvError::Disconnected) => disconnected = true,
                         Err(mpsc::TryRecvError::Empty) => (),
                     }
+                    let previous_dispatch = if groups.len() > 1
+                        || active_capture.is_some()
+                        || !active_windows.is_empty()
+                        || !active_previews.is_empty()
+                    {
+                        configuration
+                            .get()
+                            .map(|(_, _, _, host)| host.dispatch_revision())
+                    } else {
+                        None
+                    };
                     let mut index = 0;
                     while index < groups.len() {
                         let (backend, worker) = &mut groups[index];
@@ -1386,12 +1453,13 @@ impl RenderOwner {
                         && active_capture.is_none()
                         && let Ok((job, _)) = captures.try_recv()
                     {
+                        poll_soon = true;
                         let reply = job.reply.clone();
                         let settings = render_settings
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .clone();
-                        let result = render_configuration(&configuration, &settings)
+                        let result = render_configuration(&configuration, &settings, &wake)
                             .and_then(|(service, cpu, gpu, host)| {
                                 SceneBackend::connect_offscreen(
                                     service,
@@ -1422,12 +1490,13 @@ impl RenderOwner {
                         active_capture.take().unwrap().finish(outcome);
                     }
                     if !disconnected && let Ok((job, _)) = window_requests.try_recv() {
+                        poll_soon = true;
                         let reply = job.reply.clone();
                         let settings = render_settings
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .clone();
-                        let result = render_configuration(&configuration, &settings)
+                        let result = render_configuration(&configuration, &settings, &wake)
                             .and_then(|(service, cpu, gpu, host)| {
                                 SceneBackend::connect_offscreen(
                                     service,
@@ -1462,12 +1531,13 @@ impl RenderOwner {
                         }
                     }
                     if !disconnected && let Ok((job, _)) = preview_requests.try_recv() {
+                        poll_soon = true;
                         let reply = job.reply.clone();
                         let settings = render_settings
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .clone();
-                        let result = render_configuration(&configuration, &settings)
+                        let result = render_configuration(&configuration, &settings, &wake)
                             .and_then(|(service, cpu, gpu, host)| {
                                 SceneBackend::connect_offscreen(
                                     service,
@@ -1505,22 +1575,74 @@ impl RenderOwner {
                             index += 1;
                         }
                     }
-                    if disconnected
-                        && groups.is_empty()
-                        && active_capture.is_none()
+                    let no_jobs = active_capture.is_none()
                         && active_windows.is_empty()
-                        && active_previews.is_empty()
-                    {
+                        && active_previews.is_empty();
+                    let idle = groups.is_empty() && no_jobs;
+                    if disconnected && idle {
                         break;
                     }
-                    std::thread::park_timeout(Duration::from_millis(1));
+                    let mut activity_deadline: Option<Instant> = None;
+                    let mut frame_sources = Vec::new();
+                    if !idle
+                        && no_jobs
+                        && !disconnected
+                        && !poll_soon
+                        && !render_lost.load(Ordering::Acquire)
+                        && groups.iter().all(|(route, worker)| {
+                            let Some(wait) = route.activity_wait() else {
+                                return false;
+                            };
+                            if let Some(deadline) = wait.deadline {
+                                activity_deadline = Some(
+                                    activity_deadline.map_or(deadline, |other| other.min(deadline)),
+                                );
+                            }
+                            frame_sources.extend(wait.frame_source);
+                            worker.can_wait_for_activity()
+                        })
+                        && let Some((_, _, _, host)) = configuration.get()
+                    {
+                        let wait = host
+                            .wait_for_activity(
+                                wait_signal.0.as_fd(),
+                                previous_dispatch,
+                                activity_deadline,
+                                &frame_sources,
+                            )
+                            .and_then(|notification| {
+                                if notification == Some(true) {
+                                    wait_signal.clear()?;
+                                }
+                                Ok(notification.is_some())
+                            });
+                        match wait {
+                            Ok(true) => continue,
+                            Ok(false) => (),
+                            Err(error) => {
+                                eprintln!("Wayland render wait failed: {error}");
+                                render_lost.store(true, Ordering::Release);
+                            }
+                        }
+                    }
+                    // Requests wake the owner, but wakeups can coalesce. Poll
+                    // again after receiving work or while a limit needs retry.
+                    // With no routes or jobs, the timeout only checks for
+                    // disconnections that did not send a wakeup.
+                    let wait = if idle && !poll_soon {
+                        Duration::from_secs(1)
+                    } else {
+                        Duration::from_millis(1)
+                    };
+                    std::thread::park_timeout(wait);
                 }
             })?;
+        let wake = signal.wake(join.thread().clone());
         Ok(Self {
             health_lost,
             registration: Some(RenderRegistration {
                 settings,
-                thread: join.thread().clone(),
+                wake,
                 sender,
                 capture,
                 windows,
@@ -1553,16 +1675,15 @@ impl RenderOwner {
             .unwrap_or_else(|p| p.into_inner());
         if *current != *settings {
             *current = settings.clone();
-            registration.thread.unpark();
+            (registration.wake)();
         }
     }
 
     fn shutdown(mut self) -> io::Result<()> {
-        self.registration.take();
-        self.join
-            .take()
-            .unwrap()
-            .join()
+        let wake = self.registration.take().unwrap().wake;
+        wake();
+        let join = self.join.take().unwrap();
+        join.join()
             .map_err(|_| io::Error::other("shared render thread failed"))
     }
 }
@@ -1588,7 +1709,7 @@ impl Owner {
             .as_ref()
             .ok_or_else(|| io::Error::other("render thread unavailable"))?;
         let capabilities: Capabilities = Box::new(supported);
-        let (backend, worker) = ThreadedBackend::pair(capabilities, renderer.thread.clone());
+        let (backend, worker) = ThreadedBackend::pair(capabilities, renderer.wake.clone());
         renderer
             .sender
             .try_send(RenderGroup {
@@ -1597,7 +1718,7 @@ impl Owner {
                 worker,
             })
             .map_err(|_| io::Error::other("render registration queue unavailable"))?;
-        renderer.thread.unpark();
+        (renderer.wake)();
         self.backend = Some(backend);
         Ok(())
     }
@@ -1733,11 +1854,13 @@ struct LazyScene<'a> {
     backend: Option<SceneBackend<'a>>,
     target: SelectionTarget,
     settings: Arc<Mutex<settings::GeneralSettings>>,
+    wake: RenderWake,
     events: VecDeque<BackendEvent>,
 }
 fn render_configuration<'a>(
     configuration: &'a std::cell::OnceCell<RenderConfiguration>,
     settings: &settings::GeneralSettings,
+    wake: &RenderWake,
 ) -> wallpaperengine_platform::Result<&'a RenderConfiguration> {
     if configuration.get().is_none() {
         let cpu = Budget::new(usize::try_from(settings.cpu_active_bytes)?)?;
@@ -1760,6 +1883,7 @@ fn render_configuration<'a>(
                 ..Default::default()
             },
         )?;
+        host.set_wakeup(wake.clone());
         host.configure_web(
             usize::try_from(settings.image_buffer_bytes)?,
             std::num::NonZeroUsize::new(usize::try_from(settings.image_buffers_per_path)?)
@@ -1772,13 +1896,21 @@ fn render_configuration<'a>(
 }
 
 impl<'a> LazyScene<'a> {
+    fn activity_wait(&self) -> Option<ActivityWait<'_>> {
+        if !self.events.is_empty() {
+            return None;
+        }
+        self.backend.as_ref()?.activity_wait()
+    }
+
     fn initialize(&mut self) -> wallpaperengine_platform::Result<()> {
         let settings = self
             .settings
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let (service, cpu, gpu, host) = render_configuration(self.configuration, &settings)?;
+        let (service, cpu, gpu, host) =
+            render_configuration(self.configuration, &settings, &self.wake)?;
         let (mut backend, _) = SceneBackend::connect_shared(
             service,
             SceneCatalog::product(),

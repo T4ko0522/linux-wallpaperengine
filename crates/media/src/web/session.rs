@@ -1,7 +1,10 @@
+use super::dma::{DmaChild, DmaEndpoint};
+use super::image::FrameRequest;
 use super::namespace::{Launch, Process};
 use super::pcm::{PcmPacket, PcmPool, PcmStatus};
 use super::reaper::{Reaper, Worker};
-use super::{Extent, Frame, ImagePool, SharedBudget};
+use super::wake::Wake;
+use super::{Extent, Frame, FrameUpdate, ImagePool, SharedBudget};
 use serde_json::{Value, json};
 use std::{
     collections::VecDeque,
@@ -91,15 +94,20 @@ impl SessionStartReceipt {
 /// or child exit. Drop closes the liveness socket and leaves reaping to the
 /// background owner. Startup waits for that owner's launch reply.
 pub struct Session {
+    wake: Option<Wake>,
+    control_eof: bool,
+    supervision_eof: bool,
     control: Option<UnixStream>,
     supervision: Option<UnixStream>,
     process: Option<Arc<Process>>,
     // Field drop order must release this pool before the last session permit.
     pool: Option<ImagePool>,
+    dma_endpoint: Option<Arc<DmaEndpoint>>,
     pcm: Option<PcmPool>,
     pcm_status: PcmStatus,
     reaper: Option<Reaper>,
     extent: Extent,
+    extent_capacity: usize,
     generation: u64,
     outgoing: VecDeque<u8>,
     supervisor_out: VecDeque<u8>,
@@ -129,7 +137,25 @@ impl Session {
         receipt: &mut SessionStartReceipt,
     ) -> io::Result<Self> {
         *receipt = SessionStartReceipt::default();
-        let result = Self::spawn_inner(config, budget, receipt);
+        let wake = match Wake::new() {
+            Ok(wake) => wake,
+            Err(error) => {
+                receipt.local_failure = true;
+                return Err(error);
+            }
+        };
+        Self::spawn_with_paint(config, budget, receipt, None, wake)
+    }
+
+    pub(crate) fn spawn_with_paint(
+        config: SessionConfig,
+        budget: SharedBudget,
+        receipt: &mut SessionStartReceipt,
+        paint: Option<(DmaChild, PathBuf)>,
+        wake: Wake,
+    ) -> io::Result<Self> {
+        *receipt = SessionStartReceipt::default();
+        let result = Self::spawn_inner(config, budget, receipt, paint, wake);
         if result.is_err() && receipt.worker.is_none() {
             // spawn_inner has returned, so every temporary reservation is gone.
             receipt.local_failure = true;
@@ -141,6 +167,8 @@ impl Session {
         config: SessionConfig,
         budget: SharedBudget,
         receipt: &mut SessionStartReceipt,
+        paint: Option<(DmaChild, PathBuf)>,
+        wake: Wake,
     ) -> io::Result<Self> {
         let extent = Extent::new(config.extent.width(), config.extent.height())?;
         if !config.properties.is_object()
@@ -155,42 +183,71 @@ impl Session {
         if !root.is_dir() {
             return Err(invalid("wallpaper root is not a directory"));
         }
-        let mut pool = ImagePool::new(config.slot_capacity, budget.clone())?;
+        let mut pool = if paint.is_none() {
+            Some(ImagePool::new(config.slot_capacity, budget.clone())?)
+        } else {
+            None
+        };
+        if let Some(pool) = &mut pool {
+            pool.set_wakeup(wake.clone());
+        }
+        let extent_capacity = pool
+            .as_ref()
+            .map_or(config.slot_capacity, ImagePool::capacity);
         let pcm = PcmPool::new(&budget)?;
-        pool.retain_pcm(pcm.lease());
-        if extent.byte_len() > pool.capacity() {
+        if extent.byte_len() > extent_capacity {
             return Err(invalid("extent exceeds slot capacity"));
         }
-        let init = packet(
-            &json!({"version":2, "op":"init", "root":root, "entry":config.entry, "width":extent.width(),"height":extent.height(),"generation":1,"pcm_session":pcm.session(),"fps":config.fps.clamp(1,60),"properties":config.properties}),
-        )?;
+        let mut init = json!({"version":3, "op":"init", "root":root, "entry":config.entry, "width":extent.width(),"height":extent.height(),"generation":1,"pcm_session":pcm.session(),"fps":config.fps.clamp(1,60),"properties":config.properties});
+        let paint_fd = match &paint {
+            Some((child, _)) => {
+                init["paint"] = json!("dmabuf");
+                init["paint_capacity"] = json!(extent_capacity);
+                child.fd()
+            }
+            None => pool.as_ref().expect("software paint pool").fd(),
+        };
+        let init = packet(&init)?;
         let (control, worker_control) = UnixStream::pair()?;
         let (supervision, worker_supervision) = UnixStream::pair()?;
         control.set_nonblocking(true)?;
-        pcm.send_init_byte(control.as_raw_fd(), init[0])?;
+        pcm.send_init_byte(control.as_raw_fd(), init[0], &wake)?;
         supervision.set_nonblocking(true)?;
-        let launch = Launch::new(
+        let mut launch = Launch::new(
             &config.host,
             worker_control.as_raw_fd(),
             worker_supervision.as_raw_fd(),
-            pool.fd(),
+            paint_fd,
         )?;
+        if let Some((_, display)) = &paint {
+            launch.use_wayland_display(display)?;
+        }
         let outgoing = init[1..].iter().copied().collect();
-        let mut reaper = Reaper::start(&pool, &budget)?;
+        let mut reaper = Reaper::start(
+            pool.as_ref().map(ImagePool::lease),
+            Some(pcm.lease()),
+            &budget,
+        )?;
         receipt.worker = Some(reaper.take_worker());
         let process = reaper.launch(launch, config.shutdown_timeout)?;
         drop(worker_control);
+        let dma_endpoint = paint.map(|(child, _)| child.into_parent());
         drop(worker_supervision);
         reaper.restore_worker(receipt.worker.take().expect("tracked startup worker"));
         Ok(Self {
+            wake: Some(wake),
+            control_eof: false,
+            supervision_eof: false,
             control: Some(control),
             supervision: Some(supervision),
             process: Some(process),
             reaper: Some(reaper),
-            pool: Some(pool),
+            pool,
+            dma_endpoint,
             pcm: Some(pcm),
             pcm_status: PcmStatus::default(),
             extent,
+            extent_capacity,
             generation: 1,
             outgoing,
             supervisor_out: VecDeque::new(),
@@ -217,6 +274,100 @@ impl Session {
     pub fn loaded(&self) -> bool {
         self.loaded
     }
+    /// Wait after evaluating all shared state. Wake is drained by Playback
+    /// before that evaluation, so notifications arriving here remain pending.
+    pub(crate) fn wait_for_activity(&self, retry: Option<Duration>) -> io::Result<()> {
+        if self.complete
+            || self.stopping
+            || self.failure.is_some()
+            || self.control_packet_pending()
+            || self.supervisor_packet_pending()
+            || self
+                .process
+                .as_ref()
+                .is_some_and(|process| process.exit().is_some())
+        {
+            return Ok(());
+        }
+        let descriptor = |fd, events| libc::pollfd {
+            fd,
+            events,
+            revents: 0,
+        };
+        let mut descriptors = [descriptor(-1, 0); 4];
+        let wake = self
+            .wake
+            .as_ref()
+            .expect("running Web session has a wake descriptor");
+        descriptors[0] = descriptor(wake.as_raw_fd(), libc::POLLIN);
+        if let Some(control) = self.control.as_ref().filter(|_| !self.control_eof) {
+            let writing = !self.outgoing.is_empty() && self.supervisor_out.is_empty();
+            descriptors[1] = descriptor(
+                control.as_raw_fd(),
+                libc::POLLIN | if writing { libc::POLLOUT } else { 0 },
+            );
+        }
+        if let Some(supervision) = self.supervision.as_ref().filter(|_| !self.supervision_eof) {
+            descriptors[2] = descriptor(
+                supervision.as_raw_fd(),
+                libc::POLLIN
+                    | if self.supervisor_out.is_empty() {
+                        0
+                    } else {
+                        libc::POLLOUT
+                    },
+            );
+        }
+        if let Some(process) = &self.process {
+            descriptors[3] = descriptor(process.poll_fd().as_raw_fd(), libc::POLLIN);
+        }
+        let due = retry.and_then(|duration| std::time::Instant::now().checked_add(duration));
+        loop {
+            let timeout = due.map_or(-1, |deadline| {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                remaining
+                    .as_millis()
+                    .saturating_add(u128::from(remaining.subsec_nanos() % 1_000_000 != 0))
+                    .min(i32::MAX as u128) as i32
+            });
+            let ready =
+                unsafe { libc::poll(descriptors.as_mut_ptr(), descriptors.len() as _, timeout) };
+            if ready >= 0 {
+                if descriptors
+                    .iter()
+                    .any(|fd| fd.revents & libc::POLLNVAL != 0)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "invalid Web wait descriptor",
+                    ));
+                }
+                return Ok(());
+            }
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+
+    fn control_packet_pending(&self) -> bool {
+        if self.incoming.len() < 4 {
+            return false;
+        }
+        let length = word(&self.incoming, 0) as usize;
+        length == 0 || length > MAX_MESSAGE || self.incoming.len() >= length + 4
+    }
+
+    fn supervisor_packet_pending(&self) -> bool {
+        if self.worker_pid.is_none() {
+            self.status.len() >= 8
+        } else if self.report.is_none() {
+            self.status.len() >= 12
+        } else {
+            !self.status.is_empty()
+        }
+    }
     pub fn failure(&self) -> Option<&str> {
         self.failure.as_deref()
     }
@@ -224,20 +375,20 @@ impl Session {
         self.generation
     }
     pub fn resize(&mut self, extent: Extent) -> io::Result<()> {
-        let extent = Extent::new(extent.width(), extent.height())?;
-        if extent.byte_len()
-            > self
-                .pool
-                .as_ref()
-                .ok_or_else(|| invalid("session stopped"))?
-                .capacity()
-        {
-            return Err(invalid("resize exceeds reserved slot capacity"));
-        }
         let generation = self
             .generation
             .checked_add(1)
             .ok_or_else(|| invalid("generation overflow"))?;
+        self.resize_generation(extent, generation)
+    }
+    pub(crate) fn resize_generation(&mut self, extent: Extent, generation: u64) -> io::Result<()> {
+        let extent = Extent::new(extent.width(), extent.height())?;
+        if extent.byte_len() > self.extent_capacity {
+            return Err(invalid("resize exceeds reserved slot capacity"));
+        }
+        if generation <= self.generation {
+            return Err(invalid("resize generation did not advance"));
+        }
         self.enqueue(json!({"op":"resize","generation":generation,"width":extent.width(),"height":extent.height()}))?;
         self.extent = extent;
         self.generation = generation;
@@ -296,6 +447,11 @@ impl Session {
         if let Some(process) = &self.process {
             process.stop(Duration::from_millis(self.timeout_ms as u64));
         }
+        if let Some(dma) = &self.dma_endpoint {
+            // Control and supervisor channels remain the source of the
+            // completion report if the paint peer already disconnected.
+            let _ = dma.stop();
+        }
         true
     }
     pub fn request_stop(&mut self) -> io::Result<()> {
@@ -336,7 +492,7 @@ impl Session {
     fn read_supervisor(&mut self) -> io::Result<()> {
         if let Some(stream) = &mut self.supervision {
             flush(stream, &mut self.supervisor_out)?;
-            read_available(stream, &mut self.status, 20)?;
+            self.supervision_eof |= read_available(stream, &mut self.status, 20)?;
             if self.worker_pid.is_none() && self.status.len() >= 8 {
                 if word(&self.status, 0) != 0x53545254 {
                     return Err(invalid("invalid supervisor greeting"));
@@ -409,7 +565,7 @@ impl Session {
                     }
                 }
             }
-            read_available(stream, &mut self.incoming, MAX_MESSAGE + 4)?;
+            self.control_eof |= read_available(stream, &mut self.incoming, MAX_MESSAGE + 4)?;
             for _ in 0..8 {
                 if self.incoming.len() < 4 {
                     break;
@@ -486,6 +642,10 @@ impl Session {
                 .pool
                 .as_ref()
                 .is_none_or(|pool| pool.readers_finished())
+            && self
+                .dma_endpoint
+                .as_deref()
+                .is_none_or(DmaEndpoint::readers_finished)
         {
             if let Some(reaper) = &mut self.reaper {
                 if !reaper.poll_verified()? {
@@ -515,8 +675,10 @@ impl Session {
                 self.report.as_mut().unwrap().reason = StopReason::HostFailure;
             }
             self.pool.take();
+            self.dma_endpoint.take();
             self.pcm.take();
             self.reaper.take();
+            self.wake.take();
             self.complete = true;
             return Ok(self.report);
         }
@@ -561,14 +723,21 @@ impl Session {
         self.reaper.as_ref().is_some_and(Reaper::cleanup_unverified)
     }
     pub fn latest_frame(&mut self) -> io::Result<Option<Frame>> {
+        self.latest_update(FrameRequest::default())?
+            .map(FrameUpdate::into_full)
+            .transpose()
+    }
+    pub(crate) fn latest_update(
+        &mut self,
+        request: FrameRequest,
+    ) -> io::Result<Option<FrameUpdate>> {
         if self.stopping || !self.ready {
             return Ok(None);
         }
-        let result = self
-            .pool
-            .as_mut()
-            .ok_or_else(|| invalid("session stopped"))?
-            .latest(self.generation, self.extent);
+        let Some(pool) = self.pool.as_mut() else {
+            return Ok(None);
+        };
+        let result = pool.latest_update(self.generation, self.extent, request);
         if let Err(e) = &result {
             self.failure = Some(e.to_string());
             self.request_stop()?;
@@ -588,7 +757,7 @@ impl Drop for Session {
 
 fn validate_ready(event: &Value, session: u64, already_ready: bool) -> io::Result<()> {
     if already_ready
-        || event["version"].as_u64() != Some(2)
+        || event["version"].as_u64() != Some(3)
         || event["pcm_session"].as_u64() != Some(session)
     {
         return Err(invalid("incompatible or duplicate PCM host handshake"));
@@ -624,7 +793,7 @@ fn flush(stream: &mut UnixStream, queue: &mut VecDeque<u8>) -> io::Result<()> {
     }
     Ok(())
 }
-fn read_available(stream: &mut UnixStream, buffer: &mut Vec<u8>, limit: usize) -> io::Result<()> {
+fn read_available(stream: &mut UnixStream, buffer: &mut Vec<u8>, limit: usize) -> io::Result<bool> {
     let mut chunk = [0; 4096];
     for _ in 0..16 {
         let room = limit.saturating_sub(buffer.len());
@@ -632,39 +801,35 @@ fn read_available(stream: &mut UnixStream, buffer: &mut Vec<u8>, limit: usize) -
             break;
         }
         match stream.read(&mut chunk[..room.min(4096)]) {
-            Ok(0) => break,
+            Ok(0) => return Ok(true),
             Ok(n) => buffer.extend_from_slice(&chunk[..n]),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => break,
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset => return Ok(true),
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn shutdown_timeout_updates_live_sessions_and_latches_the_first_stop() {
-        let budget = SharedBudget::default();
-        assert_eq!(
-            budget.shutdown_timeout_ms(15),
-            15,
-            "creation settings apply before an owner policy"
-        );
-        let (control, _worker) = UnixStream::pair().unwrap();
-        let (supervision, mut supervisor) = UnixStream::pair().unwrap();
-        let mut session = Session {
+    fn waiting_session(control: UnixStream) -> Session {
+        Session {
+            wake: Some(Wake::new().unwrap()),
+            control_eof: false,
+            supervision_eof: false,
             control: Some(control),
-            supervision: Some(supervision),
+            supervision: None,
             process: None,
             pool: None,
+            dma_endpoint: None,
             pcm: None,
             pcm_status: PcmStatus::default(),
             reaper: None,
             extent: Extent::new(2, 2).unwrap(),
+            extent_capacity: 16,
             generation: 1,
             outgoing: VecDeque::new(),
             supervisor_out: VecDeque::new(),
@@ -675,11 +840,128 @@ mod tests {
             stopping: false,
             complete: false,
             timeout_ms: 5000,
-            loaded: true,
-            ready: true,
+            budget: SharedBudget::default(),
+            loaded: false,
+            ready: false,
             failure: None,
-            budget: budget.clone(),
+        }
+    }
+
+    #[test]
+    fn waiting_keeps_notifications_pending_and_wakes_for_control_data() {
+        let (control, mut child) = UnixStream::pair().unwrap();
+        let session = waiting_session(control);
+        let wake = session.wake.as_ref().unwrap();
+        wake.notify();
+        session
+            .wait_for_activity(Some(Duration::from_secs(1)))
+            .unwrap();
+        let mut event = libc::pollfd {
+            fd: wake.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
         };
+        assert_eq!(
+            unsafe { libc::poll(&mut event, 1, 0) },
+            1,
+            "wait consumed the wake"
+        );
+        wake.clear().unwrap();
+        let writer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(5));
+            child.write_all(b"x").unwrap();
+        });
+        session
+            .wait_for_activity(Some(Duration::from_secs(1)))
+            .unwrap();
+        writer.join().unwrap();
+        let mut byte = [0];
+        assert_eq!(
+            unsafe {
+                libc::recv(
+                    session.control.as_ref().unwrap().as_raw_fd(),
+                    byte.as_mut_ptr().cast(),
+                    1,
+                    libc::MSG_PEEK,
+                )
+            },
+            1
+        );
+        assert_eq!(byte, [b'x']);
+    }
+
+    #[test]
+    fn waiting_skips_buffered_packets_and_does_not_poll_empty_output_for_write() {
+        let (control, _child) = UnixStream::pair().unwrap();
+        let mut session = waiting_session(control);
+        let before = std::time::Instant::now();
+        session
+            .wait_for_activity(Some(Duration::from_millis(6)))
+            .unwrap();
+        assert!(
+            before.elapsed() >= Duration::from_millis(5),
+            "empty socket woke for write"
+        );
+        session.incoming = packet(&json!({"event":"loaded"})).unwrap();
+        let before = std::time::Instant::now();
+        session
+            .wait_for_activity(Some(Duration::from_secs(1)))
+            .unwrap();
+        assert!(before.elapsed() < Duration::from_millis(100));
+        session.incoming.clear();
+        session.resize(Extent::new(1, 2).unwrap()).unwrap();
+        assert_eq!(session.generation(), 2);
+        let before = std::time::Instant::now();
+        session
+            .wait_for_activity(Some(Duration::from_secs(1)))
+            .unwrap();
+        assert!(
+            before.elapsed() < Duration::from_millis(100),
+            "queued write did not wake"
+        );
+    }
+
+    #[test]
+    fn closed_control_is_observed_once_then_removed_from_wait() {
+        let (control, child) = UnixStream::pair().unwrap();
+        control.set_nonblocking(true).unwrap();
+        let mut session = waiting_session(control);
+        drop(child);
+        session
+            .wait_for_activity(Some(Duration::from_secs(1)))
+            .unwrap();
+        session.control_eof = read_available(
+            session.control.as_mut().unwrap(),
+            &mut session.incoming,
+            MAX_MESSAGE + 4,
+        )
+        .unwrap();
+        assert!(session.control_eof);
+        let before = std::time::Instant::now();
+        session
+            .wait_for_activity(Some(Duration::from_millis(6)))
+            .unwrap();
+        assert!(
+            before.elapsed() >= Duration::from_millis(5),
+            "closed socket caused repeated wake"
+        );
+    }
+
+    #[test]
+    fn shutdown_timeout_updates_live_sessions_and_latches_the_first_stop() {
+        let budget = SharedBudget::default();
+        assert_eq!(
+            budget.shutdown_timeout_ms(15),
+            15,
+            "creation settings apply before an owner policy"
+        );
+        let (control, _worker) = UnixStream::pair().unwrap();
+        let (supervision, mut supervisor) = UnixStream::pair().unwrap();
+        let mut session = waiting_session(control);
+        session.supervision = Some(supervision);
+        session.budget = budget.clone();
+        session.loaded = true;
+        session.ready = true;
         budget.set_shutdown_timeout_ms(777);
         session.request_stop().unwrap();
         let mut command = [0; 5];
@@ -745,13 +1027,21 @@ mod tests {
         );
         assert!(
             validate_ready(
-                &json!({"event":"ready","version":2,"pcm_session":41}),
+                &json!({"event":"ready","version":2,"pcm_session":42}),
                 42,
                 false
             )
             .is_err()
         );
-        let valid = json!({"event":"ready","version":2,"pcm_session":42});
+        assert!(
+            validate_ready(
+                &json!({"event":"ready","version":3,"pcm_session":41}),
+                42,
+                false
+            )
+            .is_err()
+        );
+        let valid = json!({"event":"ready","version":3,"pcm_session":42});
         assert!(validate_ready(&valid, 42, false).is_ok());
         assert!(validate_ready(&valid, 42, true).is_err());
     }

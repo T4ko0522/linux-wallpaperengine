@@ -50,6 +50,10 @@ pub struct EffectFbo {
     pub format: String,
     pub scale: f32,
     pub unique: bool,
+    /// Maximum length of the scaled target's longer side, in pixels.
+    pub fit: Option<u32>,
+    /// Explicit width and height in pixels, independent of the layer size.
+    pub extent: Option<[u32; 2]>,
 }
 
 /// Bounded JSON retaining unknown fields and authored command values.
@@ -103,6 +107,12 @@ impl RawEffect {
 
 fn parse_fbo(value: Value) -> Result<EffectFbo, ParseError> {
     let mut data = object(value)?;
+    let extent = optional(&mut data, "width")
+        .zip(optional(&mut data, "height"))
+        .map(|(width, height)| -> Result<_, ParseError> {
+            Ok([parse_pixels(width)?, parse_pixels(height)?])
+        })
+        .transpose()?;
     Ok(EffectFbo {
         name: string(required(&mut data, "name")?)?,
         format: optional_string(&mut data, "format")?.unwrap_or_else(|| "rgba8888".into()),
@@ -117,7 +127,18 @@ fn parse_fbo(value: Value) -> Result<EffectFbo, ParseError> {
             Some(Value::Bool(value)) => value,
             _ => return Err(invalid()),
         },
+        fit: optional(&mut data, "fit").map(parse_pixels).transpose()?,
+        extent,
     })
+}
+
+fn parse_pixels(value: Value) -> Result<u32, ParseError> {
+    let value = value.as_u64().ok_or_else(invalid)?;
+    if (1..=i32::MAX as u64).contains(&value) {
+        Ok(value as u32)
+    } else {
+        Err(invalid())
+    }
 }
 
 fn parse_pass(value: Value, budget: &ReadBudget<'_>) -> Result<EffectPass, ParseError> {

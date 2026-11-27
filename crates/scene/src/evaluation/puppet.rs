@@ -1,7 +1,7 @@
 mod ik;
 
 use crate::input::{AssetDocument, Mdl, MdlClip, MdlFrame, MdlVersion, MdlVertex};
-use glam::{Mat3, Mat4, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3, Vec4};
 use std::{
     mem::size_of,
     sync::{
@@ -173,8 +173,39 @@ pub struct PreparedPuppet<'a> {
     bind_pose: Vec<Pose>,
     reference_pose: Vec<Option<Pose>>,
     clips_by_id: Vec<(u32, usize)>,
+    clipless_positions: Option<Arc<Vec<Vec3>>>,
     ik: Vec<ik::PreparedIk>,
     limits: PuppetLimits,
+}
+
+#[derive(Debug)]
+pub(super) enum PuppetPositions {
+    Owned(Vec<Vec3>),
+    Shared(Arc<Vec<Vec3>>),
+}
+
+impl PuppetPositions {
+    pub(super) fn as_slice(&self) -> &[Vec3] {
+        match self {
+            Self::Owned(positions) => positions,
+            Self::Shared(positions) => positions,
+        }
+    }
+
+    fn into_owned(self, cancel: &AtomicBool) -> Result<Vec<Vec3>, PuppetError> {
+        match self {
+            Self::Owned(positions) => Ok(positions),
+            Self::Shared(positions) => {
+                let mut owned = reserved(positions.len())?;
+                for &position in positions.iter() {
+                    checkpoint(cancel)?;
+                    owned.push(position);
+                }
+                checkpoint(cancel)?;
+                Ok(owned)
+            }
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -203,12 +234,22 @@ impl PreparedPuppet<'static> {
 }
 
 impl<'a> PreparedPuppet<'a> {
+    pub(super) fn clipless_positions(&self) -> Option<&Arc<Vec<Vec3>>> {
+        self.clipless_positions.as_ref()
+    }
+
     pub(super) fn source_model(&self) -> &Mdl {
         self.model.model()
     }
 
     pub(super) fn pose_payload_bytes(&self) -> usize {
-        self.reference_pose.capacity() * size_of::<Option<Pose>>()
+        let clipless_bytes = self.clipless_positions.as_ref().map_or(0, |positions| {
+            positions.capacity() * size_of::<Vec3>()
+                + size_of::<Vec<Vec3>>()
+                + 2 * size_of::<usize>()
+        });
+        clipless_bytes
+            + self.reference_pose.capacity() * size_of::<Option<Pose>>()
             + self.ik.capacity() * size_of::<ik::PreparedIk>()
             + self
                 .ik
@@ -375,6 +416,16 @@ impl<'a> PreparedPuppet<'a> {
         // Sorting by (ID, authored index) preserves native first-match lookup.
         clips_by_id.sort_unstable();
         let ik = ik::PreparedIk::compile_groups(model, cancel)?;
+        let clipless_positions = if model.clips.is_empty() {
+            let mut positions = reserved(vertices)?;
+            for vertex in &model.vertices {
+                checkpoint(cancel)?;
+                positions.push(mesh_position(Vec3::from_array(vertex.position)));
+            }
+            Some(Arc::new(positions))
+        } else {
+            None
+        };
         checkpoint(cancel)?;
         Ok(Self {
             ik,
@@ -382,6 +433,7 @@ impl<'a> PreparedPuppet<'a> {
             bind_pose,
             reference_pose,
             clips_by_id,
+            clipless_positions,
             limits,
         })
     }
@@ -394,7 +446,8 @@ impl<'a> PreparedPuppet<'a> {
         time: f32,
         cancel: &AtomicBool,
     ) -> Result<Vec<Vec3>, PuppetError> {
-        self.evaluate_with_clip_times(layers, std::iter::empty(), time, cancel)
+        self.evaluate_with_clip_times(layers, std::iter::empty(), time, cancel)?
+            .into_owned(cancel)
     }
 
     pub(super) fn evaluate_with_clip_times(
@@ -403,7 +456,7 @@ impl<'a> PreparedPuppet<'a> {
         mut clip_times: impl Iterator<Item = Option<f32>>,
         time: f32,
         cancel: &AtomicBool,
-    ) -> Result<Vec<Vec3>, PuppetError> {
+    ) -> Result<PuppetPositions, PuppetError> {
         checkpoint(cancel)?;
         if !time.is_finite() {
             return Err(PuppetError::NonFiniteTime);
@@ -418,7 +471,11 @@ impl<'a> PreparedPuppet<'a> {
             .ok_or(PuppetError::Limit(PuppetLimit::FrameWork))?;
         bound(work, self.limits.max_frame_work, PuppetLimit::FrameWork)?;
         let mut matched = false;
-        let mut samples = reserved(layers.len())?;
+        let mut samples = reserved(if self.clipless_positions.is_some() {
+            0
+        } else {
+            layers.len()
+        })?;
         for (index, layer) in layers.iter().enumerate() {
             checkpoint(cancel)?;
             let clip_time = clip_times.next().flatten();
@@ -448,6 +505,11 @@ impl<'a> PreparedPuppet<'a> {
                     samples.push((clip, position, layer.blend.clamp(0.0, 1.0), layer.additive));
                 }
             }
+        }
+
+        if let Some(positions) = &self.clipless_positions {
+            checkpoint(cancel)?;
+            return Ok(PuppetPositions::Shared(Arc::clone(positions)));
         }
 
         let skin = if !samples.is_empty() {
@@ -514,10 +576,10 @@ impl<'a> PreparedPuppet<'a> {
             checkpoint(cancel)?;
             let position =
                 skin_vertex(vertex, &skin).ok_or(PuppetError::NonFiniteVertex { vertex: index })?;
-            positions.push(Vec3::new(position.x, -position.y, 0.0));
+            positions.push(mesh_position(position));
         }
         checkpoint(cancel)?;
-        Ok(positions)
+        Ok(PuppetPositions::Owned(positions))
     }
 
     /// Sample the clip-local auxiliary rotation and translation in MDLS element order.
@@ -812,12 +874,13 @@ fn quat_cast(rotation: Mat3) -> Quat {
 
 fn skin_vertex(vertex: &MdlVertex, skin: &[Mat4]) -> Option<Vec3> {
     let position = Vec3::from_array(vertex.position);
-    let mut result = Vec3::ZERO;
+    let homogeneous = position.extend(1.0);
+    let mut result = Vec4::ZERO;
     let mut total = 0.0;
     if !skin.is_empty() {
         for (weight, bone) in vertex.weights.into_iter().zip(vertex.bones) {
             if weight > 0.0 {
-                result += (skin[bone as usize] * position.extend(1.0)).truncate() * weight;
+                result += (skin[bone as usize] * homogeneous) * weight;
                 total += weight;
             }
         }
@@ -826,11 +889,15 @@ fn skin_vertex(vertex: &MdlVertex, skin: &[Mat4]) -> Option<Vec3> {
         return None;
     }
     let position = if total > 0.0 {
-        result / total
+        (result / total).truncate()
     } else {
         position
     };
     position.is_finite().then_some(position)
+}
+
+fn mesh_position(position: Vec3) -> Vec3 {
+    Vec3::new(position.x, -position.y, 0.0)
 }
 
 fn check_skin_work(work: usize, bones: usize, max: usize) -> Result<(), PuppetError> {

@@ -10,6 +10,7 @@
 //! fn send<T: Send>() {}
 //! send::<wallpaperengine_platform::ReadyProgram>();
 //! ```
+mod egl_fence;
 pub mod gpu_cache;
 pub mod reflection;
 pub mod xwayland_window;

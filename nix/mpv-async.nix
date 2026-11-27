@@ -9,4 +9,10 @@ mpv.overrideAttrs (old: {
     ../native/mpv/patches/async-gl.patch
     ../native/mpv/patches/gapless-loop.patch
   ];
+  # The embedded OpenGL renderer loads CUDA from libmpv itself.
+  postFixup =
+    (old.postFixup or "")
+    + pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
+      addDriverRunpath "$out/lib/libmpv.so"
+    '';
 })

@@ -6,5 +6,24 @@ html, body { margin: 0; height: 100%; }
 header, footer { height: 50%; }
 header { background: rgba(255, 0, 0, 0.5); }
 footer { background: rgb(0, 0, 255); }
+#first, #second, #third { position: absolute; width: 5px; height: 4px; }
+#first { left: 7px; top: 11px; }
+#second { left: 20px; top: 38px; }
+#third { left: 45px; top: 44px; }
 </style>
 <header></header><footer></footer>
+<div id="first"></div><div id="second"></div><div id="third"></div>
+<script>
+window.wallpaperPropertyListener = {
+  applyUserProperties(properties) {
+    const tint = properties.tint?.value;
+    if (typeof tint === "boolean") {
+      document.querySelector("header").style.background = tint ? "rgba(0, 255, 0, 0.5)" : "";
+      document.querySelector("footer").style.background = tint ? "rgb(255, 208, 0)" : "";
+    }
+    for (const id of ["first", "second", "third"]) {
+      if (properties[id]?.value) document.getElementById(id).style.backgroundColor = "lime";
+    }
+  }
+};
+</script>

@@ -1,5 +1,7 @@
 #include "api.h"
 #include "assets.h"
+#include "dma_paint.h"
+#include "environment.h"
 #include "image_pool.h"
 #include "include/cef_app.h"
 #include "include/cef_audio_handler.h"
@@ -14,6 +16,7 @@
 #include "include/cef_v8.h"
 #include "include/cef_values.h"
 #include "pcm.h"
+#include "session_wake.h"
 #include "supervisor.h"
 #include <algorithm>
 #include <array>
@@ -47,18 +50,9 @@ public:
 	    throw std::runtime_error ("control fcntl failed");
 	}
     }
-    ~Channel () {
-	if (pcm_fd_ >= 0) {
-	    close (pcm_fd_);
-	}
-    }
-    int pcmFd () const {
-	if (pcm_fd_ < 0) {
-	    throw std::runtime_error ("missing PCM descriptor");
-	}
-	return pcm_fd_;
-    }
-    void closePcmFd () { close (std::exchange (pcm_fd_, -1)); }
+    int pcmFd () const { return descriptors_.pcmFd (); }
+    void closePcmFd () { descriptors_.closePcm (); }
+    std::shared_ptr<web_host::WakeSignal> wake () const { return descriptors_.wake (); }
     std::optional<Json> receive () {
 	if (input_.size () >= 4) {
 	    uint32_t len;
@@ -83,7 +77,7 @@ public:
 	// Isolate the first byte of the init frame, the only byte that may carry an FD.
 	const auto limit = first_byte_ ? 1 : std::min (room, buffer.size ());
 	iovec data { buffer.data (), limit };
-	alignas (cmsghdr) std::array<char, CMSG_SPACE (sizeof (int))> ancillary {};
+	alignas (cmsghdr) std::array<char, CMSG_SPACE (sizeof (int) * 2)> ancillary {};
 	msghdr message {};
 	message.msg_iov = &data;
 	message.msg_iovlen = 1;
@@ -99,7 +93,7 @@ public:
 	    }
 	    throw std::runtime_error ("control read failed");
 	}
-	receivePcmFd (message);
+	descriptors_.receive (message, first_byte_);
 	first_byte_ = false;
 	input_.insert (input_.end (), buffer.begin (), buffer.begin () + n);
 	return {}; // bounded work; next tick parses the accumulated packet
@@ -133,32 +127,8 @@ public:
     }
 
 private:
-    void receivePcmFd (msghdr& message) {
-	bool invalid = message.msg_flags & MSG_CTRUNC;
-	for (auto* control = CMSG_FIRSTHDR (&message); control; control = CMSG_NXTHDR (&message, control)) {
-	    if (control->cmsg_level != SOL_SOCKET || control->cmsg_type != SCM_RIGHTS
-		|| control->cmsg_len < CMSG_LEN (0)) {
-		invalid = true;
-		continue;
-	    }
-	    const auto count = (control->cmsg_len - CMSG_LEN (0)) / sizeof (int);
-	    for (size_t i = 0; i < count; ++i) {
-		int fd;
-		std::memcpy (&fd, CMSG_DATA (control) + i * sizeof (int), sizeof fd);
-		if (!first_byte_ || invalid || count != 1 || pcm_fd_ >= 0) {
-		    close (fd);
-		    invalid = true;
-		} else {
-		    pcm_fd_ = fd;
-		}
-	    }
-	}
-	if (invalid) {
-	    throw std::runtime_error ("unexpected PCM descriptor data");
-	}
-    }
     int fd_;
-    int pcm_fd_ = -1;
+    web_host::SessionDescriptors descriptors_;
     std::vector<uint8_t> input_, output_;
     bool first_byte_ = true, failed_ = false;
 };
@@ -269,6 +239,8 @@ private:
 };
 class App final : public CefApp, public CefRenderProcessHandler {
 public:
+    explicit App (bool accelerated = false) :
+	accelerated_ (accelerated || std::getenv ("WEB_HOST_ACCELERATED_PAINT")) { }
     CefRefPtr<CefRenderProcessHandler> GetRenderProcessHandler () override { return this; }
     void OnContextCreated (CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, CefRefPtr<CefV8Context> context) override {
 	if (!frame->IsMain ()) {
@@ -284,10 +256,16 @@ public:
 	);
     }
     void OnBeforeCommandLineProcessing (const CefString&, CefRefPtr<CefCommandLine> command) override {
-	command->AppendSwitch ("disable-gpu");
-	command->AppendSwitch ("disable-software-rasterizer");
-	command->AppendSwitch ("disable-gpu-compositing");
-	command->AppendSwitchWithValue ("ozone-platform", "headless");
+	if (accelerated_) {
+	    command->AppendSwitchWithValue ("ozone-platform", "wayland");
+	    command->AppendSwitchWithValue ("use-gl", "angle");
+	    command->AppendSwitchWithValue ("use-angle", "gl-egl");
+	} else {
+	    command->AppendSwitch ("disable-gpu");
+	    command->AppendSwitch ("disable-software-rasterizer");
+	    command->AppendSwitch ("disable-gpu-compositing");
+	    command->AppendSwitchWithValue ("ozone-platform", "headless");
+	}
 	command->AppendSwitch ("no-sandbox");
 	// Chromium 135 routes device output to a fake stream from process start.
 	// The tab stays audible to CEF's loopback capturer.
@@ -297,6 +275,7 @@ public:
     }
 
 private:
+    const bool accelerated_;
     IMPLEMENT_REFCOUNTING (App);
 };
 class Client final : public CefClient,
@@ -308,11 +287,12 @@ class Client final : public CefClient,
 		     public CefPermissionHandler {
 public:
     Client (
-	web_host::ImagePool& images, Channel& channel, std::shared_ptr<web_host::Pcm> pcm, uint32_t width,
+	web_host::ImagePool* images, web_host::DmaPaintSender* dma, Channel& channel,
+	std::shared_ptr<web_host::Pcm> pcm, uint32_t width,
 	uint32_t height, Json properties, int fps
     ) :
-	images_ (images), channel_ (channel), pcm_ (std::move (pcm)), width_ (width), height_ (height),
-	properties_ (std::move (properties)), fps_ (fps) { }
+	images_ (images), dma_ (dma), channel_ (channel), pcm_ (std::move (pcm)), width_ (width), height_ (height),
+	properties_ (std::move (properties)), fps_ (fps), wake_ (channel.wake ()) { }
     CefRefPtr<CefAudioHandler> GetAudioHandler () override { return this; }
     CefRefPtr<CefRenderHandler> GetRenderHandler () override { return this; }
     CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler () override { return this; }
@@ -355,14 +335,59 @@ public:
     }
     void GetViewRect (CefRefPtr<CefBrowser>, CefRect& rect) override { rect = CefRect (0, 0, width_, height_); }
     void OnPaint (
-	CefRefPtr<CefBrowser>, PaintElementType type, const RectList&, const void* buffer, int width, int height
+	CefRefPtr<CefBrowser>, PaintElementType type, const RectList& dirtyRects, const void* buffer, int width, int height
     ) override {
-	if (type != PET_VIEW || closing_ || !loaded_ || width != static_cast<int> (width_)
-	    || height != static_cast<int> (height_)) {
+	if (type != PET_VIEW || closing_ || !loaded_) {
 	    return;
 	}
-	repaint_pending_ = !images_.publish (buffer, width, height, generation_);
+	if (!images_) {
+	    channel_.send ({ { "event", "error" }, { "message", "CEF returned software paint for DMA session" } });
+	    close ();
+	    return;
+	}
+	if (width != static_cast<int> (width_) || height != static_cast<int> (height_)) {
+	    first_frame_ = false;
+	    return;
+	}
+	// Paints suppressed during navigation or resize invalidate damage history.
+	const auto damage = first_frame_ ? web_host::merge_damage (dirtyRects, width, height) : web_host::Damage {};
+	repaint_pending_ = !images_->publish (buffer, width, height, generation_, damage);
+        if (!repaint_pending_) {
+            wake_->notify ();
+        }
 	if (!repaint_pending_ && !first_frame_) {
+	    first_frame_ = true;
+	    applyPause ();
+	}
+    }
+    void OnAcceleratedPaint (
+	CefRefPtr<CefBrowser>, PaintElementType type, const RectList&, const CefAcceleratedPaintInfo& info
+    ) override {
+	if (type != PET_VIEW || closing_ || !loaded_ || !dma_ || dma_->stopped ()) {
+	    return;
+	}
+	if (info.extra.coded_size.width != static_cast<int> (width_)
+	    || info.extra.coded_size.height != static_cast<int> (height_)) {
+	    first_frame_ = false;
+	    return;
+	}
+	const auto fourcc = info.format == CEF_COLOR_TYPE_BGRA_8888 ? 0x34325241u
+	    : info.format == CEF_COLOR_TYPE_RGBA_8888 ? 0x34324241u : 0;
+	if (info.plane_count != 1 || !fourcc || info.planes[0].offset > INT32_MAX
+	    || info.planes[0].stride > INT32_MAX || info.planes[0].stride < width_ * 4
+	    || info.planes[0].fd < 0) {
+	    channel_.send ({ { "event", "error" }, { "message", "unsupported CEF DMA image" } });
+	    close ();
+	    return;
+	}
+	const auto& plane = info.planes[0];
+	const web_host::DmaPaint paint {
+	    generation_, info.modifier, width_, height_, fourcc,
+	    static_cast<uint32_t> (plane.offset), plane.stride, 0
+	};
+	const bool published = dma_->publish (paint, plane.fd);
+	repaint_pending_ = !published && !dma_->stopped ();
+	if (published && !first_frame_) {
 	    first_frame_ = true;
 	    applyPause ();
 	}
@@ -397,6 +422,9 @@ public:
 	    return;
 	}
 	loaded_ = true;
+	if (environment_.pending () && !pause_applied_) {
+	    dispatchEnvironment (environment_.take_update ());
+	}
 	browser_->GetHost ()->Invalidate (PET_VIEW);
 	channel_.send ({ { "event", "loaded" } });
     }
@@ -448,7 +476,8 @@ public:
 	if (op == "resize") {
 	    auto width = integer (value, "width", INT32_MAX / 4), height = integer (value, "height", INT32_MAX),
 		 generation = integer (value, "generation", UINT64_MAX);
-	    if (!images_.fits (width, height) || generation <= generation_) {
+	    if (!(images_ ? images_->fits (width, height) : dma_->fits (width, height))
+		|| generation <= generation_) {
 		throw std::runtime_error ("invalid resize");
 	    }
 	    width_ = width;
@@ -481,23 +510,12 @@ public:
 		pending_properties_.update (value["properties"]);
 	    }
 	} else if (op == "environment") {
-	    if (!value.contains ("environment") || !value["environment"].is_object ()) {
+	    if (!value.contains ("environment")) {
 		throw std::runtime_error ("invalid environment");
 	    }
-	    auto update = value["environment"];
-	    if (update.contains ("media")) {
-		if (!update["media"].is_object ()) {
-		    throw std::runtime_error ("invalid media environment");
-		}
-		if (!environment_.contains ("media")) {
-		    environment_["media"] = Json::object ();
-		}
-		environment_["media"].update (update["media"]);
-		update.erase ("media");
-	    }
-	    environment_.update (update);
+	    environment_.merge (value["environment"]);
 	    if (loaded_ && !pause_applied_) {
-		dispatchEnvironment ();
+		dispatchEnvironment (environment_.take_update ());
 	    }
 	} else if (op == "pointer") {
 	    if (!value.contains ("x") || !value.contains ("y") || !value["x"].is_number_integer ()
@@ -536,7 +554,7 @@ public:
 	if (pcm_->error ()) {
 	    close ();
 	}
-	if (repaint_pending_ && !closing_ && images_.writable ()) {
+	if (repaint_pending_ && !closing_ && (images_ ? images_->writable () : !dma_->stopped ())) {
 	    repaint_pending_ = false;
 	    browser_->GetHost ()->Invalidate (PET_VIEW);
 	}
@@ -579,7 +597,7 @@ private:
 		apply (pending_properties_);
 		pending_properties_.clear ();
 	    }
-	    dispatchEnvironment ();
+	    dispatchEnvironment (environment_.take_snapshot ());
 	    browser_->GetHost ()->Invalidate (PET_VIEW);
 	}
     }
@@ -593,8 +611,7 @@ private:
 	    browser_->GetHost ()->CloseBrowser (true);
 	}
     }
-    void dispatchEnvironment () {
-	const auto literal = Json (environment_.dump (-1, ' ', true)).dump (-1, ' ', true);
+    void dispatchEnvironment (const std::string& literal) {
 	browser_->GetMainFrame ()->ExecuteJavaScript (
 	    "(()=>{if(location.protocol+'//'+location.host!=='wp://"
 	    "root')return;window.__wallpaperEngineDispatch?.(JSON.parse("
@@ -604,7 +621,7 @@ private:
     }
     void initializePage (const Json& values, bool initial) {
 	const auto properties = Json (values.dump (-1, ' ', true)).dump (-1, ' ', true);
-	const auto environment = Json (environment_.dump (-1, ' ', true)).dump (-1, ' ', true);
+	const auto environment = environment_.take_snapshot ();
 	std::string expression = "(()=>{if(location.protocol+'//'+location.host!=='wp://root')return;const "
 				 "p=window.wallpaperPropertyListener;";
 	if (initial) {
@@ -633,16 +650,18 @@ private:
 	    browser_->GetMainFrame ()->GetURL (), 1
 	);
     }
-    web_host::ImagePool& images_;
+    web_host::ImagePool* images_;
+    web_host::DmaPaintSender* dma_;
     Channel& channel_;
     const std::shared_ptr<web_host::Pcm> pcm_;
     uint32_t width_, height_;
     uint64_t generation_ = 1;
     Json properties_;
-    Json environment_ = Json::object ();
+    web_host::Environment environment_;
     Json pending_properties_ = Json::object ();
     bool paused_ = false, pause_applied_ = false, first_frame_ = false;
     int fps_;
+    const std::shared_ptr<web_host::WakeSignal> wake_;
     uint32_t mouse_buttons_ = 0;
     CefRefPtr<CefBrowser> browser_;
     CefRefPtr<CefRegistration> devtools_;
@@ -655,23 +674,39 @@ int worker (int argc, char** argv) {
     fcntl (0, F_SETFD, FD_CLOEXEC);
     fcntl (3, F_SETFD, FD_CLOEXEC);
     Channel channel (0);
-    web_host::ImagePool images (3);
     std::optional<Json> init;
     while (!(init = channel.receive ())) {
 	std::this_thread::sleep_for (std::chrono::milliseconds (1));
     }
-    if (string (*init, "op") != "init" || integer (*init, "version", 2) != 2 || integer (*init, "generation", 1) != 1) {
+    if (string (*init, "op") != "init" || integer (*init, "version", 3) != 3 || integer (*init, "generation", 1) != 1) {
 	throw std::runtime_error ("invalid init version");
     }
     auto width = integer (*init, "width", INT32_MAX / 4), height = integer (*init, "height", INT32_MAX),
 	 fps = integer (*init, "fps", 60);
-    if (!images.fits (width, height) || fps < 1 || !init->contains ("properties")
-	|| !(*init)["properties"].is_object ()) {
+    const bool accelerated = init->contains ("paint");
+    if (accelerated && string (*init, "paint", 16) != "dmabuf") {
+	throw std::runtime_error ("invalid paint transport");
+    }
+    std::unique_ptr<web_host::ImagePool> images;
+    std::unique_ptr<web_host::DmaPaintSender> dma;
+    if (accelerated) {
+	dma = std::make_unique<web_host::DmaPaintSender> (3, integer (*init, "paint_capacity", INT64_MAX));
+    } else {
+	images = std::make_unique<web_host::ImagePool> (3);
+    }
+    if (!(images ? images->fits (width, height) : dma->fits (width, height))
+	|| fps < 1 || !init->contains ("properties") || !(*init)["properties"].is_object ()) {
 	throw std::runtime_error ("invalid init settings");
+    }
+    // Chromium's subprocesses execute App callbacks before a new init packet.
+    // Publish only the transport selected and validated by this worker.
+    if ((accelerated ? setenv ("WEB_HOST_ACCELERATED_PAINT", "1", 1)
+		     : unsetenv ("WEB_HOST_ACCELERATED_PAINT")) < 0) {
+	throw std::runtime_error ("cannot configure Web paint process mode");
     }
     const char* trace = std::getenv ("LWE_WEB_AUDIO_TRACE");
     auto pcm = std::make_shared<web_host::Pcm> (
-	channel.pcmFd (), integer (*init, "pcm_session", UINT64_MAX), trace && std::string_view (trace) == "1"
+	channel.pcmFd (), integer (*init, "pcm_session", UINT64_MAX), trace && std::string_view (trace) == "1", channel.wake ()
     );
     channel.closePcmFd ();
     auto root = std::make_shared<web_host::AssetRoot> (string (*init, "root"));
@@ -692,14 +727,15 @@ int worker (int argc, char** argv) {
     }
     CefString (&settings.root_cache_path) = profile;
     CefString (&settings.log_file) = std::string (profile) + "/cef.log";
-    if (!CefInitialize (CefMainArgs (argc, argv), settings, new App, nullptr)) {
+    if (!CefInitialize (CefMainArgs (argc, argv), settings, new App (accelerated), nullptr)) {
 	throw std::runtime_error ("CEF initialize failed");
     }
     auto context = CefRequestContext::CreateContext (CefRequestContextSettings (), nullptr);
     context->RegisterSchemeHandlerFactory ("wp", "root", new Factory (root));
-    CefRefPtr<Client> client = new Client (images, channel, pcm, width, height, (*init)["properties"], fps);
+    CefRefPtr<Client> client = new Client (images.get (), dma.get (), channel, pcm, width, height, (*init)["properties"], fps);
     CefWindowInfo window;
     window.SetAsWindowless (0);
+    window.shared_texture_enabled = accelerated;
     CefBrowserSettings browser_settings;
     browser_settings.windowless_frame_rate = fps;
     browser_settings.javascript_access_clipboard = STATE_DISABLED;
@@ -711,7 +747,7 @@ int worker (int argc, char** argv) {
     }
     browser->GetMainFrame ()->LoadURL (url);
     channel.send (
-	{ { "event", "ready" }, { "version", 2 }, { "pcm_session", integer (*init, "pcm_session", UINT64_MAX) } }
+	{ { "event", "ready" }, { "version", 3 }, { "pcm_session", integer (*init, "pcm_session", UINT64_MAX) } }
     );
     while (!client->closed ()) {
 	for (int i = 0; i < 8; ++i) {

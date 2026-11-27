@@ -11,6 +11,7 @@ use wallpaperengine_scene::{
         FrameEvaluationLimits, FrameKey, FrameObjectInput, FrameSnapshot, HierarchyLimits,
         LocalObjectSnapshot, PuppetLimits, SceneFrameEvaluator, SceneIdentity, TransportError,
         TransportLimits, decode_frame, decode_frame_input, encode_frame, encode_frame_input,
+        encode_frame_into,
     },
     input::{
         AssetName, InputLimits, MdlLimits, ObjectKind, ReadBudget, ResolveLimits, SceneAssetGraph,
@@ -28,8 +29,48 @@ fn transport_limits() -> TransportLimits {
 }
 
 #[test]
+fn direct_frame_encoding_writes_exactly_the_canonical_packet() {
+    let graph = Fixture::new().graph(Some(2), true, CARD);
+    let cancel = AtomicBool::new(false);
+    let limits = transport_limits();
+    let evaluator =
+        SceneFrameEvaluator::compile(&graph, KEY.scene, evaluation_limits(), &cancel).unwrap();
+    let layout = evaluator.assets();
+    let frame = evaluated(&evaluator, &cancel);
+    let packet = encode_frame(&frame, layout, KEY, limits, &cancel).unwrap();
+
+    let mut output = vec![0x5a; packet.len() + 4];
+    let bytes = encode_frame_into(&frame, layout, KEY, limits, &cancel, &mut output).unwrap();
+    assert_eq!(bytes, packet.len());
+    assert_eq!(&output[..bytes], packet);
+    assert_eq!(&output[bytes..], &[0x5a; 4]);
+    decode_frame(&output[..bytes], layout, KEY, limits, &cancel).unwrap();
+
+    output.fill(0x5a);
+    assert_eq!(
+        encode_frame_into(
+            &frame,
+            layout,
+            KEY,
+            limits,
+            &cancel,
+            &mut output[..bytes - 1]
+        ),
+        Err(TransportError::Length)
+    );
+    assert!(output.iter().all(|&byte| byte == 0x5a));
+
+    cancel.store(true, Ordering::Relaxed);
+    assert_eq!(
+        encode_frame_into(&frame, layout, KEY, limits, &cancel, &mut output),
+        Err(TransportError::Cancelled)
+    );
+    assert!(output.iter().all(|&byte| byte == 0x5a));
+}
+
+#[test]
 fn canonical_empty_layout_has_explicit_little_endian_header() {
-    let mut packet = b"LWET\x01\0\x01\0".to_vec();
+    let mut packet = b"LWET\x02\0\x01\0".to_vec();
     packet.extend(36u64.to_le_bytes());
     packet.extend(7u64.to_le_bytes());
     packet.extend(9u64.to_le_bytes());
@@ -40,6 +81,102 @@ fn canonical_empty_layout_has_explicit_little_endian_header() {
     assert_eq!(layout.identity().generation, 9);
     assert!(layout.objects().is_empty());
     assert_eq!(layout.encode(transport_limits(), &cancel).unwrap(), packet);
+}
+
+#[test]
+fn registered_clipless_poses_are_absent_from_frame_packets() {
+    let fixture = Fixture::new();
+    let graph = fixture.graph(
+        Some(2),
+        true,
+        include_bytes!("fixtures/evaluation_puppet/mesh-only.mdl"),
+    );
+    let cancel = AtomicBool::new(false);
+    let limits = transport_limits();
+    let evaluator =
+        SceneFrameEvaluator::compile(&graph, KEY.scene, evaluation_limits(), &cancel).unwrap();
+    let layout_bytes = evaluator.assets().encode(limits, &cancel).unwrap();
+    let layout = AssetLayout::decode(&layout_bytes, limits, &cancel).unwrap();
+    let first = evaluated(&evaluator, &cancel);
+    let key = FrameKey {
+        frame_id: KEY.frame_id + 1,
+        ..KEY
+    };
+    let next = evaluator
+        .evaluate(
+            FrameSnapshot {
+                key,
+                time: 0.25,
+                ..example_snapshot()
+            },
+            &cancel,
+        )
+        .unwrap();
+    let first_packet = encode_frame(&first, evaluator.assets(), KEY, limits, &cancel).unwrap();
+    if let Some(dir) = std::env::var_os("LWE_EVALUATION_TRANSPORT_FIXTURE_DIR") {
+        let path = PathBuf::from(dir).join("clipless");
+        export_wire_fixture(
+            &path,
+            evaluator.assets(),
+            &first,
+            &layout_bytes,
+            &first_packet,
+            &cancel,
+        );
+    }
+    for frame in [&first, &next] {
+        let packet = encode_frame(frame, evaluator.assets(), frame.key(), limits, &cancel).unwrap();
+        assert_eq!(packet.len(), 120 + 4 * 48);
+        let decoded = decode_frame(&packet, &layout, frame.key(), limits, &cancel).unwrap();
+        for slot in [0, 3] {
+            let expected = frame.objects()[slot].puppet_positions().unwrap();
+            assert_eq!(expected.len(), 3);
+            assert_eq!(decoded.objects()[slot].puppet_positions(), Some(expected));
+        }
+    }
+}
+
+#[test]
+fn registered_pose_layout_rejects_invalid_or_over_limit_vertices() {
+    let graph = Fixture::new().graph(
+        Some(2),
+        true,
+        include_bytes!("fixtures/evaluation_puppet/mesh-only.mdl"),
+    );
+    let cancel = AtomicBool::new(false);
+    let limits = transport_limits();
+    let evaluator =
+        SceneFrameEvaluator::compile(&graph, KEY.scene, evaluation_limits(), &cancel).unwrap();
+    let packet = evaluator.assets().encode(limits, &cancel).unwrap();
+    // First position follows the 36-byte prefix, 52-byte row and one layer flag.
+    for (offset, value) in [(89, f32::NAN), (97, 1.0f32)] {
+        let mut invalid = packet.clone();
+        invalid[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        assert_eq!(
+            AssetLayout::decode(&invalid, limits, &cancel).unwrap_err(),
+            TransportError::InvalidPose { slot: 0, vertex: 0 }
+        );
+    }
+    let mut truncated = packet.clone();
+    truncated.pop();
+    let length = truncated.len() as u64;
+    truncated[8..16].copy_from_slice(&length.to_le_bytes());
+    assert_eq!(
+        AssetLayout::decode(&truncated, limits, &cancel).unwrap_err(),
+        TransportError::Length
+    );
+    assert_eq!(
+        AssetLayout::decode(
+            &packet,
+            TransportLimits {
+                max_pose_vertices: 5,
+                ..limits
+            },
+            &cancel,
+        )
+        .unwrap_err(),
+        TransportError::LimitExceeded
+    );
 }
 
 const CARD: &[u8] =
@@ -257,6 +394,27 @@ fn export_projection(layout: &AssetLayout, frame: &EvaluatedFrame) -> Value {
     })
 }
 
+fn export_wire_fixture(
+    path: &std::path::Path,
+    layout: &AssetLayout,
+    frame: &EvaluatedFrame,
+    layout_bytes: &[u8],
+    frame_bytes: &[u8],
+    cancel: &AtomicBool,
+) {
+    fs::create_dir_all(path).unwrap();
+    fs::write(path.join("layout.bin"), layout_bytes).unwrap();
+    fs::write(path.join("frame.bin"), frame_bytes).unwrap();
+    let input =
+        encode_frame_input(example_snapshot(), layout, KEY, transport_limits(), cancel).unwrap();
+    fs::write(path.join("input.bin"), input).unwrap();
+    fs::write(
+        path.join("expected.json"),
+        serde_json::to_vec_pretty(&export_projection(layout, frame)).unwrap(),
+    )
+    .unwrap();
+}
+
 #[test]
 fn owned_evaluated_frame_round_trips_and_exports_for_cpp() {
     use sha2::{Digest, Sha256};
@@ -272,19 +430,14 @@ fn owned_evaluated_frame_round_trips_and_exports_for_cpp() {
     let original_frame = frame_bytes.clone();
     let expected = export_projection(layout, &frame);
     if let Some(dir) = std::env::var_os("LWE_EVALUATION_TRANSPORT_FIXTURE_DIR") {
-        let path = PathBuf::from(dir);
-        fs::create_dir_all(&path).unwrap();
-        fs::write(path.join("layout.bin"), &layout_bytes).unwrap();
-        fs::write(path.join("frame.bin"), &frame_bytes).unwrap();
-        let input =
-            encode_frame_input(example_snapshot(), layout, KEY, transport_limits(), &cancel)
-                .unwrap();
-        fs::write(path.join("input.bin"), input).unwrap();
-        fs::write(
-            path.join("expected.json"),
-            serde_json::to_vec_pretty(&expected).unwrap(),
-        )
-        .unwrap();
+        export_wire_fixture(
+            &PathBuf::from(dir),
+            layout,
+            &frame,
+            &layout_bytes,
+            &frame_bytes,
+            &cancel,
+        );
     }
 
     let owned_layout = AssetLayout::decode(&layout_bytes, transport_limits(), &cancel).unwrap();
@@ -459,7 +612,7 @@ fn rejects_noncanonical_headers_lengths_layout_rows_and_output_rows() {
 
     for (offset, byte, expected) in [
         (0, b'X', TransportError::InvalidHeader),
-        (4, 2, TransportError::UnsupportedVersion(2)),
+        (4, 1, TransportError::UnsupportedVersion(1)),
         (
             6,
             2,
@@ -469,7 +622,7 @@ fn rejects_noncanonical_headers_lengths_layout_rows_and_output_rows() {
             },
         ),
         (40, 7, TransportError::InvalidLayout { slot: 0 }), // kind
-        (41, 2, TransportError::InvalidLayout { slot: 0 }), // has MDL
+        (41, 3, TransportError::InvalidLayout { slot: 0 }), // invalid pose kind
         (42, 2, TransportError::InvalidLayout { slot: 0 }), // has parent
         (43, 1, TransportError::InvalidLayout { slot: 0 }), // reserved
         (48, 0, TransportError::InvalidLayout { slot: 0 }), // invalid zero vertices

@@ -1,17 +1,41 @@
 #include "FBOProvider.h"
+#include <algorithm>
+#include <cmath>
+#include <glm/common.hpp>
 #include <gmpxx.h>
+#include <limits>
 
 using namespace WallpaperEngine::Render;
 using namespace WallpaperEngine::Data::Model;
 
 FBOProvider::FBOProvider (const FBOProvider* parent) : m_parent (parent) { }
 
+namespace {
+std::array<uint32_t, 2> scaledExtent (const FBO& base, glm::vec2 size) {
+    if (!std::isfinite (size.x) || !std::isfinite (size.y) || size.x <= 0 || size.y <= 0
+	|| !std::isfinite (base.scale) || base.scale <= 0) {
+	throw std::runtime_error ("invalid effect framebuffer size or scale");
+    }
+    glm::dvec2 extent = glm::dvec2 (size / base.scale);
+    const double longest = std::max (size.x, size.y);
+    if (base.fit && longest > static_cast<double> (*base.fit) * base.scale) {
+	extent = glm::max (glm::dvec2 (size) / longest * static_cast<double> (*base.fit), glm::dvec2 (1.0));
+    }
+    extent = glm::trunc (extent);
+    if (extent.x < 1 || extent.y < 1 || extent.x > std::numeric_limits<GLsizei>::max ()
+	|| extent.y > std::numeric_limits<GLsizei>::max ()) {
+	throw std::runtime_error ("invalid effect framebuffer extent");
+    }
+    return { static_cast<uint32_t> (extent.x), static_cast<uint32_t> (extent.y) };
+}
+}
+
 std::shared_ptr<CFBO> FBOProvider::create (const FBO& base, uint32_t flags, const glm::vec2 size) {
+    const auto [width, height] = base.extent ? *base.extent : scaledExtent (base, size);
     return this->m_fbos[base.name] = std::make_shared<CFBO> (
 	       base.name,
 	       // TODO: PROPERLY DETERMINE FBO FORMAT BASED ON THE STRING
-	       TextureFormat_ARGB8888, flags, base.scale, size.x / base.scale, size.y / base.scale, size.x / base.scale,
-	       size.y / base.scale
+	       TextureFormat_ARGB8888, flags, base.scale, width, height, width, height
 	   );
 }
 

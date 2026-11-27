@@ -34,6 +34,65 @@ mod tests {
     use super::*;
     use crate::web::SharedBudget;
     #[test]
+    fn init_byte_carries_pcm_then_wakeup_with_close_on_exec() {
+        use std::os::{
+            fd::{AsRawFd, FromRawFd, OwnedFd},
+            unix::net::UnixStream,
+        };
+        let pool = PcmPool::new(&SharedBudget::default()).unwrap();
+        let wake = crate::web::wake::Wake::new().unwrap();
+        let (parent, child) = UnixStream::pair().unwrap();
+        pool.send_init_byte(parent.as_raw_fd(), 0x51, &wake)
+            .unwrap();
+        let mut byte = 0u8;
+        let mut vector = libc::iovec {
+            iov_base: (&mut byte as *mut u8).cast(),
+            iov_len: 1,
+        };
+        let mut control = [0usize; 8];
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_iov = &mut vector;
+        message.msg_iovlen = 1;
+        message.msg_control = control.as_mut_ptr().cast();
+        message.msg_controllen = size_of_val(&control);
+        assert_eq!(
+            unsafe { libc::recvmsg(child.as_raw_fd(), &mut message, libc::MSG_CMSG_CLOEXEC) },
+            1
+        );
+        assert_eq!(byte, 0x51);
+        assert_eq!(message.msg_flags & libc::MSG_CTRUNC, 0);
+        let header = unsafe { libc::CMSG_FIRSTHDR(&message) };
+        assert!(!header.is_null());
+        assert_eq!(unsafe { (*header).cmsg_level }, libc::SOL_SOCKET);
+        assert_eq!(unsafe { (*header).cmsg_type }, libc::SCM_RIGHTS);
+        assert_eq!(unsafe { (*header).cmsg_len }, unsafe {
+            libc::CMSG_LEN(2 * size_of::<i32>() as u32) as usize
+        });
+        assert!(unsafe { libc::CMSG_NXTHDR(&message, header) }.is_null());
+        let descriptors = unsafe { libc::CMSG_DATA(header).cast::<i32>() };
+        let pcm = unsafe { OwnedFd::from_raw_fd(descriptors.read_unaligned()) };
+        let event = unsafe { OwnedFd::from_raw_fd(descriptors.add(1).read_unaligned()) };
+        for fd in [&pcm, &event] {
+            assert_eq!(
+                unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) },
+                libc::FD_CLOEXEC
+            );
+        }
+        let mut magic = [0u8; 4];
+        assert_eq!(
+            unsafe { libc::pread(pcm.as_raw_fd(), magic.as_mut_ptr().cast(), 4, 0) },
+            4
+        );
+        assert_eq!(u32::from_le_bytes(magic), 0x57455043);
+        wake.notify();
+        let mut count = 0u64;
+        assert_eq!(
+            unsafe { libc::read(event.as_raw_fd(), (&mut count as *mut u64).cast(), 8) },
+            8
+        );
+        assert_eq!(count, 1);
+    }
+    #[test]
     fn ring_reserves_cpu_only_and_held_packet_owns_reservation() {
         let budget = SharedBudget::default();
         let mut pool = PcmPool::new(&budget).unwrap();
@@ -532,8 +591,13 @@ impl PcmPool {
         self.cursor = (self.cursor + 1) % SLOTS;
         Ok((true, packet))
     }
-    /// Attach the descriptor to the first byte of the already framed init message.
-    pub(crate) fn send_init_byte(&self, socket: i32, byte: u8) -> io::Result<()> {
+    /// Attach PCM then wakeup descriptors to the first framed init byte.
+    pub(crate) fn send_init_byte(
+        &self,
+        socket: i32,
+        byte: u8,
+        wake: &super::wake::Wake,
+    ) -> io::Result<()> {
         let mut byte = byte;
         let mut iov = libc::iovec {
             iov_base: (&mut byte as *mut u8).cast(),
@@ -545,16 +609,17 @@ impl PcmPool {
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1;
         msg.msg_control = ancillary.as_mut_ptr().cast();
-        msg.msg_controllen =
-            unsafe { libc::CMSG_SPACE(std::mem::size_of::<i32>() as u32) as usize };
+        let descriptors = [self.mapping.file.as_raw_fd(), wake.as_raw_fd()];
+        let descriptor_bytes = size_of_val(&descriptors) as u32;
+        msg.msg_controllen = unsafe { libc::CMSG_SPACE(descriptor_bytes) as usize };
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-            (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<i32>() as u32) as usize;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(descriptor_bytes) as usize;
             libc::CMSG_DATA(cmsg)
                 .cast::<i32>()
-                .write(self.mapping.file.as_raw_fd());
+                .copy_from_nonoverlapping(descriptors.as_ptr(), descriptors.len());
         }
         loop {
             let n = unsafe { libc::sendmsg(socket, &msg, libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL) };

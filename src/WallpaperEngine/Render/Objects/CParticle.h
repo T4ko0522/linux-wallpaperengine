@@ -178,6 +178,7 @@ protected:
     // Rendering
     void renderSprites ();
     void renderRope ();
+    void drawQuads ();
     void setupPass ();
     void setupGeometryCallbacks ();
     void setupParticleUniforms ();
@@ -237,7 +238,6 @@ private:
     std::vector<ControlPointData> m_controlPoints;
 
     std::vector<float> m_vertices;
-    std::vector<uint32_t> m_indices;
 
     std::optional<float> m_time;
     float m_initialStep { 0.0f };
@@ -247,7 +247,8 @@ private:
     std::unique_ptr<ImageEffectPassOverride> m_passOverride;
     std::shared_ptr<FBOProvider> m_passFBOProvider;
     TextureMap m_passBinds;
-    GLsizei m_activeIndexCount { 0 };
+    size_t m_activeQuadCount { 0 };
+    size_t m_indexQuadCapacity { 0 };
 
     // REFRACT support: copy of scene FBO to avoid read-write conflict
     bool m_hasRefract { false };

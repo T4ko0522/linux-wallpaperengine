@@ -599,9 +599,12 @@ fn album_artwork_reaches_the_thumbnail_listener_as_png_and_releases_its_budget()
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         assert!(Instant::now() < deadline, "thumbnail frame deadline");
-        if let Ok(Some(frame)) = playback.latest_frame() {
+        if let Ok(Some(frame)) = playback.latest_frame(None) {
+            let web::FrameUpdate::Full(frame) = frame.frame else {
+                panic!("no upload base was supplied");
+            };
             let offset = (48 * 160 + 120) * 4;
-            if frame.frame.pixels()[offset..offset + 4] == [80, 160, 40, 255] {
+            if frame.pixels()[offset..offset + 4] == [80, 160, 40, 255] {
                 break;
             }
         }

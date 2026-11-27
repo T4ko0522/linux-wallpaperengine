@@ -1,4 +1,5 @@
 //! Versioned CPU evaluation layout and frame packets. All fields use little endian.
+use super::puppet::PuppetPositions;
 use super::{
     AnimationLayerSnapshot, EvaluatedFrame, FrameEvaluationError, FrameKey, FrameObjectInput,
     FrameObjectOutput, FrameSnapshot, LocalObjectSnapshot, ObjectTrackInput,
@@ -7,10 +8,12 @@ use super::{
 use crate::input::ObjectKind;
 use glam::{Quat, Vec3};
 use sha2::{Digest, Sha256};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 
 const MAGIC: [u8; 4] = *b"LWET";
-const VERSION: u16 = 1;
 const LAYOUT: u16 = 1;
 const FRAME: u16 = 2;
 const INPUT: u16 = 3;
@@ -19,7 +22,8 @@ const LAYOUT_PREFIX: usize = HEADER_SIZE + 20;
 const FRAME_OVERHEAD: usize = HEADER_SIZE + 104;
 const INPUT_PREFIX: usize = HEADER_SIZE + 72;
 const LAYOUT_ROW: usize = 52;
-const FRAME_VERSION: u16 = 6;
+const LAYOUT_VERSION: u16 = 2;
+const FRAME_VERSION: u16 = 7;
 const FRAME_ROW: usize = 48;
 const INPUT_VERSION: u16 = 7;
 const INPUT_ROW: usize = 84;
@@ -40,13 +44,14 @@ pub struct PuppetLayout {
     pub mdl_sha256: [u8; 32],
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct ObjectLayout {
     pub id: i32,
     pub kind: ObjectKind,
     pub parent: Option<i32>,
     pub puppet: Option<PuppetLayout>,
     pub(super) layer_additive: Vec<bool>,
+    pub(super) clipless_positions: Option<Arc<Vec<Vec3>>>,
 }
 
 impl ObjectLayout {
@@ -55,9 +60,8 @@ impl ObjectLayout {
     }
 }
 
-/// Authored object order and CPU output shape. This descriptor contains no
-/// Scene AST, scripts, mesh data or renderer state.
-#[derive(Debug, PartialEq, Eq)]
+/// Authored object order, fixed Puppet poses and CPU frame output shape.
+#[derive(Debug, PartialEq)]
 pub struct AssetLayout {
     identity: SceneIdentity,
     objects: Vec<ObjectLayout>,
@@ -179,6 +183,12 @@ impl AssetLayout {
                     return Err(TransportError::InvalidLayout { slot });
                 }
             }
+            if row.clipless {
+                for vertex in 0..puppet_vertices(row.puppet) {
+                    checkpoint(cancel)?;
+                    validate_position(checked.vec3()?, slot, vertex)?;
+                }
+            }
         }
         if !checked.rest.is_empty() {
             return Err(TransportError::Length);
@@ -192,12 +202,24 @@ impl AssetLayout {
                 checkpoint(cancel)?;
                 layer_additive.push(value == 1);
             }
+            let clipless_positions = if row.clipless {
+                let count = puppet_vertices(row.puppet);
+                let mut positions = reserve(count)?;
+                for _ in 0..count {
+                    checkpoint(cancel)?;
+                    positions.push(reader.vec3()?);
+                }
+                Some(Arc::new(positions))
+            } else {
+                None
+            };
             objects.push(ObjectLayout {
                 id: row.id,
                 kind: row.kind,
                 parent: row.parent,
                 puppet: row.puppet,
                 layer_additive,
+                clipless_positions,
             });
         }
         Self::new(identity, objects, cancel)
@@ -209,7 +231,12 @@ impl AssetLayout {
             sized(LAYOUT_PREFIX, self.objects.len(), LAYOUT_ROW)?,
             |size, object| {
                 to_u32(object.layer_additive.len())?;
-                sized(size, object.layer_additive.len(), 1)
+                let size = sized(size, object.layer_additive.len(), 1)?;
+                let fixed = object
+                    .clipless_positions
+                    .as_ref()
+                    .map_or(0, |pose| pose.len());
+                sized(size, fixed, POSITION)
             },
         )
     }
@@ -239,12 +266,14 @@ impl AssetLayout {
         checkpoint(cancel)?;
         require_bound(self.objects.len(), limits.max_objects)?;
         let mut totals = Totals::default();
+        let mut frame_vertices = 0;
         for object in &self.objects {
             checkpoint(cancel)?;
             totals.add(object.layer_additive.len(), vertex_count(object), limits)?;
+            frame_vertices += frame_vertex_count(object);
         }
         let size = sized(FRAME_OVERHEAD, self.objects.len(), FRAME_ROW)?;
-        let size = sized(size, totals.vertices, POSITION)?;
+        let size = sized(size, frame_vertices, POSITION)?;
         require_bound(size, limits.max_bytes)?;
         Ok(size)
     }
@@ -282,13 +311,20 @@ impl AssetLayout {
             if (object.kind != ObjectKind::Image
                 && (!object.layer_additive.is_empty() || object.puppet.is_some()))
                 || object.puppet.is_some_and(|puppet| puppet.vertex_count == 0)
+                || object.clipless_positions.as_ref().is_some_and(|pose| {
+                    object.puppet.is_none() || pose.len() != vertex_count(object)
+                })
             {
                 return Err(TransportError::InvalidLayout { slot });
             }
             write(&object.id.to_le_bytes());
             write(&[
                 kind_byte(object.kind),
-                u8::from(object.puppet.is_some()),
+                if object.clipless_positions.is_some() {
+                    2
+                } else {
+                    u8::from(object.puppet.is_some())
+                },
                 u8::from(object.parent.is_some()),
                 0,
             ]);
@@ -305,6 +341,13 @@ impl AssetLayout {
                 checkpoint(cancel)?;
                 write(&[u8::from(additive)]);
             }
+            if let Some(positions) = &object.clipless_positions {
+                for (vertex, &position) in positions.iter().enumerate() {
+                    checkpoint(cancel)?;
+                    validate_position(position, slot, vertex)?;
+                    write_vec(&mut write, position);
+                }
+            }
         }
         checkpoint(cancel)
     }
@@ -318,13 +361,69 @@ pub fn encode_frame(
     limits: TransportLimits,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, TransportError> {
+    let size = validated_frame_size(frame, layout, expected, limits, cancel)?;
+    let mut packet = reserve(size)?;
+    write_frame(
+        frame,
+        layout,
+        size,
+        |bytes| packet.extend_from_slice(bytes),
+        cancel,
+    )?;
+    Ok(packet)
+}
+
+/// Write a complete frame to caller-owned storage and return its encoded size.
+/// A failure during encoding can leave a partial packet. Publish only on success.
+pub fn encode_frame_into(
+    frame: &EvaluatedFrame,
+    layout: &AssetLayout,
+    expected: FrameKey,
+    limits: TransportLimits,
+    cancel: &AtomicBool,
+    output: &mut [u8],
+) -> Result<usize, TransportError> {
+    let size = validated_frame_size(frame, layout, expected, limits, cancel)?;
+    let mut remaining = output.get_mut(..size).ok_or(TransportError::Length)?;
+    write_frame(
+        frame,
+        layout,
+        size,
+        |bytes| {
+            let (destination, rest) = std::mem::take(&mut remaining).split_at_mut(bytes.len());
+            destination.copy_from_slice(bytes);
+            remaining = rest;
+        },
+        cancel,
+    )?;
+    if !remaining.is_empty() {
+        return Err(TransportError::Length);
+    }
+    Ok(size)
+}
+
+fn validated_frame_size(
+    frame: &EvaluatedFrame,
+    layout: &AssetLayout,
+    expected: FrameKey,
+    limits: TransportLimits,
+    cancel: &AtomicBool,
+) -> Result<usize, TransportError> {
     let size = layout.frame_size(limits, cancel)?;
     frame_identity(layout, expected, frame.key(), frame.layout_digest())?;
     if frame.objects().len() != layout.objects.len() {
         return Err(TransportError::WrongLayout);
     }
-    let mut packet = reserve(size)?;
-    let mut write = |bytes: &[u8]| packet.extend_from_slice(bytes);
+    Ok(size)
+}
+
+fn write_frame(
+    frame: &EvaluatedFrame,
+    layout: &AssetLayout,
+    size: usize,
+    mut write: impl FnMut(&[u8]),
+    cancel: &AtomicBool,
+) -> Result<(), TransportError> {
     write_header(&mut write, FRAME, size)?;
     write_frame_key(&mut write, frame.key());
     write(&frame.layout_digest());
@@ -342,6 +441,7 @@ pub fn encode_frame(
         {
             return Err(TransportError::InvalidObject { slot });
         }
+        let positions = positions.filter(|_| descriptor.clipless_positions.is_none());
         write(&to_u32(slot)?.to_le_bytes());
         write(&object.id().to_le_bytes());
         write_vec(&mut write, object.transform().origin);
@@ -353,7 +453,7 @@ pub fn encode_frame(
             0,
             0,
         ]);
-        write(&to_u32(count)?.to_le_bytes());
+        write(&to_u32(positions.map_or(0, <[Vec3]>::len))?.to_le_bytes());
         write(&object.alpha().to_le_bytes());
         for (vertex, &value) in positions.unwrap_or_default().iter().enumerate() {
             checkpoint(cancel)?;
@@ -374,8 +474,7 @@ pub fn encode_frame(
         write(&component.to_le_bytes());
     }
     write(&u32::from(frame.camera_selected()).to_le_bytes());
-    checkpoint(cancel)?;
-    Ok(packet)
+    checkpoint(cancel)
 }
 
 /// Validate and copy a packet against the caller's layout and exact frame key.
@@ -405,7 +504,7 @@ pub fn decode_frame(
     for (slot, descriptor) in layout.objects.iter().enumerate() {
         checkpoint(cancel)?;
         checked.frame_row(slot, descriptor)?;
-        for vertex in 0..vertex_count(descriptor) {
+        for vertex in 0..frame_vertex_count(descriptor) {
             checkpoint(cancel)?;
             validate_position(checked.vec3()?, slot, vertex)?;
         }
@@ -432,14 +531,16 @@ pub fn decode_frame(
     for (slot, descriptor) in layout.objects.iter().enumerate() {
         checkpoint(cancel)?;
         let (transform, alpha) = reader.frame_row(slot, descriptor)?;
-        let positions = if descriptor.puppet.is_some() {
+        let positions = if let Some(positions) = &descriptor.clipless_positions {
+            Some(PuppetPositions::Shared(Arc::clone(positions)))
+        } else if descriptor.puppet.is_some() {
             let count = vertex_count(descriptor);
             let mut positions = reserve(count)?;
             for _ in 0..count {
                 checkpoint(cancel)?;
                 positions.push(reader.vec3()?);
             }
-            Some(positions)
+            Some(PuppetPositions::Owned(positions))
         } else {
             None
         };
@@ -759,6 +860,14 @@ fn vertex_count(object: &ObjectLayout) -> usize {
     puppet_vertices(object.puppet)
 }
 
+fn frame_vertex_count(object: &ObjectLayout) -> usize {
+    if object.clipless_positions.is_some() {
+        0
+    } else {
+        vertex_count(object)
+    }
+}
+
 fn puppet_vertices(puppet: Option<PuppetLayout>) -> usize {
     puppet.map_or(0, |puppet| puppet.vertex_count as usize)
 }
@@ -785,6 +894,7 @@ struct LayoutRow<'a> {
     kind: ObjectKind,
     parent: Option<i32>,
     puppet: Option<PuppetLayout>,
+    clipless: bool,
     layers: &'a [u8],
 }
 
@@ -872,7 +982,7 @@ impl<'a> Reader<'a> {
         let kind = decode_kind(kind).ok_or(TransportError::InvalidLayout { slot })?;
         let puppet = match (has_mdl, vertex_count) {
             (0, 0) if mdl_sha256 == [0; 32] => None,
-            (1, count) if count > 0 && kind == ObjectKind::Image => Some(PuppetLayout {
+            (1 | 2, count) if count > 0 && kind == ObjectKind::Image => Some(PuppetLayout {
                 vertex_count,
                 mdl_sha256,
             }),
@@ -896,6 +1006,7 @@ impl<'a> Reader<'a> {
             kind,
             parent,
             puppet,
+            clipless: has_mdl == 2,
             layers,
         })
     }
@@ -922,10 +1033,10 @@ impl<'a> Reader<'a> {
         if actual_slot != slot
             || id != descriptor.id
             || visible > 1
-            || has_pose != u8::from(descriptor.puppet.is_some())
+            || has_pose != u8::from(frame_vertex_count(descriptor) != 0)
             || r1 != 0
             || r2 != 0
-            || count != vertex_count(descriptor)
+            || count != frame_vertex_count(descriptor)
             || !finite_transform(&transform)
             || !alpha.is_finite()
         {
@@ -1054,7 +1165,7 @@ fn packet_version(kind: u16) -> u16 {
     match kind {
         FRAME => FRAME_VERSION,
         INPUT => INPUT_VERSION,
-        _ => VERSION,
+        _ => LAYOUT_VERSION,
     }
 }
 

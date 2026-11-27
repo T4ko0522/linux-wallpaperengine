@@ -734,7 +734,7 @@ struct SceneCollection {
 enum WallpaperSlot {
     Scene(Box<SceneSlot>),
     RustScene(Box<RustSceneSlot>),
-    Web(super::compositor::Texture),
+    Web(super::compositor::WebTexture),
     Video(Box<super::video_session::VideoSlot>),
 }
 struct SceneSlot {
@@ -854,11 +854,11 @@ impl SceneSlot {
     }
 }
 impl WallpaperSlot {
-    fn texture(&self) -> Option<&super::compositor::Texture> {
+    fn texture(&self) -> Option<super::compositor::TextureView<'_>> {
         match self {
-            Self::Scene(slot) => Some(slot.target.texture()),
-            Self::RustScene(slot) => Some(slot.target.texture()),
-            Self::Web(texture) => Some(texture),
+            Self::Scene(slot) => Some(slot.target.texture().view()),
+            Self::RustScene(slot) => Some(slot.target.texture().view()),
+            Self::Web(web) => Some(web.texture.view()),
             Self::Video(slot) => slot.texture(),
         }
     }
@@ -884,7 +884,7 @@ impl WallpaperSlot {
                 slot.image.release(proof);
                 slot.target.release(proof);
             }
-            Self::Web(texture) => texture.release(proof),
+            Self::Web(web) => web.texture.release(proof),
             Self::Video(slot) => slot.release(proof),
         }
     }
@@ -894,6 +894,7 @@ impl WallpaperSlot {
 pub(super) enum WebUpload {
     Uploaded,
     Retained,
+    NeedsFull,
 }
 pub(super) struct SessionAttachError {
     pub error: Box<dyn std::error::Error + Send + Sync>,
@@ -985,7 +986,7 @@ impl GpuResources for SceneCollection {
                     slot.image.abandon();
                     slot.target.abandon();
                 }
-                WallpaperSlot::Web(texture) => texture.abandon(),
+                WallpaperSlot::Web(web) => web.texture.abandon(),
                 WallpaperSlot::Video(_) => fatal_scene(),
             }
         }
@@ -1052,11 +1053,12 @@ impl SceneHost {
                 return Err("Video slot already occupied".into());
             }
             collection.video_cleanup.insert(id, cleanup.clone());
-            let video = super::OwnedVideo::attach(
+            let video = super::OwnedVideo::attach_with_clamp(
                 &proof,
                 pending.take().unwrap(),
                 cleanup.clone(),
                 programs,
+                presentation.clamp,
             )?;
             collection.slots.insert(
                 id,
@@ -1135,14 +1137,21 @@ impl SceneHost {
         playback: super::video_session::Playback,
         size: BufferSize,
         budget: &Budget,
-    ) -> Result<bool> {
-        self.host.access_resources(key, |proof, collection| {
-            let slot = collection.and_then(|c| c.slots.get_mut(&id));
-            let Some(WallpaperSlot::Video(video)) = slot else {
-                return Err("Video slot absent".into());
-            };
-            video.update(&proof, size, playback, budget)
-        })
+    ) -> Result<super::video_session::VideoUpdate> {
+        if let Some((collection, generation)) = self.host.configured_resources(key)
+            && let Some(WallpaperSlot::Video(video)) = collection.slots.get(&id)
+            && let Some(update) = video.idle_update(generation, size, &playback)
+        {
+            return Ok(update);
+        }
+        self.host
+            .access_framebuffer_resources(key, |proof, collection| {
+                let slot = collection.and_then(|c| c.slots.get_mut(&id));
+                let Some(WallpaperSlot::Video(video)) = slot else {
+                    return Err("Video slot absent".into());
+                };
+                video.update(&proof, size, playback, budget)
+            })
     }
 
     pub(super) fn poll_video_cleanup(
@@ -1203,7 +1212,7 @@ impl SceneHost {
         key: OutputKey,
         id: wallpaperengine_runtime::session::SessionId,
         properties: &[wallpaperengine_protocol::RawProperty],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.host.access_resources(key, |proof, collection| {
             match collection.and_then(|collection| collection.slots.get_mut(&id)) {
                 Some(WallpaperSlot::Scene(slot)) => {
@@ -1216,11 +1225,12 @@ impl SceneHost {
                             ))
                         })
                         .collect::<std::result::Result<Vec<_>, legacy_scene::Error>>()?;
-                    slot.scene.set_properties(&proof, &values)
+                    slot.scene.set_properties(&proof, &values).map(|()| true)
                 }
                 Some(WallpaperSlot::RustScene(slot)) => {
-                    slot.dirty |= slot.image.set_properties(properties)?;
-                    Ok(())
+                    let changed = slot.image.set_properties(properties)?;
+                    slot.dirty |= changed;
+                    Ok(changed)
                 }
                 _ => Err("Scene slot absent".into()),
             }
@@ -1239,6 +1249,21 @@ impl SceneHost {
         })?;
         Ok(())
     }
+    /// CEF needs a new connection to the same compositor. Use the renderer's
+    /// connected socket, including when Wayland was opened using an inherited FD.
+    pub(super) fn web_dma_display(&self) -> Option<std::path::PathBuf> {
+        use std::os::unix::{fs::FileTypeExt, net::UnixStream};
+
+        if !self.host.supports_web_dmabuf() {
+            return None;
+        }
+        let connection = UnixStream::from(self.host.connection_fd().try_clone_to_owned().ok()?);
+        let address = connection.peer_addr().ok()?;
+        let path = address.as_pathname()?;
+        (path.is_absolute() && path.metadata().ok()?.file_type().is_socket())
+            .then(|| path.to_owned())
+    }
+
     /// Upload a parent-owned frame after the caller has checked its generation.
     /// A resize charges the new texture while preserving the previous image.
     pub(super) fn upload_web(
@@ -1248,39 +1273,123 @@ impl SceneHost {
         frame: &wallpaperengine_media::web::Frame,
         budget: &Budget,
     ) -> Result<WebUpload> {
-        use super::compositor::Texture;
+        use super::compositor::WebTexture;
         use std::collections::btree_map::Entry;
         self.host.access_resources(key, |proof, collection| {
             let collection = collection.ok_or("wallpaper collection absent")?;
             match collection.slots.entry(id) {
                 Entry::Occupied(mut entry) => {
-                    let WallpaperSlot::Web(texture) = entry.get_mut() else {
+                    let WallpaperSlot::Web(web) = entry.get_mut() else {
                         return Err("cannot upload Web frame into a Scene slot".into());
                     };
                     let extent = frame.extent();
-                    if texture.pixels()
-                        == (
-                            i32::try_from(extent.width())?,
-                            i32::try_from(extent.height())?,
-                        )
+                    if web.is_shared()
+                        && web.texture.pixels()
+                            == (
+                                i32::try_from(extent.width())?,
+                                i32::try_from(extent.height())?,
+                            )
                     {
-                        texture.update_web(&proof, frame)?;
+                        web.update(&proof, frame)?;
                     } else {
-                        let next = match Texture::web(&proof, frame, budget) {
+                        let next = match WebTexture::new(&proof, frame, budget) {
                             Ok(next) => next,
                             Err(error) if error.is::<wallpaperengine_scene::BudgetError>() => {
                                 return Ok(WebUpload::Retained);
                             }
                             Err(error) => return Err(error),
                         };
-                        std::mem::replace(texture, next).release(&proof);
+                        std::mem::replace(web, next).texture.release(&proof);
                     }
                 }
                 Entry::Vacant(entry) => {
-                    entry.insert(WallpaperSlot::Web(Texture::web(&proof, frame, budget)?));
+                    entry.insert(WallpaperSlot::Web(WebTexture::new(&proof, frame, budget)?));
                 }
             }
             Ok(WebUpload::Uploaded)
+        })
+    }
+    pub(super) fn upload_web_dmabuf(
+        &mut self,
+        key: OutputKey,
+        id: SessionId,
+        paint: wallpaperengine_media::web::DmaPaint<'_>,
+        budget: &Budget,
+    ) -> Result<WebUpload> {
+        use super::compositor::WebTexture;
+        let extent = paint.extent();
+        let pixels = (
+            i32::try_from(extent.width())?,
+            i32::try_from(extent.height())?,
+        );
+        let result = self
+            .host
+            .access_framebuffer_resources(key, |proof, collection| {
+                let collection = collection.ok_or("wallpaper collection absent")?;
+                if let Some(slot) = collection.slots.get_mut(&id) {
+                    let WallpaperSlot::Web(web) = slot else {
+                        return Err("cannot upload Web frame into a Scene slot".into());
+                    };
+                    if !web.is_shared() && web.texture.pixels() == pixels {
+                        web.copy_dma(&proof, &paint)?;
+                        return Ok(WebUpload::Uploaded);
+                    }
+                }
+                let mut next = match WebTexture::dma_target(&proof, pixels, budget) {
+                    Ok(next) => next,
+                    Err(error) if error.is::<wallpaperengine_scene::BudgetError>() => {
+                        return Ok(WebUpload::Retained);
+                    }
+                    Err(error) => return Err(error),
+                };
+                if let Err(error) = next.copy_dma(&proof, &paint) {
+                    next.texture.release(&proof);
+                    return Err(error);
+                }
+                if let Some(previous) = collection.slots.insert(id, WallpaperSlot::Web(next)) {
+                    previous.release(&proof);
+                }
+                Ok(WebUpload::Uploaded)
+            })?;
+        if result == WebUpload::Uploaded {
+            paint.release_after_copy()?;
+        } else {
+            paint.discard()?;
+        }
+        Ok(result)
+    }
+
+    pub(super) fn upload_web_patch(
+        &mut self,
+        key: OutputKey,
+        id: SessionId,
+        patch: &wallpaperengine_media::web::FramePatch,
+    ) -> Result<WebUpload> {
+        self.host.access_resources(key, |proof, collection| {
+            let collection = collection.ok_or("wallpaper collection absent")?;
+            if let Some(WallpaperSlot::Web(web)) = collection.slots.get_mut(&id)
+                && web.update_patch(&proof, patch)?
+            {
+                return Ok(WebUpload::Uploaded);
+            }
+            Ok(WebUpload::NeedsFull)
+        })
+    }
+
+    pub(super) fn upload_web_mapped(
+        &mut self,
+        key: OutputKey,
+        id: SessionId,
+        frame: &wallpaperengine_media::web::MappedFrame,
+    ) -> Result<WebUpload> {
+        self.host.access_resources(key, |proof, collection| {
+            let collection = collection.ok_or("wallpaper collection absent")?;
+            if let Some(WallpaperSlot::Web(web)) = collection.slots.get_mut(&id)
+                && web.update_mapped(&proof, frame)?
+            {
+                return Ok(WebUpload::Uploaded);
+            }
+            Ok(WebUpload::NeedsFull)
         })
     }
     pub(super) fn render_sessions(
@@ -1329,7 +1438,7 @@ impl SceneHost {
                 let result = match slot {
                     WallpaperSlot::Scene(slot) => slot.render(&proof, size, frame, budget),
                     WallpaperSlot::RustScene(slot) => slot.render(&proof, size, budget, frame),
-                    WallpaperSlot::Web(texture) => Ok(texture.pixels() == size.pixels),
+                    WallpaperSlot::Web(web) => Ok(web.texture.pixels() == size.pixels),
                     WallpaperSlot::Video(video) => Ok(video.current_size(size)),
                 };
                 match result {
@@ -1432,7 +1541,7 @@ impl SceneHost {
                         [0., 0., 1., 1.],
                         Some(target.name()),
                     )
-                    .and_then(|()| target.texture().read_rgba(&proof, cpu));
+                    .and_then(|()| target.texture().view().read_rgba(&proof, cpu));
                 if result.as_ref().is_err_and(|error| {
                     error.is::<wallpaperengine_platform::wayland::ContextLost>()
                 }) {
@@ -1522,7 +1631,7 @@ impl SceneHost {
                     .slots
                     .get(id)
                     .and_then(WallpaperSlot::texture)
-                    .is_some_and(|texture| texture.pixels() == size.pixels)
+                    .is_some_and(|texture| texture.pixels == size.pixels)
                 {
                     current.push(*id);
                 }
@@ -1587,7 +1696,7 @@ impl SceneHost {
             let context_lost = |error: &(dyn std::error::Error + Send + Sync + 'static)| {
                 error.is::<wallpaperengine_platform::wayland::ContextLost>()
             };
-            let image = match super::rust_scene::RustScene::new(&proof, prepared, leases, gpu) {
+            let mut image = match super::rust_scene::RustScene::new(&proof, prepared, leases, gpu) {
                 Ok(image) => image,
                 Err(error) => {
                     if context_lost(error.as_ref()) {
@@ -1756,6 +1865,33 @@ impl SceneHost {
     pub fn poll_events(&mut self) -> Result<Vec<wallpaperengine_platform::wayland::Event>> {
         self.host.poll_events()
     }
+
+    pub(super) fn dispatch_revision(&self) -> u64 {
+        self.host.dispatch_revision()
+    }
+
+    pub(super) fn wait_for_activity(
+        &mut self,
+        notification: std::os::fd::BorrowedFd<'_>,
+        previous_dispatch: Option<u64>,
+        deadline: Option<std::time::Instant>,
+        frame_sources: &[std::os::fd::BorrowedFd<'_>],
+    ) -> Result<Option<bool>> {
+        if self.host.has_pending_program_work() {
+            return Ok(None);
+        }
+        if previous_dispatch.is_some_and(|revision| revision != self.host.dispatch_revision()) {
+            // A later route may have dispatched events for one already processed.
+            return Ok(Some(false));
+        }
+        self.host
+            .wait_for_activity(notification, frame_sources, deadline)
+            .map(Some)
+    }
+
+    pub(super) fn frame_deadline(&self, surface: OutputKey) -> Option<std::time::Instant> {
+        self.host.frame_deadline(surface)
+    }
     pub fn ready_outputs(&self) -> Vec<OutputKey> {
         self.host.ready_outputs()
     }
@@ -1795,11 +1931,13 @@ impl SceneHost {
     pub fn present(&mut self, key: OutputKey) -> Result<bool> {
         self.host.present(key)
     }
-    pub fn present_with_feedback(
+    pub(super) fn present_frame(
         &mut self,
         key: OutputKey,
+        started: std::time::Instant,
+        feedback: bool,
     ) -> Result<Option<wallpaperengine_platform::wayland::FrameSubmission>> {
-        self.host.present_with_feedback(key)
+        self.host.present_frame(key, started, feedback)
     }
     pub fn take_presentation_feedback(
         &mut self,

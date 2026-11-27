@@ -5,6 +5,7 @@
 #include "WallpaperEngine/Data/Parsers/MaterialParser.h"
 
 #include <iostream>
+#include <limits>
 
 using namespace WallpaperEngine::Data::Model;
 using namespace WallpaperEngine::Data::Parsers;
@@ -53,6 +54,14 @@ JSON metadata (const Effect& effect) {
             { "name", fbo->name }, { "format", fbo->format },
             { "scale", fbo->scale }, { "unique", fbo->unique },
         });
+        if (fbo->fit) {
+            fbos.back ()["fit"] = *fbo->fit;
+        }
+        if (fbo->extent) {
+            const auto [width, height] = *fbo->extent;
+            fbos.back ()["width"] = width;
+            fbos.back ()["height"] = height;
+        }
     }
 
     return {

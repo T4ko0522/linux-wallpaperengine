@@ -162,26 +162,26 @@ JSValue get_texture_animation (JSContext* ctx, JSValueConst receiver, int, JSVal
     }
     ScopeGuard release ([&] { JS_FreeValue (ctx, animation); });
     JSValue data[] = { receiver };
-    constexpr const char* methods[] = { "play", "pause", "stop", "isPlaying", "getFrame", "setFrame", "join" };
-    for (int index = 0; index < 7; ++index) {
+    using Atom = ScriptEngine::Atom;
+    constexpr std::array methods {
+	Atom::Play, Atom::Pause, Atom::Stop, Atom::IsPlaying, Atom::GetFrame, Atom::SetFrame, Atom::Join,
+    };
+    for (int index = 0; index < std::ssize (methods); ++index) {
+	const auto name = methods[index];
 	auto method = JS_NewCFunctionData2 (
-	    ctx, texture_animation_control, methods[index], index == TextureSetFrame ? 1 : 0, index, 1, data
+	    ctx, texture_animation_control, engine->atomName (name), index == TextureSetFrame ? 1 : 0, index, 1, data
 	);
-	if (JS_IsException (method) || JS_SetPropertyStr (ctx, animation, methods[index], method) < 0) {
+	if (JS_IsException (method) || JS_SetProperty (ctx, animation, engine->atom (name), method) < 0) {
 	    return JS_EXCEPTION;
 	}
     }
-    constexpr const char* properties[] = { "frameCount", "duration", "rate" };
-    for (int index = 0; index < 3; ++index) {
-	const auto atom = JS_NewAtom (ctx, properties[index]);
-	if (atom == JS_ATOM_NULL) {
-	    return JS_EXCEPTION;
-	}
-	ScopeGuard releaseAtom ([&] { JS_FreeAtom (ctx, atom); });
+    constexpr std::array properties { Atom::FrameCount, Atom::Duration, Atom::Rate };
+    for (int index = 0; index < std::ssize (properties); ++index) {
+	const auto name = properties[index];
 	auto getter = JS_NewCFunctionData2 (
-	    ctx, texture_animation_control, properties[index], 0, TextureCount + index, 1, data
+	    ctx, texture_animation_control, engine->atomName (name), 0, TextureCount + index, 1, data
 	);
-	auto setter = index == 2
+	auto setter = name == Atom::Rate
 	    ? JS_NewCFunctionData2 (ctx, texture_animation_control, "rate", 1, TextureSetRate, 1, data)
 	    : JS_UNDEFINED;
 	if (JS_IsException (getter) || JS_IsException (setter)) {
@@ -189,7 +189,7 @@ JSValue get_texture_animation (JSContext* ctx, JSValueConst receiver, int, JSVal
 	    JS_FreeValue (ctx, setter);
 	    return JS_EXCEPTION;
 	}
-	if (JS_DefinePropertyGetSet (ctx, animation, atom, getter, setter, JS_PROP_ENUMERABLE) < 0) {
+	if (JS_DefinePropertyGetSet (ctx, animation, engine->atom (name), getter, setter, JS_PROP_ENUMERABLE) < 0) {
 	    return JS_EXCEPTION;
 	}
     }

@@ -1,5 +1,6 @@
 use glow::{HasContext, NativeFramebuffer, NativeProgram, NativeTexture, NativeUniformLocation};
 use std::{num::NonZeroU32, sync::Arc};
+use wallpaperengine_media::web::{DamageRect, Frame, FrameId, FramePatch, MappedFrame};
 use wallpaperengine_platform::{
     Result,
     gpu_cache::{ProgramArtifact, ProgramLease},
@@ -92,7 +93,174 @@ pub(super) struct Texture {
     pixels: (i32, i32),
     name: Option<NativeTexture>,
     top_left: bool,
+    bgra_storage: bool,
     _charge: Reservation,
+}
+
+/// A texture sampled or read on the owning render context while its owner is borrowed.
+#[derive(Clone, Copy)]
+pub(super) struct TextureView<'a> {
+    pub(super) binding: &'a RenderBinding,
+    pub(super) name: &'a NativeTexture,
+    pub(super) pixels: (i32, i32),
+    pub(super) top_left: bool,
+    pub(super) read_format: u32,
+}
+
+pub(super) fn texture_wrap(clamp: Clamp) -> u32 {
+    match clamp {
+        Clamp::Clamp => glow::CLAMP_TO_EDGE,
+        Clamp::Border => glow::CLAMP_TO_BORDER,
+        Clamp::Repeat => glow::REPEAT,
+    }
+}
+
+pub(super) struct WebTexture {
+    pub(super) texture: Texture,
+    last_uploaded: Option<FrameId>,
+}
+
+impl WebTexture {
+    pub(super) fn new(proof: &RenderContext<'_>, frame: &Frame, budget: &Budget) -> Result<Self> {
+        let (pixels, bytes) = web_pixels(frame)?;
+        Ok(Self {
+            texture: Texture::new(proof, pixels, TextureSource::Bgra(bytes), budget)?,
+            last_uploaded: Some(frame.id()),
+        })
+    }
+
+    pub(super) fn dma_target(
+        proof: &RenderContext<'_>,
+        pixels: (i32, i32),
+        budget: &Budget,
+    ) -> Result<Self> {
+        let mut texture = Texture::new(proof, pixels, TextureSource::Empty(Clamp::Clamp), budget)?;
+        texture.top_left = true;
+        Ok(Self {
+            texture,
+            last_uploaded: None,
+        })
+    }
+
+    pub(super) fn is_shared(&self) -> bool {
+        self.texture.bgra_storage
+    }
+
+    pub(super) fn copy_dma(
+        &mut self,
+        proof: &RenderContext<'_>,
+        paint: &wallpaperengine_media::web::DmaPaint<'_>,
+    ) -> Result<()> {
+        use wallpaperengine_platform::wayland::DmaImage;
+        self.texture.binding.validate(proof)?;
+        let extent = paint.extent();
+        let width = i32::try_from(extent.width())?;
+        let height = i32::try_from(extent.height())?;
+        if (width, height) != self.texture.pixels() {
+            return Err("Web DMA-BUF target dimensions differ from the paint".into());
+        }
+        proof.copy_dma_image(
+            DmaImage {
+                fd: paint.fd(),
+                width,
+                height,
+                fourcc: paint.fourcc(),
+                offset: i32::try_from(paint.offset())?,
+                pitch: i32::try_from(paint.stride())?,
+                modifier: paint.modifier(),
+            },
+            self.texture.name().ok_or("released Web texture")?,
+        )
+    }
+
+    pub(super) fn update(&mut self, proof: &RenderContext<'_>, frame: &Frame) -> Result<()> {
+        let identity = frame.id();
+        // The damage describes changes since the previous paint. The mailbox
+        // may skip paints, and a failed upload can leave the previous image
+        // incomplete, so both cases use the full snapshot next time.
+        let damage = frame.damage().filter(|_| {
+            self.last_uploaded
+                .is_some_and(|base| identity.follows(base))
+        });
+        self.last_uploaded = None;
+        self.texture.update_web(proof, frame, damage)?;
+        self.last_uploaded = Some(identity);
+        Ok(())
+    }
+    pub(super) fn update_mapped(
+        &mut self,
+        proof: &RenderContext<'_>,
+        frame: &MappedFrame,
+    ) -> Result<bool> {
+        use std::ffi::c_void;
+        type Upload =
+            unsafe extern "system" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void);
+
+        let extent = frame.extent();
+        let (width, height) = (extent.width() as i32, extent.height() as i32);
+        if !self.is_shared() || self.texture.pixels() != (width, height) {
+            return Ok(false);
+        }
+        let entry = proof.resolve(c"glTexSubImage2D");
+        if entry.is_null() {
+            return Ok(false);
+        }
+        let upload: Upload = unsafe { std::mem::transmute(entry) };
+        self.last_uploaded = None;
+        self.texture.write_web_upload(proof, 0, |_| {
+            // The unpack buffer is unbound, so GL consumes the validated,
+            // tightly packed client memory before it returns.
+            unsafe {
+                frame.with_pixels(|pixels| {
+                    upload(
+                        glow::TEXTURE_2D,
+                        0,
+                        0,
+                        0,
+                        width,
+                        height,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        pixels.cast(),
+                    );
+                })?;
+            }
+            Ok(())
+        })?;
+        self.last_uploaded = Some(frame.id());
+        Ok(true)
+    }
+
+    pub(super) fn update_patch(
+        &mut self,
+        proof: &RenderContext<'_>,
+        patch: &FramePatch,
+    ) -> Result<bool> {
+        let extent = patch.extent();
+        let size = (extent.width() as i32, extent.height() as i32);
+        if size != self.texture.pixels()
+            || !self
+                .last_uploaded
+                .is_some_and(|base| patch.id().follows(base))
+        {
+            return Ok(false);
+        }
+        let rect = patch.rect();
+        self.last_uploaded = None;
+        self.texture.upload_web_region(
+            proof,
+            (
+                rect.x as i32,
+                rect.y as i32,
+                rect.width as i32,
+                rect.height as i32,
+            ),
+            patch.row_length() as i32,
+            patch.pixels(),
+        )?;
+        self.last_uploaded = Some(patch.id());
+        Ok(true)
+    }
 }
 
 impl Texture {
@@ -112,16 +280,10 @@ impl Texture {
         };
         let gl = proof.gl();
         let (width, height) = pixels;
+        let bgra_storage = matches!(source, TextureSource::Bgra(_));
         let (format, data, wrap, top_left) = match source {
-            TextureSource::Empty(clamp) => {
-                let wrap = match clamp {
-                    Clamp::Clamp => glow::CLAMP_TO_EDGE,
-                    Clamp::Border => glow::CLAMP_TO_BORDER,
-                    Clamp::Repeat => glow::REPEAT,
-                };
-                (glow::RGBA, None, wrap, false)
-            }
-            TextureSource::Bgra(data) => (glow::BGRA, Some(data), glow::CLAMP_TO_EDGE, true),
+            TextureSource::Empty(clamp) => (glow::RGBA, None, texture_wrap(clamp), false),
+            TextureSource::Bgra(data) => (glow::RGBA, Some(data), glow::CLAMP_TO_EDGE, true),
             TextureSource::Rgba(data) => (glow::RGBA, Some(data), glow::REPEAT, false),
             TextureSource::Mask(data) => (glow::RED, Some(data), glow::CLAMP_TO_EDGE, false),
         };
@@ -162,6 +324,11 @@ impl Texture {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(data),
             );
+            if bgra_storage {
+                // Preserve the incoming byte order and swap red and blue when sampled.
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_SWIZZLE_R, glow::BLUE as i32);
+                gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_SWIZZLE_B, glow::RED as i32);
+            }
             if mask {
                 gl.pixel_store_i32(glow::UNPACK_ALIGNMENT, 4);
             }
@@ -176,17 +343,9 @@ impl Texture {
             pixels,
             name: Some(name),
             top_left,
+            bgra_storage,
             _charge: charge,
         })
-    }
-
-    pub(super) fn web(
-        proof: &RenderContext<'_>,
-        frame: &wallpaperengine_media::web::Frame,
-        budget: &Budget,
-    ) -> Result<Self> {
-        let (pixels, bytes) = web_pixels(frame)?;
-        Self::new(proof, pixels, TextureSource::Bgra(bytes), budget)
     }
 
     pub(super) fn image_rgba(
@@ -217,82 +376,104 @@ impl Texture {
         self.name
     }
 
-    pub(super) fn read_rgba(
-        &self,
-        proof: &RenderContext<'_>,
-        budget: &Budget,
-    ) -> Result<super::scene::CapturePixels> {
-        self.binding.validate(proof)?;
-        let bytes = texture_bytes(self.pixels)?;
-        let reservation = budget.reserve(bytes)?;
-        let mut rgba = Vec::new();
-        rgba.try_reserve_exact(bytes)?;
-        rgba.resize(bytes, 0);
-        let gl = proof.gl();
-        check_gl(gl, "before screenshot readback")?;
-        let (width, height) = self.pixels;
-        unsafe {
-            gl.active_texture(glow::TEXTURE0);
-            gl.bind_texture(glow::TEXTURE_2D, self.name);
-            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
-            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
-            gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
-            gl.pixel_store_i32(glow::PACK_SKIP_ROWS, 0);
-            gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, 0);
-            gl.get_tex_image(
-                glow::TEXTURE_2D,
-                0,
-                glow::RGBA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(&mut rgba)),
-            );
-            gl.bind_texture(glow::TEXTURE_2D, None);
-        }
-        check_gl(gl, "read screenshot pixels")?;
-        Ok(super::scene::CapturePixels {
-            rgba,
-            width,
-            height,
+    pub(super) fn view(&self) -> TextureView<'_> {
+        TextureView {
+            binding: &self.binding,
+            name: self.name.as_ref().expect("live texture"),
+            pixels: self.pixels,
             top_left: self.top_left,
-            cpu: budget.clone(),
-            _reservation: reservation,
-        })
+            read_format: if self.bgra_storage {
+                glow::BGRA
+            } else {
+                glow::RGBA
+            },
+        }
     }
 
     pub(super) fn pixels(&self) -> (i32, i32) {
         self.pixels
     }
 
-    pub(super) fn update_web(
+    fn update_web(
         &self,
         proof: &RenderContext<'_>,
-        frame: &wallpaperengine_media::web::Frame,
+        frame: &Frame,
+        damage: Option<DamageRect>,
     ) -> Result<()> {
-        self.binding.validate(proof)?;
         let (pixels, bytes) = web_pixels(frame)?;
-        if !self.top_left || self.pixels != pixels {
+        if !self.bgra_storage || self.pixels != pixels {
             return Err("Web frame does not match texture".into());
         }
+        let (x, y, width, height, row_length, bytes) = if let Some(rect) = damage {
+            // The immutable frame validated the rectangle against its extent.
+            let stride = pixels.0 as usize * 4;
+            let start = rect.y as usize * stride + rect.x as usize * 4;
+            let end = start + (rect.height as usize - 1) * stride + rect.width as usize * 4;
+            (
+                rect.x as i32,
+                rect.y as i32,
+                rect.width as i32,
+                rect.height as i32,
+                pixels.0,
+                &bytes[start..end],
+            )
+        } else {
+            (0, 0, pixels.0, pixels.1, 0, bytes)
+        };
+        self.upload_web_region(proof, (x, y, width, height), row_length, bytes)
+    }
+    fn upload_web_region(
+        &self,
+        proof: &RenderContext<'_>,
+        (x, y, width, height): (i32, i32, i32, i32),
+        row_length: i32,
+        bytes: &[u8],
+    ) -> Result<()> {
+        let row_length = if row_length == width { 0 } else { row_length };
+        self.write_web_upload(proof, row_length, |gl| {
+            unsafe {
+                gl.tex_sub_image_2d(
+                    glow::TEXTURE_2D,
+                    0,
+                    x,
+                    y,
+                    width,
+                    height,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelUnpackData::Slice(Some(bytes)),
+                );
+            }
+            Ok(())
+        })
+    }
+
+    fn write_web_upload(
+        &self,
+        proof: &RenderContext<'_>,
+        row_length: i32,
+        write: impl FnOnce(&glow::Context) -> Result<()>,
+    ) -> Result<()> {
+        self.binding.validate(proof)?;
         let gl = proof.gl();
         check_gl(gl, "before Web texture upload")?;
         unsafe {
             gl.active_texture(glow::TEXTURE0);
             gl.bind_texture(glow::TEXTURE_2D, self.name);
             unpack_tight(gl);
-            gl.tex_sub_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                0,
-                0,
-                pixels.0,
-                pixels.1,
-                glow::BGRA,
-                glow::UNSIGNED_BYTE,
-                glow::PixelUnpackData::Slice(Some(bytes)),
-            );
+            if row_length != 0 {
+                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, row_length);
+            }
+        }
+        let written = write(gl);
+        unsafe {
+            if row_length != 0 {
+                gl.pixel_store_i32(glow::UNPACK_ROW_LENGTH, 0);
+            }
             gl.bind_texture(glow::TEXTURE_2D, None);
         }
-        check_gl(gl, "Web texture upload")
+        check_gl(gl, "Web texture upload")?;
+        written
     }
 
     pub(super) fn release(mut self, proof: &RenderContext<'_>) {
@@ -316,7 +497,52 @@ impl Drop for Texture {
     }
 }
 
-fn web_pixels(frame: &wallpaperengine_media::web::Frame) -> Result<((i32, i32), &[u8])> {
+impl TextureView<'_> {
+    pub(super) fn read_rgba(
+        self,
+        proof: &RenderContext<'_>,
+        budget: &Budget,
+    ) -> Result<super::scene::CapturePixels> {
+        self.binding.validate(proof)?;
+        let bytes = texture_bytes(self.pixels)?;
+        let reservation = budget.reserve(bytes)?;
+        let mut rgba = Vec::new();
+        rgba.try_reserve_exact(bytes)?;
+        rgba.resize(bytes, 0);
+        let gl = proof.gl();
+        check_gl(gl, "before screenshot readback")?;
+        let (width, height) = self.pixels;
+        unsafe {
+            gl.active_texture(glow::TEXTURE0);
+            gl.bind_texture(glow::TEXTURE_2D, Some(*self.name));
+            gl.bind_buffer(glow::PIXEL_PACK_BUFFER, None);
+            gl.pixel_store_i32(glow::PACK_ALIGNMENT, 4);
+            gl.pixel_store_i32(glow::PACK_ROW_LENGTH, 0);
+            gl.pixel_store_i32(glow::PACK_SKIP_ROWS, 0);
+            gl.pixel_store_i32(glow::PACK_SKIP_PIXELS, 0);
+            gl.get_tex_image(
+                glow::TEXTURE_2D,
+                0,
+                // Direct readback uses the stored channel order, before swizzle.
+                self.read_format,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut rgba)),
+            );
+            gl.bind_texture(glow::TEXTURE_2D, None);
+        }
+        check_gl(gl, "read screenshot pixels")?;
+        Ok(super::scene::CapturePixels {
+            rgba,
+            width,
+            height,
+            top_left: self.top_left,
+            cpu: budget.clone(),
+            _reservation: reservation,
+        })
+    }
+}
+
+fn web_pixels(frame: &Frame) -> Result<((i32, i32), &[u8])> {
     let extent = frame.extent();
     let pixels = (
         i32::try_from(extent.width())?,
@@ -467,7 +693,7 @@ pub(super) struct Compositor {
 }
 
 pub(super) struct Layer<'a> {
-    pub texture: &'a Texture,
+    pub texture: TextureView<'a>,
     pub opacity: f32,
     pub scale: [f32; 2],
 }
@@ -584,7 +810,7 @@ impl Compositor {
             }
             weights[index] = opacity;
             top_left[index] = if texture.top_left { 1.0 } else { 0.0 };
-            textures[index] = texture.name;
+            textures[index] = Some(*texture.name);
             scale[index] = image_scale;
         }
         let gl = proof.gl();

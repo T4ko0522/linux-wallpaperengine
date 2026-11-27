@@ -1,6 +1,5 @@
 use crate::Mpv;
 use crate::{Error, Result, mpv::mpv_err};
-use std::collections::HashMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::marker::PhantomData;
 use std::os::raw::c_int;
@@ -383,40 +382,46 @@ impl<'a> RenderContext<'a> {
         height: i32,
         flip: bool,
     ) -> Result<()> {
-        let mut raw_params: Vec<libmpv2_sys::mpv_render_param> = Vec::with_capacity(3);
-        let mut raw_ptrs: HashMap<*const c_void, DeleterFn> = HashMap::new();
-
-        let raw_param: libmpv2_sys::mpv_render_param =
-            RenderParam::<GLContext>::FBO(FBO { fbo, width, height, internal_format: 0 }).into();
-        raw_ptrs.insert(raw_param.data, free_void_data::<FBO>);
-        raw_params.push(raw_param);
-        let raw_param: libmpv2_sys::mpv_render_param = RenderParam::<GLContext>::FlipY(flip).into();
-        raw_ptrs.insert(raw_param.data, free_void_data::<i32>);
-        raw_params.push(raw_param);
+        use libmpv2_sys::{
+            mpv_opengl_fbo, mpv_render_param,
+            mpv_render_param_type_MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME as BLOCK_FOR_TARGET_TIME,
+            mpv_render_param_type_MPV_RENDER_PARAM_FLIP_Y as FLIP_Y,
+            mpv_render_param_type_MPV_RENDER_PARAM_INVALID as INVALID,
+            mpv_render_param_type_MPV_RENDER_PARAM_OPENGL_FBO as OPENGL_FBO,
+        };
+        let mut target = mpv_opengl_fbo {
+            fbo,
+            w: width,
+            h: height,
+            internal_format: 0,
+        };
+        let mut flip: c_int = flip.into();
         let mut block: c_int = 0;
-        raw_params.push(libmpv2_sys::mpv_render_param { type_: 12, data: (&mut block as *mut c_int).cast() });
-        // the raw array must end with type = 0
-        raw_params.push(libmpv2_sys::mpv_render_param {
-            type_: 0,
-            data: ptr::null_mut(),
-        });
-
-        let raw_array = raw_params.as_mut_ptr();
-
-        let ret = unsafe {
+        let mut params = [
+            mpv_render_param {
+                type_: OPENGL_FBO,
+                data: ptr::from_mut(&mut target).cast(),
+            },
+            mpv_render_param {
+                type_: FLIP_Y,
+                data: ptr::from_mut(&mut flip).cast(),
+            },
+            mpv_render_param {
+                type_: BLOCK_FOR_TARGET_TIME,
+                data: ptr::from_mut(&mut block).cast(),
+            },
+            mpv_render_param {
+                type_: INVALID,
+                data: ptr::null_mut(),
+            },
+        ];
+        // libmpv reads these parameters synchronously.
+        unsafe {
             mpv_err(
                 (),
-                libmpv2_sys::mpv_render_context_render(self.ctx, raw_array),
+                libmpv2_sys::mpv_render_context_render(self.ctx, params.as_mut_ptr()),
             )
-        };
-
-        unsafe {
-            for (ptr, deleter) in raw_ptrs.iter() {
-                (deleter)(*ptr as _);
-            }
         }
-
-        ret
     }
 
     /// Next frame presentation timestamp in mpv 0.41 nanoseconds.

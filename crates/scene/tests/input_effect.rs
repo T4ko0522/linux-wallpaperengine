@@ -66,6 +66,14 @@ fn fbos_require_string_names_and_finite_numeric_scales() {
         json!({"name":"f","scale":"1"}),
         json!({"name":"f","scale":1e100}),
         json!({"name":"f","unique":1}),
+        json!({"name":"f","fit":0}),
+        json!({"name":"f","fit":-1}),
+        json!({"name":"f","fit":1.5}),
+        json!({"name":"f","fit":"512"}),
+        json!({"name":"f","fit":2147483648_u64}),
+        json!({"name":"f","width":256,"height":0}),
+        json!({"name":"f","width":1.5,"height":256}),
+        json!({"name":"f","width":256,"height":2147483648_u64}),
     ] {
         assert!(
             parse(json!({"passes":[],"fbos":[fbo.clone()]})).is_err(),
@@ -222,12 +230,20 @@ fn effect_json(effect: &EffectMetadata) -> Value {
         .fbos
         .iter()
         .map(|fbo| {
-            json!({
+            let mut result = json!({
                 "name":fbo.name,
                 "format":fbo.format,
                 "scale":fbo.scale,
                 "unique":fbo.unique,
-            })
+            });
+            if let Some(fit) = fbo.fit {
+                result["fit"] = json!(fit);
+            }
+            if let Some([width, height]) = fbo.extent {
+                result["width"] = json!(width);
+                result["height"] = json!(height);
+            }
+            result
         })
         .collect();
     json!({

@@ -7,6 +7,7 @@
 #include "Modules/ScriptModule.h"
 #include "SceneObject.h"
 
+#include <array>
 #include <cstdint>
 #include <future>
 #include <map>
@@ -49,6 +50,29 @@ static constexpr ScriptLayerHandle kInvalidLayerHandle = 0;
 class ScriptEngine {
 public:
     enum class Target { Layer, Effect };
+    enum class Atom : size_t {
+	Update,
+	TextLayers,
+	Init,
+	Tick,
+	Destroy,
+	ThisLayer,
+	Text,
+	Play,
+	Pause,
+	Stop,
+	IsPlaying,
+	GetFrame,
+	SetFrame,
+	Join,
+	FrameCount,
+	Duration,
+	Rate,
+	Count
+    };
+
+    static constexpr const char* atomName (Atom name) { return s_atomNames[static_cast<size_t> (name)]; }
+    JSAtom atom (Atom name) const { return m_atoms[static_cast<size_t> (name)]; }
 
     struct LoadedModule {
 	DynamicValue& value;
@@ -161,6 +185,12 @@ public:
     const std::map<std::string, std::unique_ptr<Modules::ScriptModule>>& getModules () const { return m_modules; }
 
 private:
+    static constexpr size_t s_atomCount = static_cast<size_t> (Atom::Count);
+    static constexpr std::array s_atomNames { "update",    "__textLayers", "_init",    "_tick", "_destroy",
+					      "thisLayer", "text",         "play",     "pause", "stop",
+					      "isPlaying", "getFrame",     "setFrame", "join",  "frameCount",
+					      "duration",  "rate" };
+    static_assert (s_atomNames.size () == s_atomCount);
     static JSValue effectVisibility (
 	JSContext* ctx, JSValueConst receiver, int argc, JSValueConst* argv, int write, JSValueConst* data
     );
@@ -171,9 +201,14 @@ private:
     void installBuiltins ();
     void releaseScript ();
 
+    struct LayerUpdates;
+    LayerUpdates& scheduleLayer (int layerId);
+    void refreshLayerOrder ();
     void dispatchTimelineEvents ();
     template<typename VisitModule, typename VisitText>
     void visitLayerScripts (int layerId, const VisitModule& visitModule, const VisitText& visitText);
+    template <typename VisitModule, typename VisitText>
+    void visitLayerScripts (const LayerUpdates& updates, const VisitModule& visitModule, const VisitText& visitText);
     void applyUserProperties (JSValue script, std::optional<uint64_t>& revision);
     JSValue userPropertyValue (Property& property) const;
 
@@ -204,6 +239,8 @@ private:
 	std::vector<LoadedModule*> effects;
     };
     std::map<int, LayerUpdates> m_layerUpdates;
+    std::vector<const LayerUpdates*> m_scriptLayerOrder;
+    bool m_layerOrderDirty = false;
 
     struct TimelineCursor {
 	const TimelineEvents& track;
@@ -231,6 +268,7 @@ private:
 	std::optional<uint64_t> propertyRevision;
     };
     std::map<ScriptLayerHandle, LayerState> m_layers;
+    bool m_userPropertiesPending = false;
     uint64_t m_propertyRevision = 0;
     std::map<std::string, uint64_t> m_userPropertyRevisions;
     Media::MediaSource& m_mediaSource;
@@ -239,5 +277,6 @@ private:
     std::optional<MediaSubscription> m_albumArtSubscription;
 
     JSObjectAdapters m_adapters;
+    std::array<JSAtom, s_atomCount> m_atoms {};
 };
 } // namespace WallpaperEngine::Scripting

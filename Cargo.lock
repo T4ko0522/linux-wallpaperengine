@@ -6061,6 +6061,7 @@ version = "0.1.0"
 dependencies = [
  "glow",
  "khronos-egl",
+ "libc",
  "libloading",
  "smithay-client-toolkit",
  "wallpaperengine-resources",

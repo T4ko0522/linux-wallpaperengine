@@ -12,6 +12,7 @@
 #include "../TextureProvider.h"
 #include "WallpaperEngine/Scripting/ScriptableObject.h"
 
+#include <array>
 #include <glm/vec3.hpp>
 #include <span>
 #include <vector>
@@ -42,6 +43,10 @@ public:
 	return m_initialized || (m_passPlan && !m_passPlan->renderable);
     }
     [[nodiscard]] const Planning::LoadedImagePuppet& getPuppet () const { return m_puppet; }
+    [[nodiscard]] bool hasPuppetClock () const {
+	// An imported track can carry a clock without any event markers.
+	return !m_puppet.mesh.clips.empty () || !m_puppet.eventTracks.empty ();
+    }
     void collectPuppetEvents (std::vector<Evaluation::CrossedPuppetEvent>& events, size_t limit);
     [[nodiscard]] std::optional<float> puppetClipTime (size_t layer, uint32_t clipId) const;
     [[nodiscard]] glm::vec2 getSize () const;
@@ -93,6 +98,7 @@ private:
     Planning::LoadedImagePuppet m_puppet;
     std::vector<PuppetLayer> m_puppetLayers;
     std::vector<glm::vec3> m_puppetPositions;
+    bool m_cliplessPuppetUploaded = false;
     std::optional<uint64_t> m_lastPuppetFrame;
     struct PuppetClock {
 	uint32_t clipId;
@@ -141,5 +147,20 @@ private:
     glm::vec2 m_size = {};
 
     bool m_initialized = false;
+
+    template <size_t Count> struct UploadedGeometry {
+	std::array<GLfloat, Count> vertices;
+	bool confirmed = false;
+    };
+    template <size_t Count>
+    static void
+    allocateGeometryBuffer (GLuint& buffer, const GLfloat (&vertices)[Count], UploadedGeometry<Count>& uploaded);
+    template <size_t Count>
+    static void
+    uploadChangedGeometry (GLuint buffer, const GLfloat (&vertices)[Count], UploadedGeometry<Count>& previous);
+
+    UploadedGeometry<18> m_uploadedScenePositions;
+    UploadedGeometry<18> m_uploadedCopyPositions;
+    UploadedGeometry<12> m_uploadedCopyUV;
 };
 } // namespace WallpaperEngine::Render::Objects

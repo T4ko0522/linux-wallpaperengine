@@ -40,6 +40,7 @@
               x86_64-linux = "sha256-JKwZgOYr57GuosM31r1Lx3DczYs35HxtuUs5fxPsTcY=";
             };
           };
+          webCef = import ./nix/web-cef.nix { inherit pkgs; };
           mkPackage = import ./nix/package.nix { inherit pkgs cef; };
           fetchBaseline =
             { rev, hash }:
@@ -71,7 +72,10 @@
               rust-analyzer
             ]);
           packages = {
-            web-host = import ./nix/web-host-package.nix { inherit pkgs cef; };
+            web-host = import ./nix/web-host-package.nix {
+              inherit pkgs;
+              cef = webCef;
+            };
             scene = import ./nix/scene-package.nix { inherit pkgs; };
             rust-app = import ./nix/rust-package.nix {
               inherit pkgs;

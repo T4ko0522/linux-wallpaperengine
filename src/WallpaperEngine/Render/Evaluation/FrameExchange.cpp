@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstring>
 #include <iterator>
 #include <limits>
@@ -15,6 +16,7 @@
 #include <ranges>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 extern "C" {
@@ -26,13 +28,13 @@ namespace WallpaperEngine::Render::Evaluation {
 namespace {
     constexpr std::array<uint8_t, 4> magic { 'L', 'W', 'E', 'T' };
     constexpr std::array<uint8_t, 4> puppetMeshMagic { 'L', 'W', 'M', 'P' };
-    constexpr uint16_t version = 1;
+    constexpr uint16_t layoutVersion = 2;
     constexpr uint16_t layoutPacket = 1;
     constexpr uint16_t framePacket = 2;
     constexpr uint16_t inputPacket = 3;
     constexpr size_t layoutRowSize = 52;
     constexpr size_t frameOverhead = 120;
-    constexpr uint16_t frameVersion = 6;
+    constexpr uint16_t frameVersion = 7;
     constexpr size_t frameRowSize = 48;
     constexpr size_t positionSize = 12;
     constexpr size_t inputPrefixSize = 88;
@@ -44,6 +46,25 @@ namespace {
     constexpr uint16_t separateRenderOrderFlag = 4096;
     constexpr size_t maxObjectDependencies = 64 * 1024;
     static_assert (sizeof (float) == sizeof (uint32_t) && std::numeric_limits<float>::is_iec559);
+
+    uint32_t readU32 (const uint8_t* bytes) {
+	if constexpr (std::endian::native == std::endian::little) {
+	    uint32_t value;
+	    std::memcpy (&value, bytes, sizeof value);
+	    return value;
+	} else {
+	    return static_cast<uint32_t> (bytes[0]) | (static_cast<uint32_t> (bytes[1]) << 8)
+		| (static_cast<uint32_t> (bytes[2]) << 16) | (static_cast<uint32_t> (bytes[3]) << 24);
+	}
+    }
+
+    glm::vec3 decodeVec3 (const uint8_t* bytes) {
+	return {
+	    std::bit_cast<float> (readU32 (bytes)),
+	    std::bit_cast<float> (readU32 (bytes + sizeof (float))),
+	    std::bit_cast<float> (readU32 (bytes + 2 * sizeof (float))),
+	};
+    }
 
     class Reader {
     public:
@@ -71,7 +92,7 @@ namespace {
 
 	float f32 () { return std::bit_cast<float> (unsignedValue<uint32_t> ()); }
 
-	glm::vec3 vec3 () { return { f32 (), f32 (), f32 () }; }
+	glm::vec3 vec3 () { return decodeVec3 (take (positionSize).data ()); }
 
 	SceneIdentity identity () { return { unsignedValue<uint64_t> (), unsignedValue<uint64_t> () }; }
 
@@ -95,7 +116,7 @@ namespace {
 	if (!std::ranges::equal (reader.take (magic.size ()), magic)) {
 	    throw std::runtime_error ("invalid evaluation packet magic");
 	}
-	if (reader.unsignedValue<uint16_t> () != (kind == framePacket ? frameVersion : version)) {
+	if (reader.unsignedValue<uint16_t> () != (kind == framePacket ? frameVersion : layoutVersion)) {
 	    throw std::runtime_error ("unsupported evaluation packet version");
 	}
 	if (reader.unsignedValue<uint16_t> () != kind) {
@@ -493,6 +514,7 @@ namespace {
 	std::optional<int32_t> parent;
 	std::optional<PuppetLayout> puppet;
 	std::span<const uint8_t> layers;
+	bool clipless;
     };
 
     [[noreturn]] void invalidLayoutRow (size_t slot) {
@@ -511,9 +533,9 @@ namespace {
 	const auto digest = reader.digest ();
 	const auto parent = reader.i32 ();
 
-	if (kind > ObjectKind::Shape || hasMdl > 1 || hasParent > 1 || reserved != 0 || (hasParent == 0 && parent != 0)
-	    || (kind != ObjectKind::Image && (layers != 0 || hasMdl == 1))
-	    || (hasMdl == 0 && (vertices != 0 || digest != Sha256Digest {})) || (hasMdl == 1 && vertices == 0)) {
+	if (kind > ObjectKind::Shape || hasMdl > 2 || hasParent > 1 || reserved != 0 || (hasParent == 0 && parent != 0)
+	    || (kind != ObjectKind::Image && (layers != 0 || hasMdl != 0))
+	    || (hasMdl == 0 && (vertices != 0 || digest != Sha256Digest {})) || (hasMdl != 0 && vertices == 0)) {
 	    invalidLayoutRow (slot);
 	}
 
@@ -521,14 +543,20 @@ namespace {
 	    id,
 	    kind,
 	    hasParent == 1 ? std::optional (parent) : std::nullopt,
-	    hasMdl == 1 ? std::optional (PuppetLayout { vertices, digest }) : std::nullopt,
+	    hasMdl != 0 ? std::optional (PuppetLayout { vertices, digest, {} }) : std::nullopt,
 	    reader.take (layers),
+	    hasMdl == 2,
 	};
+    }
+
+    size_t frameVertexCount (const ObjectLayout& descriptor) {
+	return descriptor.puppet && !descriptor.puppet->cliplessPositions ? descriptor.puppet->vertexCount : 0;
     }
 
     struct Totals {
 	size_t layers = 0;
 	size_t vertices = 0;
+	size_t frameVertices = 0;
 
 	void add (size_t layerCount, const std::optional<PuppetLayout>& puppet, const ExchangeLimits& limits) {
 	    const size_t vertexCount = puppet ? puppet->vertexCount : 0;
@@ -547,6 +575,7 @@ namespace {
 	Totals totals;
 	for (const auto& object : layout.objects ()) {
 	    totals.add (object.layerAdditive.size (), object.puppet, limits);
+	    totals.frameVertices += frameVertexCount (object);
 	}
 	return totals;
     }
@@ -562,10 +591,6 @@ namespace {
 	return std::isfinite (vector.x) && std::isfinite (vector.y) && std::isfinite (vector.z);
     }
 
-    size_t vertexCount (const ObjectLayout& descriptor) {
-	return descriptor.puppet ? descriptor.puppet->vertexCount : 0;
-    }
-
     FrameObject readFrameRow (Reader& reader, size_t slot, const ObjectLayout& descriptor) {
 	const auto actualSlot = reader.unsignedValue<uint32_t> ();
 	const auto id = reader.i32 ();
@@ -575,13 +600,14 @@ namespace {
 	const auto flags = reader.take (4);
 	const auto count = reader.unsignedValue<uint32_t> ();
 	const auto alpha = reader.f32 ();
+	const auto expectedCount = frameVertexCount (descriptor);
 	if (actualSlot != slot || id != descriptor.id || flags[0] > 1
-	    || flags[1] != static_cast<uint8_t> (descriptor.puppet.has_value ()) || flags[2] != 0 || flags[3] != 0
-	    || count != vertexCount (descriptor) || !finite (origin) || !finite (scale) || !std::isfinite (angle)
+	    || flags[1] != static_cast<uint8_t> (expectedCount != 0) || flags[2] != 0 || flags[3] != 0
+	    || count != expectedCount || !finite (origin) || !finite (scale) || !std::isfinite (angle)
 	    || !std::isfinite (alpha)) {
 	    throw std::runtime_error ("invalid evaluation frame object at slot " + std::to_string (slot));
 	}
-	return { id, origin, scale, angle, flags[0] == 1, {}, alpha };
+	return { id, origin, scale, angle, flags[0] == 1, {}, alpha, {} };
     }
 
     class Writer {
@@ -958,11 +984,15 @@ ImportedSceneAssets decodePuppetMeshes (
     const auto packetVersion = reader.unsignedValue<uint16_t> ();
     const auto flags = reader.unsignedValue<uint16_t> ();
     constexpr uint16_t effectVisibilityClocks = 1 << 13;
+    constexpr uint16_t effectFboFit = 1 << 14;
+    constexpr uint16_t effectFboExtent = 1 << 15;
+    constexpr uint16_t effectFboFlags = effectFboFit | effectFboExtent;
     if (!std::ranges::equal (name, puppetMeshMagic)
 	|| packetVersion < 1 || packetVersion > 23
-	|| (flags & ~(separateRenderOrderFlag | effectVisibilityClocks))
+	|| (flags & ~(separateRenderOrderFlag | effectVisibilityClocks | effectFboFlags))
 	    > (packetVersion == 1 ? 0 : packetVersion < 18 ? 0x7ff : 0xfff)
 	|| ((flags & effectVisibilityClocks) && (packetVersion < 14 || !(flags & 512)))
+	|| ((flags & effectFboFlags) && !(flags & 32))
 	|| (packetVersion == 1 && (flags & separateRenderOrderFlag))) {
 	throw std::runtime_error ("invalid imported puppet mesh header");
     }
@@ -1223,6 +1253,8 @@ ImportedSceneAssets decodePuppetMeshes (
     }
 
     if (flags & 32) {
+	const bool hasFit = (flags & effectFboFit) != 0;
+	const bool hasExtent = (flags & effectFboExtent) != 0;
 	const auto readText = [&reader, &readName] (bool path = false) {
 	    return readName (reader.unsignedValue<uint32_t> (), path);
 	};
@@ -1252,17 +1284,26 @@ ImportedSceneAssets decodePuppetMeshes (
 	    for (uint32_t dependency = 0; dependency < dependencies; ++dependency) {
 		effect.dependencies.push_back (readText ());
 	    }
-	    const auto fbos = readCount (16);
+	    const auto fbos = readCount (16 + (hasFit ? 4 : 0) + (hasExtent ? 8 : 0));
 	    effect.fbos.reserve (fbos);
 	    for (uint32_t fbo = 0; fbo < fbos; ++fbo) {
 		auto name = readText ();
 		auto format = readText ();
 		const auto scale = reader.f32 ();
 		const auto unique = reader.unsignedValue<uint32_t> ();
-		if (!std::isfinite (scale) || unique > 1) {
+		const auto fit = hasFit ? reader.unsignedValue<uint32_t> () : 0;
+		const auto width = hasExtent ? reader.unsignedValue<uint32_t> () : 0;
+		const auto height = hasExtent ? reader.unsignedValue<uint32_t> () : 0;
+		constexpr auto maxExtent = std::numeric_limits<int32_t>::max ();
+		if (!std::isfinite (scale) || unique > 1 || fit > maxExtent || width > maxExtent || height > maxExtent
+		    || (width == 0) != (height == 0)) {
 		    throw std::runtime_error ("invalid imported Effect FBO");
 		}
-		effect.fbos.push_back ({ std::move (name), std::move (format), scale, unique == 1 });
+		effect.fbos.push_back ({
+		    std::move (name), std::move (format), scale, unique == 1,
+		    fit == 0 ? std::nullopt : std::optional { fit },
+		    width == 0 ? std::nullopt : std::optional { std::array { width, height } },
+		});
 	    }
 	    const auto passes = readCount (8);
 	    effect.passes.reserve (passes);
@@ -1974,6 +2015,14 @@ AssetLayout decodeAssetLayout (std::span<const uint8_t> packet, const ExchangeLi
 	if (std::ranges::any_of (row.layers, [] (uint8_t value) { return value > 1; })) {
 	    invalidLayoutRow (slot);
 	}
+	if (row.clipless) {
+	    for (uint32_t vertex = 0; vertex < row.puppet->vertexCount; ++vertex) {
+		const auto position = checked.vec3 ();
+		if (!finite (position) || position.z != 0.0f) {
+		    invalidLayoutRow (slot);
+		}
+	    }
+	}
     }
     if (checked.remaining () != 0) {
 	throw std::runtime_error ("evaluation layout has trailing bytes");
@@ -1987,6 +2036,14 @@ AssetLayout decodeAssetLayout (std::span<const uint8_t> packet, const ExchangeLi
 	for (const auto value : row.layers) {
 	    object.layerAdditive.push_back (value == 1);
 	}
+	if (row.clipless) {
+	    auto positions = std::make_shared<std::vector<glm::vec3>> ();
+	    positions->reserve (row.puppet->vertexCount);
+	    for (uint32_t vertex = 0; vertex < row.puppet->vertexCount; ++vertex) {
+		positions->push_back (reader.vec3 ());
+	    }
+	    object.puppet->cliplessPositions = std::move (positions);
+	}
 	layout.m_objects.push_back (std::move (object));
     }
     layout.m_digest = sha256 (packet);
@@ -1996,7 +2053,7 @@ AssetLayout decodeAssetLayout (std::span<const uint8_t> packet, const ExchangeLi
 size_t frameEncodedSize (const AssetLayout& layout, const ExchangeLimits& limits) {
     const auto totals = layoutTotals (layout, limits);
     const auto prefix = addPacketRows (frameOverhead, layout.objects ().size (), frameRowSize, limits.maxBytes);
-    return addPacketRows (prefix, totals.vertices, positionSize, limits.maxBytes);
+    return addPacketRows (prefix, totals.frameVertices, positionSize, limits.maxBytes);
 }
 
 EvaluatedFrame decodeFrame (
@@ -2021,11 +2078,13 @@ EvaluatedFrame decodeFrame (
     for (size_t slot = 0; slot < count; ++slot) {
 	const auto& descriptor = layout.objects ()[slot];
 	readFrameRow (checked, slot, descriptor);
-	for (size_t vertex = 0; vertex < vertexCount (descriptor); ++vertex) {
-	    const auto position = checked.vec3 ();
+	const auto pose = checked.take (frameVertexCount (descriptor) * positionSize);
+	for (size_t offset = 0; offset < pose.size (); offset += positionSize) {
+	    const auto position = decodeVec3 (pose.data () + offset);
 	    if (!finite (position) || position.z != 0.0f) {
 		throw std::runtime_error (
-		    "invalid evaluation pose at slot " + std::to_string (slot) + ", vertex " + std::to_string (vertex)
+		    "invalid evaluation pose at slot " + std::to_string (slot) + ", vertex "
+		    + std::to_string (offset / positionSize)
 		);
 	    }
 	}
@@ -2051,10 +2110,26 @@ EvaluatedFrame decodeFrame (
     for (size_t slot = 0; slot < count; ++slot) {
 	const auto& descriptor = layout.objects ()[slot];
 	auto object = readFrameRow (reader, slot, descriptor);
-	const auto vertices = vertexCount (descriptor);
-	object.positions.reserve (vertices);
-	for (size_t vertex = 0; vertex < vertices; ++vertex) {
-	    object.positions.push_back (reader.vec3 ());
+	const auto vertices = frameVertexCount (descriptor);
+	if (descriptor.puppet) {
+	    object.cliplessPositions = descriptor.puppet->cliplessPositions;
+	}
+	const auto pose = reader.take (vertices * positionSize);
+	// The pose was validated above. Copy it in one operation when the
+	// in-memory vector matches the wire representation.
+	if constexpr (std::endian::native == std::endian::little && sizeof (glm::vec3) == positionSize
+		      && std::is_trivially_copyable_v<glm::vec3> && std::is_standard_layout_v<glm::vec3>
+		      && offsetof (glm::vec3, x) == 0 && offsetof (glm::vec3, y) == sizeof (float)
+		      && offsetof (glm::vec3, z) == 2 * sizeof (float)) {
+	    if (!pose.empty ()) {
+		object.positions.resize (vertices);
+		std::memcpy (object.positions.data (), pose.data (), pose.size ());
+	    }
+	} else {
+	    object.positions.reserve (vertices);
+	    for (size_t offset = 0; offset < pose.size (); offset += positionSize) {
+		object.positions.push_back (decodeVec3 (pose.data () + offset));
+	    }
 	}
 	frame.objects.push_back (std::move (object));
     }

@@ -8,7 +8,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
-    thread::{self, Thread},
+    thread,
     time::Duration,
 };
 use wallpaperengine_protocol::Operation;
@@ -16,6 +16,7 @@ use wallpaperengine_runtime::session::{Mix, SessionId};
 
 pub const SESSION_CAPACITY: usize = 2;
 pub const EVENT_CAPACITY: usize = 16;
+pub(super) type RenderWake = Arc<dyn Fn() + Send + Sync>;
 #[derive(Clone, Copy)]
 struct Snapshot {
     session: SessionId,
@@ -48,7 +49,7 @@ pub struct ThreadedBackend<C> {
     staged: [Option<Slot>; SESSION_CAPACITY],
     property: Option<BackendCommand>,
     events: mpsc::Receiver<BackendEvent>,
-    thread: Thread,
+    wake: RenderWake,
     dirty: bool,
     highest: Option<SessionId>,
     lost_reported: bool,
@@ -117,14 +118,19 @@ impl<C: Fn(&Operation) -> bool> ThreadedBackend<C> {
         // Never join on the control loop, including Drop. The owner drains its
         // receipts before leaving run, then drops native/context/Preparation locally.
         drop(handle);
-        Ok(Self::new(capabilities, shared, events, thread))
+        Ok(Self::new(
+            capabilities,
+            shared,
+            events,
+            Arc::new(move || thread.unpark()),
+        ))
     }
 
     /// Create a route on an existing render thread. Drop the worker after
     /// destroying the backend and any resources covered by its shutdown receipt.
-    pub(super) fn pair(capabilities: C, render_thread: Thread) -> (Self, RenderWorker) {
+    pub(super) fn pair(capabilities: C, wake: RenderWake) -> (Self, RenderWorker) {
         let (worker, events) = RenderWorker::new(true);
-        let control = Self::new(capabilities, worker.shared.clone(), events, render_thread);
+        let control = Self::new(capabilities, worker.shared.clone(), events, wake);
         (control, worker)
     }
 
@@ -132,7 +138,7 @@ impl<C: Fn(&Operation) -> bool> ThreadedBackend<C> {
         capabilities: C,
         shared: Arc<Shared>,
         events: mpsc::Receiver<BackendEvent>,
-        thread: Thread,
+        wake: RenderWake,
     ) -> Self {
         Self {
             capabilities,
@@ -140,7 +146,7 @@ impl<C: Fn(&Operation) -> bool> ThreadedBackend<C> {
             staged: [None, None],
             property: None,
             events,
-            thread,
+            wake,
             dirty: false,
             highest: None,
             lost_reported: false,
@@ -158,7 +164,7 @@ impl<C: Fn(&Operation) -> bool> ThreadedBackend<C> {
 impl<C: Fn(&Operation) -> bool> Backend for ThreadedBackend<C> {
     fn shutdown(&mut self) -> io::Result<()> {
         self.shared.shutdown.store(true, Ordering::Release);
-        self.thread.unpark();
+        (self.wake)();
         let receipt = ShutdownReceipt(self.shared.clone());
         while !receipt.is_finished() {
             thread::sleep(Duration::from_millis(2));
@@ -277,7 +283,7 @@ impl<C: Fn(&Operation) -> bool> Backend for ThreadedBackend<C> {
         }
         self.dirty = false;
         drop(mailbox);
-        self.thread.unpark();
+        (self.wake)();
     }
     fn tick(&mut self) {
         self.flush();
@@ -319,10 +325,14 @@ impl<C: Fn(&Operation) -> bool> Backend for ThreadedBackend<C> {
 impl<C> Drop for ThreadedBackend<C> {
     fn drop(&mut self) {
         self.shared.shutdown.store(true, Ordering::Release);
-        self.thread.unpark();
+        (self.wake)();
     }
 }
 impl RenderWorker {
+    pub(super) fn can_wait_for_activity(&self) -> bool {
+        self.pending.is_none() && !self.stopping && !self.shared.shutdown.load(Ordering::Acquire)
+    }
+
     fn new(finish_on_drop: bool) -> (Self, mpsc::Receiver<BackendEvent>) {
         let shared = Arc::new(Shared {
             mailbox: Mutex::new(Mailbox::default()),
@@ -501,8 +511,8 @@ mod tests {
 
     #[test]
     fn full_route_preserves_events_and_leaves_other_route_free_to_tick() {
-        let (mut control, mut worker) = ThreadedBackend::pair(|_| true, thread::current());
-        let (other_control, mut other_worker) = ThreadedBackend::pair(|_| true, thread::current());
+        let (mut control, mut worker) = ThreadedBackend::pair(|_| true, Arc::new(|| {}));
+        let (other_control, mut other_worker) = ThreadedBackend::pair(|_| true, Arc::new(|| {}));
         let mut busy = OutputEvents {
             remaining: EVENT_CAPACITY + 2,
             ticks: 0,
@@ -514,8 +524,10 @@ mod tests {
         assert!(worker.step(&mut busy));
         assert!(worker.step(&mut busy));
         assert_eq!(busy.ticks, 0);
+        assert!(!worker.can_wait_for_activity());
         assert!(other_worker.step(&mut other));
         assert_eq!(other.ticks, 1);
+        assert!(other_worker.can_wait_for_activity());
 
         let drained = std::iter::from_fn(|| control.poll()).count();
         assert_eq!(drained, EVENT_CAPACITY);

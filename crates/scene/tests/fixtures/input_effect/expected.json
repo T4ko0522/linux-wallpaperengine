@@ -23,7 +23,7 @@
   "rejected",
   "rejected",
   "rejected",
-  {"dependencies": [], "description": "", "fbos": [{"format": "rgba8888", "name": "default", "scale": 1.0, "unique": false}, {"format": "", "name": "", "scale": 0.5, "unique": true}, {"format": "rgba8888", "name": "nulls", "scale": 1.0, "unique": false}, {"format": "unknown-format", "name": "integer", "scale": -2.0, "unique": false}, {"format": "rgba8888", "name": "boolean true", "scale": 1.0, "unique": false}, {"format": "rgba8888", "name": "boolean false", "scale": 0.0, "unique": false}, {"format": "rgba8888", "name": "direct integer to f32", "scale": 9.223373136366404e+18, "unique": false}], "group": "", "name": "", "passes": [], "preview": ""},
+  {"dependencies": [], "description": "", "fbos": [{"format": "rgba8888", "name": "default", "scale": 1.0, "unique": false}, {"format": "rgba8888", "height": 128, "name": "fixed", "scale": 1.0, "unique": false, "width": 256}, {"fit": 512, "format": "", "name": "", "scale": 0.5, "unique": true}, {"format": "rgba8888", "name": "nulls", "scale": 1.0, "unique": false}, {"format": "unknown-format", "name": "integer", "scale": -2.0, "unique": false}, {"format": "rgba8888", "name": "boolean true", "scale": 1.0, "unique": false}, {"format": "rgba8888", "name": "boolean false", "scale": 0.0, "unique": false}, {"format": "rgba8888", "name": "direct integer to f32", "scale": 9.223373136366404e+18, "unique": false}], "group": "", "name": "", "passes": [], "preview": ""},
   "rejected",
   "rejected",
   {"dependencies": [], "description": "", "fbos": [{"format": "rgba8888", "name": "buf", "scale": 1.0, "unique": false}], "group": "", "name": "", "passes": [{"bind": {}, "command": null, "material": null, "source": null, "target": null}], "preview": ""},

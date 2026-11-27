@@ -3099,7 +3099,7 @@ fn product_catalog_accepts_audio_with_other_restrictions_preserved() {
 }
 
 #[test]
-#[ignore = "explicit nested Niri present pacing test"]
+#[ignore = "requires an isolated Wayland output"]
 fn product_present_cadence_changes_with_visible_wallpaper_fps() {
     let temp = support::TempDir::new();
     let red = temp.0.join("red");
@@ -3164,16 +3164,17 @@ fn product_present_cadence_changes_with_visible_wallpaper_fps() {
         }
         monitor.take_frames();
         let mut timestamps = Vec::new();
+        let mut unpresented = 0;
         let until = Instant::now() + Duration::from_secs(2);
         while Instant::now() < until {
             backend.tick();
-            timestamps.extend(
-                monitor
-                    .take_frames()
-                    .into_iter()
-                    .filter(|f| f.presented)
-                    .map(|f| f.at),
-            );
+            for frame in monitor.take_frames() {
+                if frame.presented {
+                    timestamps.push(frame.at);
+                } else {
+                    unpresented += 1;
+                }
+            }
             std::thread::sleep(Duration::from_millis(1));
         }
         let intervals: Vec<_> = timestamps.windows(2).skip(1).map(|p| p[1] - p[0]).collect();
@@ -3187,6 +3188,7 @@ fn product_present_cadence_changes_with_visible_wallpaper_fps() {
             intervals.iter().min()
         );
         assert!(intervals.len() >= 15, "{name}: insufficient samples");
+        assert_eq!(unpresented, 0, "{name}: rendered without a consumer");
         short
     };
     assert_eq!(measure(&mut backend, 1., 0., "30 visible, 60 ready"), 0);
@@ -3530,6 +3532,322 @@ fn video_backend_presents_frames_and_reclaims_on_owner_exit() {
         assert!(Instant::now() < deadline, "video frame did not advance");
         std::thread::sleep(Duration::from_millis(2));
     }
+    let warmup_until = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < warmup_until {
+        backend.tick();
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    // Allow the compositor and two 160x96 RGBA video images, with spare
+    // capacity for their program metadata. A third image exceeds this limit.
+    assert!(
+        gpu.used() <= 1_080_000,
+        "video used {} bytes of GPU budget, exceeding the two-image limit",
+        gpu.used()
+    );
+    gpu.set_limit(1_080_000).unwrap();
+    let last = monitor
+        .take_frames()
+        .into_iter()
+        .rev()
+        .find_map(|sample| sample.presented.then_some(sample.pixel).flatten())
+        .expect("video did not produce a frame during warmup");
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        backend.tick();
+        if monitor.take_frames().iter().any(|sample| {
+            sample.presented
+                && sample.pixel.is_some_and(|pixel| {
+                    pixel != last && pixel[..3].iter().any(|channel| *channel > 16)
+                })
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "video did not advance within the GPU budget"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(monitor.take_errors().is_empty());
+    backend.command(BackendCommand::Pause {
+        session,
+        paused: true,
+    });
+    monitor.enable_pixel_readback(false);
+    let observe_presentations = |backend: &mut SceneBackend<'_>, duration| {
+        monitor.take_frames();
+        let until = Instant::now() + duration;
+        let mut presented = 0;
+        while Instant::now() < until {
+            backend.tick();
+            presented += monitor
+                .take_frames()
+                .iter()
+                .filter(|sample| sample.presented)
+                .count();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        presented
+    };
+    observe_presentations(&mut backend, Duration::from_millis(200));
+    let paused = observe_presentations(&mut backend, Duration::from_millis(250));
+    assert!(paused <= 1, "unchanged video was submitted {paused} times");
+
+    gpu.set_limit(1 << 30).unwrap();
+    monitor.resize_smoke((192, 108));
+    let resized = observe_presentations(&mut backend, Duration::from_millis(500));
+    assert!(resized >= 1, "paused video was not submitted after resize");
+    let settled = observe_presentations(&mut backend, Duration::from_millis(250));
+    assert!(settled <= 1, "resized video was submitted {settled} times");
+
+    backend.command(BackendCommand::Pause {
+        session,
+        paused: false,
+    });
+    let resumed = observe_presentations(&mut backend, Duration::from_millis(350));
+    assert!(resumed >= 2, "video did not resume presenting");
+    assert!(monitor.take_errors().is_empty());
+    drop(backend);
+    drop(service);
+    assert_eq!(cpu.used(), 0);
+    assert_eq!(gpu.used(), 0);
+}
+
+#[test]
+#[ignore = "requires an isolated Wayland output"]
+fn static_rust_scene_presents_after_property_changes_and_resize() {
+    let temp = support::TempDir::new();
+    let project = temp.0.join("static-scene");
+    copy_fixture(&project, "1.0,0.0,0.0");
+    std::fs::write(
+        project.join("shaders/rectangle.frag"),
+        include_str!("../../../tests/rewrite/fixtures/authored-size/shaders/rectangle.frag"),
+    )
+    .unwrap();
+    let edit = |name: &str, change: fn(&mut serde_json::Value)| {
+        let path = project.join(name);
+        let mut document = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        change(&mut document);
+        std::fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+    };
+    edit("project.json", |project| {
+        project["general"]["properties"]["show"] = serde_json::json!({"type":"bool","value":true});
+    });
+    edit("scene.json", |scene| {
+        scene["objects"][0]["visible"] = serde_json::json!({"value":true,"user":"show"});
+    });
+    let cpu = Budget::default();
+    let gpu = Budget::default();
+    let service = Preparation::new(Default::default(), cpu.clone()).unwrap();
+    let catalog = SceneCatalog::load(vec![(project.clone(), project.clone())], 60).unwrap();
+    let (mut backend, monitor) = SceneBackend::connect(
+        &service,
+        catalog,
+        OutputId::new(std::env::var("LWE_SCENE_OUTPUT").unwrap()).unwrap(),
+        cpu.clone(),
+        gpu.clone(),
+        Some((160, 96)),
+    )
+    .unwrap();
+    let session = lease().id();
+    backend.command(BackendCommand::Prepare {
+        session,
+        generation: RequestGeneration(1),
+        wallpaper: Box::new(wallpaper(&project)),
+    });
+    wait_event(
+        &mut backend,
+        &monitor,
+        |event| matches!(event, BackendEvent::Ready { session: ready } if *ready == session),
+    );
+    backend.command(BackendCommand::Mix {
+        session,
+        mix: Mix {
+            opacity: 1.,
+            gain: 0.,
+        },
+    });
+    backend.command(BackendCommand::Present { session });
+    wait_event(
+        &mut backend,
+        &monitor,
+        |event| matches!(event, BackendEvent::Presented { session: presented } if *presented == session),
+    );
+    let observe = |backend: &mut SceneBackend<'_>| {
+        monitor.take_frames();
+        let until = Instant::now() + Duration::from_millis(300);
+        let mut count = 0;
+        while Instant::now() < until {
+            backend.tick();
+            count += monitor
+                .take_frames()
+                .iter()
+                .filter(|frame| frame.presented)
+                .count();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        count
+    };
+    let hide = |backend: &mut SceneBackend<'_>, id: &str| {
+        let request = RequestKey {
+            scope: ClientScope {
+                boot_id: BootId::new("static-scene-test").unwrap(),
+                client_id: ClientId::new("fixture").unwrap(),
+            },
+            request_id: RequestId::new(id).unwrap(),
+        };
+        backend.command(BackendCommand::SetProperty {
+            session,
+            request: request.clone(),
+            property: RawProperty {
+                name: PropertyName::new("show").unwrap(),
+                value: "false".into(),
+            },
+        });
+        assert!(std::iter::from_fn(|| backend.poll()).any(|event| {
+            matches!(event, BackendEvent::PropertyUpdated { request: reply, result: Ok(()) } if reply == request)
+        }));
+    };
+    assert_eq!(observe(&mut backend), 0);
+    backend.command(BackendCommand::Pause {
+        session,
+        paused: true,
+    });
+    hide(&mut backend, "hide");
+    assert_eq!(observe(&mut backend), 0);
+    backend.command(BackendCommand::Pause {
+        session,
+        paused: false,
+    });
+    assert_eq!(observe(&mut backend), 1);
+    hide(&mut backend, "already-hidden");
+    assert_eq!(observe(&mut backend), 0);
+    monitor.resize_smoke((192, 108));
+    assert_eq!(observe(&mut backend), 1);
+    assert_eq!(observe(&mut backend), 0);
+    assert!(monitor.take_errors().is_empty());
+    drop(backend);
+    drop(service);
+    assert_eq!(cpu.used(), 0);
+    assert_eq!(gpu.used(), 0);
+}
+
+#[test]
+#[ignore = "requires an isolated Wayland output and the CEF Web host"]
+fn static_web_submits_only_new_images_and_required_presentations() {
+    let temp = support::TempDir::new();
+    std::fs::write(
+        temp.0.join("project.json"),
+        r#"{"type":"web","title":"Static Web","file":"index.html","general":{"properties":{"changed":{"type":"bool","text":"Changed","value":false}}}}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        temp.0.join("index.html"),
+        r#"<!doctype html><style>html{background:rgb(17,38,54);height:100%}</style>
+        <script>window.wallpaperPropertyListener={applyUserProperties(p){if(p.changed)document.documentElement.style.background=p.changed.value?'rgb(54,81,107)':'rgb(17,38,54)'}}</script>"#,
+    )
+    .unwrap();
+    let cpu = Budget::default();
+    let gpu = Budget::default();
+    let service = Preparation::new(Default::default(), cpu.clone()).unwrap();
+    let catalog = SceneCatalog::load(vec![(temp.0.clone(), temp.0.clone())], 60).unwrap();
+    let (mut backend, monitor) = SceneBackend::connect(
+        &service,
+        catalog,
+        OutputId::new(std::env::var("LWE_SCENE_OUTPUT").unwrap()).unwrap(),
+        cpu.clone(),
+        gpu.clone(),
+        Some((160, 96)),
+    )
+    .unwrap();
+    let session = lease().id();
+    backend.command(BackendCommand::Prepare {
+        session,
+        generation: RequestGeneration(1),
+        wallpaper: Box::new(wallpaper(&temp.0)),
+    });
+    wait_event(
+        &mut backend,
+        &monitor,
+        |event| matches!(event, BackendEvent::Ready { session: ready } if *ready == session),
+    );
+    backend.command(BackendCommand::Mix {
+        session,
+        mix: Mix {
+            opacity: 1.,
+            gain: 0.,
+        },
+    });
+    backend.command(BackendCommand::Present { session });
+    wait_event(
+        &mut backend,
+        &monitor,
+        |event| matches!(event, BackendEvent::Presented { session: presented } if *presented == session),
+    );
+    let observe = |backend: &mut SceneBackend<'_>, duration| {
+        monitor.take_frames();
+        let until = Instant::now() + duration;
+        let mut count = 0;
+        while Instant::now() < until {
+            backend.tick();
+            count += monitor
+                .take_frames()
+                .iter()
+                .filter(|frame| frame.presented)
+                .count();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        count
+    };
+    observe(&mut backend, Duration::from_millis(250));
+    assert_eq!(observe(&mut backend, Duration::from_millis(300)), 0);
+
+    backend.command(BackendCommand::SetProperty {
+        session,
+        request: RequestKey {
+            scope: ClientScope {
+                boot_id: BootId::new("static-web-test").unwrap(),
+                client_id: ClientId::new("fixture").unwrap(),
+            },
+            request_id: RequestId::new("change").unwrap(),
+        },
+        property: RawProperty {
+            name: PropertyName::new("changed").unwrap(),
+            value: "true".into(),
+        },
+    });
+    assert!(observe(&mut backend, Duration::from_millis(500)) >= 1);
+    assert_eq!(observe(&mut backend, Duration::from_millis(300)), 0);
+    monitor.enable_pixel_readback(true);
+    let until = Instant::now() + Duration::from_secs(3);
+    loop {
+        backend.tick();
+        if monitor
+            .take_frames()
+            .iter()
+            .any(|frame| frame.pixel == Some([54, 81, 107, 255]))
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < until,
+            "updated Web pixels were not rendered"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    monitor.enable_pixel_readback(false);
+    observe(&mut backend, Duration::from_millis(100));
+    assert_eq!(observe(&mut backend, Duration::from_millis(250)), 0);
+
+    backend.command(BackendCommand::Present { session });
+    wait_event(
+        &mut backend,
+        &monitor,
+        |event| matches!(event, BackendEvent::Presented { session: presented } if *presented == session),
+    );
+    monitor.resize_smoke((192, 108));
+    assert!(observe(&mut backend, Duration::from_millis(500)) >= 1);
+    assert_eq!(observe(&mut backend, Duration::from_millis(300)), 0);
     assert!(monitor.take_errors().is_empty());
     drop(backend);
     drop(service);

@@ -17,6 +17,27 @@ namespace {
     template <class T> void put (uint8_t* data, size_t offset, T value) {
 	std::memcpy (data + offset, &value, sizeof value);
     }
+    Damage enclosing_damage (Damage a, Damage b) {
+	const uint32_t left = std::min (a.x, b.x), top = std::min (a.y, b.y);
+	const uint32_t right = std::max (a.x + a.width, b.x + b.width);
+	const uint32_t bottom = std::max (a.y + a.height, b.y + b.height);
+	return { left, top, right - left, bottom - top };
+    }
+    void copy_pixels (uint8_t* target, const uint8_t* source, uint32_t width, uint32_t height, Damage area) {
+	if (area.width == 0) {
+	    area = { 0, 0, width, height };
+	}
+	const size_t stride = size_t (width) * 4;
+	const size_t row_bytes = size_t (area.width) * 4;
+	size_t offset = size_t (area.y) * stride + size_t (area.x) * 4;
+	if (area.width == width) {
+	    std::memcpy (target + offset, source + offset, row_bytes * area.height);
+	    return;
+	}
+	for (uint32_t row = 0; row < area.height; ++row, offset += stride) {
+	    std::memcpy (target + offset, source + offset, row_bytes);
+	}
+    }
 }
 ImagePool::ImagePool (int fd) {
     static_assert (__atomic_always_lock_free (4, nullptr));
@@ -37,7 +58,7 @@ ImagePool::ImagePool (int fd) {
     slots_ = get<uint32_t> (data_, 24);
     const bool validRows = slots_ > 0 && slots_ <= (size_ - 64) / 64;
     header_ = validRows ? (slots_ + 1) * 64 : 0;
-    if (get<uint32_t> (data_, 0) != 0x5745494d || get<uint32_t> (data_, 4) != 2 || capacity_ == 0 || capacity_ % 64
+    if (get<uint32_t> (data_, 0) != 0x5745494d || get<uint32_t> (data_, 4) != 3 || capacity_ == 0 || capacity_ % 64
 	|| !validRows || capacity_ > (size_ - header_) / slots_ || header_ + slots_ * capacity_ != size_
 	|| get<uint64_t> (data_, 16) != size_) {
 	munmap (data_, size_);
@@ -63,9 +84,30 @@ bool ImagePool::fits (uint32_t width, uint32_t height) const {
     return width > 0 && height > 0 && width <= INT32_MAX / 4 && height <= INT32_MAX
 	&& uint64_t (width) * height <= capacity_ / 4;
 }
-bool ImagePool::publish (const void* pixels, uint32_t width, uint32_t height, uint64_t generation) {
+bool ImagePool::publish (const void* pixels, uint32_t width, uint32_t height, uint64_t generation, Damage damage) {
     if (!pixels || !fits (width, height) || generation == 0 || frame_ == UINT64_MAX) {
 	throw std::runtime_error ("invalid image publication");
+    }
+    if (damage.width == 0 || damage.height == 0 || damage.x >= width || damage.y >= height
+	|| damage.width > width - damage.x || damage.height > height - damage.y
+	|| (damage.x == 0 && damage.y == 0 && damage.width == width && damage.height == height)) {
+	damage = {};
+    }
+    // Every paint updates the history, even if no slot can be acquired.
+    // Each slot is still published as a complete snapshot for a lagging reader.
+    if (damage.width == 0 || generation != generation_ || width != width_ || height != height_) {
+	pending_damage_.assign (slots_, Damage {});
+	width_ = width;
+	height_ = height;
+	generation_ = generation;
+    } else {
+	for (auto& pending : pending_damage_) {
+	    if (!pending) {
+		pending = damage;
+	    } else if (pending->width != 0) {
+		*pending = enclosing_damage (*pending, damage);
+	    }
+	}
     }
     ++frame_;
     size_t selected = slots_;
@@ -101,7 +143,9 @@ bool ImagePool::publish (const void* pixels, uint32_t width, uint32_t height, ui
     }
     const size_t base = 64 + selected * 64;
     const uint64_t len = uint64_t (width) * height * 4;
-    std::memcpy (data_ + header_ + selected * capacity_, pixels, len);
+    copy_pixels (data_ + header_ + selected * capacity_, static_cast<const uint8_t*> (pixels), width, height,
+		 *pending_damage_[selected]);
+    pending_damage_[selected].reset ();
     put<uint32_t> (data_, base + 4, 1);
     put<uint32_t> (data_, base + 8, width);
     put<uint32_t> (data_, base + 12, height);
@@ -109,6 +153,10 @@ bool ImagePool::publish (const void* pixels, uint32_t width, uint32_t height, ui
     put<uint64_t> (data_, base + 24, generation);
     put<uint64_t> (data_, base + 32, frame_);
     put<uint64_t> (data_, base + 40, len);
+    put<uint32_t> (data_, base + 48, damage.x);
+    put<uint32_t> (data_, base + 52, damage.y);
+    put<uint32_t> (data_, base + 56, damage.width);
+    put<uint32_t> (data_, base + 60, damage.height);
     __atomic_store_n (state (data_, selected), 2, __ATOMIC_RELEASE);
     return true;
 }

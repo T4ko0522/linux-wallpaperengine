@@ -1,6 +1,10 @@
 //! Resolve supported Image passes into GPU resource indices.
 use super::{project::project_error, scene::make_artifact};
-use std::{collections::BTreeMap, io, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    io,
+    sync::Arc,
+};
 use wallpaperengine_platform::{gpu_cache::ProgramArtifact, wayland::BufferSize};
 use wallpaperengine_scene::{
     Budget,
@@ -90,7 +94,7 @@ impl PreparedPasses {
             assets: vec![primary.to_owned()],
         };
         if plan.passes.len() > 1 || geometry.skinned {
-            let Some(extent) = layer_size(geometry.size, 1.0) else {
+            let Some(extent) = layer_size(geometry.size, 1.0, None) else {
                 return Ok(None);
             };
             prepared.layers.extend([extent; 2]);
@@ -108,7 +112,11 @@ impl PreparedPasses {
                 named_layers.clear();
                 enabled_by = effect_visibility[group.effect_index];
                 for fbo in group.fbos {
-                    let Some(extent) = layer_size(geometry.size, fbo.scale) else {
+                    let extent = match fbo.extent {
+                        Some([width, height]) => BufferSize::new((width, height), 1).ok(),
+                        None => layer_size(geometry.size, fbo.scale, fbo.fit),
+                    };
+                    let Some(extent) = extent else {
                         return Ok(None);
                     };
                     named_layers.insert(fbo.name.as_str(), prepared.layers.len());
@@ -357,14 +365,47 @@ pub(super) fn route_passes<'a>(
     })
 }
 
-fn layer_size(size: [f32; 2], scale: f32) -> Option<BufferSize> {
-    let [w, h] = size.map(|n| (n / scale).trunc());
-    if ![w, h]
-        .into_iter()
-        .all(|n| n.is_finite() && n >= 1.0 && n < i32::MAX as f32)
-    {
+pub(super) fn has_reusable_local_passes(passes: &[Pass]) -> bool {
+    if passes.len() < 2 || passes.iter().any(|pass| pass.enabled_by.is_some()) {
+        return false;
+    }
+    let mut written = BTreeSet::new();
+    for route in route_passes(passes.iter(), |_| true) {
+        let Ok(route) = route else {
+            return false;
+        };
+        if route.last {
+            return !matches!(route.target, Some(PassTarget::Layer(_)));
+        }
+        let Some(PassTarget::Layer(target)) = route.target else {
+            return false;
+        };
+        // A repeated write could preserve pixels from another pass after a discard.
+        // Textures read before their first write could contain the previous frame.
+        if !route.inputs.iter().flatten().all(|input| match input {
+            TextureInput::Asset(_) => true,
+            TextureInput::Layer(layer) => written.contains(layer),
+            _ => false,
+        }) || !written.insert(target)
+        {
+            return false;
+        }
+    }
+    false
+}
+
+fn layer_size(size: [f32; 2], scale: f32, fit: Option<u32>) -> Option<BufferSize> {
+    if !size.into_iter().all(|n| n.is_finite() && n > 0.0) || !scale.is_finite() || scale <= 0.0 {
         return None;
     }
+    let longest = f64::from(size[0].max(size[1]));
+    let extent = match fit.map(f64::from) {
+        Some(limit) if longest > limit * f64::from(scale) => {
+            size.map(|n| (f64::from(n) / longest * limit).max(1.0))
+        }
+        _ => size.map(|n| f64::from(n / scale)),
+    };
+    let [w, h] = extent.map(f64::trunc);
     BufferSize::new((w as u32, h as u32), 1).ok()
 }
 
@@ -629,6 +670,43 @@ mod tests {
         assert!(routed[1].inputs[0] == Some(TextureInput::Scene));
         assert!(routed[2].inputs[0] == Some(TextureInput::Layer(2)));
         assert!(routed[2].last);
+        assert!(!has_reusable_local_passes(&passes));
+    }
+
+    #[test]
+    fn reuse_requires_local_inputs_written_once_in_pass_order() {
+        let pass = |target: Option<usize>, source| {
+            let mut inputs = [None; TEXTURE_UNITS];
+            inputs[0] = Some(source);
+            Pass {
+                target: target.map(PassTarget::Layer),
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            }
+        };
+        let mut passes = [
+            pass(Some(0), TextureInput::Asset(0)),
+            pass(Some(1), TextureInput::Layer(0)),
+            pass(None, TextureInput::Layer(1)),
+        ];
+        assert!(has_reusable_local_passes(&passes));
+
+        passes[0].inputs[0] = Some(TextureInput::Layer(1));
+        assert!(!has_reusable_local_passes(&passes));
+        passes[0].inputs[0] = Some(TextureInput::Scene);
+        assert!(!has_reusable_local_passes(&passes));
+        passes[0].inputs[0] = Some(TextureInput::Asset(0));
+
+        passes[1].enabled_by = Some(VisibilityBinding::Property(0));
+        assert!(!has_reusable_local_passes(&passes));
+        passes[1].enabled_by = None;
+
+        passes[2].target = Some(PassTarget::Layer(0));
+        assert!(!has_reusable_local_passes(&passes));
+        let mut passes = Vec::from(passes);
+        passes.push(pass(None, TextureInput::Layer(0)));
+        assert!(!has_reusable_local_passes(&passes));
     }
 
     #[test]

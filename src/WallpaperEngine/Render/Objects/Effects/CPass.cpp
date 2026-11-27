@@ -1011,8 +1011,10 @@ void CPass::setupUniforms () {
 	this->addUniform ("g_CompositeColor", &renderable.getCompositeColor ());
     }
     // add some external variables
-    this->addUniform ("g_Time", &this->getContext ().getFrame ().time);
-    this->addUniform ("g_Daytime", &this->getContext ().getFrame ().daytime);
+    const auto& frame = this->getContext ().getFrame ();
+    this->addUniform ("g_Time", &frame.time);
+    this->addUniform ("g_Frametime", &frame.deltaTime);
+    this->addUniform ("g_Daytime", &frame.daytime);
     // add model-view-projection matrix
     this->addUniform ("g_ModelViewProjectionMatrixInverse", &this->m_modelViewProjectionMatrixInverse);
     this->addUniform ("g_ModelViewProjectionMatrix", &this->m_modelViewProjectionMatrix);

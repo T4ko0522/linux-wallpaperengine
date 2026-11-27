@@ -8,6 +8,7 @@
 #include <string_view>
 
 namespace web_host {
+class WakeSignal;
 // PCM shared memory contract, version 1, with crates/media/src/web/pcm.rs.
 // Header: 64 bytes. Slots: 16 * 4096 bytes, with 64-byte metadata followed
 // by stereo planar float32 PCM. A reader must release a slot before reuse.
@@ -17,7 +18,7 @@ public:
     static constexpr int rate = 48'000;
     static constexpr int frames = 480;
 
-    Pcm (int fd, uint64_t session, bool trace_enabled = false);
+    Pcm (int fd, uint64_t session, bool trace_enabled = false, std::shared_ptr<WakeSignal> wake = {});
     ~Pcm ();
     Pcm (const Pcm&) = delete;
     Pcm& operator= (const Pcm&) = delete;
@@ -43,6 +44,7 @@ private:
     uint8_t* data_;
     const uint64_t session_;
     const std::unique_ptr<Trace> trace_;
+    const std::shared_ptr<WakeSignal> wake_;
     std::atomic_flag callback_;
     std::atomic_flag closing_;
     uint64_t generation_ = 0, sequence_ = 0;

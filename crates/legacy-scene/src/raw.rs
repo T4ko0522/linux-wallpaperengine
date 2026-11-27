@@ -198,7 +198,7 @@ pub struct Target {
     pub flip_y: u32,
 }
 
-pub const EVALUATOR_VERSION: u32 = 6;
+pub const EVALUATOR_VERSION: u32 = 7;
 pub type EvaluateCallback =
     unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut u8, usize, *mut usize) -> i32;
 #[repr(C)]

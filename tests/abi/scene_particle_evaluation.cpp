@@ -135,6 +135,60 @@ void checkAudioEmission (const Fixture& fixture, const lwe_scene_target& target)
 	assert (scene.draw (target, bands) == empty + 10);
     }
 }
+
+void checkSpriteAndRopeQuadCounts (const Fixture& fixture, const lwe_scene_target& target) {
+    auto authored = fixture.scene;
+    auto& sprite = authored["objects"][0];
+    sprite["origin"] = "40 48 0";
+    sprite["particle"]["initializer"] = json::array ({
+	{ { "name", "lifetimerandom" }, { "min", 0.1875 }, { "max", 0.1875 } },
+    });
+    sprite["particle"]["emitter"][0].update ({
+	{ "instantaneous", 0 }, { "rate", 32 }, { "audioprocessingmode", 3 },
+	{ "audioprocessingbounds", "0.25 0.75" }, { "audioprocessingexponent", 1 },
+	{ "audioprocessingfrequencystart", 2 }, { "audioprocessingfrequencyend", 2 },
+    });
+    auto rope = sprite;
+    rope["id"] = 2;
+    rope["name"] = "Rope";
+    rope["origin"] = "100 48 0";
+    rope["particle"]["renderer"] = json::array ({ { { "name", "rope" }, { "subdivision", 2 } } });
+    authored["objects"].push_back (std::move (rope));
+    fixture.write (authored);
+
+    const auto shaders = fixture.directory / "shaders";
+    // Give every rope sub-segment its own visible cell, even with coincident particles.
+    std::ofstream (shaders / "genericropeparticle.vert") << R"(
+attribute vec4 a_PositionVec4;
+attribute vec4 a_TexCoordVec4C1;
+attribute vec2 a_TexCoordC4;
+uniform mat4 g_ModelViewProjectionMatrix;
+void main() {
+    vec2 offset = vec2(a_TexCoordVec4C1.w + a_TexCoordC4.x, a_TexCoordC4.y - 0.5) * 6.0;
+    gl_Position = g_ModelViewProjectionMatrix * vec4(a_PositionVec4.xyz + vec3(offset, 0.0), 1.0);
+}
+)";
+    fs::copy_file (shaders / "particle.frag", shaders / "genericropeparticle.frag");
+
+    Scene scene (fixture);
+    std::array<float, 16> bands {};
+    const auto empty = scene.draw (target, bands);
+    bands[2] = 1.0f;
+    assert (scene.draw (target, bands) == empty + 8); // 2 sprites and 2 rope sub-segments.
+    assert (pixel (target, 40, 48) == white);
+    assert (pixel (target, 101, 48) == white);
+    assert (pixel (target, 125, 48) == background);
+    assert (scene.draw (target, bands) == empty + 20); // 4 sprites and 6 rope sub-segments.
+    assert (pixel (target, 125, 48) == white);
+    bands[2] = 0.0f;
+    assert (scene.draw (target, bands) == empty + 8);
+    assert (pixel (target, 101, 48) == white);
+    assert (pixel (target, 125, 48) == background);
+    assert (scene.draw (target, bands) == empty);
+    assert (pixel (target, 40, 48) == background);
+    assert (pixel (target, 101, 48) == background);
+}
+
 void checkAudioVortex (const Fixture& fixture, const lwe_scene_target& target) {
     auto authored = fixture.scene;
     auto& definition = authored["objects"][0]["particle"];
@@ -973,6 +1027,7 @@ int main (int argc, char** argv) {
 
     const Fixture fixture (argv[1]);
     checkAudioEmission (fixture, target);
+    checkSpriteAndRopeQuadCounts (fixture, target);
     checkAudioVortex (fixture, target);
     checkExternalParticleEvaluation (fixture, target);
     checkParentControlPoint (fixture, target);

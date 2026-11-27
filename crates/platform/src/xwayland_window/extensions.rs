@@ -1,13 +1,10 @@
 use super::dmabuf::Buffer;
-use crate::{Egl, Result, egl, wayland::ContextLost};
+use crate::{Egl, Result, egl, egl_fence::NativeFenceApi, wayland::ContextLost};
 use glow::HasContext;
 use std::{
     ffi::{CStr, c_void},
     io,
-    os::{
-        fd::{FromRawFd, IntoRawFd, OwnedFd},
-        unix::ffi::OsStrExt,
-    },
+    os::{fd::OwnedFd, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
     ptr,
 };
@@ -23,12 +20,8 @@ type CreateImage = unsafe extern "system" fn(
 ) -> *mut c_void;
 type Destroy = unsafe extern "system" fn(*mut c_void, *mut c_void) -> u32;
 type BindImage = unsafe extern "system" fn(u32, *mut c_void);
-type CreateSync = unsafe extern "system" fn(*mut c_void, u32, *const i32) -> *mut c_void;
-type DupFence = unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32;
 type WaitSync = unsafe extern "system" fn(*mut c_void, *mut c_void, i32) -> i32;
 
-const NATIVE_FENCE: u32 = 0x3144; // EGL_SYNC_NATIVE_FENCE_ANDROID
-const NATIVE_FENCE_FD: i32 = 0x3145; // EGL_SYNC_NATIVE_FENCE_FD_ANDROID
 const LINUX_DMA_BUF: u32 = 0x3270; // EGL_LINUX_DMA_BUF_EXT
 const DEVICE: i32 = 0x322c; // EGL_DEVICE_EXT
 const RENDER_NODE: i32 = 0x3377; // EGL_DRM_RENDER_NODE_FILE_EXT
@@ -73,9 +66,7 @@ pub(super) struct Extensions {
     create_image: CreateImage,
     destroy_image: Destroy,
     bind_image: BindImage,
-    create_sync: CreateSync,
-    destroy_sync: Destroy,
-    dup_fence: DupFence,
+    native_fence: NativeFenceApi,
     wait_sync: WaitSync,
 }
 
@@ -85,7 +76,7 @@ impl Extensions {
         for required in [
             "EGL_EXT_image_dma_buf_import",
             "EGL_EXT_image_dma_buf_import_modifiers",
-            "EGL_ANDROID_native_fence_sync",
+            NativeFenceApi::EXTENSION,
             "EGL_KHR_wait_sync",
         ] {
             if !advertised
@@ -99,9 +90,7 @@ impl Extensions {
             create_image: extension!(eg, "eglCreateImageKHR", CreateImage),
             destroy_image: extension!(eg, "eglDestroyImageKHR", Destroy),
             bind_image: extension!(eg, "glEGLImageTargetTexture2DOES", BindImage),
-            create_sync: extension!(eg, "eglCreateSyncKHR", CreateSync),
-            destroy_sync: extension!(eg, "eglDestroySyncKHR", Destroy),
-            dup_fence: extension!(eg, "eglDupNativeFenceFDANDROID", DupFence),
+            native_fence: NativeFenceApi::load(eg)?,
             wait_sync: extension!(eg, "eglWaitSyncKHR", WaitSync),
         })
     }
@@ -142,50 +131,15 @@ impl Extensions {
         display: egl::Display,
         gl: &glow::Context,
     ) -> Result<OwnedFd> {
-        let sync = self.native_sync(eg, display, &[egl::NONE])?;
-        unsafe { gl.flush() };
-        let raw = unsafe { (self.dup_fence)(display.as_ptr(), sync.handle) };
-        if raw < 0 {
-            return Err(egl_error(eg, "export EGL native fence"));
-        }
-        Ok(unsafe { OwnedFd::from_raw_fd(raw) })
+        self.native_fence.signal(eg, display, gl)
     }
 
     pub(super) fn wait(&self, eg: &Egl, display: egl::Display, fence: OwnedFd) -> Result<()> {
-        // EGL takes ownership of the FD on this call.
-        let sync = self.native_sync(
-            eg,
-            display,
-            &[NATIVE_FENCE_FD, fence.into_raw_fd(), egl::NONE],
-        )?;
-        if unsafe { (self.wait_sync)(display.as_ptr(), sync.handle, 0) } == 0 {
+        let sync = self.native_fence.import(eg, display, fence)?;
+        if unsafe { (self.wait_sync)(display.as_ptr(), sync.handle(), 0) } == 0 {
             return Err(egl_error(eg, "enqueue EGL native fence wait"));
         }
         Ok(())
-    }
-
-    fn native_sync(&self, eg: &Egl, display: egl::Display, attrs: &[i32]) -> Result<NativeSync> {
-        let handle = unsafe { (self.create_sync)(display.as_ptr(), NATIVE_FENCE, attrs.as_ptr()) };
-        if handle.is_null() {
-            return Err(egl_error(eg, "create EGL native fence"));
-        }
-        Ok(NativeSync {
-            handle,
-            display,
-            destroy: self.destroy_sync,
-        })
-    }
-}
-
-struct NativeSync {
-    handle: *mut c_void,
-    display: egl::Display,
-    destroy: Destroy,
-}
-
-impl Drop for NativeSync {
-    fn drop(&mut self) {
-        unsafe { (self.destroy)(self.display.as_ptr(), self.handle) };
     }
 }
 

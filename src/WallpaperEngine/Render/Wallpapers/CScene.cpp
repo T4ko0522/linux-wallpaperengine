@@ -50,19 +50,17 @@ bool matchesKind (Evaluation::ObjectKind authored, Evaluation::ObjectKind native
     return authored == native || (native == Kind::Base && (authored == Kind::Light || authored == Kind::Shape));
 }
 
-Evaluation::InputObject snapshotObject (
-    const Object& object, const Scripting::ScriptEngine& script, const Objects::CImage* renderedImage
-) {
+Evaluation::InputObject
+snapshotObject (const Object& object, Evaluation::ObjectKind kind, const CScene& scene, const ScriptEngine& script) {
     Evaluation::InputObject input {
 	.origin = object.origin->value->getVec3 (),
-	.scale = object.groupScale->value->getVec3 (),
-	.angles = object.groupAngles->value->getVec3 (),
-	.visible = object.groupVisible->value->getBool (),
 	.layers = {},
     };
     const auto pausedClock = [&script] (const UserSetting& setting) {
-	return setting.timelineEvents && (setting.timelineEvents->startPaused || !setting.timelineEvents->parentKey.empty ())
-	    ? script.timelineElapsed (*setting.timelineEvents) : std::nullopt;
+	return setting.timelineEvents
+		&& (setting.timelineEvents->startPaused || !setting.timelineEvents->parentKey.empty ())
+	    ? script.timelineElapsed (*setting.timelineEvents)
+	    : std::nullopt;
     };
     const auto* scale = object.groupScale.get ();
     const auto* angles = object.groupAngles.get ();
@@ -70,17 +68,18 @@ Evaluation::InputObject snapshotObject (
     const UserSetting* alpha = nullptr;
     input.originTimelineTime = pausedClock (*object.origin);
     input.scriptWroteOrigin = object.origin->value->wasWrittenByScript ();
-    if (object.is<Image> ()) {
-	const auto* image = object.as<Image> ();
-	scale = image->scale.get ();
-	angles = image->angles.get ();
-	visible = image->visible.get ();
-	alpha = image->alpha.get ();
-	input.scale = image->scale->value->getVec3 ();
-	input.angles = image->angles->value->getVec3 ();
-	input.visible = image->visible->value->getBool ();
-	input.layers.reserve (image->animationLayers.size ());
-	for (const auto& layer : image->animationLayers) {
+    using Kind = Evaluation::ObjectKind;
+    // setEvaluator checks the layout kind against this authored object.
+    if (kind == Kind::Image) {
+	const auto& image = static_cast<const Image&> (object);
+	scale = image.scale.get ();
+	angles = image.angles.get ();
+	visible = image.visible.get ();
+	alpha = image.alpha.get ();
+	const auto* consumer = image.animationLayers.empty () ? nullptr : scene.getObject (object.id);
+	const auto* renderedImage = dynamic_cast<const Objects::CImage*> (consumer);
+	input.layers.reserve (image.animationLayers.size ());
+	for (const auto& layer : image.animationLayers) {
 	    const auto clipId = static_cast<uint32_t> (layer->animation->value->getInt ());
 	    input.layers.push_back (
 		{
@@ -88,28 +87,26 @@ Evaluation::InputObject snapshotObject (
 		    .rate = layer->rate->value->getFloat (),
 		    .blend = layer->blend->value->getFloat (),
 		    .visible = layer->visible->value->getBool (),
-		    .clipTime = renderedImage ? renderedImage->puppetClipTime (input.layers.size (), clipId) : std::nullopt,
+		    .clipTime
+		    = renderedImage ? renderedImage->puppetClipTime (input.layers.size (), clipId) : std::nullopt,
 		}
 	    );
 	}
-    } else if (object.is<Text> ()) {
-	const auto* text = object.as<Text> ();
-	scale = text->scale.get ();
+    } else if (kind == Kind::Text) {
+	const auto& text = static_cast<const Text&> (object);
+	scale = text.scale.get ();
 	angles = nullptr;
-	visible = text->visible.get ();
-	alpha = text->alpha.get ();
-	input.scale = text->scale->value->getVec3 ();
-	input.angles = glm::vec3 (0.0f);
-	input.visible = text->visible->value->getBool ();
-    } else if (object.is<Particle> ()) {
-	const auto* particle = object.as<Particle> ();
-	scale = particle->scale.get ();
-	angles = particle->angles.get ();
-	visible = particle->visible.get ();
-	input.scale = scale->value->getVec3 ();
-	input.angles = angles->value->getVec3 ();
-	input.visible = visible->value->getBool ();
+	visible = text.visible.get ();
+	alpha = text.alpha.get ();
+    } else if (kind == Kind::Particle) {
+	const auto& particle = static_cast<const Particle&> (object);
+	scale = particle.scale.get ();
+	angles = particle.angles.get ();
+	visible = particle.visible.get ();
     }
+    input.scale = scale->value->getVec3 ();
+    input.angles = angles ? angles->value->getVec3 () : glm::vec3 (0.0f);
+    input.visible = visible->value->getBool ();
     input.scaleTimelineTime = pausedClock (*scale);
     input.scriptWroteScale = scale->value->wasWrittenByScript ();
     input.visibilityTimelineTime = pausedClock (*visible);
@@ -255,6 +252,11 @@ CScene::CScene (
     if (m_programs) {
 	m_programs->validateConsumed ();
     }
+    for (auto* object : this->m_objectsByRenderOrder) {
+	if (auto* image = dynamic_cast<Objects::CImage*> (object); image && image->hasPuppetClock ()) {
+	    this->m_puppetClockImages.push_back (image);
+	}
+    }
     rollback.cancel ();
 }
 
@@ -262,6 +264,7 @@ CScene::~CScene () { this->clearObjects (); }
 
 void CScene::clearObjects () {
     // SceneScript destroy hooks can query the scene while layer objects are released.
+    this->m_puppetClockImages.clear ();
     this->m_objectsByRenderOrder.clear ();
     auto objects = std::move (this->m_objects);
 }
@@ -466,10 +469,8 @@ ScriptEngine& CScene::getScriptEngine () const { return *this->m_scriptEngine; }
 
 std::vector<Evaluation::CrossedPuppetEvent> CScene::collectPuppetEvents () {
     std::vector<Evaluation::CrossedPuppetEvent> events;
-    for (const auto& object : m_objectsByRenderOrder) {
-	if (object->is<Objects::CImage> ()) {
-	    object->as<Objects::CImage> ()->collectPuppetEvents (events, 4096);
-	}
+    for (auto* image : this->m_puppetClockImages) {
+	image->collectPuppetEvents (events, 4096);
     }
     return events;
 }
@@ -564,19 +565,21 @@ const Evaluation::FrameObject* CScene::evaluatedObject (const Object& object) co
 
 void CScene::evaluateFrame (uint64_t frame) {
     auto& evaluator = *m_evaluator;
+    const auto& authored = this->getScene ().objects;
+    const auto& layout = evaluator.layout.objects ();
+    const auto& script = this->getScriptEngine ();
     std::vector<Evaluation::InputObject> objects;
-    objects.reserve (evaluator.layout.objects ().size ());
-    for (const auto& object : this->getScene ().objects) {
-	const auto native = m_objects.find (object->id);
-	const auto* image = native != m_objects.end () && native->second->is<Objects::CImage> ()
-	    ? native->second->as<Objects::CImage> () : nullptr;
-	objects.push_back (snapshotObject (*object, this->getScriptEngine (), image));
+    objects.reserve (layout.size ());
+    for (size_t slot = 0; slot < layout.size (); ++slot) {
+	objects.push_back (snapshotObject (*authored[slot], layout[slot].kind, *this, script));
     }
     const Evaluation::FrameKey key { evaluator.layout.identity (), frame, 0 };
     const auto input = Evaluation::encodeInputSnapshot (evaluator.layout, key, this->getTime (), objects);
     const auto output = evaluator.evaluate (input, evaluator.outputBytes);
     auto result = Evaluation::decodeFrame (output, evaluator.layout, key);
-    m_camera->setLayerProjection (result.cameraZoom, result.cameraOrigin, result.cameraOrientation, result.cameraSelected);
+    m_camera->setLayerProjection (
+	result.cameraZoom, result.cameraOrigin, result.cameraOrientation, result.cameraSelected
+    );
     evaluator.frame = std::move (result);
 }
 

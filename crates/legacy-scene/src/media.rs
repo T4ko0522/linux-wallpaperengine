@@ -1,6 +1,6 @@
 //! Thread-affine native MPRIS monitor. D-Bus requests run on its worker.
 use crate::{Frame, Text, raw::StringSlice};
-use std::{ffi::c_void, mem::MaybeUninit, ptr::NonNull, rc::Rc, slice, str};
+use std::{ffi::c_void, mem::MaybeUninit, ptr::NonNull, rc::Rc, slice, str, sync::Arc};
 
 #[derive(Debug, Default, PartialEq)]
 pub struct Snapshot {
@@ -46,26 +46,60 @@ unsafe extern "C" {
     fn lwe_media_monitor_create() -> *mut c_void;
     fn lwe_media_monitor_poll(monitor: *mut c_void, out: *mut RawSnapshot) -> i32;
     fn lwe_media_monitor_destroy(monitor: *mut c_void);
-    fn lwe_audio_activity_create() -> *mut c_void;
+    fn lwe_audio_activity_create_with_wakeup(
+        wake: unsafe extern "C" fn(*const c_void),
+        context: *const c_void,
+    ) -> *mut c_void;
     fn lwe_audio_activity_playing(activity: *const c_void) -> u32;
     fn lwe_audio_activity_destroy(activity: *mut c_void);
 }
 
-pub struct AudioActivity(NonNull<c_void>);
+type AudioWake = Arc<dyn Fn() + Send + Sync>;
+
+pub struct AudioActivity {
+    native: NonNull<c_void>,
+    wake: *mut AudioWake,
+}
 
 impl AudioActivity {
-    pub fn new() -> Option<Self> {
-        NonNull::new(unsafe { lwe_audio_activity_create() }).map(Self)
+    /// Wake the owner after the external playback state changes.
+    /// The callback runs on a worker thread and must not block.
+    pub fn new(wake: AudioWake) -> Option<Self> {
+        unsafe extern "C" fn notify(context: *const c_void) {
+            // SAFETY: The native worker is joined before Rust frees this allocation.
+            let wake = unsafe { &*context.cast::<AudioWake>() };
+            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| wake()))
+            {
+                // Even the panic payload's destructor must not unwind across C.
+                std::mem::forget(payload);
+            }
+        }
+
+        let wake = Box::into_raw(Box::new(wake));
+        // SAFETY: The worker can borrow wake as soon as creation starts.
+        let native = unsafe { lwe_audio_activity_create_with_wakeup(notify, wake.cast()) };
+        match NonNull::new(native) {
+            Some(native) => Some(Self { native, wake }),
+            None => {
+                // SAFETY: A failed constructor has no worker that can access wake.
+                drop(unsafe { Box::from_raw(wake) });
+                None
+            }
+        }
     }
 
     pub fn playing(&self) -> bool {
-        unsafe { lwe_audio_activity_playing(self.0.as_ptr()) != 0 }
+        unsafe { lwe_audio_activity_playing(self.native.as_ptr()) != 0 }
     }
 }
 
 impl Drop for AudioActivity {
     fn drop(&mut self) {
-        unsafe { lwe_audio_activity_destroy(self.0.as_ptr()) }
+        // SAFETY: Destroy joins the worker before the Rust callback is freed.
+        unsafe {
+            lwe_audio_activity_destroy(self.native.as_ptr());
+            drop(Box::from_raw(self.wake));
+        }
     }
 }
 

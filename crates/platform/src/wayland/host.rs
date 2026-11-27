@@ -10,6 +10,7 @@ use std::{
     collections::BTreeMap,
     ffi::c_void,
     marker::PhantomData,
+    os::fd::{AsRawFd, BorrowedFd},
     rc::Rc,
     sync::{
         Arc,
@@ -18,7 +19,10 @@ use std::{
     },
     time::Instant,
 };
-use wayland_client::{Connection, EventQueue, backend::WaylandError};
+use wayland_client::{
+    Connection, EventQueue,
+    backend::{ReadEventsGuard, WaylandError},
+};
 
 /// Resources transferred to the host are released while its context is current,
 /// before EGL surfaces/context are destroyed. Stop audio/scripts/notifications in
@@ -62,6 +66,8 @@ pub struct WaylandHost<R: GpuResources = ()> {
     conn: Connection,
     clock: Instant,
     needs_flush: bool,
+    dispatch_revision: u64,
+    activity_poll: Vec<libc::pollfd>,
     poisoned: bool,
     _thread: PhantomData<Rc<()>>,
 }
@@ -87,6 +93,8 @@ impl<R: GpuResources> WaylandHost<R> {
             conn,
             clock: Instant::now(),
             needs_flush: false,
+            dispatch_revision: 0,
+            activity_poll: Vec::new(),
             poisoned: false,
             _thread: PhantomData,
         })
@@ -105,6 +113,23 @@ impl<R: GpuResources> WaylandHost<R> {
     }
     pub fn advertised_protocols(&self) -> &[(String, u32)] {
         &self.client.advertised
+    }
+    /// Whether the initialized EGL group can import a Web image into a 2D
+    /// texture. The first actual frame still has to pass import and FBO checks.
+    pub fn supports_web_dmabuf(&self) -> bool {
+        !self.poisoned
+            && self
+                .client
+                .advertised
+                .iter()
+                .any(|(name, version)| name == "zwp_linux_dmabuf_v1" && *version >= 3)
+            && self.gpu.as_ref().is_some_and(|gpu| {
+                gpu.binding.as_ref().is_some_and(|binding| {
+                    binding.0.alive.get() && !binding.0.lost.load(Ordering::SeqCst)
+                }) && gpu
+                    .dma_import()
+                    .is_some_and(|import| import.web_device_supported)
+            })
     }
     pub fn outputs(&self) -> Vec<smithay_client_toolkit::output::OutputInfo> {
         self.client.enumerate()
@@ -164,27 +189,124 @@ impl<R: GpuResources> WaylandHost<R> {
     /// Dispatch without waiting for a frame. Integrators should poll the Wayland
     /// fd and FPS deadline, rather than spin this function.
     pub fn poll_events(&mut self) -> Result<Vec<Event>> {
-        if let Err(e) = self.queue.dispatch_pending(&mut self.client) {
-            self.retire_all();
-            return Err(e.into());
-        }
+        self.dispatch_pending()?;
         self.flush()?;
         if let Some(guard) = self.queue.prepare_read() {
-            match guard.read() {
-                Ok(_) => {}
-                Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(e) => {
-                    self.retire_all();
-                    return Err(e.into());
-                }
-            }
+            self.read_events(guard)?;
         }
-        if let Err(e) = self.queue.dispatch_pending(&mut self.client) {
-            self.retire_all();
-            return Err(e.into());
-        }
+        self.dispatch_pending()?;
         self.flush()?;
         Ok(self.drain_events())
+    }
+
+    fn dispatch_pending(&mut self) -> Result<bool> {
+        match self.queue.dispatch_pending(&mut self.client) {
+            Ok(0) => Ok(false),
+            Ok(_) => {
+                self.dispatch_revision = self.dispatch_revision.wrapping_add(1);
+                Ok(true)
+            }
+            Err(error) => {
+                self.retire_all();
+                Err(error.into())
+            }
+        }
+    }
+
+    fn read_events(&mut self, guard: ReadEventsGuard) -> Result<()> {
+        match guard.read() {
+            Ok(_) => Ok(()),
+            Err(WaylandError::Io(e)) if e.kind() == std::io::ErrorKind::WouldBlock => Ok(()),
+            Err(error) => {
+                self.retire_all();
+                Err(error.into())
+            }
+        }
+    }
+
+    /// Includes callbacks (such as a frame callback) that do not emit an Event.
+    pub fn dispatch_revision(&self) -> u64 {
+        self.dispatch_revision
+    }
+
+    pub fn has_pending_program_work(&self) -> bool {
+        self.worker.as_ref().is_some_and(|worker| {
+            !worker.consumed || worker.join.as_ref().is_some_and(|join| !join.is_finished())
+        }) || self
+            .cache
+            .as_ref()
+            .is_some_and(|cache| cache.is_lost() || cache.needs_poll())
+    }
+
+    /// Wait after processing the current Wayland state. Returns whether the
+    /// caller's notification FD was ready; the caller consumes that notification.
+    /// Frame source data stays unread for the owning session to process.
+    pub fn wait_for_activity(
+        &mut self,
+        notification: BorrowedFd<'_>,
+        frame_sources: &[BorrowedFd<'_>],
+        deadline: Option<Instant>,
+    ) -> Result<bool> {
+        self.flush()?;
+        if self.dispatch_pending()? {
+            return Ok(false);
+        }
+        let Some(guard) = self.queue.prepare_read() else {
+            return Ok(false);
+        };
+        let mut events = libc::POLLIN;
+        if self.needs_flush {
+            events |= libc::POLLOUT;
+        }
+        self.activity_poll.clear();
+        self.activity_poll.extend([
+            libc::pollfd {
+                fd: notification.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: guard.connection_fd().as_raw_fd(),
+                events,
+                revents: 0,
+            },
+        ]);
+        self.activity_poll
+            .extend(frame_sources.iter().map(|source| libc::pollfd {
+                fd: source.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            }));
+        let timeout = deadline.map(|deadline| {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            libc::timespec {
+                tv_sec: remaining.as_secs().min(libc::time_t::MAX as u64) as libc::time_t,
+                tv_nsec: remaining.subsec_nanos() as _,
+            }
+        });
+        let timeout = timeout
+            .as_ref()
+            .map_or(std::ptr::null(), std::ptr::from_ref);
+        if unsafe {
+            libc::ppoll(
+                self.activity_poll.as_mut_ptr(),
+                self.activity_poll.len() as _,
+                timeout,
+                std::ptr::null(),
+            )
+        } < 0
+        {
+            let error = std::io::Error::last_os_error();
+            return if error.kind() == std::io::ErrorKind::Interrupted {
+                Ok(false)
+            } else {
+                Err(error.into())
+            };
+        }
+        if self.activity_poll[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            self.read_events(guard)?;
+        }
+        Ok(self.activity_poll[0].revents & libc::POLLIN != 0)
     }
     /// Consume this surface's input independently of other playback owners polling events.
     pub fn take_pointer_input(&mut self, key: OutputKey) -> Vec<super::PointerInput> {
@@ -235,6 +357,13 @@ impl<R: GpuResources> WaylandHost<R> {
             .filter_map(|s| s.gate.deadline())
             .min()
             .map(|due| self.clock + due)
+    }
+    pub fn frame_deadline(&self, key: OutputKey) -> Option<Instant> {
+        let surface = self.client.surfaces.get(&key)?;
+        if surface.retired || surface.snapshot.size.is_none() {
+            return None;
+        }
+        surface.gate.deadline().map(|due| self.clock + due)
     }
     pub fn connection_fd(&self) -> std::os::fd::BorrowedFd<'_> {
         std::os::fd::AsFd::as_fd(&self.conn)
@@ -458,6 +587,21 @@ impl<R: GpuResources> WaylandHost<R> {
         ))?);
         Ok(())
     }
+    /// Inspect metadata for an initialized target in a live group. This does
+    /// not establish a current context or provide proof for GL operations.
+    pub fn configured_resources(&self, key: OutputKey) -> Option<(&R, u64)> {
+        let configured = self.offscreen.get(&key) == Some(&false)
+            || self.drawables.get(&key).is_some_and(|drawable| {
+                self.snapshot(key).and_then(|output| output.size) == Some(drawable.size)
+            });
+        let gpu = self.gpu.as_ref()?;
+        let binding = gpu.binding.as_ref()?;
+        if !configured || !binding.0.alive.get() || binding.0.lost.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some((self.resources.as_ref()?, gpu.generation))
+    }
+
     /// Access resources on their current context without claiming a new frame.
     /// Use for updates, audio controls and post-present notification.
     pub fn access_resources<T>(
@@ -466,6 +610,32 @@ impl<R: GpuResources> WaylandHost<R> {
         operation: impl FnOnce(RenderContext<'_>, Option<&mut R>) -> Result<T>,
     ) -> Result<T> {
         self.current(key)?;
+        self.access_current_resources(operation)
+    }
+
+    /// Access explicit framebuffers in this group. The default framebuffer can
+    /// belong to a different surface, so the operation must not draw into it.
+    pub fn access_framebuffer_resources<T>(
+        &mut self,
+        key: OutputKey,
+        operation: impl FnOnce(RenderContext<'_>, Option<&mut R>) -> Result<T>,
+    ) -> Result<T> {
+        let already_current = self.configured_resources(key).is_some()
+            && self
+                .gpu
+                .as_ref()
+                .and_then(|gpu| gpu.binding.as_ref())
+                .is_some_and(|binding| binding.validate_current().is_ok());
+        if !already_current {
+            self.current(key)?;
+        }
+        self.access_current_resources(operation)
+    }
+
+    fn access_current_resources<T>(
+        &mut self,
+        operation: impl FnOnce(RenderContext<'_>, Option<&mut R>) -> Result<T>,
+    ) -> Result<T> {
         operation(
             RenderContext::new(self.gpu.as_ref().unwrap(), &self.program_gpu_budget),
             self.resources.as_mut(),
@@ -503,18 +673,30 @@ impl<R: GpuResources> WaylandHost<R> {
     }
     /// False means frame callback or FPS deadline has not allowed another present.
     pub fn present(&mut self, key: OutputKey) -> Result<bool> {
-        Ok(self.submit_frame(key, false)?.is_some())
+        Ok(self.present_frame(key, Instant::now(), false)?.is_some())
     }
     /// Request feedback for the commit made by this EGL swap. `None` means
     /// the pacing gate did not allow a swap. A successful submission is not
     /// evidence of display. Poll events and drain feedback separately.
     pub fn present_with_feedback(&mut self, key: OutputKey) -> Result<Option<FrameSubmission>> {
-        self.submit_frame(key, true)
+        self.present_frame(key, Instant::now(), true)
     }
     pub fn take_presentation_feedback(&mut self) -> PresentationBatch {
         self.client.presentation.take()
     }
-    fn submit_frame(&mut self, key: OutputKey, feedback: bool) -> Result<Option<FrameSubmission>> {
+    /// Submit a frame started when the output was ready. Start the next FPS
+    /// interval at `started` so drawing counts towards it. The frame callback
+    /// must still complete before the output is ready again.
+    pub fn present_frame(
+        &mut self,
+        key: OutputKey,
+        started: Instant,
+        feedback: bool,
+    ) -> Result<Option<FrameSubmission>> {
+        let started = started
+            .checked_duration_since(self.clock)
+            .filter(|&started| started <= self.clock.elapsed())
+            .ok_or("frame must start between connecting and submitting")?;
         if !self
             .client
             .surfaces
@@ -522,7 +704,7 @@ impl<R: GpuResources> WaylandHost<R> {
             .filter(|s| !s.retired)
             .ok_or("output retired")?
             .gate
-            .ready(self.clock.elapsed())
+            .ready(started)
         {
             return Ok(None);
         }
@@ -538,7 +720,7 @@ impl<R: GpuResources> WaylandHost<R> {
         s.layer
             .wl_surface()
             .set_buffer_scale(configured.unwrap().scale);
-        let token = s.gate.present(self.clock.elapsed()).unwrap();
+        let token = s.gate.present(started).unwrap();
         s.pending_callback = Some(
             s.layer
                 .wl_surface()
@@ -803,6 +985,9 @@ impl<R: GpuResources> WaylandHost<R> {
             }
         }
         let gpu = self.gpu.as_ref().ok_or("no GPU generation")?;
+        if self.cache.as_ref().is_some_and(|cache| !cache.needs_poll()) {
+            return Ok(());
+        }
         if let Err(error) = gpu.current(None) {
             if error.is::<super::ContextLost>() {
                 self.retire_all();
@@ -1004,6 +1189,9 @@ impl<'a> RenderContext<'a> {
     pub(crate) fn egl(&self) -> (&crate::Egl, crate::egl::Display) {
         (&self.gpu.eg, self.gpu.display)
     }
+    pub(super) fn dma_import(&self) -> Option<&super::dma_copy::DmaImport> {
+        self.gpu.dma_import()
+    }
     pub fn resolve(&self, name: &std::ffi::CStr) -> *mut c_void {
         name.to_str()
             .ok()
@@ -1061,6 +1249,125 @@ mod desktop_tests {
             host.poll_events()?;
             std::thread::sleep(Duration::from_millis(2));
         }
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires an isolated Wayland output"]
+    fn accessing_framebuffers_keeps_the_current_drawable() -> Result<()> {
+        let mut host = WaylandHost::<()>::connect(30)?;
+        let key = host.open_smoke(&std::env::var("LWE_SCENE_OUTPUT")?, (48, 32))?;
+        configured(&mut host, key)?;
+        host.install_resources(key, |_| Ok(()))?;
+        let egl = host.gpu.as_ref().unwrap().eg.clone();
+        let drawable = egl.get_current_surface(crate::egl::DRAW).unwrap();
+        let cleanup = host
+            .access_group_resources(|proof, _| {
+                proof.binding().validate(&proof)?;
+                Ok(egl.get_current_surface(crate::egl::DRAW).unwrap())
+            })?
+            .unwrap();
+        assert_ne!(cleanup, drawable);
+        host.access_framebuffer_resources(key, |proof, resources| {
+            proof.binding().validate(&proof)?;
+            assert!(resources.is_some());
+            assert_eq!(egl.get_current_surface(crate::egl::DRAW), Some(cleanup));
+            Ok(())
+        })?;
+        host.access_resources(key, |_, _| {
+            assert_eq!(egl.get_current_surface(crate::egl::DRAW), Some(drawable));
+            Ok(())
+        })?;
+        host.gpu.as_ref().unwrap().unbind()?;
+        host.access_framebuffer_resources(key, |proof, _| {
+            proof.binding().validate(&proof)?;
+            assert_eq!(egl.get_current_surface(crate::egl::DRAW), Some(drawable));
+            Ok(())
+        })?;
+        host.close(key);
+        assert!(
+            host.access_framebuffer_resources(key, |_, _| Ok(()))
+                .is_err()
+        );
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires an isolated Wayland output"]
+    fn idle_program_poll_keeps_the_drawable_bound_and_collects_when_needed() -> Result<()> {
+        use crate::gpu_cache::{CacheLimits, ProgramArtifact};
+        use wallpaperengine_resources::Budget;
+
+        let mut host = WaylandHost::<()>::connect(30)?;
+        let gpu_budget = Budget::default();
+        host.set_program_gpu_budget(gpu_budget.clone())?;
+        let key = host.open_smoke(&std::env::var("LWE_SCENE_OUTPUT")?, (48, 32))?;
+        configured(&mut host, key)?;
+        host.render(key, |_, _, _| Ok(()))?;
+        let cpu = Budget::default();
+        let artifact = ProgramArtifact::new(
+            &cpu,
+            "idle-collection".into(),
+            "#version 330 core\nvoid main(){gl_Position=vec4(0);}".into(),
+            "#version 330 core\nout vec4 color;void main(){color=vec4(1);}".into(),
+            "{}".into(),
+            vec!["color".into()],
+            cpu.reserve(1 << 20)?,
+        )?;
+        let request = host.request_program(artifact)?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let lease = loop {
+            host.poll_program_cache()?;
+            if let Some(result) = request.poll() {
+                break result?;
+            }
+            assert!(Instant::now() < deadline, "program worker did not finish");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        host.render(key, |_, _, _| Ok(()))?;
+        let egl = host.gpu.as_ref().unwrap().eg.clone();
+        let draw = egl.get_current_surface(crate::egl::DRAW).unwrap();
+        assert_eq!(Some(draw), Some(host.drawables[&key].surface));
+        host.poll_program_cache()?;
+        assert_eq!(egl.get_current_surface(crate::egl::DRAW), Some(draw));
+
+        assert!(gpu_budget.used() > 0);
+        drop(lease);
+        host.poll_program_cache()?;
+        assert_eq!(gpu_budget.used(), 0);
+        assert_eq!(host.program_cache_stats().unused_programs, 1);
+        host.configure_program_cache(CacheLimits {
+            unused_programs: 0,
+            ..Default::default()
+        })?;
+        host.poll_program_cache()?;
+        assert_eq!(host.program_cache_stats().unused_programs, 0);
+        Ok(())
+    }
+    #[test]
+    #[ignore = "requires an isolated Wayland output"]
+    fn paced_frame_counts_rendering_towards_the_next_deadline() -> Result<()> {
+        let mut host = WaylandHost::<()>::connect(30)?;
+        let key = host.open_smoke(&std::env::var("LWE_SCENE_OUTPUT")?, (48, 32))?;
+        configured(&mut host, key)?;
+        let started = Instant::now();
+        host.render(key, |gl, _, _| {
+            unsafe { gl.clear(glow::COLOR_BUFFER_BIT) };
+            Ok(())
+        })?;
+        assert!(host.present_frame(key, started, false)?.is_some());
+        assert_eq!(host.next_frame_deadline(), None);
+        assert_eq!(host.frame_deadline(key), None);
+
+        let until = Instant::now() + Duration::from_secs(3);
+        let deadline = loop {
+            host.poll_events()?;
+            if let Some(deadline) = host.next_frame_deadline() {
+                break deadline;
+            }
+            assert!(Instant::now() < until, "missing frame callback");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(deadline, started + Duration::from_nanos(33_333_333));
+        assert_eq!(host.frame_deadline(key), Some(deadline));
         Ok(())
     }
     #[test]
@@ -1419,7 +1726,9 @@ mod desktop_tests {
         let name = host.outputs().into_iter().find_map(|o| o.name).unwrap();
         let key = host.open_smoke(&name, (16, 16))?;
         configured(&mut host, key)?;
+        host.install_resources(key, |_| Ok(()))?;
         let binding = host.render(key, |proof, _, _| Ok(proof.binding()))?;
+        assert!(host.configured_resources(key).is_some());
         let lost = binding.0.lost.clone();
         let native = binding.0.native.clone();
         std::thread::spawn(move || {
@@ -1439,6 +1748,7 @@ mod desktop_tests {
         .join()
         .unwrap();
         assert!(binding.validate_current().is_err());
+        assert!(host.configured_resources(key).is_none());
         assert!(
             host.render::<()>(key, |_, _, _| panic!("invalid group must not render"))
                 .unwrap_err()

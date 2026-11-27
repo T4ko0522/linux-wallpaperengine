@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -211,6 +212,7 @@ enum class ObjectKind : uint8_t {
 struct PuppetLayout {
     uint32_t vertexCount;
     Sha256Digest mdlSha256;
+    std::shared_ptr<const std::vector<glm::vec3>> cliplessPositions;
 };
 
 struct ObjectLayout {
@@ -243,6 +245,11 @@ struct FrameObject {
     bool visible;
     std::vector<glm::vec3> positions;
     float alpha = 1.0f;
+    std::shared_ptr<const std::vector<glm::vec3>> cliplessPositions;
+
+    [[nodiscard]] std::span<const glm::vec3> puppetPositions () const {
+	return cliplessPositions ? *cliplessPositions : positions;
+    }
 };
 
 struct EvaluatedFrame {

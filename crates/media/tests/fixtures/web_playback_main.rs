@@ -13,9 +13,9 @@ use std::{
 use wallpaperengine_media::{
     audio_runtime::{AudioClient, AudioRuntime},
     web::{
-        AudioGain, Extent, ImagePool, Playback, PlaybackAudio, PlaybackAudioState, PlaybackFailure,
-        PlaybackFrame, PlaybackReceipt, RequestIdentity, SessionConfig, SharedBudget, StopProgress,
-        StopReason,
+        AudioGain, Extent, Frame, FrameUpdate, ImagePool, Playback, PlaybackAudio,
+        PlaybackAudioState, PlaybackFailure, PlaybackFrame, PlaybackReceipt, RequestIdentity,
+        SessionConfig, SharedBudget, StopProgress, StopReason,
     },
 };
 
@@ -67,7 +67,7 @@ fn status(p: &Playback) -> wallpaperengine_media::web::PlaybackStatus {
 fn frame(p: &mut Playback, accept: impl Fn(&PlaybackFrame) -> bool) -> PlaybackFrame {
     let end = deadline(20);
     loop {
-        if let Some(f) = p.latest_frame().unwrap_or(None) {
+        if let Some(f) = p.latest_frame(None).unwrap_or(None) {
             if accept(&f) {
                 return f;
             }
@@ -80,6 +80,12 @@ fn frame(p: &mut Playback, accept: impl Fn(&PlaybackFrame) -> bool) -> PlaybackF
         check_time(end, "frame");
         pause();
     }
+}
+fn full(frame: &PlaybackFrame) -> &Frame {
+    let FrameUpdate::Full(frame) = &frame.frame else {
+        panic!("no upload base was supplied");
+    };
+    frame
 }
 fn finish(r: &PlaybackReceipt) {
     let end = deadline(20);
@@ -197,12 +203,12 @@ fn exercise(client: AudioClient, mode: &str) {
         PlaybackAudio::Enabled(client.clone()),
     );
     let held = frame(&mut still, |f| {
-        f.frame.pixels().get(0..4) == Some(&[180, 120, 60, 255])
+        full(f).pixels().get(0..4) == Some(&[180, 120, 60, 255])
     });
     assert_eq!(held.request.get(), 11);
     let mut other_session = start(16, "static", &budget, PlaybackAudio::Silent);
     let other_frame = frame(&mut other_session, |f| {
-        f.frame.pixels().get(0..4) == Some(&[180, 120, 60, 255])
+        full(f).pixels().get(0..4) == Some(&[180, 120, 60, 255])
     });
     assert_eq!(budget.sessions(), 2);
     let created_children: BTreeSet<_> =
@@ -216,10 +222,10 @@ fn exercise(client: AudioClient, mode: &str) {
     maintain(&still, Duration::from_secs(3));
     let epoch = resize(&mut still, Extent::new(64, 64).unwrap());
     let resized = frame(&mut still, |f| {
-        f.resize_epoch == epoch && f.frame.extent() == Extent::new(64, 64).unwrap()
+        f.resize_epoch == epoch && full(f).extent() == Extent::new(64, 64).unwrap()
     });
     assert_eq!(
-        resized.frame.pixels().get(0..4),
+        full(&resized).pixels().get(0..4),
         Some(&[180, 120, 60, 255][..])
     );
     drop(resized);
@@ -232,7 +238,7 @@ fn exercise(client: AudioClient, mode: &str) {
         "held snapshot must delay cleanup"
     );
     assert_eq!(
-        held.frame.pixels().get(0..4),
+        full(&held).pixels().get(0..4),
         Some(&[180, 120, 60, 255][..])
     );
     drop(held);
@@ -245,7 +251,7 @@ fn exercise(client: AudioClient, mode: &str) {
     );
     assert!(budget.cpu_used() > unrelated);
     assert_eq!(
-        other_frame.frame.pixels().get(0..4),
+        full(&other_frame).pixels().get(0..4),
         Some(&[180, 120, 60, 255][..])
     );
     assert!(other_session.stop_receipt().failure().is_none());
@@ -262,17 +268,17 @@ fn exercise(client: AudioClient, mode: &str) {
     let mut moving = start(12, "animated", &budget, PlaybackAudio::Silent);
     let first = frame(&mut moving, |f| {
         [Some(&[60, 30, 210, 255][..]), Some(&[60, 210, 30, 255][..])]
-            .contains(&f.frame.pixels().get(0..4))
+            .contains(&full(f).pixels().get(0..4))
     });
-    let color = first.frame.pixels()[0..4].to_vec();
-    let number = first.frame.number();
+    let color = full(&first).pixels()[0..4].to_vec();
+    let number = first.frame.id().number;
     drop(first);
     let later = frame(&mut moving, |f| {
-        f.frame.number() > number && f.frame.pixels()[0..4] != color
+        f.frame.id().number > number && full(f).pixels()[0..4] != color
     });
     println!(
         "animated color changed with frame numbers {number} -> {}",
-        later.frame.number()
+        later.frame.id().number
     );
     drop(later);
     let receipt = moving.stop();

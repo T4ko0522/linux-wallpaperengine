@@ -156,7 +156,7 @@ lwe_status lwe_project_structure_create (const lwe_scene_plan_options* options, 
 lwe_status lwe_scene_plan_copy_structure (
     const lwe_scene_plan* plan, char* buffer, size_t capacity, size_t* required
 );
-/* CPU-only preparation with a mandatory LWMP v1 through v22 asset packet. The
+/* CPU-only preparation with a mandatory LWMP v1 through v23 asset packet. The
  * packet is borrowed for the call. The host must derive each mesh and its
  * source digest from the same verified MDL. Native checks structure and
  * authored references without opening the MDL. Imported meshes need external
@@ -394,11 +394,11 @@ lwe_status lwe_scene_attach_managed_audio_v1 (
  * are live. The host owns context, FBO and presentation.
  * GL state is clobbered; see docs/SCENE_ABI.md for the complete contract. */
 lwe_status lwe_scene_create (const lwe_scene_options* options, lwe_scene** out_scene);
-/* Synchronous, owner-thread CPU evaluation. Input is LWET v5 kind 3;
- * output must be an exact LWET v2 kind 2 packet for that input frame.
+/* Synchronous, owner-thread CPU evaluation. Input is LWET v7 kind 3;
+ * output must be an exact LWET v7 kind 2 packet for that input frame.
  * Buffers belong to native and are valid only during the callback. No callback
  * may retain buffers, throw/unwind, or reenter any API on the same session. */
-#define LWE_SCENE_EVALUATOR_VERSION 6u
+#define LWE_SCENE_EVALUATOR_VERSION 7u
 typedef lwe_status (*lwe_scene_evaluate_callback) (
     void* userdata, const uint8_t* input, size_t input_size, uint8_t* output, size_t output_capacity,
     size_t* output_size
@@ -412,11 +412,11 @@ typedef struct lwe_scene_evaluator_v1 {
     lwe_scene_evaluate_callback evaluate;
     void* userdata;
 } lwe_scene_evaluator_v1;
-/* Install once, before the first render. Copies and validates the LWET v1 asset
+/* Install once, before the first render. Copies and validates the LWET v2 asset
  * layout against the parsed scene. Callback/userdata must remain valid until
  * stop/destroy. Initial resource setup is unchanged; subsequent Image/Text
  * frames consume external transforms/poses without legacy per-frame evaluation.
- * Text script writes trigger a new evaluation revision before consumption.
+ * Evaluation runs once at revision zero after SceneScript updates.
  * Callback failure makes that frame non-retryable; a new update may recover.
  * There is no fallback to legacy evaluation after installation. */
 lwe_status lwe_scene_set_evaluator_v1 (lwe_scene* scene, const lwe_scene_evaluator_v1* evaluator);

@@ -1,4 +1,8 @@
-use super::{OwnedVideo, compositor::Target};
+use super::{
+    OwnedVideo,
+    compositor::{Target, TextureView},
+};
+use std::time::Instant;
 use wallpaperengine_platform::{
     Result,
     wayland::{BufferSize, RenderContext},
@@ -14,14 +18,35 @@ pub(super) struct Playback {
     pub muted: bool,
 }
 
+impl Playback {
+    fn audio(&self) -> (u8, f32, bool) {
+        (self.volume, self.gain, self.muted)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct VideoUpdate {
+    pub frame_revision: Option<u64>,
+    pub needs_present: bool,
+    pub wait: Option<VideoWait>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum VideoWait {
+    Notification,
+    Frame(Instant),
+    Presentation,
+}
+
 pub(super) struct VideoSlot {
     video: OwnedVideo,
-    target: Option<Target>,
+    resized_frame: Option<Target>,
+    frame_size: Option<BufferSize>,
+    frame_revision: u64,
     audio: Option<(u8, f32, bool)>,
     playing: bool,
     displayed: bool,
     awaiting_swap: bool,
-    prepared_aspect: Option<f32>,
     texture_aspect: Option<f32>,
     presentation: PresentationOptions,
 }
@@ -30,15 +55,57 @@ impl VideoSlot {
     pub fn new(video: OwnedVideo, presentation: PresentationOptions) -> Self {
         Self {
             video,
-            target: None,
+            resized_frame: None,
+            frame_size: None,
+            frame_revision: 0,
             audio: None,
             playing: false,
             displayed: false,
             awaiting_swap: false,
-            prepared_aspect: None,
             texture_aspect: None,
             presentation,
         }
+    }
+
+    fn should_play(&self, playback: &Playback) -> bool {
+        (self.displayed || playback.visible) && !playback.paused
+    }
+
+    pub(super) fn idle_update(
+        &self,
+        generation: u64,
+        size: BufferSize,
+        playback: &Playback,
+    ) -> Option<VideoUpdate> {
+        (self.current_size(size)
+            && self.video.can_skip_update(generation)
+            && self.playing == self.should_play(playback)
+            && (self.audio == Some(playback.audio()) || !self.video.controls_idle()))
+        .then(|| VideoUpdate {
+            frame_revision: Some(self.frame_revision),
+            needs_present: self.awaiting_swap,
+            wait: self.wait_hint(generation, size, None),
+        })
+    }
+
+    fn wait_hint(
+        &self,
+        generation: u64,
+        size: BufferSize,
+        frame_deadline: Option<Instant>,
+    ) -> Option<VideoWait> {
+        if !self.current_size(size) || !self.video.controls_idle() {
+            return None;
+        }
+        if self.awaiting_swap {
+            return Some(VideoWait::Presentation);
+        }
+        if let Some(deadline) = frame_deadline {
+            return Some(VideoWait::Frame(deadline));
+        }
+        self.video
+            .can_skip_update(generation)
+            .then_some(VideoWait::Notification)
     }
 
     pub fn update(
@@ -47,35 +114,44 @@ impl VideoSlot {
         size: BufferSize,
         playback: Playback,
         budget: &Budget,
-    ) -> Result<bool> {
+    ) -> Result<VideoUpdate> {
         let requested = self.update_controls(proof, playback)?;
         let aspect = self.video.video_aspect();
         if self.presentation.scaling != Scaling::Stretch && aspect.is_none() {
-            return Ok(false);
+            return Ok(VideoUpdate::default());
         }
         let resize = !self.current_size(size);
+        let mut frame_deadline = None;
         let result = if self.awaiting_swap {
             if resize {
                 // Reuse the retained Complete image across a resize while
                 // this submission still owns the native presentation credit.
-                self.copy_frame(proof, size, budget)
+                self.resize_frame(proof, size, budget).map(|()| {
+                    self.frame_revision += 1;
+                })
             } else {
                 Ok(())
             }
         } else {
             (|| {
-                if (requested || resize)
-                    && self
+                if requested || resize {
+                    let now = Instant::now();
+                    if let Some(delay) = self
                         .video
                         .next_frame_delay(proof)?
-                        .is_none_or(|delay| delay.is_zero())
-                    && self
+                        .filter(|delay| !delay.is_zero())
+                    {
+                        frame_deadline = now.checked_add(delay);
+                    } else if self
                         .video
                         .prepare_frame(proof, size.pixels.0, size.pixels.1, true)?
-                {
-                    self.awaiting_swap = true;
-                    self.prepared_aspect = aspect;
-                    self.copy_frame(proof, size, budget)?;
+                    {
+                        self.awaiting_swap = true;
+                        self.texture_aspect = aspect;
+                        self.frame_size = Some(size);
+                        self.frame_revision += 1;
+                        self.replace_resized_frame(proof, None);
+                    }
                 }
                 Ok(())
             })()
@@ -85,7 +161,11 @@ impl VideoSlot {
         {
             return Err(error);
         }
-        Ok(self.target.is_some())
+        Ok(VideoUpdate {
+            frame_revision: self.frame_size.map(|_| self.frame_revision),
+            needs_present: self.awaiting_swap || resize,
+            wait: self.wait_hint(self.video.generation(), size, frame_deadline),
+        })
     }
 
     /// Poll control replies and apply the latest gain without taking a new
@@ -96,7 +176,7 @@ impl VideoSlot {
         playback: Playback,
     ) -> Result<bool> {
         let requested = self.video.update(proof)?;
-        let audio = (playback.volume, playback.gain, playback.muted);
+        let audio = playback.audio();
         if self.audio != Some(audio) && self.video.controls_idle() {
             self.video.set_audio(
                 proof,
@@ -106,7 +186,7 @@ impl VideoSlot {
             )?;
             self.audio = Some(audio);
         }
-        let playing = (self.displayed || playback.visible) && !playback.paused;
+        let playing = self.should_play(&playback);
         if playing != self.playing {
             if playing {
                 self.video.play(proof)?;
@@ -122,23 +202,30 @@ impl VideoSlot {
         self.audio == Some((volume, gain, muted)) && self.video.controls_idle()
     }
 
-    fn copy_frame(
+    fn resize_frame(
         &mut self,
         proof: &RenderContext<'_>,
         size: BufferSize,
         budget: &Budget,
     ) -> Result<()> {
-        let next = if self.current_size(size) {
-            None
-        } else {
-            Some(Target::with_clamp(
-                proof,
-                size,
-                budget,
-                self.presentation.clamp,
-            )?)
-        };
-        let target = next.as_ref().or(self.target.as_ref()).unwrap();
+        // A logical-size change with the same pixel extent can reuse the texture.
+        if self
+            .texture()
+            .is_some_and(|image| image.pixels == size.pixels)
+        {
+            self.frame_size = Some(size);
+            return Ok(());
+        }
+        if self
+            .video
+            .texture()
+            .is_some_and(|image| image.pixels == size.pixels)
+        {
+            self.replace_resized_frame(proof, None);
+            self.frame_size = Some(size);
+            return Ok(());
+        }
+        let target = Target::with_clamp(proof, size, budget, self.presentation.clamp)?;
         let copied = unsafe {
             self.video.copy_fbo(
                 proof,
@@ -149,26 +236,19 @@ impl VideoSlot {
                 true,
             )
         };
-        if matches!(copied, Ok(true)) {
-            self.texture_aspect = self.prepared_aspect;
+        if !matches!(copied, Ok(true)) {
+            target.release(proof);
+            copied?;
+            return Err("Complete video image was unavailable".into());
         }
-        match (next, copied) {
-            (Some(next), Ok(true)) => {
-                if let Some(old) = self.target.replace(next) {
-                    old.release(proof);
-                }
-                Ok(())
-            }
-            (next, result) => {
-                if let Some(next) = next {
-                    next.release(proof);
-                }
-                if result? {
-                    Ok(())
-                } else {
-                    Err("Complete video image was unavailable".into())
-                }
-            }
+        self.replace_resized_frame(proof, Some(target));
+        self.frame_size = Some(size);
+        Ok(())
+    }
+
+    fn replace_resized_frame(&mut self, proof: &RenderContext<'_>, target: Option<Target>) {
+        if let Some(old) = std::mem::replace(&mut self.resized_frame, target) {
+            old.release(proof);
         }
     }
 
@@ -182,17 +262,19 @@ impl VideoSlot {
     }
 
     pub fn current_size(&self, size: BufferSize) -> bool {
-        self.target
-            .as_ref()
-            .is_some_and(|target| target.size() == size)
+        self.frame_size == Some(size)
     }
 
-    pub fn texture(&self) -> Option<&super::compositor::Texture> {
-        self.target.as_ref().map(Target::texture)
+    pub fn texture(&self) -> Option<TextureView<'_>> {
+        if let Some(target) = &self.resized_frame {
+            Some(target.texture().view())
+        } else {
+            self.video.texture()
+        }
     }
 
     pub fn target_size(&self) -> Option<BufferSize> {
-        self.target.as_ref().map(Target::size)
+        self.frame_size
     }
 
     pub fn uv_scale(&self, canvas: BufferSize) -> [f32; 2] {
@@ -205,9 +287,7 @@ impl VideoSlot {
         self.video
             .stop(proof)
             .expect("release Video renderer on its current context");
-        if let Some(target) = self.target.take() {
-            target.release(proof);
-        }
+        self.replace_resized_frame(proof, None);
     }
 }
 

@@ -24,6 +24,9 @@ using namespace WallpaperEngine::Render::Utils;
 using namespace WallpaperEngine::Data::Model;
 
 namespace {
+constexpr uint32_t verticesPerQuad = 4;
+constexpr std::array<uint32_t, 6> quadIndices { 0, 1, 2, 2, 3, 0 };
+
 float sampleInitializerRange (float unit, float min, float max) {
     if (max < min) {
 	std::swap (min, max);
@@ -155,21 +158,14 @@ CParticle::CParticle (
 
     m_particles.resize (m_maxParticles);
 
-    // Calculate buffer sizes based on renderer type
+    // Each sprite or rope sub-segment contributes one quad.
     if (m_useRopeRenderer) {
 	// Rope: connects N particles with (N-1) segments, each subdivided into sub-segments
-	const int subdivision = std::max (1, m_ropeSubdivision);
-	const int maxSubSegments = std::max (1, static_cast<int> (m_maxParticles - 1)) * subdivision;
-	m_vertices.resize (maxSubSegments * 4 * ROPE_FLOATS_PER_VERTEX);
-	m_indices.resize (maxSubSegments * 6);
+	const size_t subdivision = std::max (1, m_ropeSubdivision);
+	const size_t maxSubSegments = std::max (1u, m_maxParticles - 1) * subdivision;
+	m_vertices.resize (maxSubSegments * verticesPerQuad * ROPE_FLOATS_PER_VERTEX);
     } else {
-	// Trail particles: (N+1) * 2 vertices for ribbon strip, N * 6 indices for N quads
-	// Normal particles: 4 vertices, 6 indices
-	const int verticesPerParticle = 4;
-	const int indicesPerParticle = 6;
-
-	m_vertices.resize (m_maxParticles * verticesPerParticle * SPRITE_FLOATS_PER_VERTEX);
-	m_indices.resize (m_maxParticles * indicesPerParticle);
+	m_vertices.resize (static_cast<size_t> (m_maxParticles) * verticesPerQuad * SPRITE_FLOATS_PER_VERTEX);
     }
 }
 
@@ -187,7 +183,6 @@ CParticle::~CParticle () {
     }
 
     m_vertices.clear ();
-    m_indices.clear ();
 }
 
 void CParticle::setup () {
@@ -2360,10 +2355,35 @@ void CParticle::setupGeometryCallbacks () {
 	    glBindVertexArray (m_vao);
 	},
 	// Draw geometry: indexed rendering
-	[this] () { glDrawElements (GL_TRIANGLES, m_activeIndexCount, GL_UNSIGNED_INT, nullptr); },
+	[this] () { drawQuads (); },
 	// Cleanup: restore previous VAO
 	[this] () { glBindVertexArray (m_prevVAO); }
     );
+}
+
+void CParticle::drawQuads () {
+    if (m_activeQuadCount > m_indexQuadCapacity) {
+	const auto floatsPerVertex = m_useRopeRenderer ? ROPE_FLOATS_PER_VERTEX : SPRITE_FLOATS_PER_VERTEX;
+	const auto maxQuads = m_vertices.size () / (verticesPerQuad * floatsPerVertex);
+	const auto capacity = std::max (m_activeQuadCount, std::min (maxQuads, m_indexQuadCapacity * 2));
+	std::vector<uint32_t> indices (capacity * quadIndices.size ());
+	for (size_t quad = 0; quad < capacity; ++quad) {
+	    const auto firstVertex = static_cast<uint32_t> (quad * verticesPerQuad);
+	    std::ranges::transform (quadIndices, indices.begin () + quad * quadIndices.size (),
+		[firstVertex] (uint32_t offset) { return firstVertex + offset; });
+	}
+	// The geometry callback has already bound this particle's VAO and element buffer.
+	const auto bytes = static_cast<GLsizeiptr> (indices.size () * sizeof (uint32_t));
+	glBufferData (GL_ELEMENT_ARRAY_BUFFER, bytes, indices.data (), GL_STATIC_DRAW);
+	GLint64 allocatedBytes = 0;
+	glGetBufferParameteri64v (GL_ELEMENT_ARRAY_BUFFER, GL_BUFFER_SIZE, &allocatedBytes);
+	if (allocatedBytes != bytes) {
+	    return;
+	}
+	m_indexQuadCapacity = capacity;
+    }
+
+    glDrawElements (GL_TRIANGLES, static_cast<GLsizei> (m_activeQuadCount * quadIndices.size ()), GL_UNSIGNED_INT, nullptr);
 }
 
 void CParticle::setupParticleUniforms () {
@@ -2511,7 +2531,6 @@ void CParticle::renderSprites () {
     // a_Position(3) + a_TexCoordVec4(uv.x, uv.y, rotZ, size)(4) + a_Color(4)
     //   + a_TexCoordVec4C1(vel.x, vel.y, vel.z, lifetime)(4) + a_TexCoordC2(rotX, rotY)(2) = 17 floats
     uint32_t vertexIndex = 0;
-    uint32_t indexOffset = 0;
 
     for (uint32_t i = 0; i < m_particleCount; i++) {
 	const auto& p = m_particles[i];
@@ -2557,23 +2576,14 @@ void CParticle::renderSprites () {
 	};
 
 	// 4 vertices for quad corners
-	uint32_t baseVertex = vertexIndex;
 	addVertex (0.0f, 1.0f); // 0: Bottom-left
 	addVertex (1.0f, 1.0f); // 1: Bottom-right
 	addVertex (1.0f, 0.0f); // 2: Top-right
 	addVertex (0.0f, 0.0f); // 3: Top-left
-
-	// 6 indices forming 2 triangles
-	m_indices[indexOffset++] = baseVertex + 0;
-	m_indices[indexOffset++] = baseVertex + 1;
-	m_indices[indexOffset++] = baseVertex + 2;
-	m_indices[indexOffset++] = baseVertex + 2;
-	m_indices[indexOffset++] = baseVertex + 3;
-	m_indices[indexOffset++] = baseVertex + 0;
     }
 
-    m_activeIndexCount = static_cast<GLsizei> (indexOffset);
-    if (m_activeIndexCount == 0) {
+    m_activeQuadCount = vertexIndex / verticesPerQuad;
+    if (m_activeQuadCount == 0) {
 	return;
     }
 
@@ -2584,17 +2594,11 @@ void CParticle::renderSprites () {
     glPushDebugGroup (GL_DEBUG_SOURCE_APPLICATION, 0, -1, str.c_str ());
 #endif
 
-    // Upload vertex and index data
+    // Upload the current vertices.
     glBindBuffer (GL_ARRAY_BUFFER, m_vbo);
     glBufferData (
 	GL_ARRAY_BUFFER, static_cast<GLsizeiptr> (vertexIndex * SPRITE_FLOATS_PER_VERTEX * sizeof (float)),
 	m_vertices.data (), GL_DYNAMIC_DRAW
-    );
-
-    glBindBuffer (GL_ELEMENT_ARRAY_BUFFER, m_ebo);
-    glBufferData (
-	GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr> (indexOffset * sizeof (uint32_t)), m_indices.data (),
-	GL_DYNAMIC_DRAW
     );
 
     // Update matrices and uniform data
@@ -2699,7 +2703,6 @@ void CParticle::renderRope () {
     // in sub-segment units so each sub-segment quad gets the correct UV slice.
     // UV scale divides the effective length, making UVs exceed [0,1] → texture repeats.
     uint32_t vertexIndex = 0;
-    uint32_t indexOffset = 0;
     const uint32_t totalSubSegments = totalPoints - 1;
     const float uvScale = (m_ropeUVScale > 0.0f) ? m_ropeUVScale : 1.0f;
     const float trailLength = static_cast<float> (totalSubSegments) / uvScale + 1.0f;
@@ -2794,25 +2797,13 @@ void CParticle::renderRope () {
 	};
 
 	// Quad: 4 vertices (left/right at start/end of segment)
-	uint32_t baseVertex = vertexIndex;
 	addRopeVertex (0.0f, 0.0f); // left at start
 	addRopeVertex (1.0f, 0.0f); // right at start
 	addRopeVertex (1.0f, 1.0f); // right at end
 	addRopeVertex (0.0f, 1.0f); // left at end
-
-	// 2 triangles
-	m_indices[indexOffset++] = baseVertex + 0;
-	m_indices[indexOffset++] = baseVertex + 1;
-	m_indices[indexOffset++] = baseVertex + 2;
-	m_indices[indexOffset++] = baseVertex + 2;
-	m_indices[indexOffset++] = baseVertex + 3;
-	m_indices[indexOffset++] = baseVertex + 0;
     }
 
-    m_activeIndexCount = static_cast<GLsizei> (indexOffset);
-    if (m_activeIndexCount == 0) {
-	return;
-    }
+    m_activeQuadCount = totalSubSegments;
 
 #if !NDEBUG
     std::string str = "Rope particles ";
@@ -2821,17 +2812,11 @@ void CParticle::renderRope () {
     glPushDebugGroup (GL_DEBUG_SOURCE_APPLICATION, 0, -1, str.c_str ());
 #endif
 
-    // Upload vertex and index data
+    // Upload the current vertices.
     glBindBuffer (GL_ARRAY_BUFFER, m_vbo);
     glBufferData (
 	GL_ARRAY_BUFFER, static_cast<GLsizeiptr> (vertexIndex * ROPE_FLOATS_PER_VERTEX * sizeof (float)),
 	m_vertices.data (), GL_DYNAMIC_DRAW
-    );
-
-    glBindBuffer (GL_ELEMENT_ARRAY_BUFFER, m_ebo);
-    glBufferData (
-	GL_ELEMENT_ARRAY_BUFFER, static_cast<GLsizeiptr> (indexOffset * sizeof (uint32_t)), m_indices.data (),
-	GL_DYNAMIC_DRAW
     );
 
     // Update matrices and uniform data

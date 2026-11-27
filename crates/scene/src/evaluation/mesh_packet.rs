@@ -36,6 +36,8 @@ const PARTICLE_DEFINITIONS: u16 = 1024;
 const NATIVE_UPLOAD_FORMATS: u16 = 2048;
 const SEPARATE_RENDER_ORDER: u16 = 4096;
 const EFFECT_VISIBILITY_CLOCKS: u16 = 1 << 13;
+const EFFECT_FBO_FIT: u16 = 1 << 14;
+const EFFECT_FBO_EXTENT: u16 = 1 << 15;
 const MODEL_ROW_BYTES: usize = 36;
 const MAX_PARTICLE_CHILDREN: usize = 256;
 const MAX_PARTICLE_PATH: usize = 15;
@@ -93,6 +95,7 @@ pub struct MeshPacketPlan<'a> {
     model_rows: u32,
     materials: Vec<u8>,
     effects: Vec<u8>,
+    effect_fbo_flags: u16,
     generated_bloom: Vec<u8>,
     project: Vec<u8>,
     scene_settings: Vec<u8>,
@@ -208,6 +211,7 @@ impl MeshPacketPlan<'_> {
         if !self.effects.is_empty() {
             flags |= EFFECTS;
         }
+        flags |= self.effect_fbo_flags;
         if !self.project.is_empty() {
             flags |= PROJECT;
         }
@@ -1584,7 +1588,7 @@ fn encode_scene_setting_with_keys(
 fn encode_effects(
     graph: &SceneAssetGraph,
     cancel: &AtomicBool,
-) -> Result<Vec<u8>, MeshPacketError> {
+) -> Result<(Vec<u8>, u16), MeshPacketError> {
     let mut effects = BTreeMap::new();
     if let Some((_, effect)) = graph.generated_bloom() {
         let doc = effect.document();
@@ -1605,7 +1609,17 @@ fn encode_effects(
     }
     let mut packet = Vec::new();
     if effects.is_empty() {
-        return Ok(packet);
+        return Ok((packet, 0));
+    }
+    let mut flags = 0;
+    for fbo in effects.values().flat_map(|effect| &effect.fbos) {
+        checkpoint(cancel)?;
+        if fbo.fit.is_some() {
+            flags |= EFFECT_FBO_FIT;
+        }
+        if fbo.extent.is_some() {
+            flags |= EFFECT_FBO_EXTENT;
+        }
     }
     write_word(&mut packet, effects.len())?;
     for (path, effect) in effects {
@@ -1631,6 +1645,14 @@ fn encode_effects(
             write_name(&mut packet, fbo.format.as_bytes())?;
             append_document_bytes(&mut packet, &fbo.scale.to_le_bytes())?;
             write_word(&mut packet, usize::from(fbo.unique))?;
+            if flags & EFFECT_FBO_FIT != 0 {
+                write_word(&mut packet, fbo.fit.unwrap_or(0) as usize)?;
+            }
+            if flags & EFFECT_FBO_EXTENT != 0 {
+                for dimension in fbo.extent.unwrap_or([0; 2]) {
+                    write_word(&mut packet, dimension as usize)?;
+                }
+            }
         }
         write_word(&mut packet, effect.passes.len())?;
         for pass in &effect.passes {
@@ -1671,7 +1693,7 @@ fn encode_effects(
             }
         }
     }
-    Ok(packet)
+    Ok((packet, flags))
 }
 
 fn append_document_bytes(packet: &mut Vec<u8>, bytes: &[u8]) -> Result<(), MeshPacketError> {
@@ -1786,6 +1808,7 @@ fn prepare_asset_packet<'a>(
         model_rows: 0,
         materials: Vec::new(),
         effects: Vec::new(),
+        effect_fbo_flags: 0,
         generated_bloom: Vec::new(),
         project: Vec::new(),
         scene_settings: Vec::new(),
@@ -1937,7 +1960,7 @@ fn prepare_asset_packet<'a>(
         plan.encoded_bytes = checked_size(plan.encoded_bytes, [4])?;
     }
     plan.materials = encode_materials(graph, cancel)?;
-    plan.effects = encode_effects(graph, cancel)?;
+    (plan.effects, plan.effect_fbo_flags) = encode_effects(graph, cancel)?;
     let document_bytes = checked_size(plan.materials.len(), [plan.effects.len()])?;
     plan.encoded_bytes = checked_size(plan.encoded_bytes, [document_bytes])?;
     plan.native_mesh_bytes = checked_size(plan.native_mesh_bytes, [product(document_bytes, 8)?])?;

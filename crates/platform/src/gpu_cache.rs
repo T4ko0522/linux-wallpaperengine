@@ -340,6 +340,7 @@ struct Entry {
     users: Cell<usize>,
     idle: Cell<u64>,
     clock: Rc<Cell<u64>>,
+    collection_pending: Rc<Cell<bool>>,
     alive: Rc<Cell<bool>>,
     lost: Arc<AtomicBool>,
     gpu_charge: RefCell<Option<Reservation>>,
@@ -374,6 +375,7 @@ impl Drop for ProgramLease {
             let next = self.0.clock.get().saturating_add(1);
             self.0.clock.set(next);
             self.0.idle.set(next);
+            self.0.collection_pending.set(true);
         }
     }
 }
@@ -543,6 +545,7 @@ pub(crate) struct ProgramCache {
     requests: Vec<Weak<RequestState>>,
     active: Option<Active>,
     clock: Rc<Cell<u64>>,
+    collection_pending: Rc<Cell<bool>>,
     alive: Rc<Cell<bool>>,
     lost: Arc<AtomicBool>,
     stats: CacheStats,
@@ -560,6 +563,7 @@ impl ProgramCache {
             requests: vec![],
             active: None,
             clock: Rc::new(Cell::new(0)),
+            collection_pending: Rc::new(Cell::new(false)),
             alive: Rc::new(Cell::new(true)),
             stats: CacheStats::default(),
             lost,
@@ -572,6 +576,9 @@ impl ProgramCache {
     }
     pub fn busy(&self) -> bool {
         self.active.is_some() || !self.waiting.is_empty()
+    }
+    pub fn needs_poll(&self) -> bool {
+        self.busy() || self.collection_pending.get()
     }
     pub fn stats(&self) -> CacheStats {
         let mut stats = self.stats;
@@ -632,6 +639,7 @@ impl ProgramCache {
     pub fn configure(&mut self, limits: CacheLimits) -> Result<()> {
         self.prune_requests();
         self.limits = limits;
+        self.collection_pending.set(true);
         Ok(())
     }
     fn release_idle_reservations(&self) {
@@ -1062,6 +1070,7 @@ impl ProgramCache {
             users: Cell::new(0),
             idle: Cell::new(self.clock.get()),
             clock: self.clock.clone(),
+            collection_pending: self.collection_pending.clone(),
             alive: self.alive.clone(),
             lost: self.lost.clone(),
         });
@@ -1094,6 +1103,7 @@ impl ProgramCache {
             }
             self.stats.deleted_programs += 1;
         }
+        self.collection_pending.set(false);
     }
     /// Shutdown only. Stop bypasses admission queues; joins before native cleanup.
     pub fn stop_worker(&mut self) {
@@ -1110,10 +1120,12 @@ impl ProgramCache {
                     users: Cell::new(0),
                     idle: Cell::new(0),
                     clock: self.clock.clone(),
+                    collection_pending: self.collection_pending.clone(),
                     alive: self.alive.clone(),
                     lost: self.lost.clone(),
                 });
                 self.entries.insert(entry.artifact.key.clone(), entry);
+                self.collection_pending.set(true);
             }
             Self::finish_waiters(&active.pending, Err("GPU group stopped"));
         }
@@ -1357,6 +1369,7 @@ mod tests {
             users: Cell::new(0),
             idle: Cell::new(0),
             clock: Rc::new(Cell::new(0)),
+            collection_pending: Rc::new(Cell::new(false)),
             alive: Rc::new(Cell::new(true)),
             lost: Arc::new(AtomicBool::new(false)),
         });

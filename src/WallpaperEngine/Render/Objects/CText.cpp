@@ -7,6 +7,9 @@
 
 #include <algorithm>
 #include <limits>
+#include <new>
+#include <optional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -44,6 +47,79 @@ GLuint compileShader (GLenum type, const char* source) {
     return shader;
 }
 } // namespace
+
+struct CText::Glyphs {
+    struct Bitmap {
+	FT_Pos advance;
+	int left;
+	int top;
+	unsigned int width;
+	unsigned int rows;
+	int pitch;
+	const uint8_t* buffer;
+    };
+
+    explicit Glyphs (FT_Face face) : face (face) { }
+
+    void setPixelSize (unsigned int size) {
+	cache.clear ();
+	retainedBytes = 0;
+	cacheEnabled = FT_Set_Pixel_Sizes (face, 0, size) == 0;
+    }
+
+    [[nodiscard]] std::optional<Bitmap> load (uint32_t codepoint, bool retain) {
+	if (const auto found = cache.find (codepoint); found != cache.end ()) {
+	    return found->second.bitmap;
+	}
+	if (FT_Load_Char (face, codepoint, FT_LOAD_RENDER) != 0) {
+	    return std::nullopt;
+	}
+	const auto slot = face->glyph;
+	const auto& image = slot->bitmap;
+	const Bitmap bitmap { slot->advance.x >> 6, slot->bitmap_left, slot->bitmap_top,
+	    image.width, image.rows, image.pitch, image.buffer };
+	if (!retain || !cacheEnabled || cache.size () >= maxGlyphs) {
+	    return bitmap;
+	}
+
+	size_t bytes = 0;
+	if (image.width != 0 && image.rows != 0) {
+	    if (image.pixel_mode != FT_PIXEL_MODE_GRAY || image.pitch <= 0
+		|| static_cast<unsigned int> (image.pitch) < image.width || !image.buffer
+		|| image.rows > (maxBytes - retainedBytes) / static_cast<size_t> (image.pitch)) {
+		return bitmap;
+	    }
+	    bytes = static_cast<size_t> (image.pitch) * image.rows;
+	}
+	try {
+	    std::vector<uint8_t> pixels;
+	    if (bytes != 0) {
+		// FreeType replaces slot storage on the next load.
+		pixels.assign (image.buffer, image.buffer + bytes);
+	    }
+	    auto& saved = cache.emplace (codepoint, Cached { bitmap, std::move (pixels) }).first->second;
+	    saved.bitmap.buffer = saved.pixels.data ();
+	    retainedBytes += saved.pixels.size ();
+	    return saved.bitmap;
+	} catch (const std::bad_alloc&) {
+	    cacheEnabled = false;
+	    return bitmap;
+	}
+    }
+
+private:
+    struct Cached {
+	Bitmap bitmap;
+	std::vector<uint8_t> pixels;
+    };
+
+    static constexpr size_t maxGlyphs = 64;
+    static constexpr size_t maxBytes = 64 * 1024;
+    FT_Face face;
+    std::unordered_map<uint32_t, Cached> cache;
+    size_t retainedBytes = 0;
+    bool cacheEnabled = false;
+};
 
 CText::CText (Wallpapers::CScene& scene, const Text& text) :
     CObject (scene, text), ScriptableObject (scene, text), m_text (text) {
@@ -95,7 +171,8 @@ void CText::setup () {
     }
 
     m_lastPixelSize = pixelSize ();
-    FT_Set_Pixel_Sizes (m_font->face (), 0, static_cast<FT_UInt> (m_lastPixelSize));
+    m_glyphs = std::make_unique<Glyphs> (m_font->face ());
+    m_glyphs->setPixelSize (m_lastPixelSize);
 
     if (programs) {
 	m_program = programs->take ("object/" + std::to_string (getId ()) + "/text");
@@ -120,7 +197,8 @@ void CText::setup () {
     }
     // Scripted text may have an empty placeholder; use a single space so the
     // glyph texture has non-zero dimensions until the script produces a value.
-    rebuildTextureFrom (text.empty () ? std::string (" ") : text);
+    rebuildTextureFrom (text.empty () ? std::string (" ") : text, scripted);
+    setupQuad ();
 
     if (scripted) {
 	initScriptLayer ();
@@ -155,16 +233,9 @@ void CText::initScriptLayer () {
     }
 }
 
-void CText::rebuildTextureFrom (const std::string& text) {
-    // Two-pass rasterization: first measure the bounding box, then rasterize
-    // every glyph into a single grayscale bitmap. Phase 1 renders one line —
-    // multi-line wrapping, alignment, and padding come with Phase 2.
-    //
-    // Safe to call repeatedly: GL handles (texture, VAO, VBO) are reused when
-    // already allocated, so dynamic/scripted text can regenerate the glyph
-    // bitmap every time the rendered string changes without leaking.
-    const auto face = m_font->face ();
-    FT_GlyphSlot slot = face->glyph;
+void CText::rebuildTextureFrom (const std::string& text, bool retainGlyphs) {
+    const auto previousSize = std::exchange (m_textureSize, glm::ivec2 { 0, 0 });
+    // Measure the line, then place its glyphs into a single grayscale mask.
     const auto codepoints = Planning::textCodepoints (text);
 
     int penX = 0;
@@ -172,12 +243,11 @@ void CText::rebuildTextureFrom (const std::string& text) {
     int maxDescent = 0;
 
     for (auto codepoint : codepoints) {
-	if (FT_Load_Char (face, codepoint, FT_LOAD_RENDER) != 0) {
-	    continue;
+	if (const auto glyph = m_glyphs->load (codepoint, retainGlyphs)) {
+	    penX += glyph->advance;
+	    maxAscent = std::max (maxAscent, glyph->top);
+	    maxDescent = std::max (maxDescent, static_cast<int> (glyph->rows) - glyph->top);
 	}
-	penX += slot->advance.x >> 6;
-	maxAscent = std::max (maxAscent, slot->bitmap_top);
-	maxDescent = std::max (maxDescent, static_cast<int> (slot->bitmap.rows) - slot->bitmap_top);
     }
 
     const int width = std::max (1, penX);
@@ -186,13 +256,14 @@ void CText::rebuildTextureFrom (const std::string& text) {
 
     penX = 0;
     for (auto codepoint : codepoints) {
-	if (FT_Load_Char (face, codepoint, FT_LOAD_RENDER) != 0) {
+	const auto glyph = m_glyphs->load (codepoint, retainGlyphs);
+	if (!glyph) {
 	    continue;
 	}
 
-	const auto& bmp = slot->bitmap;
-	const int originX = penX + slot->bitmap_left;
-	const int originY = maxAscent - slot->bitmap_top;
+	const auto& bmp = *glyph;
+	const int originX = penX + bmp.left;
+	const int originY = maxAscent - bmp.top;
 
 	for (unsigned int row = 0; row < bmp.rows; ++row) {
 	    for (unsigned int col = 0; col < bmp.width; ++col) {
@@ -205,16 +276,17 @@ void CText::rebuildTextureFrom (const std::string& text) {
 	    }
 	}
 
-	penX += slot->advance.x >> 6;
+	penX += bmp.advance;
     }
 
     const bool firstUpload = (m_texture == 0);
     if (firstUpload) {
 	glGenTextures (1, &m_texture);
+	if (m_texture == 0) {
+	    throw std::runtime_error ("could not create Text mask texture");
+	}
     }
     glBindTexture (GL_TEXTURE_2D, m_texture);
-    glPixelStorei (GL_UNPACK_ALIGNMENT, 1);
-    glTexImage2D (GL_TEXTURE_2D, 0, GL_RED, width, height, 0, GL_RED, GL_UNSIGNED_BYTE, pixels.data ());
     if (firstUpload) {
 	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
 	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
@@ -222,11 +294,22 @@ void CText::rebuildTextureFrom (const std::string& text) {
 	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     }
 
-    m_textureSize = { width, height };
-    m_quadSize = { static_cast<float> (width), static_cast<float> (height) };
-    m_lastRenderedText = text;
+    glPixelStorei (GL_UNPACK_ALIGNMENT, 1);
+    const glm::ivec2 size { width, height };
+    if (previousSize == size) {
+	glTexSubImage2D (GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RED, GL_UNSIGNED_BYTE, pixels.data ());
+    } else {
+	glTexImage2D (GL_TEXTURE_2D, 0, GL_RED, width, height, 0, GL_RED, GL_UNSIGNED_BYTE, pixels.data ());
+	glm::ivec2 allocated { 0, 0 };
+	glGetTexLevelParameteriv (GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &allocated.x);
+	glGetTexLevelParameteriv (GL_TEXTURE_2D, 0, GL_TEXTURE_HEIGHT, &allocated.y);
+	if (allocated != size) {
+	    throw std::runtime_error ("could not allocate Text mask storage");
+	}
+    }
 
-    uploadQuadVertices ();
+    m_lastRenderedText = text;
+    m_textureSize = size;
 }
 
 void CText::compileProgram () {
@@ -261,25 +344,27 @@ void CText::compileProgram () {
     }
 }
 
-void CText::uploadQuadVertices () {
-    const auto vertices = textQuadVertices (m_quadSize);
+void CText::setupQuad () {
+    const auto vertices = textQuadVertices ({ 1.0f, 1.0f });
 
-    const bool firstUpload = (m_vao == 0);
-    if (firstUpload) {
-	glGenVertexArrays (1, &m_vao);
-	glGenBuffers (1, &m_vbo);
+    glGenVertexArrays (1, &m_vao);
+    glGenBuffers (1, &m_vbo);
+    if (m_vao == 0 || m_vbo == 0) {
+	throw std::runtime_error ("could not create Text quad");
+    }
+    glBindBuffer (GL_ARRAY_BUFFER, m_vbo);
+    const auto bytes = static_cast<GLsizei> (vertices.size () * sizeof (float));
+    glBufferData (GL_ARRAY_BUFFER, bytes, vertices.data (), GL_STATIC_DRAW);
+    GLint allocated = 0;
+    glGetBufferParameteriv (GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &allocated);
+    if (allocated != bytes) {
+	throw std::runtime_error ("could not allocate Text quad storage");
     }
     glBindVertexArray (m_vao);
-    glBindBuffer (GL_ARRAY_BUFFER, m_vbo);
-    glBufferData (GL_ARRAY_BUFFER, vertices.size () * sizeof (float), vertices.data (), GL_DYNAMIC_DRAW);
-    if (firstUpload) {
-	glEnableVertexAttribArray (0);
-	glVertexAttribPointer (0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof (float), reinterpret_cast<void*> (0));
-	glEnableVertexAttribArray (1);
-	glVertexAttribPointer (
-	    1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof (float), reinterpret_cast<void*> (2 * sizeof (float))
-	);
-    }
+    glEnableVertexAttribArray (0);
+    glVertexAttribPointer (0, 2, GL_FLOAT, GL_FALSE, 4 * sizeof (float), reinterpret_cast<void*> (0));
+    glEnableVertexAttribArray (1);
+    glVertexAttribPointer (1, 2, GL_FLOAT, GL_FALSE, 4 * sizeof (float), reinterpret_cast<void*> (2 * sizeof (float)));
     glBindVertexArray (0);
 }
 
@@ -292,10 +377,6 @@ void CText::render () {
 	return;
     }
 
-#if !NDEBUG
-    std::string str = "Text " + this->getObject ().name + " (" + std::to_string (this->getObject ().id) + ")";
-    glPushDebugGroup (GL_DEBUG_SOURCE_APPLICATION, 0, -1, str.c_str ());
-#endif /* DEBUG */
     std::string renderedText = m_lastRenderedText;
     if (m_layerHandle != Scripting::kInvalidLayerHandle) {
 	const std::string current = this->getScene ().getScriptEngine ().layerText (m_layerHandle);
@@ -307,14 +388,19 @@ void CText::render () {
 
     const auto transform = this->resolveTransform (m_text);
     const auto size = pixelSize ();
-    if (size != m_lastPixelSize) {
+    const bool sizeChanged = size != m_lastPixelSize;
+    if (sizeChanged) {
+	m_glyphs->setPixelSize (size);
 	m_lastPixelSize = size;
-	FT_Set_Pixel_Sizes (m_font->face (), 0, static_cast<FT_UInt> (m_lastPixelSize));
-	rebuildTextureFrom (renderedText);
-    } else if (renderedText != m_lastRenderedText) {
-	rebuildTextureFrom (renderedText);
+    }
+    if (sizeChanged || m_textureSize.x == 0 || renderedText != m_lastRenderedText) {
+	rebuildTextureFrom (renderedText, true);
     }
 
+#if !NDEBUG
+    std::string str = "Text " + this->getObject ().name + " (" + std::to_string (this->getObject ().id) + ")";
+    glPushDebugGroup (GL_DEBUG_SOURCE_APPLICATION, 0, -1, str.c_str ());
+#endif /* DEBUG */
     const glm::vec4 color = m_text.color->value->getVec4 ();
     const auto* current = getScene ().evaluatedObject (m_text);
     const float alpha = current ? current->alpha : m_text.alpha->value->getFloat ();

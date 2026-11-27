@@ -1,6 +1,7 @@
 use super::{
-    image::{ImageLease, ImagePool, SessionPermit, SharedBudget},
+    image::{ImageLease, SessionPermit, SharedBudget},
     namespace::{Launch, Process},
+    pcm::PcmLease,
 };
 use std::{
     io::{self, Write},
@@ -23,8 +24,13 @@ pub(crate) struct Reaper {
     process: Option<Arc<Process>>,
     timeout_ms: u32,
     budget: SharedBudget,
-    _lease: ImageLease,
+    _lease: TransportLease,
     _permit: Arc<SessionPermit>,
+}
+#[derive(Clone)]
+struct TransportLease {
+    _image: Option<ImageLease>,
+    _pcm: Option<PcmLease>,
 }
 pub(crate) struct Worker {
     thread: JoinHandle<()>,
@@ -54,7 +60,13 @@ fn reap(launch: Launch, reply: Reply) {
                 return;
             }
             loop {
-                match process.tick() {
+                let progress = process.tick().and_then(|done| {
+                    if !done {
+                        process.wait()?;
+                    }
+                    Ok(done)
+                });
+                match progress {
                     Ok(true) => break,
                     Ok(false) => {}
                     Err(error) => {
@@ -63,9 +75,9 @@ fn reap(launch: Launch, reply: Reply) {
                             "web host reaper: {error}; initiating cleanup"
                         );
                         process.stop(Duration::ZERO);
+                        thread::sleep(Duration::from_millis(2));
                     }
                 }
-                thread::sleep(Duration::from_millis(2));
             }
         }
         Err(error) => {
@@ -76,18 +88,25 @@ fn reap(launch: Launch, reply: Reply) {
     }
 }
 impl Reaper {
-    pub(crate) fn start(pool: &ImagePool, budget: &SharedBudget) -> io::Result<Self> {
-        Self::start_with(pool, budget, |task| {
+    pub(crate) fn start(
+        image: Option<ImageLease>,
+        pcm: Option<PcmLease>,
+        budget: &SharedBudget,
+    ) -> io::Result<Self> {
+        let lease = TransportLease {
+            _image: image,
+            _pcm: pcm,
+        };
+        Self::start_with(lease, budget, |task| {
             thread::Builder::new().name("cef-reaper".into()).spawn(task)
         })
     }
     fn start_with(
-        pool: &ImagePool,
+        lease: TransportLease,
         budget: &SharedBudget,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<JoinHandle<()>>,
     ) -> io::Result<Self> {
         let permit = budget.reserve_session()?;
-        let lease = pool.lease();
         let worker_lease = lease.clone();
         let worker_permit = permit.clone();
         let (send, receive) = mpsc::sync_channel::<(Launch, Reply)>(1);
@@ -96,7 +115,7 @@ impl Reaper {
         let worker = spawn(Box::new(move || {
             {
                 // The cleanup guard is dropped before these reservations, including unwind.
-                // Release the image lease before making the session slot available.
+                // Release the transport before making the session slot available.
                 let _permit = worker_permit;
                 let _lease = worker_lease;
                 if let Ok((launch, reply)) = receive.recv() {
@@ -191,13 +210,20 @@ impl Drop for Reaper {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::web::ImagePool;
     use std::num::NonZeroUsize;
+    fn image_lease(pool: &ImagePool) -> TransportLease {
+        TransportLease {
+            _image: Some(pool.lease()),
+            _pcm: None,
+        }
+    }
     #[test]
     fn thread_creation_failure_has_no_child_and_releases_capacity() {
         let budget = SharedBudget::with_session_limit(4096, NonZeroUsize::new(1).unwrap());
         let pool = ImagePool::new(64, budget.clone()).unwrap();
         assert!(
-            Reaper::start_with(&pool, &budget, |_| Err(io::Error::other(
+            Reaper::start_with(image_lease(&pool), &budget, |_| Err(io::Error::other(
                 "injected thread creation failure"
             )))
             .is_err()
@@ -227,7 +253,7 @@ mod tests {
         let observed = launch.observed.clone();
         let (ran_tx, ran_rx) = mpsc::sync_channel(1);
         let (exit_tx, exit_rx) = mpsc::sync_channel(1);
-        let mut reaper = Reaper::start_with(&pool, &budget, |task| {
+        let mut reaper = Reaper::start_with(image_lease(&pool), &budget, |task| {
             thread::Builder::new().spawn(move || {
                 task();
                 ran_tx.send(()).unwrap();
@@ -292,7 +318,7 @@ mod tests {
                 .unwrap();
                 launch.fault = Some((stage, panic));
                 let observed = launch.observed.clone();
-                let mut reaper = Reaper::start(&pool, &budget).unwrap();
+                let mut reaper = Reaper::start(Some(pool.lease()), None, &budget).unwrap();
                 assert_eq!(budget.cpu_used(), 64 * 1024 * 1024 + 448);
                 let before = Instant::now();
                 assert!(reaper.launch(launch, Duration::from_secs(60)).is_err());
@@ -365,7 +391,7 @@ mod tests {
             std::env::var("WEB_STARTUP_STAGE").unwrap().parse().unwrap(),
             std::env::var_os("WEB_STARTUP_MARKER").unwrap().into(),
         ));
-        let mut reaper = Reaper::start(&pool, &budget).unwrap();
+        let mut reaper = Reaper::start(Some(pool.lease()), None, &budget).unwrap();
         let _process = reaper.launch(launch, Duration::from_secs(5)).unwrap();
         panic!("startup barrier was not reached");
     }
