@@ -14,7 +14,7 @@ use wallpaperengine_scene::{
     Budget, MeshPlanInput, Reservation,
     evaluation::{
         FrameEvaluationLimits, HierarchyLimits, PuppetLimits, SceneFrameEvaluator, SceneIdentity,
-        TransportLimits, decode_frame_input_for_layout, encode_frame_into,
+        TransportError, TransportLimits, decode_frame_input_for_layout, encode_frame_into,
         prepare_project_asset_packet,
     },
     image_plan::{ShaderTimeline, plan_image_passes, prepare_image_shader_timelines},
@@ -367,8 +367,12 @@ impl RuntimeEvaluation {
         let frame = input
             .evaluate(&self.evaluator, &cancel)
             .map_err(callback_error)?;
-        encode_frame_into(&frame, layout, input.key(), WIRE, &cancel, output)
-            .map_err(callback_error)
+        encode_frame_into(&frame, layout, input.key(), WIRE, &cancel, output).map_err(|error| {
+            match error {
+                TransportError::Length => callback_error("native Scene output buffer is too small"),
+                error => callback_error(error),
+            }
+        })
     }
 }
 

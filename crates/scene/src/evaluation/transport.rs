@@ -374,7 +374,8 @@ pub fn encode_frame(
 }
 
 /// Write a complete frame to caller-owned storage and return its encoded size.
-/// A failure during encoding can leave a partial packet. Publish only on success.
+/// A short buffer is left untouched. On other errors the caller must discard
+/// the output, which may contain a partially written packet.
 pub fn encode_frame_into(
     frame: &EvaluatedFrame,
     layout: &AssetLayout,
@@ -384,7 +385,11 @@ pub fn encode_frame_into(
     output: &mut [u8],
 ) -> Result<usize, TransportError> {
     let size = validated_frame_size(frame, layout, expected, limits, cancel)?;
-    let mut remaining = output.get_mut(..size).ok_or(TransportError::Length)?;
+    let Some(mut remaining) = output.get_mut(..size) else {
+        // Preserve validation errors that used to precede the capacity check.
+        write_frame(frame, layout, size, |_| {}, cancel)?;
+        return Err(TransportError::Length);
+    };
     write_frame(
         frame,
         layout,

@@ -438,8 +438,11 @@ extern "C" lwe_status lwe_scene_set_evaluator_v1 (lwe_scene* scene, const lwe_sc
 	const auto evaluate = options->evaluate;
 	void* const userdata = options->userdata;
 	scene->renderer->setEvaluator (
-	    std::move (layout), [scene, evaluate, userdata] (const std::vector<uint8_t>& input, size_t capacity) {
-		std::vector<uint8_t> output (capacity);
+	    std::move (layout),
+	    [scene, evaluate, userdata, output = std::vector<uint8_t> {}] (
+		const std::vector<uint8_t>& input, size_t capacity
+	    ) mutable -> std::span<const uint8_t> {
+		output.assign (capacity, uint8_t { 0 });
 		size_t written = 0;
 		EvaluationGuard guard (scene->evaluating);
 		const auto status

@@ -591,7 +591,7 @@ namespace {
 	return std::isfinite (vector.x) && std::isfinite (vector.y) && std::isfinite (vector.z);
     }
 
-    FrameObject readFrameRow (Reader& reader, size_t slot, const ObjectLayout& descriptor) {
+    template <bool Validate> FrameObject readFrameRow (Reader& reader, size_t slot, const ObjectLayout& descriptor) {
 	const auto actualSlot = reader.unsignedValue<uint32_t> ();
 	const auto id = reader.i32 ();
 	const auto origin = reader.vec3 ();
@@ -600,12 +600,14 @@ namespace {
 	const auto flags = reader.take (4);
 	const auto count = reader.unsignedValue<uint32_t> ();
 	const auto alpha = reader.f32 ();
-	const auto expectedCount = frameVertexCount (descriptor);
-	if (actualSlot != slot || id != descriptor.id || flags[0] > 1
-	    || flags[1] != static_cast<uint8_t> (expectedCount != 0) || flags[2] != 0 || flags[3] != 0
-	    || count != expectedCount || !finite (origin) || !finite (scale) || !std::isfinite (angle)
-	    || !std::isfinite (alpha)) {
-	    throw std::runtime_error ("invalid evaluation frame object at slot " + std::to_string (slot));
+	if constexpr (Validate) {
+	    const auto expectedCount = frameVertexCount (descriptor);
+	    if (actualSlot != slot || id != descriptor.id || flags[0] > 1
+		|| flags[1] != static_cast<uint8_t> (expectedCount != 0) || flags[2] != 0 || flags[3] != 0
+		|| count != expectedCount || !finite (origin) || !finite (scale) || !std::isfinite (angle)
+		|| !std::isfinite (alpha)) {
+		throw std::runtime_error ("invalid evaluation frame object at slot " + std::to_string (slot));
+	    }
 	}
 	return { id, origin, scale, angle, flags[0] == 1, {}, alpha, {} };
     }
@@ -2077,7 +2079,7 @@ EvaluatedFrame decodeFrame (
     auto checked = reader;
     for (size_t slot = 0; slot < count; ++slot) {
 	const auto& descriptor = layout.objects ()[slot];
-	readFrameRow (checked, slot, descriptor);
+	readFrameRow<true> (checked, slot, descriptor);
 	const auto pose = checked.take (frameVertexCount (descriptor) * positionSize);
 	for (size_t offset = 0; offset < pose.size (); offset += positionSize) {
 	    const auto position = decodeVec3 (pose.data () + offset);
@@ -2109,7 +2111,7 @@ EvaluatedFrame decodeFrame (
     frame.objects.reserve (count);
     for (size_t slot = 0; slot < count; ++slot) {
 	const auto& descriptor = layout.objects ()[slot];
-	auto object = readFrameRow (reader, slot, descriptor);
+	auto object = readFrameRow<false> (reader, slot, descriptor);
 	const auto vertices = frameVertexCount (descriptor);
 	if (descriptor.puppet) {
 	    object.cliplessPositions = descriptor.puppet->cliplessPositions;

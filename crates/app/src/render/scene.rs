@@ -389,8 +389,12 @@ impl SceneAttachment<'_> {
             if self.ready.data().share_group() != binding.generation() {
                 return Err("foreign Scene share group".into());
             }
+            // Lease checks are CPU-only; retain_native revalidates the context before attach.
             for lease in &self.leases {
-                binding.completed_program(proof, lease)?;
+                if lease.share_group() != binding.generation() {
+                    return Err("foreign program share group".into());
+                }
+                lease.completed()?;
             }
             Ok(())
         };

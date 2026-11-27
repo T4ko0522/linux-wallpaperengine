@@ -425,9 +425,20 @@ fn owned_evaluated_frame_round_trips_and_exports_for_cpp() {
     let layout = evaluator.assets();
     let frame = evaluated(&evaluator, &cancel);
     let mut layout_bytes = layout.encode(transport_limits(), &cancel).unwrap();
-    let mut frame_bytes = encode_frame(&frame, layout, KEY, transport_limits(), &cancel).unwrap();
+    let original_frame = encode_frame(&frame, layout, KEY, transport_limits(), &cancel).unwrap();
+    let mut frame_bytes = vec![0; original_frame.len()];
+    assert_eq!(
+        encode_frame_into(
+            &frame,
+            layout,
+            KEY,
+            transport_limits(),
+            &cancel,
+            &mut frame_bytes,
+        ),
+        Ok(original_frame.len())
+    );
     let original_layout = layout_bytes.clone();
-    let original_frame = frame_bytes.clone();
     let expected = export_projection(layout, &frame);
     if let Some(dir) = std::env::var_os("LWE_EVALUATION_TRANSPORT_FIXTURE_DIR") {
         export_wire_fixture(

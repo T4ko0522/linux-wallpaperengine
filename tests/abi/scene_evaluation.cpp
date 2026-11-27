@@ -15,6 +15,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <new>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string_view>
@@ -23,7 +24,22 @@
 
 namespace {
 size_t legacySkinCalls = 0;
+thread_local size_t watchedAllocationSize = 0;
+thread_local size_t watchedAllocations = 0;
 }
+
+void* operator new (size_t size) {
+    if (void* result = std::malloc (size ? size : 1)) {
+	if (watchedAllocationSize && size == watchedAllocationSize) {
+	    ++watchedAllocations;
+	}
+	return result;
+    }
+    throw std::bad_alloc ();
+}
+
+void operator delete (void* pointer) noexcept { std::free (pointer); }
+void operator delete (void* pointer, size_t) noexcept { std::free (pointer); }
 
 // Observe the native evaluator through the shared library's ELF symbol.
 void WallpaperEngine::Render::Objects::skinPuppet (
@@ -366,6 +382,10 @@ lwe_status evaluate (
 										  : "")
 	);
 	require (capacity == Eval::frameEncodedSize (state.layout), "unexpected callback output capacity");
+	require (
+	    std::all_of (output, output + capacity, [] (uint8_t value) { return value == 0; }),
+	    "callback output must be cleared before every evaluation"
+	);
 	if (state.checkReentry) {
 	    expectStatus (
 		lwe_scene_set_property (state.scene, text ("show"), text ("true")), LWE_FAILED, "cannot reenter"
@@ -373,6 +393,7 @@ lwe_status evaluate (
 	    state.checkReentry = false;
 	}
 	if (state.reply == Reply::Fail) {
+	    std::fill (output, output + capacity, uint8_t { 0xa5 });
 	    return LWE_FAILED;
 	}
 	const auto revision = state.reply == Reply::WrongRevision ? uint64_t { 1 } : uint64_t { 0 };
@@ -588,7 +609,11 @@ void checkImageAndFrames (const fs::path& project, const fs::path& assets, const
     callback.expectedFrame = 2;
     callback.time = 2.0f;
     scene.update (callback.time);
+    watchedAllocationSize = Eval::frameEncodedSize (callback.layout);
+    watchedAllocations = 0;
     render (scene, gl, callback);
+    watchedAllocationSize = 0;
+    require (watchedAllocations == 0, "steady frame allocated another evaluation output buffer");
     require (callback.calls == 2 && gl.pixel (40, 48) == gl.pixel (140, 48), "external hidden override");
     checkBackground (gl, 2);
 
