@@ -375,7 +375,7 @@ impl Mpv {
     /// Create a new client handle connected to the same player core as `self`. This
     /// context has its own event queue, its own [`enable_event`](Mpv::enable_event)
     /// and [`disable_event`](Mpv::disable_event) states, its own
-    /// mpv_request_log_messages() state (unimplemented), its own set of observed
+    /// [`request_log_messages`](Mpv::request_log_messages) state, its own set of observed
     /// properties, and its own state for asynchronous operations. Otherwise,
     /// everything is shared.
     ///
@@ -396,6 +396,15 @@ impl Mpv {
         let ctx = NonNull::new(handle).ok_or(Error::Null)?;
         *self.core.handles.lock().unwrap_or_else(|e| e.into_inner()) += 1;
         Ok(Mpv { ctx, wakeup_callback_cleanup: None, name_ptr: null(), primary: false, core: self.core.clone() })
+    }
+
+    /// Request log events for this client at the given mpv log level.
+    /// Pass `"no"` to disable them. Terminal logging is configured separately.
+    pub fn request_log_messages(&self, level: &str) -> Result<()> {
+        let level = CString::new(level)?;
+        mpv_err((), unsafe {
+            libmpv2_sys::mpv_request_log_messages(self.ctx.as_ptr(), level.as_ptr())
+        })
     }
 
     /// Send a command to the player. Commands are the same as those used in

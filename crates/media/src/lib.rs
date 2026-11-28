@@ -263,6 +263,10 @@ fn prepare_core_with_wakeup(
         return Err(format!("expected fixed mpv 0.41.0, got {version}"));
     }
     let accounted = asset.is_accounted();
+    if accounted {
+        mpv.request_log_messages("error")
+            .map_err(|error| error.to_string())?;
+    }
     unsafe { stream::register(&mut mpv, asset) }?;
     let notifications = VideoNotifications {
         pending: Arc::new(AtomicBool::new(true)),
@@ -317,6 +321,15 @@ fn event_signal(event: &Event<'_>) -> u8 {
         Event::Shutdown => 2,
         Event::PlaybackRestart => 3,
         Event::QueueOverflow => 4,
+        Event::LogMessage {
+            prefix,
+            level,
+            text,
+            ..
+        } => {
+            eprintln!("libmpv [{prefix}] {level}: {}", text.trim_end());
+            0
+        }
         _ => 0,
     }
 }
@@ -582,6 +595,7 @@ impl<'host> VideoSession<'host> {
     }
     fn checked<T>(&mut self, result: Result<T>) -> Result<T> {
         if let Err(error) = &result {
+            self.log_pending_errors();
             self.error.get_or_insert_with(|| error.clone());
             self.controls.cancel();
             self.present_credit = false;
@@ -589,6 +603,23 @@ impl<'host> VideoSession<'host> {
             self.state = State::Failed;
         }
         result
+    }
+
+    fn log_pending_errors(&self) {
+        let Some(mpv) = &self.mpv else {
+            return;
+        };
+        // A terminal failure cancels control replies. Drain queued diagnostics
+        // now, because the session will no longer receive ordinary updates.
+        for _ in 0..1024 {
+            match mpv.wait_event(0.0) {
+                Some(Ok(event)) => {
+                    event_signal(&event);
+                }
+                Some(Err(_)) => {}
+                None => break,
+            }
+        }
     }
     fn active(&self) -> Result<&Mpv> {
         if matches!(self.state, State::Failed | State::Stopping | State::Stopped) {
@@ -1008,6 +1039,7 @@ impl<'host> VideoSession<'host> {
         self.cleanup.take().unwrap()
     }
     fn attach_failure(self, error: String) -> VideoAttachError {
+        self.log_pending_errors();
         VideoAttachError {
             error,
             cleanup: self.into_stop_receipt(),
@@ -1036,6 +1068,37 @@ mod tests {
         sync::{Arc, atomic::Ordering},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn video_error_subscription_works_with_terminal_disabled() {
+        let mpv = Mpv::with_initializer(|init| {
+            init.set_option("config", "no")?;
+            init.set_option("terminal", "no")?;
+            init.set_option("vo", "null")?;
+            init.set_option("ao", "null")
+        })
+        .unwrap();
+        let observer = mpv.create_client(Some("without_logs")).unwrap();
+        mpv.request_log_messages("error").unwrap();
+        mpv.command("loadfile", &["/nonexistent/lwe-video-diagnostics.mp4"])
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            if let Some(Ok(Event::LogMessage { text, .. })) = mpv.wait_event(0.0)
+                && text.contains("lwe-video-diagnostics.mp4")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "video error log was not delivered"
+            );
+            std::thread::yield_now();
+        }
+        while let Some(event) = observer.wait_event(0.0) {
+            assert!(!matches!(event, Ok(Event::LogMessage { .. })));
+        }
+    }
 
     fn wait_receipt(mut receipt: StopReceipt) {
         let deadline = Instant::now() + Duration::from_secs(3);

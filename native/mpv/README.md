@@ -39,6 +39,8 @@ VO の待機は画像の期限と 200 ms のうち早い方で打ち切る。200
 
 `bash native/mpv/tests/run.sh <パッチ適用済みソース> <libmpv のディレクトリー> <出力ディレクトリー>` を実行する。リースの返却、登録のスレッド分離、最初の Pending 以降の要求抑止、フレーム状態、表示報告の一回限りの受理と失効、再生画像の期限境界とオーバーフロー、偽の GL 関数で初期化中のコンテキスト消失を検証する。
 
+`LWE_MPV_TEST_GL=1` を付けると、Mesa の surfaceless EGL でスケーラー LUT の予約拒否も検証する。EGL と GL の開発ライブラリー、pkg-config、ffmpeg が必要。予約拒否時の描画失敗と、次のレンダラーでのフレーム描画を確認する。
+
 ## 連続ファイルループ
 
 Videoは初期化時に`demuxer-lwe-loop=yes`、`loop-file=no`を指定する。有限の正のdurationを持つseek可能な通常ファイルを、demux timelineの単一segmentで繰り返す。次周packetを既存cacheの範囲で先読みし、連続PTSとsegment境界を付けて既存decoderの遅延frame処理へ渡す。playerのEOF待ち・AO／VOのresetを伴わず、既存のゲイン適用位置は変えない。周回数に比例するsegment／demuxerの追加は行わない。native内部のcache・decoder heap全体をRustの予約が追跡する保証ではない。

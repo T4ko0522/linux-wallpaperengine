@@ -530,7 +530,155 @@
          cleanup_binds(p);
          gl_sc_reset(p->sc);
          return;
-@@ -3152,7 +3157,7 @@
+@@ -1772,7 +1777,7 @@
+            a.clamp == b.clamp;
+ }
+ 
+-static void reinit_scaler(struct gl_video *p, struct scaler *scaler,
++static bool reinit_scaler(struct gl_video *p, struct scaler *scaler,
+                           const struct scaler_config *conf,
+                           double scale_factor,
+                           int sizes[])
+@@ -1781,7 +1786,7 @@
+     if (scaler_conf_eq(scaler->conf, *conf) &&
+         scaler->scale_factor == scale_factor &&
+         scaler->initialized)
+-        return;
++        return true;
+ 
+     uninit_scaler(p, scaler);
+ 
+@@ -1802,9 +1807,10 @@
+     scaler->conf = *conf;
+     scaler->scale_factor = scale_factor;
+     scaler->insufficient = false;
+-    scaler->initialized = true;
+-    if (!t_kernel)
+-        return;
++    if (!t_kernel) {
++        scaler->initialized = true;
++        return true;
++    }
+ 
+     scaler->kernel_storage = *t_kernel;
+     scaler->kernel = &scaler->kernel_storage;
+@@ -1868,7 +1874,18 @@
+ 
+     talloc_free(weights);
+ 
++    if (!scaler->lut) {
++        MP_ERR(p, "Could not create the scaler coefficient texture.\n");
++        uninit_scaler(p, scaler);
++        p->broken_frame = true;
++        gl_sc_reset(p->sc);
++        cleanup_binds(p);
++        return false;
++    }
++
++    scaler->initialized = true;
+     debug_check_gl(p, "after initializing scaler");
++    return true;
+ }
+ 
+ // Special helper for sampling from two separated stages
+@@ -1952,11 +1969,12 @@
+ // This will write the scaled contents to the vec4 "color".
+ // The scaler unit is initialized by this function; in order to avoid cache
+ // thrashing, the scaler unit should usually use the same parameters.
+-static void pass_sample(struct gl_video *p, struct image img,
++static bool pass_sample(struct gl_video *p, struct image img,
+                         struct scaler *scaler, const struct scaler_config *conf,
+                         double scale_factor, int w, int h)
+ {
+-    reinit_scaler(p, scaler, conf, scale_factor, filter_sizes);
++    if (!reinit_scaler(p, scaler, conf, scale_factor, filter_sizes))
++        return false;
+ 
+     // Describe scaler
+     const char *scaler_opt[] = {
+@@ -2000,6 +2018,7 @@
+ 
+     // Micro-optimization: Avoid scaling unneeded channels
+     skip_unused(p, img.components);
++    return true;
+ }
+ 
+ // Returns true if two images are semantically equivalent (same metadata)
+@@ -2183,7 +2202,7 @@
+ }
+ 
+ // sample from video textures, set "color" variable to yuv value
+-static void pass_read_video(struct gl_video *p)
++static bool pass_read_video(struct gl_video *p)
+ {
+     struct image img[4];
+     struct gl_transform offsets[4];
+@@ -2378,7 +2397,8 @@
+         // bilinear scaling is a free no-op thanks to GPU sampling
+         if (conf->kernel.function != SCALER_BILINEAR) {
+             GLSLF("// upscaling plane %d\n", n);
+-            pass_sample(p, img[n], scaler, conf, 1.0, p->texture_w, p->texture_h);
++            if (!pass_sample(p, img[n], scaler, conf, 1.0, p->texture_w, p->texture_h))
++                return false;
+             finish_pass_tex(p, &p->scale_tex[n], p->texture_w, p->texture_h);
+             img[n] = image_wrap(p->scale_tex[n], img[n].type, img[n].components);
+         }
+@@ -2395,6 +2415,7 @@
+             copy_image(p, &coord, img[i]);
+     }
+     p->components = coord;
++    return true;
+ }
+ 
+ // Utility function that simply binds a texture and reads from it, without any
+@@ -2517,7 +2538,7 @@
+ }
+ 
+ // Takes care of the main scaling and pre/post-conversions
+-static void pass_scale_main(struct gl_video *p)
++static bool pass_scale_main(struct gl_video *p)
+ {
+     // Figure out the main scaler.
+     double xy[2];
+@@ -2610,7 +2631,8 @@
+     finish_pass_tex(p, &p->indirect_tex, p->texture_w, p->texture_h);
+     struct image src = image_wrap(p->indirect_tex, PLANE_RGB, p->components);
+     gl_transform_trans(transform, &src.transform);
+-    pass_sample(p, src, scaler, &scaler_conf, scale_factor, vp_w, vp_h);
++    if (!pass_sample(p, src, scaler, &scaler_conf, scale_factor, vp_w, vp_h))
++        return false;
+ 
+     // Changes the texture size to display size after main scaler.
+     p->texture_w = vp_w;
+@@ -2625,6 +2647,7 @@
+         GLSLF("color.rgb = (1.0/(1.0 + exp(%f * (%f - color.rgb))) - %f) * 1.0/%f;\n",
+                 sig_slope, sig_center, sig_offset, sig_scale);
+     }
++    return true;
+ }
+ 
+ // Adapts the colors to the right output color space. (Final pass during
+@@ -3089,7 +3112,8 @@
+     if (p->dumb_mode)
+         return true;
+ 
+-    pass_read_video(p);
++    if (!pass_read_video(p))
++        return false;
+     pass_opt_hook_point(p, "NATIVE", &p->texture_offset);
+     pass_convert_yuv(p);
+     pass_opt_hook_point(p, "MAINPRESUB", &p->texture_offset);
+@@ -3116,7 +3140,8 @@
+     }
+     pass_opt_hook_point(p, "MAIN", &p->texture_offset);
+ 
+-    pass_scale_main(p);
++    if (!pass_scale_main(p))
++        return false;
+ 
+     int vp_w = p->dst_rect.x1 - p->dst_rect.x0,
+         vp_h = p->dst_rect.y1 - p->dst_rect.y0;
+@@ -3152,7 +3177,7 @@
      return true;
  }
  
@@ -539,7 +687,7 @@
  {
      if (p->dumb_mode)
          pass_render_frame_dumb(p);
-@@ -3207,7 +3212,7 @@
+@@ -3207,7 +3232,7 @@
      if (flags & RENDER_SCREEN_COLOR)
          pass_dither(p, fbo);
      pass_describe(p, "output to screen");
@@ -548,7 +696,17 @@
  }
  
  // flags: bit set of RENDER_FRAME_* flags
-@@ -3409,16 +3414,45 @@
+@@ -3275,7 +3300,8 @@
+     // A is surface_bse, B is surface_now, C is surface_now+1 and D is
+     // surface_end.
+     struct scaler *tscale = &p->scaler[SCALER_TSCALE];
+-    reinit_scaler(p, tscale, &p->opts.scaler[SCALER_TSCALE], 1, tscale_sizes);
++    if (!reinit_scaler(p, tscale, &p->opts.scaler[SCALER_TSCALE], 1, tscale_sizes))
++        return;
+     bool oversample = tscale->conf.kernel.function == SCALER_OVERSAMPLE;
+     bool linear = tscale->conf.kernel.function == SCALER_LINEAR;
+     int size;
+@@ -3409,16 +3435,45 @@
      p->frames_drawn += 1;
  }
  
@@ -595,7 +753,7 @@
  
      struct m_color c = p->clear_color;
      float clear_color[4] = {c.r / 255.0, c.g / 255.0, c.b / 255.0, c.a / 255.0};
-@@ -3485,15 +3519,32 @@
+@@ -3485,15 +3540,32 @@
                      r = ra_tex_resize(p->ra, p->log, &p->output_tex,
                                        fbo->tex->params.w, fbo->tex->params.h,
                                        fmt);
@@ -613,10 +771,8 @@
 +                p->output_tex_valid = !async && r;
 +                result.needs_blit = async && r;
 +                result.final_draw = pass_draw_to_screen(p, dest_fbo, flags);
-             }
- 
--            // "output tex valid" and "output tex needed" are equivalent
--            if (p->output_tex_valid && fbo->tex->params.blit_dst) {
++            }
++
 +            if (result.needs_blit &&
 +                (!p->ra->lwe_end_frame(p->ra) || p->broken_frame ||
 +                 gl_sc_error_state(p->sc) || gl_sc_lwe_pending(p->sc) ||
@@ -625,14 +781,16 @@
 +                // The candidate may have been cleared, but never copy an
 +                // incomplete intermediate image into it.
 +                goto finish_async;
-+            }
-+
+             }
+ 
+-            // "output tex valid" and "output tex needed" are equivalent
+-            if (p->output_tex_valid && fbo->tex->params.blit_dst) {
 +            // Only stock rendering may reuse a previous attempt's output.
 +            if ((result.needs_blit || p->output_tex_valid) && fbo->tex->params.blit_dst) {
                  pass_info_reset(p, true);
                  pass_describe(p, "redraw cached frame");
                  struct mp_rect src = p->dst_rect;
-@@ -3504,6 +3555,7 @@
+@@ -3504,6 +3576,7 @@
                  }
                  timer_pool_start(p->blit_timer);
                  p->ra->fns->blit(p->ra, fbo->tex, p->output_tex, &dst, &src);
@@ -640,7 +798,7 @@
                  timer_pool_stop(p->blit_timer);
                  struct mp_pass_perf perf = timer_pool_measure(p->blit_timer);
                  pass_record(p, &perf);
-@@ -3513,6 +3565,10 @@
+@@ -3513,6 +3586,10 @@
  
  done:
  
@@ -651,7 +809,7 @@
      debug_check_gl(p, "after video rendering");
  
      if (p->osd && (flags & (RENDER_FRAME_SUBS | RENDER_FRAME_OSD))) {
-@@ -3532,6 +3588,9 @@
+@@ -3532,6 +3609,9 @@
          debug_check_gl(p, "after OSD rendering");
      }
  
@@ -661,7 +819,7 @@
      p->broken_frame |= gl_sc_error_state(p->sc);
      if (p->broken_frame) {
          // Make the screen solid blue to make it visually clear that an
-@@ -3542,6 +3601,30 @@
+@@ -3542,6 +3622,30 @@
  
      p->frames_rendered++;
      pass_report_performance(p);

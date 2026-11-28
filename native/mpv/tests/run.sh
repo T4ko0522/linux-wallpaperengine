@@ -23,3 +23,11 @@ done
 
 "${cc[@]}" "$test_dir/render-init.c" "${link[@]}" -o "$output/render-init"
 "$output/render-init"
+
+if [[ "${LWE_MPV_TEST_GL:-0}" == 1 ]]; then
+    read -r -a gl_flags <<< "$(pkg-config --cflags --libs egl gl)"
+    "${cc[@]}" "$test_dir/scaler-lut.c" "${link[@]}" "${gl_flags[@]}" -o "$output/scaler-lut"
+    ffmpeg -v error -y -f lavfi -i 'color=red:s=48x32:r=30:d=1' -c:v mpeg4 "$output/scaler-lut.mp4"
+    env -u DISPLAY -u WAYLAND_DISPLAY -u WAYLAND_SOCKET EGL_PLATFORM=surfaceless \
+        LIBGL_ALWAYS_SOFTWARE=1 "$output/scaler-lut" "$output/scaler-lut.mp4"
+fi
