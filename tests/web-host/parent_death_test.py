@@ -22,7 +22,8 @@ PR_GET_CHILD_SUBREAPER = 37
 LIBC = ctypes.CDLL(None, use_errno=True)
 PROFILE = Path("/proc/driver")
 IMAGE = 256 + 160 * 96 * 4 * 3
-CPU = IMAGE + 64 * 1024 * 1024
+PCM = 64 + 16 * 4096
+CPU = IMAGE + PCM + 64 * 1024 * 1024
 
 
 def prctl(option, argument):
