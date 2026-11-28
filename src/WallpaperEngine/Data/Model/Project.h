@@ -1,12 +1,12 @@
 #pragma once
 
-#include <memory>
 #include <map>
+#include <memory>
 #include <string>
 
-#include "Types.h"
 #include "Effect.h"
 #include "Object.h"
+#include "Types.h"
 #include "WallpaperEngine/Assets/AssetLocator.h"
 
 namespace WallpaperEngine::Data::Model {

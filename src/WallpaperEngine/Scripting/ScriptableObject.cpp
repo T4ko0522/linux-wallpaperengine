@@ -9,8 +9,8 @@
 using namespace WallpaperEngine::Render;
 using namespace WallpaperEngine::Scripting;
 
-ScriptableObject::ScriptableObject (Wallpapers::CScene& scene, const Object& object, bool deferPropertyScripts)
-    : CObject (scene, object), m_deferPropertyScripts (deferPropertyScripts) {
+ScriptableObject::ScriptableObject (Wallpapers::CScene& scene, const Object& object, bool deferPropertyScripts) :
+    CObject (scene, object), m_deferPropertyScripts (deferPropertyScripts) {
     this->registerProperty ("origin", *object.origin);
     const auto* scale = object.groupScale.get ();
     const auto* angles = object.groupAngles.get ();

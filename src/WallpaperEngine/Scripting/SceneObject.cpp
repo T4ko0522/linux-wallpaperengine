@@ -238,9 +238,7 @@ bool read_camera_number (JSContext* ctx, JSValueConst object, const char* name, 
     return true;
 }
 
-bool read_camera_vector (
-    JSContext* ctx, JSValueConst object, const char* name, std::optional<glm::vec3>& destination
-) {
+bool read_camera_vector (JSContext* ctx, JSValueConst object, const char* name, std::optional<glm::vec3>& destination) {
     const auto vector = JS_GetPropertyStr (ctx, object, name);
     ScopeGuard release ([=] { JS_FreeValue (ctx, vector); });
     if (JS_IsException (vector)) {
@@ -267,10 +265,8 @@ JSValue set_camera_transforms (JSContext* ctx, JSValueConst, int argc, JSValueCo
     std::optional<glm::vec3> eye, center, up;
     std::optional<float> zoom;
     const auto source = argv[0];
-    if (!read_camera_vector (ctx, source, "eye", eye)
-	|| !read_camera_vector (ctx, source, "center", center)
-	|| !read_camera_vector (ctx, source, "up", up)
-	|| !read_camera_number (ctx, source, "zoom", zoom)) {
+    if (!read_camera_vector (ctx, source, "eye", eye) || !read_camera_vector (ctx, source, "center", center)
+	|| !read_camera_vector (ctx, source, "up", up) || !read_camera_number (ctx, source, "zoom", zoom)) {
 	return JS_EXCEPTION;
     }
     if (!eye && !center && !up && !zoom) {
@@ -404,11 +400,13 @@ SceneObject::SceneObject (ScriptEngine& engine, Render::Wallpapers::CScene& scen
     );
     JS_DefinePropertyValueStr (
 	this->m_engine.getContext (), this->m_instance, "getCameraTransforms",
-	JS_NewCFunction (this->m_engine.getContext (), get_camera_transforms, "getCameraTransforms", 0), JS_PROP_ENUMERABLE
+	JS_NewCFunction (this->m_engine.getContext (), get_camera_transforms, "getCameraTransforms", 0),
+	JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (
 	this->m_engine.getContext (), this->m_instance, "setCameraTransforms",
-	JS_NewCFunction (this->m_engine.getContext (), set_camera_transforms, "setCameraTransforms", 1), JS_PROP_ENUMERABLE
+	JS_NewCFunction (this->m_engine.getContext (), set_camera_transforms, "setCameraTransforms", 1),
+	JS_PROP_ENUMERABLE
     );
     // TODO: ADD REST OF THE METHODS
 }

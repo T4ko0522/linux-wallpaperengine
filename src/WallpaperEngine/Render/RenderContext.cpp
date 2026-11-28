@@ -38,9 +38,7 @@ std::shared_ptr<const TextureProvider> RenderContext::resolveTexture (const std:
     return this->m_textureCache->resolve (name);
 }
 
-const AlbumTexture& RenderContext::currentAlbumThumbnail () const {
-    return m_textureCache->currentAlbumThumbnail ();
-}
+const AlbumTexture& RenderContext::currentAlbumThumbnail () const { return m_textureCache->currentAlbumThumbnail (); }
 
 Media::MediaSource& RenderContext::getMediaSource () const { return this->m_mediaSource; }
 

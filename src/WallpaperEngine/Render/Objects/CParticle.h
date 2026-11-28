@@ -159,7 +159,8 @@ protected:
     bool evaluateMotion (lwe_scene_particle_step step, std::vector<ParticleInstance>& particles, uint32_t count);
     enum class CurveTarget { Alpha, Size, Color };
     bool evaluateCurve (
-	const lwe_scene_particle_curve& curve, CurveTarget target, std::vector<ParticleInstance>& particles, uint32_t count
+	const lwe_scene_particle_curve& curve, CurveTarget target, std::vector<ParticleInstance>& particles,
+	uint32_t count
     );
     OperatorFunc createAlphaFadeOperator (const AlphaFadeOperator& op);
     OperatorFunc createSizeChangeOperator (const SizeChangeOperator& op);

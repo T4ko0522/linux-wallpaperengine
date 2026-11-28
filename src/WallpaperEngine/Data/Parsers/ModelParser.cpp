@@ -16,9 +16,8 @@ ModelUniquePtr ModelParser::load (const Project& project, const std::string& fil
     return parse (model, project, filename);
 }
 
-ModelUniquePtr ModelParser::import (
-    const ImportedImageModel& model, const Project& project, const std::string& filename
-) {
+ModelUniquePtr
+ModelParser::import (const ImportedImageModel& model, const Project& project, const std::string& filename) {
     if (model.filename != filename) {
 	throw std::runtime_error ("imported Image model reference differs from authored model");
     }

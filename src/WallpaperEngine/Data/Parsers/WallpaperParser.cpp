@@ -1,7 +1,7 @@
 #include "WallpaperParser.h"
 
-#include "ObjectParser.h"
 #include "ModelParser.h"
+#include "ObjectParser.h"
 #include "WallpaperEngine/Data/Model/Project.h"
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
 #include "WallpaperEngine/FileSystem/Container.h"
@@ -18,14 +18,14 @@ SceneUniquePtr WallpaperParser::importScene (
 	settings.scene.objects = parseObjects (JSON::array (), project, models, std::span (*settings.objects));
     } else {
 	const auto source = JSON::parse (project.assetLocator->readString (filename));
-	settings.scene.objects = parseObjects (source.require ("objects", "Scenes must have an objects section"), project, models);
+	settings.scene.objects
+	    = parseObjects (source.require ("objects", "Scenes must have an objects section"), project, models);
     }
     return std::make_unique<Scene> (WallpaperData { filename, project }, std::move (settings.scene));
 }
 
-WallpaperUniquePtr WallpaperParser::parse (
-    const JSON& file, Project& project, std::optional<std::span<const ImportedImageModel>> models
-) {
+WallpaperUniquePtr
+WallpaperParser::parse (const JSON& file, Project& project, std::optional<std::span<const ImportedImageModel>> models) {
     switch (project.type) {
 	case Project::Type_Scene:
 	    return parseScene (file, project, models);
@@ -142,9 +142,11 @@ ObjectList WallpaperParser::parseObjects (
 		if (!models || row >= models->size () || (*models)[row].slot != slot) {
 		    throw std::runtime_error ("missing imported Image model");
 		}
-		result.emplace_back (ObjectParser::importImage (
-		    *object.image, std::move (object.common), (*models)[row++], project, *object.imageEffects
-		));
+		result.emplace_back (
+		    ObjectParser::importImage (
+			*object.image, std::move (object.common), (*models)[row++], project, *object.imageEffects
+		    )
+		);
 		++slot;
 		continue;
 	    }
@@ -169,9 +171,11 @@ ObjectList WallpaperParser::parseObjects (
 		    throw std::runtime_error ("imported Image model references a non-Image");
 		}
 		if (object.particle) {
-		    result.emplace_back (ObjectParser::importParticle (
-			JSON::object (), project, std::move (object.common), *object.particle
-		    ));
+		    result.emplace_back (
+			ObjectParser::importParticle (
+			    JSON::object (), project, std::move (object.common), *object.particle
+			)
+		    );
 		} else {
 		    result.emplace_back (std::make_unique<Object> (std::move (object.common)));
 		}
@@ -208,7 +212,9 @@ ObjectList WallpaperParser::parseObjects (
 		if (models && row < models->size () && (*models)[row].slot == slot) {
 		    throw std::runtime_error ("imported Image model references a Particle");
 		}
-		result.emplace_back (ObjectParser::importParticle (data, project, std::move (object.common), *object.particle));
+		result.emplace_back (
+		    ObjectParser::importParticle (data, project, std::move (object.common), *object.particle)
+		);
 		++slot;
 		continue;
 	    }

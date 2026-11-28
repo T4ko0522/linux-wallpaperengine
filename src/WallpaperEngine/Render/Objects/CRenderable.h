@@ -1,6 +1,6 @@
 #pragma once
-#include "WallpaperEngine/Render/CObject.h"
 #include "TextureAnimationClock.h"
+#include "WallpaperEngine/Render/CObject.h"
 #include "WallpaperEngine/Render/FBOProvider.h"
 #include "WallpaperEngine/Render/Objects/Effects/CPass.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"

@@ -31,8 +31,7 @@ struct PackageAdapter final : Adapter {
 
 class HostPackageAdapter final : public Adapter {
 public:
-    HostPackageAdapter (const lwe_scene_package_source& source, uint32_t mount) :
-	m_source (source), m_mount (mount) { }
+    HostPackageAdapter (const lwe_scene_package_source& source, uint32_t mount) : m_source (source), m_mount (mount) { }
 
     [[nodiscard]] ReadStreamSharedPtr open (const std::filesystem::path& path) const override;
     [[nodiscard]] bool exists (const std::filesystem::path& path) const override;

@@ -4,8 +4,8 @@
 #include <set>
 #include <span>
 
-#include "wallpaperengine/scene.h"
 #include "WallpaperEngine/Render/Camera.h"
+#include "wallpaperengine/scene.h"
 
 #include "WallpaperEngine/Render/CWallpaper.h"
 #include "WallpaperEngine/Render/Evaluation/FrameExchange.h"
@@ -18,7 +18,7 @@ namespace Objects {
     class CImage;
 }
 namespace Planning {
-class BorrowedPrograms;
+    class BorrowedPrograms;
 }
 }
 
@@ -62,16 +62,14 @@ public:
     // Returned bytes remain valid until the next evaluation or callback destruction.
     using EvaluateFrame = std::function<std::span<const uint8_t> (const std::vector<uint8_t>&, size_t)>;
     void setEvaluator (Evaluation::AssetLayout layout, EvaluateFrame evaluate);
-    using EvaluateUniform = std::function<std::optional<std::array<float, 4>> (
-	int32_t, std::string_view, std::string_view, float
-    )>;
+    using EvaluateUniform
+	= std::function<std::optional<std::array<float, 4>> (int32_t, std::string_view, std::string_view, float)>;
     EvaluateUniform evaluateUniform;
     using EvaluateEffectVisibility = std::function<std::optional<bool> (int32_t, uint32_t, float, bool)>;
     EvaluateEffectVisibility evaluateEffectVisibility;
     using SelectTimelineEvents = std::function<size_t (
-	uint32_t mode, uint32_t fps, uint32_t length, float elapsed,
-	std::span<const uint64_t> dueFrames, lwe_scene_timeline_event_cursor& cursor,
-	std::span<lwe_scene_timeline_event_range> ranges
+	uint32_t mode, uint32_t fps, uint32_t length, float elapsed, std::span<const uint64_t> dueFrames,
+	lwe_scene_timeline_event_cursor& cursor, std::span<lwe_scene_timeline_event_range> ranges
     )>;
     SelectTimelineEvents selectTimelineEvents;
     struct ParticleEvaluator {
@@ -80,20 +78,19 @@ public:
 	std::function<void (const lwe_scene_particle_curve&, std::span<lwe_scene_particle_curve_row>)> curve;
 	std::function<void (const lwe_scene_particle_oscillation&, std::span<lwe_scene_particle_oscillation_row>)>
 	    oscillate;
-	std::function<void (bool, std::span<lwe_scene_particle_event_row>, lwe_scene_particle_draw_random, void*)> events;
-	std::function<void (std::span<const lwe_scene_particle_follow_source>, std::span<lwe_scene_particle_follow_row>)>
+	std::function<void (bool, std::span<lwe_scene_particle_event_row>, lwe_scene_particle_draw_random, void*)>
+	    events;
+	std::function<
+	    void (std::span<const lwe_scene_particle_follow_source>, std::span<lwe_scene_particle_follow_row>)>
 	    follow;
 	std::function<std::array<float, 3> (const lwe_scene_particle_initializer&)> initialize;
     };
     void setParticleEvaluator (ParticleEvaluator evaluator);
     [[nodiscard]] const std::optional<ParticleEvaluator>& particleEvaluator () const { return m_particleEvaluator; }
-    using EvaluateParticleAnimation = std::function<void (
-	const lwe_scene_particle_animation&, std::span<lwe_scene_particle_animation_row>
-    )>;
+    using EvaluateParticleAnimation
+	= std::function<void (const lwe_scene_particle_animation&, std::span<lwe_scene_particle_animation_row>)>;
     EvaluateParticleAnimation evaluateParticleAnimation;
-    using EvaluateTextureAnimation = std::function<uint32_t (
-        double, std::span<const float>, std::span<const float>
-    )>;
+    using EvaluateTextureAnimation = std::function<uint32_t (double, std::span<const float>, std::span<const float>)>;
     EvaluateTextureAnimation evaluateTextureAnimation;
     // Null denotes a legacy scene or a synthetic object outside the authored roster.
     [[nodiscard]] const Evaluation::FrameObject* evaluatedObject (const Object& object) const;
@@ -114,12 +111,12 @@ private:
     void evaluateFrame (uint64_t frame);
 
     struct Evaluator {
-        Evaluation::AssetLayout layout;
-        EvaluateFrame evaluate;
-        std::map<const Object*, size_t> slots;
-        size_t outputBytes;
-        std::optional<uint64_t> attempted;
-        std::optional<Evaluation::EvaluatedFrame> frame;
+	Evaluation::AssetLayout layout;
+	EvaluateFrame evaluate;
+	std::map<const Object*, size_t> slots;
+	size_t outputBytes;
+	std::optional<uint64_t> attempted;
+	std::optional<Evaluation::EvaluatedFrame> frame;
     };
     std::optional<Evaluator> m_evaluator;
     std::optional<ParticleEvaluator> m_particleEvaluator;

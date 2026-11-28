@@ -99,7 +99,8 @@ CImage::CImage (
     for (size_t index = 0; index < image.effects.size (); ++index) {
 	const auto& effect = *image.effects[index];
 	if (const auto& track = effect.visible->timelineEvents) {
-	    const auto timeline = scripts.registerTimelineEvents (*track, *this, "effect/" + std::to_string (index) + "/visible");
+	    const auto timeline
+		= scripts.registerTimelineEvents (*track, *this, "effect/" + std::to_string (index) + "/visible");
 	    if (track->hasVisibilityKeys && !Planning::usesCompositeTint (effect)) {
 		m_effectVisibility[index].timeline = timeline;
 	    }
@@ -186,10 +187,12 @@ void CImage::prepareResources () {
     nameB << "_rt_imageLayerComposite_" << this->getImage ().id << "_b";
 
     this->m_mainFBO = scene.create (
-	nameA.str (), TextureFormat_ARGB8888, this->m_texture->getFlags (), 1, { size.x, size.y }, { size.x, size.y }, true
+	nameA.str (), TextureFormat_ARGB8888, this->m_texture->getFlags (), 1, { size.x, size.y }, { size.x, size.y },
+	true
     );
     this->m_subFBO = scene.create (
-	nameB.str (), TextureFormat_ARGB8888, this->m_texture->getFlags (), 1, { size.x, size.y }, { size.x, size.y }, true
+	nameB.str (), TextureFormat_ARGB8888, this->m_texture->getFlags (), 1, { size.x, size.y }, { size.x, size.y },
+	true
     );
 
     // build a list of vertices, these might need some change later (or maybe invert the camera)
@@ -208,9 +211,11 @@ void CImage::prepareResources () {
 	    / static_cast<float> (this->getTexture ()->getTextureHeight (0));
     }
     // calculate the correct texCoord limits for the texture based on the texture screen size and real size
-    else if (this->getTexture () != nullptr
-	     && (this->getTexture ()->getTextureWidth (0) != this->getTexture ()->getRealWidth ()
-		 || this->getTexture ()->getTextureHeight (0) != this->getTexture ()->getRealHeight ())) {
+    else if (
+	this->getTexture () != nullptr
+	&& (this->getTexture ()->getTextureWidth (0) != this->getTexture ()->getRealWidth ()
+	    || this->getTexture ()->getTextureHeight (0) != this->getTexture ()->getRealHeight ())
+    ) {
 	// Account for padding in non-power-of-two textures: clamp UVs to the real content
 	width = static_cast<float> (this->getTexture ()->getRealWidth ())
 	    / static_cast<float> (this->getTexture ()->getTextureWidth (0));
@@ -320,8 +325,14 @@ CImage::~CImage () {
 
 void CImage::releaseBuffers () {
     for (auto* buffer : {
-	     &m_sceneSpacePosition, &m_copySpacePosition, &m_passSpacePosition, &m_texcoordCopy, &m_texcoordPass,
-	     &m_puppetSpacePosition, &m_puppetTexCoord, &m_puppetIndices,
+	     &m_sceneSpacePosition,
+	     &m_copySpacePosition,
+	     &m_passSpacePosition,
+	     &m_texcoordCopy,
+	     &m_texcoordPass,
+	     &m_puppetSpacePosition,
+	     &m_puppetTexCoord,
+	     &m_puppetIndices,
 	 }) {
 	if (*buffer != GL_NONE) {
 	    glDeleteBuffers (1, buffer);
@@ -345,8 +356,8 @@ void CImage::uploadPuppetMesh () {
     // Upload without a VAO. The final pass binds the index buffer to its own VAO.
     glBindBuffer (GL_COPY_WRITE_BUFFER, this->m_puppetIndices);
     glBufferData (
-	GL_COPY_WRITE_BUFFER, this->m_puppet.mesh.indices.size () * sizeof (uint16_t), this->m_puppet.mesh.indices.data (),
-	GL_STATIC_DRAW
+	GL_COPY_WRITE_BUFFER, this->m_puppet.mesh.indices.size () * sizeof (uint16_t),
+	this->m_puppet.mesh.indices.data (), GL_STATIC_DRAW
     );
     glBindBuffer (GL_COPY_WRITE_BUFFER, 0);
 }
@@ -368,7 +379,9 @@ void CImage::updatePuppetPositions () {
     }
 
     skinPuppet (this->m_puppet.mesh, this->m_puppetLayers, this->getScene ().getTime (), this->m_puppetPositions);
-    this->uploadPuppetPositions (this->m_puppetPositions, this->m_puppet.mesh.clips.empty () ? GL_STATIC_DRAW : GL_DYNAMIC_DRAW);
+    this->uploadPuppetPositions (
+	this->m_puppetPositions, this->m_puppet.mesh.clips.empty () ? GL_STATIC_DRAW : GL_DYNAMIC_DRAW
+    );
 }
 
 std::optional<float> CImage::puppetClipTime (size_t layer, uint32_t clipId) const {
@@ -405,8 +418,8 @@ void CImage::collectPuppetEvents (std::vector<Evaluation::CrossedPuppetEvent>& e
 		clock.looped = track->looped;
 	    } else {
 		const auto clip = std::ranges::find (m_puppet.mesh.clips, id, &Data::Model::PuppetClip::id);
-		if (clip != m_puppet.mesh.clips.end () && !clip->tracks.empty ()
-		    && !clip->tracks.front ().empty () && clip->fps > 0.0f) {
+		if (clip != m_puppet.mesh.clips.end () && !clip->tracks.empty () && !clip->tracks.front ().empty ()
+		    && clip->fps > 0.0f) {
 		    const float duration = static_cast<float> (clip->tracks.front ().size () - 1) / clip->fps;
 		    if (std::isfinite (duration)) {
 			clock.duration = duration;
@@ -419,7 +432,8 @@ void CImage::collectPuppetEvents (std::vector<Evaluation::CrossedPuppetEvent>& e
 	    continue;
 	}
 	auto& clock = *entry;
-	const auto interval = clock.clock.advance (delta * layer->rate->value->getFloat (), clock.duration, clock.looped);
+	const auto interval
+	    = clock.clock.advance (delta * layer->rate->value->getFloat (), clock.duration, clock.looped);
 	if (interval && clock.track) {
 	    Evaluation::appendPuppetEvents (*clock.track, getId (), interval->first, interval->second, events, limit);
 	}
@@ -440,10 +454,12 @@ void CImage::setup () {
 
     if (!this->m_passPlan) {
 	const auto& scene = this->getScene ();
-	this->m_passPlan.emplace (Planning::planImagePasses (
-	    this->m_image, scene.getScene ().project, scene.getContext ().getSettings (),
-	    !this->m_puppet.mesh.vertices.empty ()
-	));
+	this->m_passPlan.emplace (
+	    Planning::planImagePasses (
+		this->m_image, scene.getScene ().project, scene.getContext ().getSettings (),
+		!this->m_puppet.mesh.vertices.empty ()
+	    )
+	);
     }
     if (!this->m_passPlan->renderable) {
 	this->queueDeferredPropertyScripts ();
@@ -463,7 +479,8 @@ void CImage::setup () {
 	    const auto override = pass.override ? std::make_optional (std::cref (*pass.override)) : std::nullopt;
 	    const auto binds = pass.binds ? std::make_optional (std::cref (*pass.binds)) : std::nullopt;
 	    const auto target = pass.target ? std::make_optional (std::ref (*pass.target)) : std::nullopt;
-	    auto renderPass = std::make_unique<CPass> (*this, fboProvider, *pass.material, override, binds, target, pass.id);
+	    auto renderPass
+		= std::make_unique<CPass> (*this, fboProvider, *pass.material, override, binds, target, pass.id);
 	    renderPass->finishSetup ();
 	    prepared.passes.push_back (std::move (renderPass));
 	}
@@ -481,7 +498,8 @@ void CImage::setup () {
 	const auto& effect = *this->m_image.effects[index];
 	if (effect.visible->value->getScriptSource () && !Planning::usesCompositeTint (effect)) {
 	    scripts.queueScript (
-		effectKey + std::to_string (index), *effect.visible->value, *this, Scripting::ScriptEngine::Target::Effect
+		effectKey + std::to_string (index), *effect.visible->value, *this,
+		Scripting::ScriptEngine::Target::Effect
 	    );
 	}
     }
@@ -500,7 +518,8 @@ void CImage::updateActivePasses () {
 	    continue;
 	}
 	if (const auto elapsed = scene.getScriptEngine ().timelineElapsed (*visibility.timeline)) {
-	    visibility.visible = evaluate (getId (), static_cast<uint32_t> (index), *elapsed, current).value_or (current);
+	    visibility.visible
+		= evaluate (getId (), static_cast<uint32_t> (index), *elapsed, current).value_or (current);
 	}
     }
 
@@ -674,13 +693,15 @@ void CImage::render () {
     // Always update screen transform (handles rotation + parallax dynamically)
     this->updateScreenSpacePosition ();
     if (evaluated) {
-        const bool clipless = static_cast<bool> (evaluated->cliplessPositions);
-        if (!positions.empty () && (!clipless || !this->m_cliplessPuppetUploaded)) {
-            this->uploadPuppetPositions (positions, clipless ? GL_STATIC_DRAW : GL_DYNAMIC_DRAW);
-            this->m_cliplessPuppetUploaded = clipless;
-        }
-    } else if (!this->m_puppet.mesh.vertices.empty ()
-	       && (this->m_puppetPositions.empty () || !this->m_puppet.mesh.clips.empty ())) {
+	const bool clipless = static_cast<bool> (evaluated->cliplessPositions);
+	if (!positions.empty () && (!clipless || !this->m_cliplessPuppetUploaded)) {
+	    this->uploadPuppetPositions (positions, clipless ? GL_STATIC_DRAW : GL_DYNAMIC_DRAW);
+	    this->m_cliplessPuppetUploaded = clipless;
+	}
+    } else if (
+	!this->m_puppet.mesh.vertices.empty ()
+	&& (this->m_puppetPositions.empty () || !this->m_puppet.mesh.clips.empty ())
+    ) {
 	this->updatePuppetPositions ();
     }
 

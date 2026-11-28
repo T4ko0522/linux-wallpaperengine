@@ -62,40 +62,42 @@ ObjectUniquePtr ObjectParser::parse (
     ObjectData basedata;
     if (common) {
 	basedata = std::move (*common);
-    } else try {
-	basedata = ObjectData {
-	    .id = it.require<int> ("id", "Object must have an id"),
-	    .name = it.require<std::string> ("name", "Object must have a name"),
-	    .dependencies = parseDependencies (it),
-	    .parent = it.optional<int> ("parent"),
-	    .origin = it.user ("origin", project.properties, glm::vec3 (0.0f)),
-	    .groupScale = it.user ("scale", project.properties, glm::vec3 (1.0f)),
-	    .groupAngles = it.user ("angles", project.properties, glm::vec3 (0.0f)),
-	    .groupVisible = it.user ("visible", project.properties, true),
-	};
-    } catch (const std::exception& e) {
-	sLog.error ("Error parsing object base data: ", e.what ());
-	const auto idIt = it.find ("id");
-	const auto nameIt = it.find ("name");
-	int id = (idIt != it.end () && idIt->is_number ()) ? idIt->get<int> () : -1;
-	std::string name = "unknown";
-	if (nameIt != it.end ()) {
-	    if (nameIt->is_string ()) {
-		name = nameIt->get<std::string> ();
-	    } else if (nameIt->is_number ()) {
-		name = std::to_string (nameIt->get<int> ());
+    } else {
+	try {
+	    basedata = ObjectData {
+		.id = it.require<int> ("id", "Object must have an id"),
+		.name = it.require<std::string> ("name", "Object must have a name"),
+		.dependencies = parseDependencies (it),
+		.parent = it.optional<int> ("parent"),
+		.origin = it.user ("origin", project.properties, glm::vec3 (0.0f)),
+		.groupScale = it.user ("scale", project.properties, glm::vec3 (1.0f)),
+		.groupAngles = it.user ("angles", project.properties, glm::vec3 (0.0f)),
+		.groupVisible = it.user ("visible", project.properties, true),
+	    };
+	} catch (const std::exception& e) {
+	    sLog.error ("Error parsing object base data: ", e.what ());
+	    const auto idIt = it.find ("id");
+	    const auto nameIt = it.find ("name");
+	    int id = (idIt != it.end () && idIt->is_number ()) ? idIt->get<int> () : -1;
+	    std::string name = "unknown";
+	    if (nameIt != it.end ()) {
+		if (nameIt->is_string ()) {
+		    name = nameIt->get<std::string> ();
+		} else if (nameIt->is_number ()) {
+		    name = std::to_string (nameIt->get<int> ());
+		}
 	    }
+	    basedata = ObjectData {
+		.id = id,
+		.name = name,
+		.dependencies = parseDependencies (it),
+		.parent = it.optional<int> ("parent"),
+		.origin = it.user ("origin", project.properties, glm::vec3 (0.0f)),
+		.groupScale = it.user ("scale", project.properties, glm::vec3 (1.0f)),
+		.groupAngles = it.user ("angles", project.properties, glm::vec3 (0.0f)),
+		.groupVisible = it.user ("visible", project.properties, true),
+	    };
 	}
-	basedata = ObjectData {
-	    .id = id,
-	    .name = name,
-	    .dependencies = parseDependencies (it),
-	    .parent = it.optional<int> ("parent"),
-	    .origin = it.user ("origin", project.properties, glm::vec3 (0.0f)),
-	    .groupScale = it.user ("scale", project.properties, glm::vec3 (1.0f)),
-	    .groupAngles = it.user ("angles", project.properties, glm::vec3 (0.0f)),
-	    .groupVisible = it.user ("visible", project.properties, true),
-	};
     }
 
     if (imageIt != it.end () && imageIt->is_string ()) {
@@ -190,14 +192,20 @@ TextUniquePtr ObjectParser::parseText (const JSON& it, const Project& project, O
 }
 
 namespace {
-std::vector<ImageEffectUniquePtr> importImageEffects (std::vector<ImportedImageEffect>& effects, const Project& project) {
+std::vector<ImageEffectUniquePtr>
+importImageEffects (std::vector<ImportedImageEffect>& effects, const Project& project) {
     std::vector<ImageEffectUniquePtr> result;
     result.reserve (effects.size ());
     for (auto& effect : effects) {
-	result.push_back (std::make_unique<ImageEffect> (ImageEffect {
-	    effect.id, std::move (effect.name), std::move (effect.visible), std::move (effect.passes),
-	    EffectParser::load (project, effect.file),
-	}));
+	result.push_back (
+	    std::make_unique<ImageEffect> (ImageEffect {
+		effect.id,
+		std::move (effect.name),
+		std::move (effect.visible),
+		std::move (effect.passes),
+		EffectParser::load (project, effect.file),
+	    })
+	);
     }
     return result;
 }
@@ -218,10 +226,9 @@ ImageUniquePtr ObjectParser::importImage (
     return std::make_unique<Image> (std::move (base), std::move (data));
 }
 
-ImageUniquePtr
-ObjectParser::parseImage (
-    const JSON& it, const Project& project, ObjectData base, const std::string& image,
-    const ImportedImageModel* model, std::vector<ImportedImageEffect>* importedEffects
+ImageUniquePtr ObjectParser::parseImage (
+    const JSON& it, const Project& project, ObjectData base, const std::string& image, const ImportedImageModel* model,
+    std::vector<ImportedImageEffect>* importedEffects
 ) {
     const auto& properties = project.properties;
     const auto effects = [&] {
@@ -435,7 +442,8 @@ ParticleUniquePtr ObjectParser::parseParticle (
 	    particleFile = particleIt->get<std::string> ();
 	}
 
-	if (ancestors.size () >= 16 || (!particleFile.empty () && std::ranges::find (ancestors, particleFile) != ancestors.end ())) {
+	if (ancestors.size () >= 16
+	    || (!particleFile.empty () && std::ranges::find (ancestors, particleFile) != ancestors.end ())) {
 	    throw std::runtime_error ("cyclic or overly deep particle definitions");
 	}
 	ancestors.push_back (particleFile);
@@ -463,11 +471,13 @@ ParticleUniquePtr ObjectParser::parseParticle (
 		} else if (ancestors.size () == 1) {
 		    throw std::runtime_error ("missing imported Particle definition " + particleFile);
 		}
-	    } else try {
-		particleJson
-		    = WallpaperEngine::Data::JSON::JSON::parse (project.assetLocator->readString (particleFile));
-	    } catch (std::runtime_error& e) {
-		sLog.error ("Cannot load particle file: ", particleFile, " - ", e.what ());
+	    } else {
+		try {
+		    particleJson
+			= WallpaperEngine::Data::JSON::JSON::parse (project.assetLocator->readString (particleFile));
+		} catch (std::runtime_error& e) {
+		    sLog.error ("Cannot load particle file: ", particleFile, " - ", e.what ());
+		}
 	    }
 	} else if (settings && settings->inlineDefinition) {
 	    imported = &*settings->inlineDefinition;
@@ -484,17 +494,19 @@ ParticleUniquePtr ObjectParser::parseParticle (
 	    emitters = *imported->emitters;
 	} else if (particleFile.empty () && settings && settings->emitters) {
 	    emitters = std::move (*settings->emitters);
-	} else if (const auto emittersIt = particleJson.find ("emitter");
-		   emittersIt != particleJson.end () && emittersIt->is_array ()) {
+	} else if (
+	    const auto emittersIt = particleJson.find ("emitter");
+	    emittersIt != particleJson.end () && emittersIt->is_array ()
+	) {
 	    for (const auto& emitter : *emittersIt) {
 		emitters.push_back (parseParticleEmitter (emitter));
 	    }
 	}
 
 	// Parse initializers (note: field is named "initializer" not "initializers")
-	const std::string_view behaviorBytes = imported ? std::string_view (imported->behaviors)
-	    : particleFile.empty () && settings && settings->behaviors
-		? std::string_view (*settings->behaviors) : std::string_view {};
+	const std::string_view behaviorBytes = imported                ? std::string_view (imported->behaviors)
+	    : particleFile.empty () && settings && settings->behaviors ? std::string_view (*settings->behaviors)
+								       : std::string_view {};
 	if (settings && settings->behaviors
 	    && (particleFile.empty () ? behaviorBytes.size () < 8 : !settings->behaviors->empty ())) {
 	    throw std::runtime_error ("invalid imported Particle behavior source");
@@ -527,16 +539,18 @@ ParticleUniquePtr ObjectParser::parseParticle (
 	}
 
 	// Parse renderers (note: field is named "renderer" not "renderers")
-	auto* inlineRendering = particleFile.empty () && settings && settings->rendering
-	    ? &*settings->rendering : nullptr;
+	auto* inlineRendering
+	    = particleFile.empty () && settings && settings->rendering ? &*settings->rendering : nullptr;
 	const auto externalRendering = imported && imported->rendering ? &*imported->rendering : nullptr;
 	std::vector<ParticleRenderer> renderers;
 	if (externalRendering) {
 	    renderers = externalRendering->renderers;
 	} else if (inlineRendering) {
 	    renderers = std::move (inlineRendering->renderers);
-	} else if (const auto renderersIt = particleJson.find ("renderer");
-		   renderersIt != particleJson.end () && renderersIt->is_array ()) {
+	} else if (
+	    const auto renderersIt = particleJson.find ("renderer");
+	    renderersIt != particleJson.end () && renderersIt->is_array ()
+	) {
 	    for (const auto& renderer : *renderersIt) {
 		renderers.push_back (parseParticleRenderer (renderer));
 	    }
@@ -567,8 +581,10 @@ ParticleUniquePtr ObjectParser::parseParticle (
 	    controlPoints = externalRendering->controlPoints;
 	} else if (inlineRendering) {
 	    controlPoints = std::move (inlineRendering->controlPoints);
-	} else if (const auto controlPointsIt = particleJson.find ("controlpoint");
-		   controlPointsIt != particleJson.end () && controlPointsIt->is_array ()) {
+	} else if (
+	    const auto controlPointsIt = particleJson.find ("controlpoint");
+	    controlPointsIt != particleJson.end () && controlPointsIt->is_array ()
+	) {
 	    for (const auto& cp : *controlPointsIt) {
 		controlPoints.push_back (parseParticleControlPoint (cp));
 	    }
@@ -579,10 +595,21 @@ ParticleUniquePtr ObjectParser::parseParticle (
 	if (imported && imported->children) {
 	    children.reserve (imported->children->size ());
 	    for (const auto& child : *imported->children) {
-		children.push_back ({
-		    child.type, child.name, child.maxCount, child.controlPointStartIndex, child.setControlPoints,
-		    child.probability, child.angles, child.origin, child.scale, child.particleFile, nullptr,
-		});
+		children.push_back (
+		    {
+			child.type,
+			child.name,
+			child.maxCount,
+			child.controlPointStartIndex,
+			child.setControlPoints,
+			child.probability,
+			child.angles,
+			child.origin,
+			child.scale,
+			child.particleFile,
+			nullptr,
+		    }
+		);
 	    }
 	} else if (const auto childrenIt = particleJson.optional ("children"); childrenIt && childrenIt->is_array ()) {
 	    for (const auto& descriptor : *childrenIt) {
@@ -591,12 +618,13 @@ ParticleUniquePtr ObjectParser::parseParticle (
 	}
 	for (auto& child : children) {
 	    if ((child.type == "static" || child.type == "eventspawn" || child.type == "eventfollow"
-		    || child.type == "eventdeath") && !child.particleFile.empty ()) {
-	        if (++childDefinitions > 256) {
+		 || child.type == "eventdeath")
+		&& !child.particleFile.empty ()) {
+		if (++childDefinitions > 256) {
 		    throw std::runtime_error ("too many particle child definitions");
-	        }
-	        const JSON definition { { "particle", child.particleFile } };
-	        ObjectData childObject {
+		}
+		const JSON definition { { "particle", child.particleFile } };
+		ObjectData childObject {
 		    .id = base.id,
 		    .name = child.name,
 		    .dependencies = {},
@@ -605,10 +633,9 @@ ParticleUniquePtr ObjectParser::parseParticle (
 		    .groupScale = Builders::UserSettingBuilder::fromValue (child.scale),
 		    .groupAngles = Builders::UserSettingBuilder::fromValue (child.angles),
 		    .groupVisible = Builders::UserSettingBuilder::fromValue (true),
-	        };
-	        child.definition = parseParticle (
-		    definition, project, std::move (childObject), ancestors, childDefinitions
-	        );
+		};
+		child.definition
+		    = parseParticle (definition, project, std::move (childObject), ancestors, childDefinitions);
 	    }
 	}
 
@@ -621,24 +648,25 @@ ParticleUniquePtr ObjectParser::parseParticle (
 		return parseParticleInstanceOverride (*authored, properties);
 	    }
 	    return {
-		    .enabled = Builders::UserSettingBuilder::fromValue (false),
-		    .alpha = Builders::UserSettingBuilder::fromValue (1.0f),
-		    .size = Builders::UserSettingBuilder::fromValue (1.0f),
-		    .lifetime = Builders::UserSettingBuilder::fromValue (1.0f),
-		    .rate = Builders::UserSettingBuilder::fromValue (1.0f),
-		    .speed = Builders::UserSettingBuilder::fromValue (1.0f),
-		    .count = Builders::UserSettingBuilder::fromValue (1.0f),
-		    .color = Builders::UserSettingBuilder::fromValue (1.0f),
-		    .colorn = Builders::UserSettingBuilder::fromValue (1.0f),
+		.enabled = Builders::UserSettingBuilder::fromValue (false),
+		.alpha = Builders::UserSettingBuilder::fromValue (1.0f),
+		.size = Builders::UserSettingBuilder::fromValue (1.0f),
+		.lifetime = Builders::UserSettingBuilder::fromValue (1.0f),
+		.rate = Builders::UserSettingBuilder::fromValue (1.0f),
+		.speed = Builders::UserSettingBuilder::fromValue (1.0f),
+		.count = Builders::UserSettingBuilder::fromValue (1.0f),
+		.color = Builders::UserSettingBuilder::fromValue (1.0f),
+		.colorn = Builders::UserSettingBuilder::fromValue (1.0f),
 	    };
-	} ();
+	}();
 
 	// Parse material - particles reference materials directly, not models
 	ModelUniquePtr material = nullptr;
 	const auto materialIt = particleJson.find ("material");
 	const auto materialPath = imported ? imported->material
 	    : materialIt != particleJson.end () && materialIt->is_string ()
-		? std::optional { materialIt->get<std::string> () } : std::nullopt;
+	    ? std::optional { materialIt->get<std::string> () }
+	    : std::nullopt;
 	if (materialPath) {
 	    try {
 		// Particle materials are stored as just material definitions, not model files
@@ -695,15 +723,18 @@ ParticleUniquePtr ObjectParser::parseParticle (
 	    flags = flagsIt->get<uint32_t> ();
 	}
 
-	auto scale = settings ? std::move (settings->scale) : it.user ("scale", properties, base.groupScale->value->getVec3 ());
-	auto angles = settings ? std::move (settings->angles) : it.user ("angles", properties, base.groupAngles->value->getVec3 ());
+	auto scale = settings ? std::move (settings->scale)
+			      : it.user ("scale", properties, base.groupScale->value->getVec3 ());
+	auto angles = settings ? std::move (settings->angles)
+			       : it.user ("angles", properties, base.groupAngles->value->getVec3 ());
 	return std::make_unique<Particle> (
 	    std::move (base),
 	    ParticleData {
 		.scale = std::move (scale),
 		.angles = std::move (angles),
 		.visible = settings ? std::move (settings->visible) : it.user ("visible", properties, true),
-		.parallaxDepth = settings ? std::move (settings->parallaxDepth) : it.user ("parallaxDepth", properties, glm::vec2 (0.0f)),
+		.parallaxDepth = settings ? std::move (settings->parallaxDepth)
+					  : it.user ("parallaxDepth", properties, glm::vec2 (0.0f)),
 		.particleFile = particleFile,
 		.animationMode = imported ? imported->animationMode : std::move (animationMode),
 		.sequenceMultiplier = imported ? imported->sequenceMultiplier : sequenceMultiplier,

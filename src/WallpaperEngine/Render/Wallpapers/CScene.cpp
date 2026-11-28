@@ -1,10 +1,10 @@
-#include "WallpaperEngine/Render/Planning/BloomPlan.h"
-#include "WallpaperEngine/Render/Planning/BorrowedPrograms.h"
-#include "WallpaperEngine/Render/Planning/ScenePlan.h"
 #include "WallpaperEngine/Render/Objects/CImage.h"
 #include "WallpaperEngine/Render/Objects/CParticle.h"
 #include "WallpaperEngine/Render/Objects/CSound.h"
 #include "WallpaperEngine/Render/Objects/CText.h"
+#include "WallpaperEngine/Render/Planning/BloomPlan.h"
+#include "WallpaperEngine/Render/Planning/BorrowedPrograms.h"
+#include "WallpaperEngine/Render/Planning/ScenePlan.h"
 
 #include "WallpaperEngine/Render/WallpaperState.h"
 
@@ -390,7 +390,8 @@ std::unique_ptr<Render::CObject> CScene::dispatchObjectType (const Object& objec
 
     if (object.is<Image> ()) {
 	auto plan = m_programs ? std::make_optional (m_programs->plan ().takeImage (object.id)) : std::nullopt;
-	renderObject = std::make_unique<Objects::CImage> (*this, *object.as<Image> (), std::move (plan), deferResources);
+	renderObject
+	    = std::make_unique<Objects::CImage> (*this, *object.as<Image> (), std::move (plan), deferResources);
     } else if (object.is<Sound> ()) {
 	renderObject = std::make_unique<Objects::CSound> (*this, *object.as<Sound> ());
     } else if (object.is<Text> ()) {
@@ -539,8 +540,8 @@ void CScene::setEvaluator (Evaluation::AssetLayout layout, EvaluateFrame evaluat
 }
 
 void CScene::setParticleEvaluator (ParticleEvaluator evaluator) {
-    if (m_renderAttempted || m_particleEvaluator || !evaluator.evaluate || !evaluator.step
-	|| !evaluator.events || !evaluator.follow) {
+    if (m_renderAttempted || m_particleEvaluator || !evaluator.evaluate || !evaluator.step || !evaluator.events
+	|| !evaluator.follow) {
 	throw std::runtime_error ("external Particle evaluator must be installed once before rendering");
     }
     m_particleEvaluator = std::move (evaluator);
@@ -734,12 +735,12 @@ const CObject* CScene::getObject (int id) const {
 std::shared_ptr<CFBO> CScene::refractFramebuffer () {
     auto framebuffer = m_refractFramebuffer.lock ();
     if (!framebuffer) {
-        const auto scene = getFBO ();
-        framebuffer = std::make_shared<CFBO> (
-            "_rt_FullFrameBuffer", TextureFormat_ARGB8888, TextureFlags_ClampUVs, 1.0f,
-            scene->getRealWidth (), scene->getRealHeight (), scene->getRealWidth (), scene->getRealHeight (), true
-        );
-        m_refractFramebuffer = framebuffer;
+	const auto scene = getFBO ();
+	framebuffer = std::make_shared<CFBO> (
+	    "_rt_FullFrameBuffer", TextureFormat_ARGB8888, TextureFlags_ClampUVs, 1.0f, scene->getRealWidth (),
+	    scene->getRealHeight (), scene->getRealWidth (), scene->getRealHeight (), true
+	);
+	m_refractFramebuffer = framebuffer;
     }
     return framebuffer;
 }

@@ -2,8 +2,8 @@
 
 #include "WallpaperEngine/Data/Model/Puppet.h"
 
-#include <span>
 #include <optional>
+#include <span>
 
 namespace WallpaperEngine::Render::Objects {
 struct PuppetLayer {

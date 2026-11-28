@@ -2,8 +2,8 @@
 #include <atomic>
 #include <cstdint>
 
-#include "ProjectParser.h"
 #include "ModelParser.h"
+#include "ProjectParser.h"
 #include "WallpaperEngine/Logging/Log.h"
 
 #include "WallpaperParser.h"
@@ -17,9 +17,9 @@ using namespace WallpaperEngine::Data::Parsers;
 static std::atomic<std::uint64_t> nextBackgroundId { 1 };
 
 ProjectUniquePtr ProjectParser::import (
-    ImportedProject metadata, AssetLocatorUniquePtr container, std::optional<std::span<const ImportedImageModel>> models,
-    ImportedMaterials materials, ImportedEffects effects, ImportedSceneSettings* settings,
-    std::optional<ImportedParticleDefinitions> particles
+    ImportedProject metadata, AssetLocatorUniquePtr container,
+    std::optional<std::span<const ImportedImageModel>> models, ImportedMaterials materials, ImportedEffects effects,
+    ImportedSceneSettings* settings, std::optional<ImportedParticleDefinitions> particles
 ) {
     auto id = "-" + std::to_string (nextBackgroundId.fetch_add (1, std::memory_order_relaxed));
     if (metadata.workshopId) {
@@ -37,7 +37,7 @@ ProjectUniquePtr ProjectParser::import (
 	.importedParticles = std::move (particles),
     });
     result->wallpaper = settings ? WallpaperParser::importScene (metadata.file, *result, models, *settings)
-	: WallpaperParser::parse (metadata.file, *result, models);
+				 : WallpaperParser::parse (metadata.file, *result, models);
     return result;
 }
 

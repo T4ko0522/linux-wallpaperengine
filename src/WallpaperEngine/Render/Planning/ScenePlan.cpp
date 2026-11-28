@@ -42,14 +42,14 @@ namespace {
 	if (const auto found = formats.find (*name); found != formats.end ()) {
 	    return found->second;
 	}
-	const auto format = Data::Parsers::TextureParser::readFormat (Data::Utils::BinaryReader (locator.texture (*name)));
+	const auto format
+	    = Data::Parsers::TextureParser::readFormat (Data::Utils::BinaryReader (locator.texture (*name)));
 	formats.emplace (*name, format);
 	return format;
     }
 
     TextureInfo particleTextureInfo (
-	const Material& material, const Assets::AssetLocator& locator,
-	const Evaluation::ImportedParticleSheet* sheet,
+	const Material& material, const Assets::AssetLocator& locator, const Evaluation::ImportedParticleSheet* sheet,
 	const std::map<std::string, Data::Assets::TextureUniquePtr>& imported
     ) {
 	const auto* name = primaryTexture (material);
@@ -84,7 +84,9 @@ namespace {
 	return { texture->format, texture->spritesheetFrames > 0 };
     }
 
-    void validateImportedPuppets (const Data::Model::Scene& scene, const std::vector<Evaluation::ImportedPuppetMesh>& meshes) {
+    void validateImportedPuppets (
+	const Data::Model::Scene& scene, const std::vector<Evaluation::ImportedPuppetMesh>& meshes
+    ) {
 	size_t row = 0;
 	for (const auto& object : scene.objects) {
 	    if (!object->is<Image> ()) {
@@ -192,8 +194,8 @@ ScenePlan::ScenePlan (
     append ({ "wallpaper/blit", "blit", blitVertex, blitFragment, false });
     trackSelector (*scene.camera.bloom.enabled);
     std::set<int> ids;
-    auto imageTextureFormats = imported ? std::move (imported->nativeUploadFormats)
-					: std::map<std::string, Data::Assets::TextureFormat> {};
+    auto imageTextureFormats
+	= imported ? std::move (imported->nativeUploadFormats) : std::map<std::string, Data::Assets::TextureFormat> {};
     for (const auto& [name, texture] : this->textures) {
 	imageTextureFormats.emplace (name, texture->format);
     }
@@ -205,8 +207,7 @@ ScenePlan::ScenePlan (
 	LoadedImagePuppet puppet;
 	if (object->is<Image> () && object->as<Image> ()->model->puppet) {
 	    const auto& image = *object->as<Image> ();
-	    puppet = imported ? importPuppet (imported->meshes[puppetRow++])
-				    : loadImagePuppet (image, scene.project);
+	    puppet = imported ? importPuppet (imported->meshes[puppetRow++]) : loadImagePuppet (image, scene.project);
 	}
 	addObject (*object, scene.project, imageTextureFormats, std::move (puppet));
     }
@@ -221,7 +222,8 @@ ScenePlan::ScenePlan (
 		glm::vec3 (bloomRelativeOrigin.x * extent.x, bloomRelativeOrigin.y * extent.y, bloomRelativeOrigin.z)
 	    );
 	    bloom = Data::Parsers::ObjectParser::importImage (
-		definition.image, std::move (definition.common), *imported->bloomModel, scene.project, definition.effects
+		definition.image, std::move (definition.common), *imported->bloomModel, scene.project,
+		definition.effects
 	    );
 	} else {
 	    bloom = bloomObject (
@@ -285,7 +287,9 @@ std::set<std::string> ScenePlan::defaultTextureFiles (const std::string& passId)
     }
     return files;
 }
-const ImageEffectPassOverride& ScenePlan::particleOverride (const std::string& passId) const { return particleOverrides.at (passId); }
+const ImageEffectPassOverride& ScenePlan::particleOverride (const std::string& passId) const {
+    return particleOverrides.at (passId);
+}
 Object* ScenePlan::bloomForSize (uint32_t width, uint32_t height) const {
     if (bloom) {
 	auto* image = bloom->as<Image> ();
@@ -340,8 +344,7 @@ void ScenePlan::addObject (
 	}
 	const auto format = imageTextureFormat (*image.model->material, *project.assetLocator, imageTextureFormats);
 	const auto& imagePlan
-	    = images.emplace (object.id, planImage (image, project, settings, std::move (puppet)))
-		  .first->second;
+	    = images.emplace (object.id, planImage (image, project, settings, std::move (puppet))).first->second;
 	for (const auto& group : imagePlan.passPlan.groups) {
 	    for (const auto& pass : group.passes) {
 		addPass (prefix + "/" + pass.id, *pass.material, pass.override, format, *project.assetLocator);
@@ -372,15 +375,14 @@ void ScenePlan::addParticle (
     if (reusable) {
 	reusableParticles.insert (id);
     }
-    const auto& values = particleOverrides.emplace (id, Planning::particleOverride (particle, texture.spritesheet))
-			     .first->second;
+    const auto& values
+	= particleOverrides.emplace (id, Planning::particleOverride (particle, texture.spritesheet)).first->second;
     addPass (id, *material.passes.front (), &values, texture.format, *project.assetLocator);
     for (size_t i = 0; i < particle.children.size (); ++i) {
 	const auto& child = particle.children[i];
 	if (child.definition) {
 	    addParticle (
-		*child.definition, project, prefix + "/child/" + std::to_string (i),
-		reusable || child.type != "static"
+		*child.definition, project, prefix + "/child/" + std::to_string (i), reusable || child.type != "static"
 	    );
 	}
     }

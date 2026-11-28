@@ -30,13 +30,16 @@ EffectUniquePtr EffectParser::load (const Project& project, const std::string& f
 	}
 	result->passes.reserve (imported.passes.size ());
 	for (const auto& pass : imported.passes) {
-	    result->passes.push_back (std::make_unique<EffectPass> (EffectPass {
-		.material = pass.material ? MaterialParser::load (project, *pass.material) : std::optional<MaterialUniquePtr> {},
-		.binds = pass.binds,
-		.command = pass.command,
-		.source = pass.source,
-		.target = pass.target,
-	    }));
+	    result->passes.push_back (
+		std::make_unique<EffectPass> (EffectPass {
+		    .material = pass.material ? MaterialParser::load (project, *pass.material)
+					      : std::optional<MaterialUniquePtr> {},
+		    .binds = pass.binds,
+		    .command = pass.command,
+		    .source = pass.source,
+		    .target = pass.target,
+		})
+	    );
 	}
 	return result;
     }

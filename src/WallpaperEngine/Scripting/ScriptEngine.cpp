@@ -10,11 +10,11 @@
 #include "WallpaperEngine/Audio/Drivers/Recorders/PlaybackRecorder.h"
 #include "WallpaperEngine/Data/Model/Project.h"
 #include "WallpaperEngine/Data/Model/Property.h"
+#include "WallpaperEngine/Data/Model/UserSetting.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Render/AlbumTexture.h"
 #include "WallpaperEngine/Render/CObject.h"
-#include "WallpaperEngine/Data/Model/UserSetting.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
 #include "WallpaperEngine/Scripting/Builtins.generated.h"
 #include "quickjs.h"
@@ -705,8 +705,7 @@ void ScriptEngine::queueScript (
     }
     moduleSource += *source;
     JSValue compiled = JS_Eval (
-	ctx, moduleSource.data (), moduleSource.size (), key.c_str (),
-	JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY
+	ctx, moduleSource.data (), moduleSource.size (), key.c_str (), JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY
     );
     if (JS_IsException (compiled)) {
 	logJSException (ctx, "compile SceneScript");
@@ -729,9 +728,12 @@ void ScriptEngine::queueScript (
 	    return;
 	}
     }
-    const auto entry = this->m_scriptModules
-			   .emplace (key, LoadedModule { currentValue, JS_UNDEFINED, object.lifetime (), object.getId (), std::nullopt })
-			   .first;
+    const auto entry
+	= this->m_scriptModules
+	      .emplace (
+		  key, LoadedModule { currentValue, JS_UNDEFINED, object.lifetime (), object.getId (), std::nullopt }
+	      )
+	      .first;
     auto& module = entry->second;
     this->m_runningModule = &module;
     ScopeGuard clearRunningModule ([&] { this->m_runningModule = nullptr; });
@@ -832,9 +834,9 @@ void ScriptEngine::applyUserProperties (JSValue script, std::optional<uint64_t>&
 uint32_t ScriptEngine::registerTimelineEvents (
     const TimelineEvents& track, const ScriptableObject& layer, const std::string& key
 ) {
-    m_timelineCursors.push_back ({
-	track, layer.lifetime (), layer.getId (), track.startPaused ? std::nullopt : std::optional { 0.0f }, key
-    });
+    m_timelineCursors.push_back (
+	{ track, layer.lifetime (), layer.getId (), track.startPaused ? std::nullopt : std::optional { 0.0f }, key }
+    );
     return static_cast<uint32_t> (m_timelineCursors.size () - 1);
 }
 
@@ -1004,7 +1006,8 @@ std::optional<float> ScriptEngine::timelineElapsed (const TimelineEvents& track)
 
 std::optional<float> ScriptEngine::timelineElapsed (uint32_t id) const {
     const auto* clock = timelineClock (m_timelineCursors.at (id));
-    return clock && clock->started ? std::optional { std::max (0.0f, m_scene.getTime () - *clock->started) } : std::nullopt;
+    return clock && clock->started ? std::optional { std::max (0.0f, m_scene.getTime () - *clock->started) }
+				   : std::nullopt;
 }
 
 ScriptEngine::LayerUpdates& ScriptEngine::scheduleLayer (int layerId) {
@@ -1030,7 +1033,7 @@ void ScriptEngine::refreshLayerOrder () {
     this->m_layerOrderDirty = false;
 }
 
-template<typename VisitModule, typename VisitText>
+template <typename VisitModule, typename VisitText>
 void ScriptEngine::visitLayerScripts (int layerId, const VisitModule& visitModule, const VisitText& visitText) {
     const auto entry = this->m_layerUpdates.find (layerId);
     if (entry != this->m_layerUpdates.end ()) {
@@ -1090,8 +1093,10 @@ void ScriptEngine::dispatchTimelineEvents () {
 	    }
 	    lwe_scene_timeline_event_cursor position { cursor.cycle, cursor.next };
 	    std::array<lwe_scene_timeline_event_range, 10> ranges {};
-	    const auto count = select (static_cast<uint32_t> (track.playback), track.fps, track.length, time,
-				       cursor.dueFrames, position, ranges);
+	    const auto count = select (
+		static_cast<uint32_t> (track.playback), track.fps, track.length, time, cursor.dueFrames, position,
+		ranges
+	    );
 	    for (const auto& range : std::span (ranges).first (count)) {
 		for (size_t index = range.first; index < range.first + range.count; ++index) {
 		    const auto& event = track.events[index];
@@ -1136,13 +1141,12 @@ void ScriptEngine::dispatchTimelineEvents () {
     if (crossed.empty () && puppetEvents.empty ()) {
 	return;
     }
-    std::stable_sort (crossed.begin (), crossed.end (), [](const auto& a, const auto& b) {
-	return a.time < b.time;
-    });
+    std::stable_sort (crossed.begin (), crossed.end (), [] (const auto& a, const auto& b) { return a.time < b.time; });
 
     auto* ctx = m_context;
     std::map<int, std::vector<ScheduledScript>> listeners;
-    const auto textLayers = m_layers.empty () ? JS_UNDEFINED : JS_GetProperty (ctx, m_globalThis, atom (Atom::TextLayers));
+    const auto textLayers
+	= m_layers.empty () ? JS_UNDEFINED : JS_GetProperty (ctx, m_globalThis, atom (Atom::TextLayers));
     ScopeGuard releaseTextLayers ([&] { JS_FreeValue (ctx, textLayers); });
     const auto dispatchEvent = [&] (int layerId, JSValueConst event) {
 	const auto dispatch = [&] (JSValue listener, JSValue value) {
@@ -1248,8 +1252,8 @@ void ScriptEngine::tick () {
     };
     {
 	auto* ctx = this->m_context;
-	const auto layers = this->m_layers.empty ()
-	    ? JS_UNDEFINED : JS_GetProperty (ctx, this->m_globalThis, atom (Atom::TextLayers));
+	const auto layers = this->m_layers.empty () ? JS_UNDEFINED
+						    : JS_GetProperty (ctx, this->m_globalThis, atom (Atom::TextLayers));
 	ScopeGuard releaseLayers ([&] { JS_FreeValue (ctx, layers); });
 	if (std::exchange (this->m_userPropertiesPending, false)) {
 	    ScopeGuard retryProperties ([this] { this->m_userPropertiesPending = true; });

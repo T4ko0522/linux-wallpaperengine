@@ -1,5 +1,5 @@
-#include "Planning/FixedShaders.h"
 #include "CWallpaper.h"
+#include "Planning/FixedShaders.h"
 #include "WallpaperEngine/Logging/Log.h"
 
 #include "WallpaperEngine/Data/Model/Project.h"

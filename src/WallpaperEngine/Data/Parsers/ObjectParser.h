@@ -27,16 +27,16 @@ public:
 	ImportedImage& image, ObjectData base, const ImportedImageModel& model, const Project& project,
 	std::vector<ImportedImageEffect>& effects
     );
-    static ParticleUniquePtr importParticle (
-	const JSON& it, const Project& project, ObjectData base, ImportedParticleSettings& settings
-    );
+    static ParticleUniquePtr
+    importParticle (const JSON& it, const Project& project, ObjectData base, ImportedParticleSettings& settings);
 
 private:
     static std::vector<int> parseDependencies (const JSON& it);
     static SoundUniquePtr parseSound (const JSON& it, ObjectData base);
-    static ImageUniquePtr
-    parseImage (const JSON& it, const Project& project, ObjectData base, const std::string& image,
-	const ImportedImageModel* model, std::vector<ImportedImageEffect>* importedEffects);
+    static ImageUniquePtr parseImage (
+	const JSON& it, const Project& project, ObjectData base, const std::string& image,
+	const ImportedImageModel* model, std::vector<ImportedImageEffect>* importedEffects
+    );
     static ParticleUniquePtr parseParticle (
 	const JSON& it, const Project& project, ObjectData base, std::vector<std::string>& ancestors,
 	size_t& childDefinitions, ImportedParticleSettings* settings = nullptr

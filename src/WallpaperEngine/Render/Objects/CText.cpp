@@ -76,8 +76,8 @@ struct CText::Glyphs {
 	}
 	const auto slot = face->glyph;
 	const auto& image = slot->bitmap;
-	const Bitmap bitmap { slot->advance.x >> 6, slot->bitmap_left, slot->bitmap_top,
-	    image.width, image.rows, image.pitch, image.buffer };
+	const Bitmap bitmap { slot->advance.x >> 6, slot->bitmap_left, slot->bitmap_top, image.width,
+			      image.rows,           image.pitch,       image.buffer };
 	if (!retain || !cacheEnabled || cache.size () >= maxGlyphs) {
 	    return bitmap;
 	}

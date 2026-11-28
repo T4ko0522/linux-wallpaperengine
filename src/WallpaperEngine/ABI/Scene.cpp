@@ -11,10 +11,10 @@
 #include "WallpaperEngine/Audio/Drivers/ManagedAudioDriver.h"
 #include "WallpaperEngine/Audio/Drivers/Recorders/PulseAudioPlaybackRecorder.h"
 #include "WallpaperEngine/Audio/Drivers/SDLAudioDriver.h"
-#include "WallpaperEngine/Data/Model/Property.h"
 #include "WallpaperEngine/Data/Dumpers/StringPrinter.h"
-#include "WallpaperEngine/Logging/Log.h"
+#include "WallpaperEngine/Data/Model/Property.h"
 #include "WallpaperEngine/Data/Parsers/ProjectParser.h"
+#include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
 
 #include <algorithm>
@@ -62,8 +62,7 @@ Render::RenderSettings debugSettings (const lwe_scene_debug_options& debug) {
     require (
 	debug.skip_object_count <= LWE_SCENE_PLAN_MAX_INPUT_BYTES / sizeof (int32_t)
 	    && debug.skip_effect_count <= LWE_SCENE_PLAN_MAX_INPUT_BYTES / sizeof (int32_t) - debug.skip_object_count
-	    && (debug.skip_objects || !debug.skip_object_count)
-	    && (debug.skip_effects || !debug.skip_effect_count),
+	    && (debug.skip_objects || !debug.skip_object_count) && (debug.skip_effects || !debug.skip_effect_count),
 	"invalid render debug filters"
     );
     Render::RenderSettings settings;
@@ -83,9 +82,7 @@ Render::RenderSettings debugSettings (const lwe_scene_debug_options& debug) {
 }
 void enablePassLog () {
     static std::once_flag configured;
-    std::call_once (configured, [] {
-	sLog.addOutput (&std::cerr);
-    });
+    std::call_once (configured, [] { sLog.addOutput (&std::cerr); });
 }
 void dimensions (uint32_t width, uint32_t height) {
     require (width > 0 && height > 0 && width <= INT32_MAX && height <= INT32_MAX, "invalid dimensions");
@@ -190,7 +187,9 @@ PropertyValue prepareProperty (const Data::Model::Property& property, std::strin
 }
 
 void applyProperty (Data::Model::Property& property, const PropertyValue& value) {
-    std::visit ([&] (const auto& input) { property.update (input, Data::Model::DynamicValue::UpdateSource::User); }, value);
+    std::visit (
+	[&] (const auto& input) { property.update (input, Data::Model::DynamicValue::UpdateSource::User); }, value
+    );
 }
 
 void updateProperty (Data::Model::Property& property, std::string text) {
@@ -307,13 +306,10 @@ struct lwe_scene {
 	    frame.unixTimeMs = options.unix_time_ms;
 	    context->setFrame (frame);
 	    using Resolution = Render::WallpaperState::TextureUVsScaling;
-	    static constexpr std::array scaling {
-		Resolution::StretchUVs, Resolution::DefaultUVs, Resolution::ZoomFitUVs, Resolution::ZoomFillUVs
-	    };
-	    static constexpr std::array clamp {
-		Data::Assets::TextureFlags_NoFlags, Data::Assets::TextureFlags_ClampUVs,
-		Data::Assets::TextureFlags_ClampUVsBorder
-	    };
+	    static constexpr std::array scaling { Resolution::StretchUVs, Resolution::DefaultUVs,
+						  Resolution::ZoomFitUVs, Resolution::ZoomFillUVs };
+	    static constexpr std::array clamp { Data::Assets::TextureFlags_NoFlags, Data::Assets::TextureFlags_ClampUVs,
+						Data::Assets::TextureFlags_ClampUVsBorder };
 	    renderer = std::make_unique<Render::Wallpapers::CScene> (
 		*project->wallpaper, *context, *audio, scaling.at (options.scaling), clamp.at (options.clamp),
 		borrowed.get ()
@@ -373,9 +369,8 @@ extern "C" lwe_status lwe_scene_audio_monitor_create (lwe_scene_audio_monitor** 
     });
 }
 
-extern "C" lwe_status lwe_scene_audio_monitor_poll_stereo (
-    lwe_scene_audio_monitor* monitor, lwe_scene_audio_bands* out
-) {
+extern "C" lwe_status
+lwe_scene_audio_monitor_poll_stereo (lwe_scene_audio_monitor* monitor, lwe_scene_audio_bands* out) {
     return boundary ([&] {
 	require (monitor && out, "invalid audio monitor or bands output");
 	monitor->recorder.update ();
@@ -465,14 +460,16 @@ extern "C" lwe_status lwe_scene_set_uniform_evaluator_v1 (
 	}
 	require (!scene->renderAttempted, "uniform evaluator must be installed before the first render");
 	scene->renderer->evaluateUniform = [scene, evaluate, userdata] (
-	    int32_t object, std::string_view pass, std::string_view name, float time
-	) -> std::optional<std::array<float, 4>> {
+					       int32_t object, std::string_view pass, std::string_view name, float time
+					   ) -> std::optional<std::array<float, 4>> {
 	    std::array<float, 4> values {};
 	    uint8_t present = 0;
 	    EvaluationGuard guard (scene->evaluating);
-	    if (evaluate (userdata, object, { pass.data (), pass.size () }, { name.data (), name.size () },
-		    time, values.data (), &present) != LWE_OK
-		|| present > 1 || !std::ranges::all_of (values, [](float value) { return std::isfinite (value); })) {
+	    if (evaluate (
+		    userdata, object, { pass.data (), pass.size () }, { name.data (), name.size () }, time,
+		    values.data (), &present
+		) != LWE_OK
+		|| present > 1 || !std::ranges::all_of (values, [] (float value) { return std::isfinite (value); })) {
 		throw Failure { LWE_FAILED, "external uniform evaluation failed" };
 	    }
 	    return present ? std::optional { values } : std::nullopt;
@@ -489,16 +486,18 @@ extern "C" lwe_status lwe_scene_set_effect_visibility_evaluator_v1 (
 	if (generation != scene->generation) {
 	    throw Failure { LWE_STALE_GENERATION, "stale effect visibility evaluator generation" };
 	}
-	require (!scene->renderAttempted && !scene->renderer->evaluateEffectVisibility,
-		 "effect visibility evaluator must be installed once before the first render");
-	scene->renderer->evaluateEffectVisibility = [scene, evaluate, userdata] (
-	    int32_t image, uint32_t effect, float time, bool current
-	) -> std::optional<bool> {
+	require (
+	    !scene->renderAttempted && !scene->renderer->evaluateEffectVisibility,
+	    "effect visibility evaluator must be installed once before the first render"
+	);
+	scene->renderer->evaluateEffectVisibility
+	    = [scene, evaluate,
+	       userdata] (int32_t image, uint32_t effect, float time, bool current) -> std::optional<bool> {
 	    uint32_t value = 0;
 	    uint32_t present = 0;
 	    EvaluationGuard guard (scene->evaluating);
-	    if (evaluate (userdata, image, effect, time, current, &value, &present) != LWE_OK
-		|| present > 1 || (present && value > 1)) {
+	    if (evaluate (userdata, image, effect, time, current, &value, &present) != LWE_OK || present > 1
+		|| (present && value > 1)) {
 		throw Failure { LWE_FAILED, "external effect visibility evaluation failed" };
 	    }
 	    return present ? std::optional { value != 0 } : std::nullopt;
@@ -515,18 +514,23 @@ extern "C" lwe_status lwe_scene_set_timeline_event_selector_v1 (
 	if (generation != scene->generation) {
 	    throw Failure { LWE_STALE_GENERATION, "stale timeline event selector generation" };
 	}
-	require (!scene->renderAttempted && !scene->renderer->selectTimelineEvents,
-		 "timeline event selector must be installed once before the first render");
-	scene->renderer->selectTimelineEvents = [scene, selectEvents] (
-	    uint32_t mode, uint32_t fps, uint32_t length, float elapsed, std::span<const uint64_t> dueFrames,
-	    lwe_scene_timeline_event_cursor& cursor, std::span<lwe_scene_timeline_event_range> ranges
-	) -> size_t {
+	require (
+	    !scene->renderAttempted && !scene->renderer->selectTimelineEvents,
+	    "timeline event selector must be installed once before the first render"
+	);
+	scene->renderer->selectTimelineEvents
+	    = [scene, selectEvents] (
+		  uint32_t mode, uint32_t fps, uint32_t length, float elapsed, std::span<const uint64_t> dueFrames,
+		  lwe_scene_timeline_event_cursor& cursor, std::span<lwe_scene_timeline_event_range> ranges
+	      ) -> size_t {
 	    size_t written = 0;
 	    EvaluationGuard guard (scene->evaluating);
-	    const auto status = selectEvents (mode, fps, length, elapsed, dueFrames.data (), dueFrames.size (),
-					      &cursor, ranges.data (), ranges.size (), &written);
-	    if (status != LWE_OK || written > ranges.size () || !std::isfinite (cursor.cycle)
-		|| cursor.cycle < 0 || cursor.next > dueFrames.size ()) {
+	    const auto status = selectEvents (
+		mode, fps, length, elapsed, dueFrames.data (), dueFrames.size (), &cursor, ranges.data (),
+		ranges.size (), &written
+	    );
+	    if (status != LWE_OK || written > ranges.size () || !std::isfinite (cursor.cycle) || cursor.cycle < 0
+		|| cursor.next > dueFrames.size ()) {
 		throw Failure { LWE_FAILED, "external timeline event selection failed" };
 	    }
 	    for (const auto& range : ranges.first (written)) {
@@ -540,9 +544,8 @@ extern "C" lwe_status lwe_scene_set_timeline_event_selector_v1 (
     });
 }
 
-extern "C" lwe_status lwe_scene_set_particle_evaluator_v1 (
-    lwe_scene* scene, const lwe_scene_particle_evaluator_v1* options
-) {
+extern "C" lwe_status
+lwe_scene_set_particle_evaluator_v1 (lwe_scene* scene, const lwe_scene_particle_evaluator_v1* options) {
     return boundary ([&] {
 	require (scene && options, "null Particle evaluator argument");
 	scene->check ();
@@ -554,9 +557,11 @@ extern "C" lwe_status lwe_scene_set_particle_evaluator_v1 (
 	    throw Failure { LWE_STALE_GENERATION, "stale Particle evaluator generation" };
 	}
 	require (!scene->renderAttempted, "Particle evaluator must be installed before the first render");
-	require (options->evaluate && options->step && options->curve && options->oscillate && options->events
-		     && options->follow && options->initialize,
-		 "missing Particle evaluator callback");
+	require (
+	    options->evaluate && options->step && options->curve && options->oscillate && options->events
+		&& options->follow && options->initialize,
+	    "missing Particle evaluator callback"
+	);
 	const auto evaluate = options->evaluate;
 	const auto step = options->step;
 	const auto curve = options->curve;
@@ -565,69 +570,77 @@ extern "C" lwe_status lwe_scene_set_particle_evaluator_v1 (
 	const auto follow = options->follow;
 	const auto initialize = options->initialize;
 	void* const userdata = options->userdata;
-	scene->renderer->setParticleEvaluator ({
-	    [scene, evaluate, userdata] (const lwe_scene_particle_input& input) {
-		lwe_scene_particle_output output { -1.0, -1.0f, 0 };
-		EvaluationGuard guard (scene->evaluating);
-		if (evaluate (userdata, &input, &output) != LWE_OK) {
-		    throw Failure { LWE_FAILED, "external Particle evaluation failed" };
-		}
-		if (!std::isfinite (output.carry) || output.carry < 0.0 || output.carry >= 1.0
-		    || !std::isfinite (output.response) || output.response < 0.0f || output.response > 1.0f
-		    || output.emit_count > input.available) {
-		    throw Failure { LWE_FAILED, "invalid external Particle evaluation output" };
-		}
-		return output;
-	    },
-	    [scene, step, userdata] (const lwe_scene_particle_step& input, std::span<lwe_scene_particle_row> rows) {
-		EvaluationGuard guard (scene->evaluating);
-		if (step (userdata, &input, rows.data (), static_cast<uint32_t> (rows.size ())) != LWE_OK) {
-		    throw Failure { LWE_FAILED, "external Particle step failed" };
-		}
-	    },
-	    [scene, curve, userdata] (
-		const lwe_scene_particle_curve& input, std::span<lwe_scene_particle_curve_row> rows
-	    ) {
-		EvaluationGuard guard (scene->evaluating);
-		if (curve (userdata, &input, rows.data (), static_cast<uint32_t> (rows.size ())) != LWE_OK) {
-		    throw Failure { LWE_FAILED, "external Particle curve evaluation failed" };
-		}
-	    },
-	    [scene, oscillate, userdata] (
-		const lwe_scene_particle_oscillation& input, std::span<lwe_scene_particle_oscillation_row> rows
-	    ) {
-		EvaluationGuard guard (scene->evaluating);
-		if (oscillate (userdata, &input, rows.data (), static_cast<uint32_t> (rows.size ())) != LWE_OK) {
-		    throw Failure { LWE_FAILED, "external Particle oscillation failed" };
-		}
-	    },
-	    [scene, events, userdata] (
-		bool death, std::span<lwe_scene_particle_event_row> rows, lwe_scene_particle_draw_random draw,
-		void* randomContext
-	    ) {
-		EvaluationGuard guard (scene->evaluating);
-		if (events (userdata, death, rows.data (), static_cast<uint32_t> (rows.size ()), draw, randomContext) != LWE_OK) {
-		    throw Failure { LWE_FAILED, "external Particle event evaluation failed" };
-		}
-	    },
-	    [scene, follow, userdata] (
-		std::span<const lwe_scene_particle_follow_source> sources, std::span<lwe_scene_particle_follow_row> rows
-	    ) {
-		EvaluationGuard guard (scene->evaluating);
-		if (follow (userdata, sources.data (), static_cast<uint32_t> (sources.size ()), rows.data (),
-			    static_cast<uint32_t> (rows.size ())) != LWE_OK) {
-		    throw Failure { LWE_FAILED, "external Particle follow evaluation failed" };
-		}
-	    },
-	    [scene, initialize, userdata] (const lwe_scene_particle_initializer& input) {
-		float value[3] {};
-		EvaluationGuard guard (scene->evaluating);
-		if (initialize (userdata, &input, &value) != LWE_OK) {
-		    throw Failure { LWE_FAILED, "external Particle initialization failed" };
-		}
-		return std::array { value[0], value[1], value[2] };
-	    },
-	});
+	scene->renderer->setParticleEvaluator (
+	    {
+		[scene, evaluate, userdata] (const lwe_scene_particle_input& input) {
+		    lwe_scene_particle_output output { -1.0, -1.0f, 0 };
+		    EvaluationGuard guard (scene->evaluating);
+		    if (evaluate (userdata, &input, &output) != LWE_OK) {
+			throw Failure { LWE_FAILED, "external Particle evaluation failed" };
+		    }
+		    if (!std::isfinite (output.carry) || output.carry < 0.0 || output.carry >= 1.0
+			|| !std::isfinite (output.response) || output.response < 0.0f || output.response > 1.0f
+			|| output.emit_count > input.available) {
+			throw Failure { LWE_FAILED, "invalid external Particle evaluation output" };
+		    }
+		    return output;
+		},
+		[scene, step, userdata] (const lwe_scene_particle_step& input, std::span<lwe_scene_particle_row> rows) {
+		    EvaluationGuard guard (scene->evaluating);
+		    if (step (userdata, &input, rows.data (), static_cast<uint32_t> (rows.size ())) != LWE_OK) {
+			throw Failure { LWE_FAILED, "external Particle step failed" };
+		    }
+		},
+		[scene, curve,
+		 userdata] (const lwe_scene_particle_curve& input, std::span<lwe_scene_particle_curve_row> rows) {
+		    EvaluationGuard guard (scene->evaluating);
+		    if (curve (userdata, &input, rows.data (), static_cast<uint32_t> (rows.size ())) != LWE_OK) {
+			throw Failure { LWE_FAILED, "external Particle curve evaluation failed" };
+		    }
+		},
+		[scene, oscillate, userdata] (
+		    const lwe_scene_particle_oscillation& input, std::span<lwe_scene_particle_oscillation_row> rows
+		) {
+		    EvaluationGuard guard (scene->evaluating);
+		    if (oscillate (userdata, &input, rows.data (), static_cast<uint32_t> (rows.size ())) != LWE_OK) {
+			throw Failure { LWE_FAILED, "external Particle oscillation failed" };
+		    }
+		},
+		[scene, events, userdata] (
+		    bool death, std::span<lwe_scene_particle_event_row> rows, lwe_scene_particle_draw_random draw,
+		    void* randomContext
+		) {
+		    EvaluationGuard guard (scene->evaluating);
+		    if (events (
+			    userdata, death, rows.data (), static_cast<uint32_t> (rows.size ()), draw, randomContext
+			)
+			!= LWE_OK) {
+			throw Failure { LWE_FAILED, "external Particle event evaluation failed" };
+		    }
+		},
+		[scene, follow, userdata] (
+		    std::span<const lwe_scene_particle_follow_source> sources,
+		    std::span<lwe_scene_particle_follow_row> rows
+		) {
+		    EvaluationGuard guard (scene->evaluating);
+		    if (follow (
+			    userdata, sources.data (), static_cast<uint32_t> (sources.size ()), rows.data (),
+			    static_cast<uint32_t> (rows.size ())
+			)
+			!= LWE_OK) {
+			throw Failure { LWE_FAILED, "external Particle follow evaluation failed" };
+		    }
+		},
+		[scene, initialize, userdata] (const lwe_scene_particle_initializer& input) {
+		    float value[3] {};
+		    EvaluationGuard guard (scene->evaluating);
+		    if (initialize (userdata, &input, &value) != LWE_OK) {
+			throw Failure { LWE_FAILED, "external Particle initialization failed" };
+		    }
+		    return std::array { value[0], value[1], value[2] };
+		},
+	    }
+	);
     });
 }
 extern "C" lwe_status lwe_scene_set_particle_animation_evaluator_v1 (
@@ -639,48 +652,55 @@ extern "C" lwe_status lwe_scene_set_particle_animation_evaluator_v1 (
 	if (generation != scene->generation) {
 	    throw Failure { LWE_STALE_GENERATION, "stale Particle animation evaluator generation" };
 	}
-	require (!scene->renderAttempted && !scene->renderer->evaluateParticleAnimation,
-		 "Particle animation evaluator must be installed once before the first render");
-	scene->renderer->evaluateParticleAnimation = [scene, evaluate, userdata] (
-	    const lwe_scene_particle_animation& input, std::span<lwe_scene_particle_animation_row> rows
-	) {
-	    EvaluationGuard guard (scene->evaluating);
-	    if (evaluate (userdata, &input, rows.data (), static_cast<uint32_t> (rows.size ())) != LWE_OK) {
-		throw Failure { LWE_FAILED, "external Particle animation evaluation failed" };
-	    }
-	    if (std::ranges::any_of (rows, [&input] (const auto& row) {
-		    return !std::isfinite (row.frame) || row.frame < 0.0f || row.frame >= static_cast<float> (input.frames);
-		})) {
-		throw Failure { LWE_FAILED, "invalid external Particle animation frame" };
-	    }
-	};
+	require (
+	    !scene->renderAttempted && !scene->renderer->evaluateParticleAnimation,
+	    "Particle animation evaluator must be installed once before the first render"
+	);
+	scene->renderer->evaluateParticleAnimation
+	    = [scene, evaluate,
+	       userdata] (const lwe_scene_particle_animation& input, std::span<lwe_scene_particle_animation_row> rows) {
+		  EvaluationGuard guard (scene->evaluating);
+		  if (evaluate (userdata, &input, rows.data (), static_cast<uint32_t> (rows.size ())) != LWE_OK) {
+		      throw Failure { LWE_FAILED, "external Particle animation evaluation failed" };
+		  }
+		  if (std::ranges::any_of (rows, [&input] (const auto& row) {
+			  return !std::isfinite (row.frame) || row.frame < 0.0f
+			      || row.frame >= static_cast<float> (input.frames);
+		      })) {
+		      throw Failure { LWE_FAILED, "invalid external Particle animation frame" };
+		  }
+	      };
     });
 }
 extern "C" lwe_status lwe_scene_set_texture_animation_evaluator_v1 (
     lwe_scene* scene, uint64_t generation, lwe_scene_texture_animation_callback evaluate, void* userdata
 ) {
     return boundary ([&] {
-        require (scene && evaluate, "invalid texture animation evaluator arguments");
-        scene->check ();
-        if (generation != scene->generation) {
-            throw Failure { LWE_STALE_GENERATION, "stale texture animation evaluator generation" };
-        }
-        require (!scene->renderAttempted && !scene->renderer->evaluateTextureAnimation,
-                 "texture animation evaluator must be installed once before the first render");
-        scene->renderer->evaluateTextureAnimation = [scene, evaluate, userdata] (
-            double time, std::span<const float> cycle, std::span<const float> frames
-        ) {
-            uint32_t selected = UINT32_MAX;
-            EvaluationGuard guard (scene->evaluating);
-            if (evaluate (userdata, time, cycle.data (), static_cast<uint32_t> (cycle.size ()),
-                          frames.data (), static_cast<uint32_t> (frames.size ()), &selected) != LWE_OK) {
-                throw Failure { LWE_FAILED, "external texture animation evaluation failed" };
-            }
-            if (selected != UINT32_MAX && selected >= frames.size ()) {
-                throw Failure { LWE_FAILED, "invalid external texture animation frame" };
-            }
-            return selected;
-        };
+	require (scene && evaluate, "invalid texture animation evaluator arguments");
+	scene->check ();
+	if (generation != scene->generation) {
+	    throw Failure { LWE_STALE_GENERATION, "stale texture animation evaluator generation" };
+	}
+	require (
+	    !scene->renderAttempted && !scene->renderer->evaluateTextureAnimation,
+	    "texture animation evaluator must be installed once before the first render"
+	);
+	scene->renderer->evaluateTextureAnimation
+	    = [scene, evaluate, userdata] (double time, std::span<const float> cycle, std::span<const float> frames) {
+		  uint32_t selected = UINT32_MAX;
+		  EvaluationGuard guard (scene->evaluating);
+		  if (evaluate (
+			  userdata, time, cycle.data (), static_cast<uint32_t> (cycle.size ()), frames.data (),
+			  static_cast<uint32_t> (frames.size ()), &selected
+		      )
+		      != LWE_OK) {
+		      throw Failure { LWE_FAILED, "external texture animation evaluation failed" };
+		  }
+		  if (selected != UINT32_MAX && selected >= frames.size ()) {
+		      throw Failure { LWE_FAILED, "invalid external texture animation frame" };
+		  }
+		  return selected;
+	      };
     });
 }
 extern "C" lwe_status lwe_scene_update_frame (lwe_scene* scene, const lwe_scene_update* update) {
@@ -710,9 +730,9 @@ extern "C" lwe_status lwe_scene_update_frame (lwe_scene* scene, const lwe_scene_
 		    && std::ranges::all_of (spectrum.audio64, finite),
 		"invalid audio spectrum"
 	    );
-	    return Audio::Drivers::Recorders::Spectrum {
-		std::to_array (spectrum.audio16), std::to_array (spectrum.audio32), std::to_array (spectrum.audio64)
-	    };
+	    return Audio::Drivers::Recorders::Spectrum { std::to_array (spectrum.audio16),
+							 std::to_array (spectrum.audio32),
+							 std::to_array (spectrum.audio64) };
 	};
 	const auto left = readSpectrum (update->bands.left);
 	const auto right = readSpectrum (update->bands.right);
@@ -808,7 +828,9 @@ extern "C" lwe_status lwe_scene_set_properties (lwe_scene* scene, const lwe_plan
 	size_t total = 0;
 	for (size_t i = 0; i < count; ++i) {
 	    const auto& property = properties[i];
-	    require (property.name.size <= 1024 * 1024 && property.value.size <= 1024 * 1024, "property string exceeds 1 MiB");
+	    require (
+		property.name.size <= 1024 * 1024 && property.value.size <= 1024 * 1024, "property string exceeds 1 MiB"
+	    );
 	    total += property.name.size + property.value.size;
 	    require (total <= 1024 * 1024, "property batch exceeds 1 MiB");
 	    auto key = copyString (property.name);
@@ -818,8 +840,9 @@ extern "C" lwe_status lwe_scene_set_properties (lwe_scene* scene, const lwe_plan
 	    if (scene->plan && scene->plan->prepared->requiresReprepare (*found->second)) {
 		throw Failure { LWE_REPREPARATION_REQUIRED, "property requires asynchronous preparation" };
 	    }
-	    changes.push_back ({ std::move (key), found->second.get (),
-		prepareProperty (*found->second, copyString (property.value)) });
+	    changes.push_back (
+		{ std::move (key), found->second.get (), prepareProperty (*found->second, copyString (property.value)) }
+	    );
 	}
 	for (const auto& change : changes) {
 	    auto& current = *change.property;
@@ -888,8 +911,7 @@ extern "C" size_t lwe_scene_error (char* buffer, size_t capacity) {
 }
 
 static lwe_status createPlan (
-    const lwe_scene_plan_options* options, lwe_scene_plan** out_plan,
-    std::optional<std::span<const uint8_t>> packet,
+    const lwe_scene_plan_options* options, lwe_scene_plan** out_plan, std::optional<std::span<const uint8_t>> packet,
     std::optional<const lwe_scene_package_source*> packageSource = std::nullopt, bool structureOnly = false
 ) {
     if (out_plan) {
@@ -970,7 +992,8 @@ static lwe_status createPlan (
 	require (result->project->type == Data::Model::Project::Type_Scene, "only scene projects are supported");
 	result->prepared = std::make_unique<Render::Planning::ScenePlan> (
 	    *result->project->wallpaper->as<Data::Model::Scene> (), imported ? &*imported : nullptr,
-	    imported ? std::move (imported->textures) : std::map<std::string, Data::Assets::TextureUniquePtr> {}, settings
+	    imported ? std::move (imported->textures) : std::map<std::string, Data::Assets::TextureUniquePtr> {},
+	    settings
 	);
 	if (options->debug.flags & LWE_DEBUG_DUMP_STRUCTURE) {
 	    Data::Dumpers::StringPrinter printer;
@@ -1057,15 +1080,14 @@ namespace {
 void checkTexturePacket (const lwe_scene_plan* plan, const uint8_t* packet, size_t packetSize) {
     require (plan && plan->prepared && packet && packetSize >= 32, "invalid plan TEX packet");
     // The shared decoder checks the magic, length, generation and TEX table.
-    require ((packet[4] == 2 || packet[4] == 15 || packet[4] == 19) && packet[5] == 0
-	     && packet[6] == 0 && packet[7] == 1
-	     && std::all_of (packet + 24, packet + 32, [] (uint8_t byte) { return byte == 0; }),
-	     "expected TEX-only LWMP packet");
+    require (
+	(packet[4] == 2 || packet[4] == 15 || packet[4] == 19) && packet[5] == 0 && packet[6] == 0 && packet[7] == 1
+	    && std::all_of (packet + 24, packet + 32, [] (uint8_t byte) { return byte == 0; }),
+	"expected TEX-only LWMP packet"
+    );
 }
 }
-extern "C" lwe_status lwe_scene_plan_add_textures_v1 (
-    lwe_scene_plan* plan, const uint8_t* packet, size_t packet_size
-) {
+extern "C" lwe_status lwe_scene_plan_add_textures_v1 (lwe_scene_plan* plan, const uint8_t* packet, size_t packet_size) {
     return boundary ([&] {
 	checkTexturePacket (plan, packet, packet_size);
 	auto imported = Render::Evaluation::decodePuppetMeshes ({ packet, packet_size }, plan->generation);
@@ -1073,7 +1095,8 @@ extern "C" lwe_status lwe_scene_plan_add_textures_v1 (
     });
 }
 extern "C" lwe_status lwe_scene_plan_add_texture_segments_v1 (
-    lwe_scene_plan* plan, const uint8_t* packet, size_t packet_size, const lwe_byte_slice* segments, size_t segment_count
+    lwe_scene_plan* plan, const uint8_t* packet, size_t packet_size, const lwe_byte_slice* segments,
+    size_t segment_count
 ) {
     return boundary ([&] {
 	checkTexturePacket (plan, packet, packet_size);
@@ -1105,17 +1128,14 @@ void copyResult (const std::string& value, char* buffer, size_t capacity, size_t
     std::memcpy (buffer, value.c_str (), *required);
 }
 }
-extern "C" lwe_status lwe_scene_plan_copy_structure (
-    const lwe_scene_plan* plan, char* buffer, size_t capacity, size_t* required
-) {
+extern "C" lwe_status
+lwe_scene_plan_copy_structure (const lwe_scene_plan* plan, char* buffer, size_t capacity, size_t* required) {
     return boundary ([&] {
 	require (plan, "null plan");
 	copyResult (plan->structure, buffer, capacity, required);
     });
 }
-extern "C" lwe_status lwe_project_structure_create (
-    const lwe_scene_plan_options* options, lwe_scene_plan** out_plan
-) {
+extern "C" lwe_status lwe_project_structure_create (const lwe_scene_plan_options* options, lwe_scene_plan** out_plan) {
     return createPlan (options, out_plan, std::nullopt, std::nullopt, true);
 }
 struct lwe_shader_conversion {
@@ -1146,7 +1166,9 @@ extern "C" lwe_status lwe_scene_plan_convert (const lwe_scene_plan* plan, uint32
 	*out = nullptr;
     }
     return boundary ([&] {
-	require (plan && plan->prepared && out && index < plan->prepared->variants.size (), "invalid conversion argument");
+	require (
+	    plan && plan->prepared && out && index < plan->prepared->variants.size (), "invalid conversion argument"
+	);
 	const auto& v = plan->prepared->variants[index];
 	*out = convertShaderPair (v.vertex, v.fragment, v.roundtrip).release ();
     });
@@ -1161,8 +1183,10 @@ lwe_shader_convert_standalone_v1 (lwe_string vertex, lwe_string fragment, lwe_sh
 	const auto copySource = [] (lwe_string input) {
 	    auto source = copyString (input);
 	    require (!source.empty (), "empty shader source");
-	    require (source.find ("#include") == std::string::npos && source.find ("#require") == std::string::npos,
-		     "standalone shaders cannot include or require modules");
+	    require (
+		source.find ("#include") == std::string::npos && source.find ("#require") == std::string::npos,
+		"standalone shaders cannot include or require modules"
+	    );
 	    return source;
 	};
 	using namespace Render::Shaders;
@@ -1173,7 +1197,8 @@ lwe_shader_convert_standalone_v1 (lwe_string vertex, lwe_string fragment, lwe_sh
 	const ShaderUnit frag (
 	    GLSLContext::UnitType_Fragment, "standalone.frag", copySource (fragment), assets, {}, {}, {}, {}, {}
 	);
-	*out = convertShaderPair (vert.prepareSource (frag, {}, {}), frag.prepareSource (vert, {}, {}), true).release ();
+	*out
+	    = convertShaderPair (vert.prepareSource (frag, {}, {}), frag.prepareSource (vert, {}, {}), true).release ();
     });
 }
 extern "C" lwe_status

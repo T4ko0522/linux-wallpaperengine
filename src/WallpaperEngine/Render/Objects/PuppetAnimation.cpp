@@ -104,8 +104,8 @@ std::vector<Pose> composePose (const PuppetModel& model, std::span<const PuppetL
 	if (!layer.visible || !std::isfinite (layer.blend)) {
 	    continue;
 	}
-	const auto position = layer.clipTime ? framePosition (*clip, *layer.clipTime, 1.0f)
-					    : framePosition (*clip, time, layer.rate);
+	const auto position
+	    = layer.clipTime ? framePosition (*clip, *layer.clipTime, 1.0f) : framePosition (*clip, time, layer.rate);
 	const auto blend = std::clamp (layer.blend, 0.0f, 1.0f);
 	for (size_t index = 0; index < pose.size (); ++index) {
 	    const auto& track = clip->tracks[index];

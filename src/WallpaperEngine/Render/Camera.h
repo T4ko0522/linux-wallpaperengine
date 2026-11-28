@@ -1,8 +1,8 @@
 #pragma once
 
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
-#include <glm/mat4x4.hpp>
 #include <glm/gtc/quaternion.hpp>
+#include <glm/mat4x4.hpp>
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
 
@@ -29,8 +29,7 @@ public:
 
     void setOrthogonalProjection (const float width, const float height);
     void setLayerProjection (
-	float zoom, const glm::vec3& origin = {}, const glm::quat& orientation = { 1, 0, 0, 0 },
-	bool selected = false
+	float zoom, const glm::vec3& origin = {}, const glm::quat& orientation = { 1, 0, 0, 0 }, bool selected = false
     );
     [[nodiscard]] Transforms getStaticTransforms () const { return m_transforms; }
     bool setStaticTransforms (const Transforms& transforms);

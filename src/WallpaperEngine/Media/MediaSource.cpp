@@ -51,7 +51,8 @@ void MediaSource::publishMediaInfo (MediaInfo info) {
 	|| m_mediaInfo.artist != info.artist || m_mediaInfo.album != info.album || m_mediaInfo.duration != info.duration
 	|| m_mediaInfo.position != info.position || m_mediaInfo.available != info.available;
     const bool albumArtChanged = m_mediaInfo.url != info.url
-	|| (info.url && (m_mediaInfo.trackId != info.trackId || m_mediaInfo.album != info.album
+	|| (info.url
+	    && (m_mediaInfo.trackId != info.trackId || m_mediaInfo.album != info.album
 		|| m_mediaInfo.title != info.title || m_mediaInfo.artist != info.artist));
     m_mediaInfo = std::move (info);
 

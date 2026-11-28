@@ -29,8 +29,8 @@ namespace WallpaperEngine::Render::Objects {
 class CImage final : public CRenderable, public ScriptableObject {
 public:
     CImage (
-	Wallpapers::CScene& scene, const Image& image,
-	std::optional<Planning::ImagePlan> plan = std::nullopt, bool deferResources = false
+	Wallpapers::CScene& scene, const Image& image, std::optional<Planning::ImagePlan> plan = std::nullopt,
+	bool deferResources = false
     );
     ~CImage () override;
 
@@ -39,9 +39,7 @@ public:
     void render () override;
 
     [[nodiscard]] const Image& getImage () const;
-    [[nodiscard]] bool acceptsEvaluation () const {
-	return m_initialized || (m_passPlan && !m_passPlan->renderable);
-    }
+    [[nodiscard]] bool acceptsEvaluation () const { return m_initialized || (m_passPlan && !m_passPlan->renderable); }
     [[nodiscard]] const Planning::LoadedImagePuppet& getPuppet () const { return m_puppet; }
     [[nodiscard]] bool hasPuppetClock () const {
 	// An imported track can carry a clock without any event markers.

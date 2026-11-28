@@ -29,7 +29,8 @@ public:
     static TextureMap parseTextureMap (const JSON& it);
     static TextureFormat parseTextureFormat (uint32_t value);
     static void loadSpritesheet (
-	Texture& header, const std::string& filename, const std::function<std::string (const std::string&)>& metadataLoader
+	Texture& header, const std::string& filename,
+	const std::function<std::string (const std::string&)>& metadataLoader
     );
 
 private:

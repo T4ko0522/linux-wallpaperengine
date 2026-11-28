@@ -23,9 +23,8 @@ public:
     );
 
 private:
-    static SceneUniquePtr parseScene (
-	const JSON& file, Project& project, std::optional<std::span<const ImportedImageModel>> models
-    );
+    static SceneUniquePtr
+    parseScene (const JSON& file, Project& project, std::optional<std::span<const ImportedImageModel>> models);
     static VideoUniquePtr parseVideo (const JSON& file, Project& project);
     static WebUniquePtr parseWeb (const JSON& file, Project& project);
     static ObjectList parseObjects (

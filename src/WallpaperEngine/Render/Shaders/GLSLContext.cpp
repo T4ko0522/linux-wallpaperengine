@@ -200,7 +200,8 @@ void validateDriverTypes (const glslang::TIntermediate& vertex, const glslang::T
 	return { qualifier.layoutLocation, qualifier.hasComponent () ? qualifier.layoutComponent : 0u };
     };
     const auto name = [] (const TIntermSymbol& symbol) -> std::string_view {
-	return symbol.getBasicType () == EbtBlock ? symbol.getType ().getTypeName ().c_str () : symbol.getName ().c_str ();
+	return symbol.getBasicType () == EbtBlock ? symbol.getType ().getTypeName ().c_str ()
+						  : symbol.getName ().c_str ();
     };
 
     std::map<std::string_view, const TType*> uniforms, varyingNames;
@@ -252,7 +253,9 @@ void validateDriverTypes (const glslang::TIntermediate& vertex, const glslang::T
 	    // The Wallpaper Engine glslang fork promotes unlike vector widths during
 	    // link. The driver consumes these GLSL strings unchanged and cannot do so.
 	    if (!expected->sameElementType (type) || (!type.sameArrayness (*expected) && !inferredArraySize)) {
-		throw std::runtime_error ("GLSL interface link failed: incompatible types for " + std::string (name (symbol)));
+		throw std::runtime_error (
+		    "GLSL interface link failed: incompatible types for " + std::string (name (symbol))
+		);
 	    }
 	}
     }

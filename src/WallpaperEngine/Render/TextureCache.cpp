@@ -58,16 +58,13 @@ TextureCache::TextureCache (RenderContext& context) : Helpers::ContextAware (con
 
 TextureCache::~TextureCache () = default;
 
-void TextureCache::setImported (
-    std::map<std::string, TextureUniquePtr> textures, const Assets::AssetLocator& locator
-) {
+void TextureCache::setImported (std::map<std::string, TextureUniquePtr> textures, const Assets::AssetLocator& locator) {
     m_importedLocator = locator;
     m_imported = std::move (textures);
 }
 
-std::shared_ptr<const TextureProvider> TextureCache::upload (
-    const std::string& filename, TextureUniquePtr parsed, const Assets::AssetLocator& locator
-) {
+std::shared_ptr<const TextureProvider>
+TextureCache::upload (const std::string& filename, TextureUniquePtr parsed, const Assets::AssetLocator& locator) {
     // A loaded texture can outlive changes to the context's active asset locators.
     auto texture = std::make_shared<CTexture> (
 	getContext (), std::move (parsed), [assets = locator, filename] (Texture& header) {

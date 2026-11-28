@@ -4,8 +4,8 @@
 #include <memory>
 #include <stdexcept>
 #include <string_view>
-#include <system_error>
 #include <sys/stat.h>
+#include <system_error>
 #include <unistd.h>
 
 #include "Package.h"
@@ -96,7 +96,9 @@ std::optional<lwe_scene_package_entry> HostPackageAdapter::lookup (const std::fi
 ReadStreamSharedPtr HostPackageAdapter::open (const std::filesystem::path& path) const {
     const auto entry = lookup (path);
     if (!entry) {
-	throw std::filesystem::filesystem_error ("Cannot find file", path, std::make_error_code (std::errc::no_such_file_or_directory));
+	throw std::filesystem::filesystem_error (
+	    "Cannot find file", path, std::make_error_code (std::errc::no_such_file_or_directory)
+	);
     }
 
     struct stat info {};
@@ -108,7 +110,8 @@ ReadStreamSharedPtr HostPackageAdapter::open (const std::filesystem::path& path)
     }
     const auto fileSize = static_cast<uint64_t> (info.st_size);
     if (entry->offset > fileSize || entry->length > fileSize - entry->offset
-	|| entry->length > std::numeric_limits<size_t>::max () || entry->length > std::numeric_limits<ptrdiff_t>::max ()) {
+	|| entry->length > std::numeric_limits<size_t>::max ()
+	|| entry->length > std::numeric_limits<ptrdiff_t>::max ()) {
 	throw std::runtime_error ("Invalid host package entry range");
     }
     // The checked range fits off_t because the regular file size does.
@@ -116,7 +119,8 @@ ReadStreamSharedPtr HostPackageAdapter::open (const std::filesystem::path& path)
     auto buffer = std::make_unique_for_overwrite<char[]> (length);
     size_t read = 0;
     while (read < length) {
-	const auto count = pread (entry->fd, buffer.get () + read, length - read, static_cast<off_t> (entry->offset + read));
+	const auto count
+	    = pread (entry->fd, buffer.get () + read, length - read, static_cast<off_t> (entry->offset + read));
 	if (count < 0) {
 	    if (errno == EINTR) {
 		continue;

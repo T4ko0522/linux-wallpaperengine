@@ -116,9 +116,8 @@ public:
     void tick ();
     JSValue registerAudioBuffers (int argc, JSValueConst* argv);
     void userPropertyChanged (const std::string& name);
-    uint32_t registerTimelineEvents (
-	const TimelineEvents& track, const ScriptableObject& layer, const std::string& key
-    );
+    uint32_t
+    registerTimelineEvents (const TimelineEvents& track, const ScriptableObject& layer, const std::string& key);
     std::map<std::string, uint32_t> registerShaderTimelines (
 	const ScriptableObject& layer, const ShaderConstantMap& material, const ShaderConstantMap& overrides
     );
@@ -205,7 +204,7 @@ private:
     LayerUpdates& scheduleLayer (int layerId);
     void refreshLayerOrder ();
     void dispatchTimelineEvents ();
-    template<typename VisitModule, typename VisitText>
+    template <typename VisitModule, typename VisitText>
     void visitLayerScripts (int layerId, const VisitModule& visitModule, const VisitText& visitText);
     template <typename VisitModule, typename VisitText>
     void visitLayerScripts (const LayerUpdates& updates, const VisitModule& visitModule, const VisitText& visitText);

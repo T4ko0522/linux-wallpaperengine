@@ -89,8 +89,7 @@ bool TextFont::loadSystemFont (const Data::Model::Text& text) {
 	    return false;
 	}
     }
-    if (!request
-	|| !FcPatternAddString (request.get (), FC_FAMILY, reinterpret_cast<const FcChar8*> (family))
+    if (!request || !FcPatternAddString (request.get (), FC_FAMILY, reinterpret_cast<const FcChar8*> (family))
 	|| !FcPatternAddBool (request.get (), FC_SCALABLE, FcTrue)
 	|| !FcPatternAddCharSet (request.get (), FC_CHARSET, characters.get ())
 	|| !FcConfigSubstitute (nullptr, request.get (), FcMatchPattern)) {

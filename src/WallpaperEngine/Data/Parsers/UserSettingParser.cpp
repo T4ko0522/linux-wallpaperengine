@@ -78,7 +78,8 @@ std::optional<TimelineEvents> parseTimelineEvents (const json& data) {
     }
     if (events == options->end () || events->empty ()) {
 	return track.startPaused || !track.name.empty () || !track.parentKey.empty () || !track.childKeys.empty ()
-	    ? std::optional { std::move (track) } : std::nullopt;
+	    ? std::optional { std::move (track) }
+	    : std::nullopt;
     }
     track.events.reserve (events->size ());
     for (const auto& entry : *events) {
@@ -99,7 +100,7 @@ std::optional<TimelineEvents> parseTimelineEvents (const json& data) {
 }
 
 void UserSettingParser::orderTimelineEvents (TimelineEvents& track) {
-    std::stable_sort (track.events.begin (), track.events.end (), [](const auto& a, const auto& b) {
+    std::stable_sort (track.events.begin (), track.events.end (), [] (const auto& a, const auto& b) {
 	return a.frame < b.frame;
     });
     if (track.playback == TimelinePlayback::Mirror) {

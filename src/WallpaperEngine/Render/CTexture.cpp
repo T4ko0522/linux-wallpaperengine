@@ -26,25 +26,39 @@ PixelUpload pixelUpload (const Texture& texture) {
 	return { GL_RGBA8, GL_RGBA };
     }
     switch (texture.format) {
-	case TextureFormat_DXT1: return { GL_COMPRESSED_RGBA_S3TC_DXT1_EXT };
-	case TextureFormat_DXT3: return { GL_COMPRESSED_RGBA_S3TC_DXT3_EXT };
-	case TextureFormat_DXT5: return { GL_COMPRESSED_RGBA_S3TC_DXT5_EXT };
+	case TextureFormat_DXT1:
+	    return { GL_COMPRESSED_RGBA_S3TC_DXT1_EXT };
+	case TextureFormat_DXT3:
+	    return { GL_COMPRESSED_RGBA_S3TC_DXT3_EXT };
+	case TextureFormat_DXT5:
+	    return { GL_COMPRESSED_RGBA_S3TC_DXT5_EXT };
 	case TextureFormat_BC7:
 	    if (!GLEW_VERSION_4_2 && !GLEW_ARB_texture_compression_bptc) {
 		sLog.exception ("BC7 textures require OpenGL BPTC support");
 	    }
 	    return { GL_COMPRESSED_RGBA_BPTC_UNORM };
-	case TextureFormat_ARGB8888: return { GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4 };
-	case TextureFormat_RGB888: return { GL_RGB8, GL_RGB, GL_UNSIGNED_BYTE, 3 };
-	case TextureFormat_RGB565: return { GL_RGB8, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, 2 };
-	case TextureFormat_RGBa1010102: return { GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, 4 };
-	case TextureFormat_R8: return { GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1 };
-	case TextureFormat_RG88: return { GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2 };
-	case TextureFormat_R16f: return { GL_R16F, GL_RED, GL_HALF_FLOAT, 2 };
-	case TextureFormat_RG1616f: return { GL_RG16F, GL_RG, GL_HALF_FLOAT, 4 };
-	case TextureFormat_RGB161616f: return { GL_RGB16F, GL_RGB, GL_HALF_FLOAT, 6 };
-	case TextureFormat_RGBA16161616f: return { GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8 };
-	default: sLog.exception ("Cannot determine texture format");
+	case TextureFormat_ARGB8888:
+	    return { GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 4 };
+	case TextureFormat_RGB888:
+	    return { GL_RGB8, GL_RGB, GL_UNSIGNED_BYTE, 3 };
+	case TextureFormat_RGB565:
+	    return { GL_RGB8, GL_RGB, GL_UNSIGNED_SHORT_5_6_5, 2 };
+	case TextureFormat_RGBa1010102:
+	    return { GL_RGB10_A2, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, 4 };
+	case TextureFormat_R8:
+	    return { GL_R8, GL_RED, GL_UNSIGNED_BYTE, 1 };
+	case TextureFormat_RG88:
+	    return { GL_RG8, GL_RG, GL_UNSIGNED_BYTE, 2 };
+	case TextureFormat_R16f:
+	    return { GL_R16F, GL_RED, GL_HALF_FLOAT, 2 };
+	case TextureFormat_RG1616f:
+	    return { GL_RG16F, GL_RG, GL_HALF_FLOAT, 4 };
+	case TextureFormat_RGB161616f:
+	    return { GL_RGB16F, GL_RGB, GL_HALF_FLOAT, 6 };
+	case TextureFormat_RGBA16161616f:
+	    return { GL_RGBA16F, GL_RGBA, GL_HALF_FLOAT, 8 };
+	default:
+	    sLog.exception ("Cannot determine texture format");
     }
 }
 }
@@ -131,8 +145,9 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header, std::functi
 		}
 	    }
 
-	    if (upload.rawBytesPerPixel && (width <= 0 || height <= 0
-		|| static_cast<uint64_t> (width) * height * upload.rawBytesPerPixel != bufferSize)) {
+	    if (upload.rawBytesPerPixel
+		&& (width <= 0 || height <= 0
+		    || static_cast<uint64_t> (width) * height * upload.rawBytesPerPixel != bufferSize)) {
 		sLog.exception ("Invalid raw TEX pixel size");
 	    }
 	    if (upload.channels != 0) {

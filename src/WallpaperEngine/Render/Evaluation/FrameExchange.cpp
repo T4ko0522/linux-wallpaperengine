@@ -1,8 +1,8 @@
 #include "FrameExchange.h"
 #include "WallpaperEngine/Data/Model/Property.h"
-#include "WallpaperEngine/Data/Parsers/UserSettingParser.h"
 #include "WallpaperEngine/Data/Parsers/DynamicValueParser.h"
 #include "WallpaperEngine/Data/Parsers/TextureParser.h"
+#include "WallpaperEngine/Data/Parsers/UserSettingParser.h"
 
 #include <algorithm>
 #include <bit>
@@ -172,11 +172,12 @@ namespace {
 		throw std::runtime_error ("invalid imported Project string");
 	    }
 	    const std::string_view value (reinterpret_cast<const char*> (bytes.data ()), length);
-	    if (path && (value.empty () || value.back () == '/'
-		|| std::ranges::any_of (std::views::split (value, '/'), [] (const auto& part) {
-		    const std::string_view component (part.begin (), part.end ());
-		    return component.empty () || component == "." || component == "..";
-		}))) {
+	    if (path
+		&& (value.empty () || value.back () == '/'
+		    || std::ranges::any_of (std::views::split (value, '/'), [] (const auto& part) {
+			   const std::string_view component (part.begin (), part.end ());
+			   return component.empty () || component == "." || component == "..";
+		       }))) {
 		throw std::runtime_error ("invalid imported Project scene path");
 	    }
 	    return std::string (value);
@@ -198,16 +199,20 @@ namespace {
 	const auto combo = [&reader, &text] () -> ComboValue {
 	    auto key = text ();
 	    switch (reader.unsignedValue<uint32_t> ()) {
-		case 0: return { std::move (key), text () };
-		case 1: return { std::move (key), std::bit_cast<int64_t> (reader.unsignedValue<uint64_t> ()) };
-		case 2: return { std::move (key), reader.unsignedValue<uint64_t> () };
-		case 3: {
-		    const auto value = std::bit_cast<double> (reader.unsignedValue<uint64_t> ());
-		    if (std::isfinite (value)) {
-			return { std::move (key), value };
+		case 0:
+		    return { std::move (key), text () };
+		case 1:
+		    return { std::move (key), std::bit_cast<int64_t> (reader.unsignedValue<uint64_t> ()) };
+		case 2:
+		    return { std::move (key), reader.unsignedValue<uint64_t> () };
+		case 3:
+		    {
+			const auto value = std::bit_cast<double> (reader.unsignedValue<uint64_t> ());
+			if (std::isfinite (value)) {
+			    return { std::move (key), value };
+			}
+			break;
 		    }
-		    break;
-		}
 	    }
 	    throw std::runtime_error ("invalid imported Project combo value");
 	};
@@ -230,41 +235,55 @@ namespace {
 	    const auto name = data.name;
 	    PropertySharedPtr property;
 	    switch (reader.unsignedValue<uint32_t> ()) {
-		case 0: property = std::make_shared<PropertyBoolean> (std::move (data), boolean ()); break;
-		case 1: {
-		    const auto value = scalar ();
-		    const SliderData limits { scalar (), scalar (), scalar () };
-		    property = std::make_shared<PropertySlider> (std::move (data), limits, value);
+		case 0:
+		    property = std::make_shared<PropertyBoolean> (std::move (data), boolean ());
 		    break;
-		}
-		case 2: {
-		    const Color color { scalar (), scalar (), scalar (), scalar () };
-		    property = std::make_shared<PropertyColor> (std::move (data), color);
-		    break;
-		}
-		case 3: {
-		    const auto initial = combo ();
-		    const auto options = reader.unsignedValue<uint32_t> ();
-		    if (options > reader.remaining () / 16) {
-			throw std::runtime_error ("invalid imported Project combo count");
+		case 1:
+		    {
+			const auto value = scalar ();
+			const SliderData limits { scalar (), scalar (), scalar () };
+			property = std::make_shared<PropertySlider> (std::move (data), limits, value);
+			break;
 		    }
-		    std::vector<ComboOption> values;
-		    values.reserve (options);
-		    for (uint32_t i = 0; i < options; ++i) {
-			auto option = combo ();
-			if (!values.empty () && values.back ().selection.key > option.key) {
-			    throw std::runtime_error ("invalid imported Project combo order");
+		case 2:
+		    {
+			const Color color { scalar (), scalar (), scalar (), scalar () };
+			property = std::make_shared<PropertyColor> (std::move (data), color);
+			break;
+		    }
+		case 3:
+		    {
+			const auto initial = combo ();
+			const auto options = reader.unsignedValue<uint32_t> ();
+			if (options > reader.remaining () / 16) {
+			    throw std::runtime_error ("invalid imported Project combo count");
 			}
-			values.push_back ({ std::move (option), text () });
+			std::vector<ComboOption> values;
+			values.reserve (options);
+			for (uint32_t i = 0; i < options; ++i) {
+			    auto option = combo ();
+			    if (!values.empty () && values.back ().selection.key > option.key) {
+				throw std::runtime_error ("invalid imported Project combo order");
+			    }
+			    values.push_back ({ std::move (option), text () });
+			}
+			property = std::make_shared<PropertyCombo> (std::move (data), std::move (values), initial);
+			break;
 		    }
-		    property = std::make_shared<PropertyCombo> (std::move (data), std::move (values), initial);
+		case 4:
+		    property = std::make_shared<PropertyText> (std::move (data));
 		    break;
-		}
-		case 4: property = std::make_shared<PropertyText> (std::move (data)); break;
-		case 5: property = std::make_shared<PropertyTextInput> (std::move (data), text ()); break;
-		case 6: property = std::make_shared<PropertyFile> (std::move (data), text ()); break;
-		case 7: property = std::make_shared<PropertySceneTexture> (std::move (data), text ()); break;
-		default: throw std::runtime_error ("invalid imported Project property type");
+		case 5:
+		    property = std::make_shared<PropertyTextInput> (std::move (data), text ());
+		    break;
+		case 6:
+		    property = std::make_shared<PropertyFile> (std::move (data), text ());
+		    break;
+		case 7:
+		    property = std::make_shared<PropertySceneTexture> (std::move (data), text ());
+		    break;
+		default:
+		    throw std::runtime_error ("invalid imported Project property type");
 	    }
 	    project.properties.emplace (name, std::move (property));
 	}
@@ -301,9 +320,15 @@ namespace {
 	    throw std::runtime_error ("invalid imported Scene timeline options");
 	}
 	TimelineEvents track {
-	    .fps = fps, .length = length, .playback = static_cast<TimelinePlayback> (mode),
-	    .name = sceneText (reader), .startPaused = (flags & 4) != 0, .events = {},
-	    .parentKey = sceneText (reader), .childKeys = {}, .wrapLoop = (flags & 8) != 0,
+	    .fps = fps,
+	    .length = length,
+	    .playback = static_cast<TimelinePlayback> (mode),
+	    .name = sceneText (reader),
+	    .startPaused = (flags & 4) != 0,
+	    .events = {},
+	    .parentKey = sceneText (reader),
+	    .childKeys = {},
+	    .wrapLoop = (flags & 8) != 0,
 	    .hasVisibilityKeys = (flags & 32) != 0,
 	};
 	const auto children = reader.unsignedValue<uint32_t> ();
@@ -372,23 +397,45 @@ namespace {
 	auto value = std::make_unique<DynamicValue> ();
 	constexpr auto init = DynamicValue::UpdateSource::Initialization;
 	switch (tag & 15) {
-	    case 0: value->update (init); break;
-	    case 1: {
-		const auto flag = reader.unsignedValue<uint32_t> ();
-		if (flag > 1) {
-		    throw std::runtime_error ("invalid imported Scene setting boolean");
-		}
-		value->update (flag == 1, init);
+	    case 0:
+		value->update (init);
 		break;
-	    }
-	    case 2: value->update (reader.i32 (), init); break;
-	    case 3: value->update (sceneScalar (reader), init); break;
-	    case 4: value->update (glm::vec2 { sceneScalar (reader), sceneScalar (reader) }, init); break;
-	    case 5: value->update (glm::vec3 { sceneScalar (reader), sceneScalar (reader), sceneScalar (reader) }, init); break;
-	    case 6: value->update (glm::vec4 { sceneScalar (reader), sceneScalar (reader), sceneScalar (reader), sceneScalar (reader) }, init); break;
-	    case 7: value->update (sceneText (reader), init); break;
-	    case 8: value = Data::Parsers::DynamicValueParser::parse (sceneText (reader), properties, false); break;
-	    default: throw std::runtime_error ("invalid imported Scene setting type");
+	    case 1:
+		{
+		    const auto flag = reader.unsignedValue<uint32_t> ();
+		    if (flag > 1) {
+			throw std::runtime_error ("invalid imported Scene setting boolean");
+		    }
+		    value->update (flag == 1, init);
+		    break;
+		}
+	    case 2:
+		value->update (reader.i32 (), init);
+		break;
+	    case 3:
+		value->update (sceneScalar (reader), init);
+		break;
+	    case 4:
+		value->update (glm::vec2 { sceneScalar (reader), sceneScalar (reader) }, init);
+		break;
+	    case 5:
+		value->update (glm::vec3 { sceneScalar (reader), sceneScalar (reader), sceneScalar (reader) }, init);
+		break;
+	    case 6:
+		value->update (
+		    glm::vec4 { sceneScalar (reader), sceneScalar (reader), sceneScalar (reader),
+				sceneScalar (reader) },
+		    init
+		);
+		break;
+	    case 7:
+		value->update (sceneText (reader), init);
+		break;
+	    case 8:
+		value = Data::Parsers::DynamicValueParser::parse (sceneText (reader), properties, false);
+		break;
+	    default:
+		throw std::runtime_error ("invalid imported Scene setting type");
 	}
 	PropertySharedPtr property;
 	std::optional<ConditionInfo> condition;
@@ -413,7 +460,9 @@ namespace {
 		if (scriptProperties.contains (name)) {
 		    throw std::runtime_error ("duplicate imported Scene script property");
 		}
-		scriptProperties.emplace (std::move (name), readSceneSetting (reader, properties, typedTimeline, depth + 1));
+		scriptProperties.emplace (
+		    std::move (name), readSceneSetting (reader, properties, typedTimeline, depth + 1)
+		);
 	    }
 	    value->setProperties (std::move (scriptProperties));
 	    value->setScriptSource (script);
@@ -429,7 +478,9 @@ namespace {
 		}
 		return true;
 	    });
-	    auto metadata = Data::Parsers::UserSettingParser::parse ({ { "value", nullptr }, { "animation", animation } }, properties);
+	    auto metadata = Data::Parsers::UserSettingParser::parse (
+		{ { "value", nullptr }, { "animation", animation } }, properties
+	    );
 	    timeline = std::move (metadata->timelineEvents);
 	}
 	if (property) {
@@ -439,16 +490,17 @@ namespace {
 	    value->connect (property.get ());
 	}
 	return std::make_unique<UserSetting> (UserSetting {
-	    std::move (value), std::move (property), std::move (condition), std::move (timeline),
+	    std::move (value),
+	    std::move (property),
+	    std::move (condition),
+	    std::move (timeline),
 	});
     }
 
-    Data::Parsers::ImportedSceneSettings readSceneSettings (
-	Reader& reader, const Data::Model::Properties& properties, uint16_t packetVersion
-    ) {
-	const auto vector = [&reader] {
-	    return glm::vec3 { sceneScalar (reader), sceneScalar (reader), sceneScalar (reader) };
-	};
+    Data::Parsers::ImportedSceneSettings
+    readSceneSettings (Reader& reader, const Data::Model::Properties& properties, uint16_t packetVersion) {
+	const auto vector
+	    = [&reader] { return glm::vec3 { sceneScalar (reader), sceneScalar (reader), sceneScalar (reader) }; };
 	const auto center = vector ();
 	const auto eye = vector ();
 	const auto up = vector ();
@@ -654,13 +706,35 @@ namespace {
 	std::vector<Data::Model::ParticleEmitter> emitters;
 	emitters.reserve (count);
 	for (uint32_t index = 0; index < count; ++index) {
-	    emitters.push_back ({
-		reader.i32 (), sceneText (reader), vector (), vector (), vector (), vector (),
-		{ reader.i32 (), reader.i32 (), reader.i32 () }, reader.unsignedValue<uint32_t> (),
-		scalar (), scalar (), scalar (), reader.i32 (), reader.unsignedValue<uint32_t> (),
-		scalar (), scalar (), scalar (), { scalar (), scalar () }, scalar (),
-		reader.i32 (), reader.i32 (), reader.i32 (), scalar (), scalar (), scalar (), scalar (),
-	    });
+	    emitters.push_back (
+		{
+		    reader.i32 (),
+		    sceneText (reader),
+		    vector (),
+		    vector (),
+		    vector (),
+		    vector (),
+		    { reader.i32 (), reader.i32 (), reader.i32 () },
+		    reader.unsignedValue<uint32_t> (),
+		    scalar (),
+		    scalar (),
+		    scalar (),
+		    reader.i32 (),
+		    reader.unsignedValue<uint32_t> (),
+		    scalar (),
+		    scalar (),
+		    scalar (),
+		    { scalar (), scalar () },
+		    scalar (),
+		    reader.i32 (),
+		    reader.i32 (),
+		    reader.i32 (),
+		    scalar (),
+		    scalar (),
+		    scalar (),
+		    scalar (),
+		}
+	    );
 	}
 	return emitters;
     }
@@ -675,8 +749,17 @@ namespace {
 	const auto rendererCount = importedCount (reader, 32);
 	for (uint32_t index = 0; index < rendererCount; ++index) {
 	    Data::Model::ParticleRenderer renderer {
-		sceneText (reader), sceneScalar (reader), sceneScalar (reader), sceneScalar (reader),
-		sceneScalar (reader), sceneScalar (reader), sceneScalar (reader), false, false, false, false,
+		sceneText (reader),
+		sceneScalar (reader),
+		sceneScalar (reader),
+		sceneScalar (reader),
+		sceneScalar (reader),
+		sceneScalar (reader),
+		sceneScalar (reader),
+		false,
+		false,
+		false,
+		false,
 	    };
 	    const auto flags = reader.unsignedValue<uint32_t> ();
 	    if (flags > 15) {
@@ -710,21 +793,30 @@ namespace {
 	}
 	ImportedParticleDefinition definition {
 	    .material = hasMaterial ? std::optional { sceneText (reader) } : std::nullopt,
-	    .animationMode = sceneText (reader), .sequenceMultiplier = sceneScalar (reader),
-	    .maxCount = reader.unsignedValue<uint32_t> (), .startTime = reader.unsignedValue<uint32_t> (),
-	    .flags = reader.unsignedValue<uint32_t> (), .authored = {},
-	    .emitters = readEmitters (reader), .rendering = readParticleRendering (reader),
-	    .behaviors = readBehaviorBytes (reader), .children = std::vector<ParticleChild> {},
+	    .animationMode = sceneText (reader),
+	    .sequenceMultiplier = sceneScalar (reader),
+	    .maxCount = reader.unsignedValue<uint32_t> (),
+	    .startTime = reader.unsignedValue<uint32_t> (),
+	    .flags = reader.unsignedValue<uint32_t> (),
+	    .authored = {},
+	    .emitters = readEmitters (reader),
+	    .rendering = readParticleRendering (reader),
+	    .behaviors = readBehaviorBytes (reader),
+	    .children = std::vector<ParticleChild> {},
 	};
 	if (definition.behaviors.size () < 8) {
 	    throw std::runtime_error ("missing imported Particle behavior counts");
 	}
 	const auto count = importedCount (reader, 64);
-	const auto vector = [&] { return glm::vec3 { sceneScalar (reader), sceneScalar (reader), sceneScalar (reader) }; };
+	const auto vector
+	    = [&] { return glm::vec3 { sceneScalar (reader), sceneScalar (reader), sceneScalar (reader) }; };
 	for (uint32_t index = 0; index < count; ++index) {
 	    ParticleChild child {
-		.type = sceneText (reader), .name = sceneText (reader), .maxCount = reader.i32 (),
-		.controlPointStartIndex = reader.i32 (), .setControlPoints = false,
+		.type = sceneText (reader),
+		.name = sceneText (reader),
+		.maxCount = reader.i32 (),
+		.controlPointStartIndex = reader.i32 (),
+		.setControlPoints = false,
 	    };
 	    const auto flags = reader.unsignedValue<uint32_t> ();
 	    if (flags > 1) {
@@ -774,8 +866,11 @@ namespace {
 	const auto count = importedCount (reader, 20);
 	for (uint32_t index = 0; index < count; ++index) {
 	    Data::Parsers::ImportedImageEffect effect {
-		reader.i32 (), sceneText (reader), sceneText (reader),
-		readSceneSetting (reader, properties, true, 0, allowVisibilityKeys), {},
+		reader.i32 (),
+		sceneText (reader),
+		sceneText (reader),
+		readSceneSetting (reader, properties, true, 0, allowVisibilityKeys),
+		{},
 	    };
 	    const auto passes = importedCount (reader, 20);
 	    for (uint32_t index = 0; index < passes; ++index) {
@@ -804,10 +899,19 @@ namespace {
 	auto model = sceneText (reader);
 	const auto setting = [&] { return readSceneSetting (reader, properties, true); };
 	ImageData data {
-	    .scale = setting (), .angles = setting (), .visible = setting (), .alpha = setting (), .color = setting (),
-	    .alignment = sceneText (reader), .size = setting ()->value->getVec2 (),
-	    .parallaxDepth = setting (), .colorBlendMode = setting (), .brightness = setting (),
-	    .model = {}, .effects = {}, .animationLayers = {},
+	    .scale = setting (),
+	    .angles = setting (),
+	    .visible = setting (),
+	    .alpha = setting (),
+	    .color = setting (),
+	    .alignment = sceneText (reader),
+	    .size = setting ()->value->getVec2 (),
+	    .parallaxDepth = setting (),
+	    .colorBlendMode = setting (),
+	    .brightness = setting (),
+	    .model = {},
+	    .effects = {},
+	    .animationLayers = {},
 	};
 	const auto count = importedCount (reader, 24);
 	for (uint32_t index = 0; index < count; ++index) {
@@ -816,17 +920,23 @@ namespace {
 	    if (additive > 1) {
 		throw std::runtime_error ("invalid imported Image animation layer mode");
 	    }
-	    data.animationLayers.push_back (std::make_unique<ImageAnimationLayer> (ImageAnimationLayer {
-		id, additive != 0, setting (), setting (), setting (), setting (),
-	    }));
+	    data.animationLayers.push_back (
+		std::make_unique<ImageAnimationLayer> (ImageAnimationLayer {
+		    id,
+		    additive != 0,
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		})
+	    );
 	}
 	return { std::move (model), std::move (data), readOverrideTextures (reader), readOverrideTextures (reader) };
     }
 } // namespace
 
-ImportedParticleBehaviors decodeParticleBehaviors (
-    std::string_view payload, const Data::Model::Properties& properties
-) {
+ImportedParticleBehaviors
+decodeParticleBehaviors (std::string_view payload, const Data::Model::Properties& properties) {
     using namespace Data::Model;
     Reader reader (std::span (reinterpret_cast<const uint8_t*> (payload.data ()), payload.size ()));
     const auto setting = [&] { return readSceneSetting (reader, properties, true); };
@@ -836,51 +946,73 @@ ImportedParticleBehaviors decodeParticleBehaviors (
 	switch (reader.unsignedValue<uint32_t> ()) {
 	    case 0:
 		result.initializers.emplace_back (ParticleInitializerUniquePtr (new ColorRandomInitializer {
-		    setting (), setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 1:
 		result.initializers.emplace_back (ParticleInitializerUniquePtr (new SizeRandomInitializer {
-		    setting (), setting (), setting (),
+		    setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 2:
 		result.initializers.emplace_back (ParticleInitializerUniquePtr (new AlphaRandomInitializer {
-		    setting (), setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 3:
 		result.initializers.emplace_back (ParticleInitializerUniquePtr (new LifetimeRandomInitializer {
-		    setting (), setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 4:
 		result.initializers.emplace_back (ParticleInitializerUniquePtr (new VelocityRandomInitializer {
-		    setting (), setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 5:
 		result.initializers.emplace_back (ParticleInitializerUniquePtr (new RotationRandomInitializer {
-		    setting (), setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 6:
 		result.initializers.emplace_back (ParticleInitializerUniquePtr (new AngularVelocityRandomInitializer {
-		    setting (), setting (), setting (),
+		    setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 7:
 		result.initializers.emplace_back (ParticleInitializerUniquePtr (new TurbulentVelocityRandomInitializer {
-		    setting (), setting (), setting (), setting (), setting (),
-		    setting (), setting (), setting (), setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 8:
-		result.initializers.emplace_back (ParticleInitializerUniquePtr (new MapSequenceAroundControlPointInitializer {
-		    setting (), setting (), setting (), setting (),
-		}));
+		result.initializers.emplace_back (
+		    ParticleInitializerUniquePtr (new MapSequenceAroundControlPointInitializer {
+			setting (),
+			setting (),
+			setting (),
+			setting (),
+		    })
+		);
 		break;
-	    default: throw std::runtime_error ("invalid imported Particle initializer tag");
+	    default:
+		throw std::runtime_error ("invalid imported Particle initializer tag");
 	}
     }
     const auto operatorCount = importedCount (reader, 12);
@@ -888,73 +1020,125 @@ ImportedParticleBehaviors decodeParticleBehaviors (
 	switch (reader.unsignedValue<uint32_t> ()) {
 	    case 0:
 		result.operators.emplace_back (ParticleOperatorUniquePtr (new MovementOperator {
-		    setting (), setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 1:
 		result.operators.emplace_back (ParticleOperatorUniquePtr (new AngularMovementOperator {
-		    setting (), setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 2:
 		result.operators.emplace_back (ParticleOperatorUniquePtr (new AlphaFadeOperator {
-		    setting (), setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 3:
 		result.operators.emplace_back (ParticleOperatorUniquePtr (new SizeChangeOperator {
-		    setting (), setting (), setting (), setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 4:
 		result.operators.emplace_back (ParticleOperatorUniquePtr (new AlphaChangeOperator {
-		    setting (), setting (), setting (), setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 5:
 		result.operators.emplace_back (ParticleOperatorUniquePtr (new ColorChangeOperator {
-		    setting (), setting (), setting (), setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 6:
 		result.operators.emplace_back (ParticleOperatorUniquePtr (new TurbulenceOperator {
-		    setting (), setting (), setting (), setting (), setting (),
-		    setting (), setting (), setting (), setting (), setting (),
-		    setting (), setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 7:
 		result.operators.emplace_back (ParticleOperatorUniquePtr (new VortexOperator {
-		    reader.i32 (), reader.i32 (), setting (), setting (), setting (),
-		    setting (), setting (), setting (), setting (), setting (),
-		    setting (), setting (), setting (), setting (), setting (),
-		    setting (), setting (), setting (),
+		    reader.i32 (),
+		    reader.i32 (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 8:
 		result.operators.emplace_back (ParticleOperatorUniquePtr (new ControlPointAttractOperator {
-		    reader.i32 (), setting (), setting (), setting (),
+		    reader.i32 (),
+		    setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
 	    case 9:
 		result.operators.emplace_back (ParticleOperatorUniquePtr (new OscillateAlphaOperator {
-		    setting (), setting (), setting (), setting (), setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
 		    setting (),
 		}));
 		break;
 	    case 10:
 		result.operators.emplace_back (ParticleOperatorUniquePtr (new OscillateSizeOperator {
-		    setting (), setting (), setting (), setting (), setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
 		    setting (),
 		}));
 		break;
 	    case 11:
 		result.operators.emplace_back (ParticleOperatorUniquePtr (new OscillatePositionOperator {
-		    setting (), setting (), setting (), setting (), setting (),
-		    setting (), setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
+		    setting (),
 		}));
 		break;
-	    default: throw std::runtime_error ("invalid imported Particle operator tag");
+	    default:
+		throw std::runtime_error ("invalid imported Particle operator tag");
 	}
     }
     if (reader.remaining () != 0) {
@@ -963,9 +1147,8 @@ ImportedParticleBehaviors decodeParticleBehaviors (
     return result;
 }
 
-Data::Model::ShaderConstantMap decodeMaterialConstants (
-    std::string_view payload, const Data::Model::Properties& properties
-) {
+Data::Model::ShaderConstantMap
+decodeMaterialConstants (std::string_view payload, const Data::Model::Properties& properties) {
     Reader reader (std::span (reinterpret_cast<const uint8_t*> (payload.data ()), payload.size ()));
     auto constants = readSettingMap (reader, properties);
     if (constants.empty () || reader.remaining () != 0) {
@@ -989,13 +1172,13 @@ ImportedSceneAssets decodePuppetMeshes (
     constexpr uint16_t effectFboFit = 1 << 14;
     constexpr uint16_t effectFboExtent = 1 << 15;
     constexpr uint16_t effectFboFlags = effectFboFit | effectFboExtent;
-    if (!std::ranges::equal (name, puppetMeshMagic)
-	|| packetVersion < 1 || packetVersion > 23
+    if (!std::ranges::equal (name, puppetMeshMagic) || packetVersion < 1 || packetVersion > 23
 	|| (flags & ~(separateRenderOrderFlag | effectVisibilityClocks | effectFboFlags))
-	    > (packetVersion == 1 ? 0 : packetVersion < 18 ? 0x7ff : 0xfff)
+	    > (packetVersion == 1       ? 0
+		   : packetVersion < 18 ? 0x7ff
+					: 0xfff)
 	|| ((flags & effectVisibilityClocks) && (packetVersion < 14 || !(flags & 512)))
-	|| ((flags & effectFboFlags) && !(flags & 32))
-	|| (packetVersion == 1 && (flags & separateRenderOrderFlag))) {
+	|| ((flags & effectFboFlags) && !(flags & 32)) || (packetVersion == 1 && (flags & separateRenderOrderFlag))) {
 	throw std::runtime_error ("invalid imported puppet mesh header");
     }
     if (!(flags & (256 | nativeUploadFormatFlag)) && packet.size () > 32 * 1024 * 1024) {
@@ -1009,8 +1192,8 @@ ImportedSceneAssets decodePuppetMeshes (
     }
     const size_t count = reader.unsignedValue<uint32_t> ();
     const size_t objectCount = reader.unsignedValue<uint32_t> ();
-    if (objectCount > maxMeshRows || (packetVersion == 1 && objectCount != 0)
-	|| count > maxMeshRows || count > reader.remaining () / 48) {
+    if (objectCount > maxMeshRows || (packetVersion == 1 && objectCount != 0) || count > maxMeshRows
+	|| count > reader.remaining () / 48) {
 	throw std::runtime_error ("invalid imported mesh or object row count");
     }
 
@@ -1066,8 +1249,11 @@ ImportedSceneAssets decodePuppetMeshes (
 
     const auto readSheet = [&reader, packetVersion] {
 	ImportedParticleSheet sheet {
-	    reader.unsignedValue<uint32_t> (), reader.unsignedValue<uint32_t> (),
-	    reader.unsignedValue<uint32_t> (), reader.f32 (), std::nullopt,
+	    reader.unsignedValue<uint32_t> (),
+	    reader.unsignedValue<uint32_t> (),
+	    reader.unsignedValue<uint32_t> (),
+	    reader.f32 (),
+	    std::nullopt,
 	};
 	if (packetVersion >= 16) {
 	    const auto format = reader.unsignedValue<uint32_t> ();
@@ -1142,8 +1328,9 @@ ImportedSceneAssets decodePuppetMeshes (
 	    return component.empty () || component == "." || component == "..";
 	};
 	if ((!name.empty () && !validMeshName (name))
-	    || (pathName && (value.empty () || value.back () == '/'
-		|| std::ranges::any_of (std::views::split (value, '/'), invalidPart)))) {
+	    || (pathName
+		&& (value.empty () || value.back () == '/'
+		    || std::ranges::any_of (std::views::split (value, '/'), invalidPart)))) {
 	    throw std::runtime_error ("invalid imported asset name");
 	}
 	return std::string (value);
@@ -1151,7 +1338,8 @@ ImportedSceneAssets decodePuppetMeshes (
     if (flags & 8) {
 	const auto rows = reader.unsignedValue<uint32_t> ();
 	const bool supportsBloom = packetVersion >= 20;
-	if (rows == 0 || rows > objectCount + static_cast<uint32_t> (supportsBloom) || rows > reader.remaining () / 36) {
+	if (rows == 0 || rows > objectCount + static_cast<uint32_t> (supportsBloom)
+	    || rows > reader.remaining () / 36) {
 	    throw std::runtime_error ("invalid imported Image model count");
 	}
 	auto& models = result.imageModels.emplace ();
@@ -1167,8 +1355,8 @@ ImportedSceneAssets decodePuppetMeshes (
 	    const auto puppetLength = reader.unsignedValue<uint32_t> ();
 	    const bool bloom = slot == objectCount && supportsBloom && row == rows - 1;
 	    if ((!bloom && slot >= objectCount) || (!models.empty () && models.back ().slot >= slot) || modelFlags > 127
-		|| (!(modelFlags & 32) && width != 0) || (!(modelFlags & 64) && height != 0)
-		|| !std::isfinite (crop.x) || !std::isfinite (crop.y)) {
+		|| (!(modelFlags & 32) && width != 0) || (!(modelFlags & 64) && height != 0) || !std::isfinite (crop.x)
+		|| !std::isfinite (crop.y)) {
 		throw std::runtime_error ("invalid imported Image model row");
 	    }
 	    auto filename = readName (filenameLength, true);
@@ -1178,9 +1366,14 @@ ImportedSceneAssets decodePuppetMeshes (
 		puppet = readName (puppetLength, true);
 	    }
 	    Data::Parsers::ImportedImageModel model {
-		slot, std::move (filename), std::move (material), std::move (puppet),
+		slot,
+		std::move (filename),
+		std::move (material),
+		std::move (puppet),
 		modelFlags & 32 ? std::optional { width } : std::nullopt,
-		modelFlags & 64 ? std::optional { height } : std::nullopt, crop, modelFlags,
+		modelFlags & 64 ? std::optional { height } : std::nullopt,
+		crop,
+		modelFlags,
 	    };
 	    if (bloom) {
 		if (model.filename != "models/wpenginelinux.json" || model.puppet) {
@@ -1245,11 +1438,17 @@ ImportedSceneAssets decodePuppetMeshes (
 		    combos.emplace (std::move (key), reader.i32 ());
 		}
 		const auto payload = reader.take (reader.unsignedValue<uint32_t> ());
-		passes.push_back ({
-		    modes, std::move (shader), std::move (textures), std::move (usertextures), std::move (combos),
-		    std::string (reinterpret_cast<const char*> (payload.data ()), payload.size ()),
-		    packetVersion >= 4,
-		});
+		passes.push_back (
+		    {
+			modes,
+			std::move (shader),
+			std::move (textures),
+			std::move (usertextures),
+			std::move (combos),
+			std::string (reinterpret_cast<const char*> (payload.data ()), payload.size ()),
+			packetVersion >= 4,
+		    }
+		);
 	    }
 	}
     }
@@ -1257,9 +1456,8 @@ ImportedSceneAssets decodePuppetMeshes (
     if (flags & 32) {
 	const bool hasFit = (flags & effectFboFit) != 0;
 	const bool hasExtent = (flags & effectFboExtent) != 0;
-	const auto readText = [&reader, &readName] (bool path = false) {
-	    return readName (reader.unsignedValue<uint32_t> (), path);
-	};
+	const auto readText
+	    = [&reader, &readName] (bool path = false) { return readName (reader.unsignedValue<uint32_t> (), path); };
 	const auto readCount = [&reader] (size_t minBytes) {
 	    const auto count = reader.unsignedValue<uint32_t> ();
 	    if (count > reader.remaining () / minBytes) {
@@ -1301,11 +1499,16 @@ ImportedSceneAssets decodePuppetMeshes (
 		    || (width == 0) != (height == 0)) {
 		    throw std::runtime_error ("invalid imported Effect FBO");
 		}
-		effect.fbos.push_back ({
-		    std::move (name), std::move (format), scale, unique == 1,
-		    fit == 0 ? std::nullopt : std::optional { fit },
-		    width == 0 ? std::nullopt : std::optional { std::array { width, height } },
-		});
+		effect.fbos.push_back (
+		    {
+			std::move (name),
+			std::move (format),
+			scale,
+			unique == 1,
+			fit == 0 ? std::nullopt : std::optional { fit },
+			width == 0 ? std::nullopt : std::optional { std::array { width, height } },
+		    }
+		);
 	    }
 	    const auto passes = readCount (8);
 	    effect.passes.reserve (passes);
@@ -1385,7 +1588,8 @@ ImportedSceneAssets decodePuppetMeshes (
 	    for (uint32_t index = 0; index < dependencyCount; ++index) {
 		dependencies.push_back (reader.i32 ());
 	    }
-	    const auto setting = [&] { return readSceneSetting (reader, result.project->properties, packetVersion >= 3); };
+	    const auto setting
+		= [&] { return readSceneSetting (reader, result.project->properties, packetVersion >= 3); };
 	    Data::Model::ObjectData common {
 		id, std::move (name), std::move (dependencies), parent, setting (), setting (), setting (), setting (),
 	    };
@@ -1410,10 +1614,16 @@ ImportedSceneAssets decodePuppetMeshes (
 		}
 		if (present) {
 		    text = Data::Model::TextData {
-			.text = setting (), .font = sceneText (reader), .pointSize = setting (),
+			.text = setting (),
+			.font = sceneText (reader),
+			.pointSize = setting (),
 			.size = { sceneScalar (reader), sceneScalar (reader) },
-			.scale = setting (), .color = setting (), .alpha = setting (), .visible = setting (),
-			.alignment = sceneText (reader), .verticalalign = sceneText (reader),
+			.scale = setting (),
+			.color = setting (),
+			.alpha = setting (),
+			.visible = setting (),
+			.alignment = sceneText (reader),
+			.verticalalign = sceneText (reader),
 			.padding = { sceneScalar (reader), sceneScalar (reader) },
 		    };
 		}
@@ -1458,10 +1668,16 @@ ImportedSceneAssets decodePuppetMeshes (
 		}
 		if (present) {
 		    particle = Data::Parsers::ImportedParticleSettings {
-			setting (), setting (), setting (), setting (),
-			{ setting (), setting (), setting (), setting (), setting (), setting (), setting (), setting (), setting () },
-			packetVersion >= 10 && packetVersion < 13 ? std::optional { readEmitters (reader) } : std::nullopt,
-			packetVersion >= 11 && packetVersion < 13 ? std::optional { readParticleRendering (reader) } : std::nullopt,
+			setting (),
+			setting (),
+			setting (),
+			setting (),
+			{ setting (), setting (), setting (), setting (), setting (), setting (), setting (),
+			  setting (), setting () },
+			packetVersion >= 10 && packetVersion < 13 ? std::optional { readEmitters (reader) }
+								  : std::nullopt,
+			packetVersion >= 11 && packetVersion < 13 ? std::optional { readParticleRendering (reader) }
+								  : std::nullopt,
 			packetVersion == 12 ? std::optional { readBehaviorBytes (reader) } : std::nullopt,
 		    };
 		    if (packetVersion >= 13) {
@@ -1492,11 +1708,21 @@ ImportedSceneAssets decodePuppetMeshes (
 	    if (packetVersion < 14 && (text || image || sound) && authored != "{}") {
 		throw std::runtime_error ("unexpected authored fields on typed Scene object");
 	    }
-	    rows.push_back ({
-		std::move (common), std::move (authored), std::move (effects), std::move (text), std::move (image),
-		packetVersion >= 7, std::move (sound), packetVersion >= 8, std::move (particle), packetVersion >= 9,
-		packetVersion >= 14,
-	    });
+	    rows.push_back (
+		{
+		    std::move (common),
+		    std::move (authored),
+		    std::move (effects),
+		    std::move (text),
+		    std::move (image),
+		    packetVersion >= 7,
+		    std::move (sound),
+		    packetVersion >= 8,
+		    std::move (particle),
+		    packetVersion >= 9,
+		    packetVersion >= 14,
+		}
+	    );
 	}
     }
 
@@ -1534,9 +1760,16 @@ ImportedSceneAssets decodePuppetMeshes (
 		}
 	    }
 	    Data::Model::ImportedParticleDefinition definition {
-		std::move (material), sceneText (reader), sceneScalar (reader),
-		reader.unsignedValue<uint32_t> (), reader.unsignedValue<uint32_t> (), reader.unsignedValue<uint32_t> (),
-		{}, {}, {}, {},
+		std::move (material),
+		sceneText (reader),
+		sceneScalar (reader),
+		reader.unsignedValue<uint32_t> (),
+		reader.unsignedValue<uint32_t> (),
+		reader.unsignedValue<uint32_t> (),
+		{},
+		{},
+		{},
+		{},
 	    };
 	    if (packetVersion >= 10) {
 		definition.emitters = readEmitters (reader);
@@ -1566,8 +1799,8 @@ ImportedSceneAssets decodePuppetMeshes (
 	    return value;
 	};
 	const auto textureCount = reader.unsignedValue<uint32_t> ();
-	if (textureCount == 0 || (segmentedTextures && textureCount != 1)
-	    || textureCount > maxMeshRows || textureCount > reader.remaining () / 44) {
+	if (textureCount == 0 || (segmentedTextures && textureCount != 1) || textureCount > maxMeshRows
+	    || textureCount > reader.remaining () / 44) {
 	    throw std::runtime_error ("invalid imported TEX count");
 	}
 	const auto mipData = [&reader, &textureSegments, segmentedTextures] (size_t bytes) {
@@ -1660,22 +1893,40 @@ ImportedSceneAssets decodePuppetMeshes (
 			uint64_t expected;
 			switch (decoded ? TextureFormat_ARGB8888 : format) {
 			    case TextureFormat_ARGB8888:
-				expected = (decoded ? static_cast<uint64_t> (decodedWidth) * decodedHeight : pixels) * 4;
+				expected
+				    = (decoded ? static_cast<uint64_t> (decodedWidth) * decodedHeight : pixels) * 4;
 				break;
 			    case TextureFormat_RG88:
 			    case TextureFormat_RGB565:
-			    case TextureFormat_R16f: expected = pixels * 2; break;
-			    case TextureFormat_RGB888: expected = pixels * 3; break;
+			    case TextureFormat_R16f:
+				expected = pixels * 2;
+				break;
+			    case TextureFormat_RGB888:
+				expected = pixels * 3;
+				break;
 			    case TextureFormat_RG1616f:
-			    case TextureFormat_RGBa1010102: expected = pixels * 4; break;
-			    case TextureFormat_RGB161616f: expected = pixels * 6; break;
-			    case TextureFormat_RGBA16161616f: expected = pixels * 8; break;
-			    case TextureFormat_R8: expected = pixels; break;
-			    case TextureFormat_DXT1: expected = blocks * 8; break;
+			    case TextureFormat_RGBa1010102:
+				expected = pixels * 4;
+				break;
+			    case TextureFormat_RGB161616f:
+				expected = pixels * 6;
+				break;
+			    case TextureFormat_RGBA16161616f:
+				expected = pixels * 8;
+				break;
+			    case TextureFormat_R8:
+				expected = pixels;
+				break;
+			    case TextureFormat_DXT1:
+				expected = blocks * 8;
+				break;
 			    case TextureFormat_DXT3:
 			    case TextureFormat_DXT5:
-			    case TextureFormat_BC7: expected = blocks * 16; break;
-			    default: throw std::runtime_error ("unknown imported TEX format");
+			    case TextureFormat_BC7:
+				expected = blocks * 16;
+				break;
+			    default:
+				throw std::runtime_error ("unknown imported TEX format");
 			}
 			if (bytes != expected) {
 			    throw std::runtime_error ("invalid imported TEX mip size");
@@ -1750,7 +2001,8 @@ ImportedSceneAssets decodePuppetMeshes (
 	    }
 	}
     }
-    if (!(flags & (2 | nativeUploadFormatFlag)) && !(packetVersion >= 23 && result.bloomModel) && checked.remaining () != 0) {
+    if (!(flags & (2 | nativeUploadFormatFlag)) && !(packetVersion >= 23 && result.bloomModel)
+	&& checked.remaining () != 0) {
 	throw std::runtime_error ("imported puppet mesh packet has trailing bytes");
     }
     const auto usedIds = std::span (ids).first (count);
@@ -1825,7 +2077,9 @@ ImportedSceneAssets decodePuppetMeshes (
 		    }
 		    const auto payload = reader.take (length);
 		    if (time >= 0 && time <= duration) {
-			markers.push_back ({ time, std::string (reinterpret_cast<const char*> (payload.data ()), length) });
+			markers.push_back (
+			    { time, std::string (reinterpret_cast<const char*> (payload.data ()), length) }
+			);
 		    }
 		}
 		tracks.emplace_back (clipId, duration, looped != 0, std::move (markers));
@@ -1856,14 +2110,17 @@ ImportedSceneAssets decodePuppetMeshes (
 	const Data::Model::Properties properties;
 	const auto setting = [&] { return readSceneSetting (reader, properties, true); };
 	Data::Model::ObjectData common {
-	    .id = reader.i32 (), .name = sceneText (reader),
-	    .origin = setting (), .groupScale = setting (), .groupAngles = setting (), .groupVisible = setting (),
+	    .id = reader.i32 (),
+	    .name = sceneText (reader),
+	    .origin = setting (),
+	    .groupScale = setting (),
+	    .groupAngles = setting (),
+	    .groupVisible = setting (),
 	};
 	auto effects = readImageEffects (reader, properties, false);
 	auto image = readImage (reader, properties);
 	if (common.id != -1 || image.model != result.bloomModel->filename || effects.size () != 1
-	    || effects.front ().file != "effects/wpenginelinux/bloomeffect.json"
-	    || !image.data.animationLayers.empty ()
+	    || effects.front ().file != "effects/wpenginelinux/bloomeffect.json" || !image.data.animationLayers.empty ()
 	    || std::ranges::any_of (effects.front ().passes, [] (const auto& pass) {
 		   return pass->constants.size () != 2 || !pass->constants.contains ("bloomstrength")
 		       || !pass->constants.contains ("bloomthreshold");
@@ -1888,14 +2145,14 @@ ImportedSceneAssets decodePuppetMeshes (
 }
 
 PuppetEventTrack::PuppetEventTrack (uint32_t clipId, float duration, bool looped, std::vector<PuppetEvent> events) :
-    clipId (clipId), duration (duration), looped (looped), m_events (std::move (events)), m_timeOrder (m_events.size ()) {
+    clipId (clipId), duration (duration), looped (looped), m_events (std::move (events)),
+    m_timeOrder (m_events.size ()) {
     std::iota (m_timeOrder.begin (), m_timeOrder.end (), uint32_t { 0 });
     std::ranges::sort (m_timeOrder, {}, [this] (uint32_t index) { return m_events[index].time; });
 }
 
-std::optional<std::pair<float, float>> PuppetPlaybackClock::advance (
-    float delta, std::optional<float> duration, bool looped
-) {
+std::optional<std::pair<float, float>>
+PuppetPlaybackClock::advance (float delta, std::optional<float> duration, bool looped) {
     const float previous = m_position;
     const float current = previous + delta;
     if (!std::isfinite (current) || current == previous) {
@@ -1921,8 +2178,8 @@ std::optional<std::pair<float, float>> PuppetPlaybackClock::advance (
 }
 
 void appendPuppetEvents (
-    const PuppetEventTrack& track, int32_t layerId, double from, double to,
-    std::vector<CrossedPuppetEvent>& events, size_t limit
+    const PuppetEventTrack& track, int32_t layerId, double from, double to, std::vector<CrossedPuppetEvent>& events,
+    size_t limit
 ) {
     if (!std::isfinite (from) || !std::isfinite (to) || from == to || events.size () >= limit) {
 	return;
@@ -1937,10 +2194,10 @@ void appendPuppetEvents (
 	    return;
 	}
 	const auto [low, high] = std::minmax (start, end);
-	const auto first = forward || includeEnd
-	    ? std::ranges::lower_bound (order, low, {}, timeAt) : std::ranges::upper_bound (order, low, {}, timeAt);
-	const auto last = !forward || includeEnd
-	    ? std::ranges::upper_bound (order, high, {}, timeAt) : std::ranges::lower_bound (order, high, {}, timeAt);
+	const auto first = forward || includeEnd ? std::ranges::lower_bound (order, low, {}, timeAt)
+						 : std::ranges::upper_bound (order, low, {}, timeAt);
+	const auto last = !forward || includeEnd ? std::ranges::upper_bound (order, high, {}, timeAt)
+						 : std::ranges::lower_bound (order, high, {}, timeAt);
 	if (first >= last) {
 	    return;
 	}
@@ -2119,10 +2376,12 @@ EvaluatedFrame decodeFrame (
 	const auto pose = reader.take (vertices * positionSize);
 	// The pose was validated above. Copy it in one operation when the
 	// in-memory vector matches the wire representation.
-	if constexpr (std::endian::native == std::endian::little && sizeof (glm::vec3) == positionSize
-		      && std::is_trivially_copyable_v<glm::vec3> && std::is_standard_layout_v<glm::vec3>
-		      && offsetof (glm::vec3, x) == 0 && offsetof (glm::vec3, y) == sizeof (float)
-		      && offsetof (glm::vec3, z) == 2 * sizeof (float)) {
+	if constexpr (
+	    std::endian::native == std::endian::little && sizeof (glm::vec3) == positionSize
+	    && std::is_trivially_copyable_v<glm::vec3> && std::is_standard_layout_v<glm::vec3>
+	    && offsetof (glm::vec3, x) == 0 && offsetof (glm::vec3, y) == sizeof (float)
+	    && offsetof (glm::vec3, z) == 2 * sizeof (float)
+	) {
 	    if (!pose.empty ()) {
 		object.positions.resize (vertices);
 		std::memcpy (object.positions.data (), pose.data (), pose.size ());
@@ -2153,14 +2412,13 @@ std::vector<uint8_t> encodeInputSnapshot (
     const auto size = addPacketRows (prefix, totals.layers, inputLayerSize, limits.maxBytes);
     for (size_t slot = 0; slot < objects.size (); ++slot) {
 	const auto& object = objects[slot];
-	const auto invalidClock = [] (std::optional<float> clock) {
-	    return clock && (!std::isfinite (*clock) || *clock < 0);
-	};
+	const auto invalidClock
+	    = [] (std::optional<float> clock) { return clock && (!std::isfinite (*clock) || *clock < 0); };
 	if (invalidClock (object.originTimelineTime) || invalidClock (object.scaleTimelineTime)
 	    || invalidClock (object.anglesTimelineTime) || invalidClock (object.visibilityTimelineTime)
 	    || invalidClock (object.alphaTimelineTime) || !std::isfinite (object.alpha)
-	    || invalidClock (object.zoomTimelineTime) || !std::isfinite (object.zoom)
-	    || !finite (object.origin) || !finite (object.scale) || !finite (object.angles)
+	    || invalidClock (object.zoomTimelineTime) || !std::isfinite (object.zoom) || !finite (object.origin)
+	    || !finite (object.scale) || !finite (object.angles)
 	    || object.layers.size () != layout.objects ()[slot].layerAdditive.size ()) {
 	    throw std::runtime_error ("invalid evaluation snapshot object at slot " + std::to_string (slot));
 	}
@@ -2194,10 +2452,12 @@ std::vector<uint8_t> encodeInputSnapshot (
 	writer.unsignedValue (static_cast<uint8_t> (object.visible));
 	writer.unsignedValue (static_cast<uint8_t> (object.originTimelineTime.has_value ()));
 	writer.unsignedValue (static_cast<uint8_t> (object.scriptWroteOrigin));
-	writer.unsignedValue (static_cast<uint8_t> (
-	    object.scriptWroteScale | (object.scriptWroteAngles << 1) | (object.scriptWroteVisible << 2)
-	    | (object.scriptWroteAlpha << 3) | (object.scriptWroteZoom << 4)
-	));
+	writer.unsignedValue (
+	    static_cast<uint8_t> (
+		object.scriptWroteScale | (object.scriptWroteAngles << 1) | (object.scriptWroteVisible << 2)
+		| (object.scriptWroteAlpha << 3) | (object.scriptWroteZoom << 4)
+	    )
+	);
 	writer.f32 (object.originTimelineTime.value_or (0.0f));
 	writer.f32 (object.scaleTimelineTime.value_or (-1.0f));
 	writer.f32 (object.anglesTimelineTime.value_or (-1.0f));

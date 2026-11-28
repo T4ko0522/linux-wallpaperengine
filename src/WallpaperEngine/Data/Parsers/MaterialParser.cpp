@@ -23,19 +23,22 @@ MaterialUniquePtr MaterialParser::load (const Project& project, const std::strin
 	material->passes.reserve (found->second.size ());
 	for (const auto& pass : found->second) {
 	    constexpr BlendingMode blending[] { BlendingMode_Normal, BlendingMode_Translucent, BlendingMode_Additive };
-	    material->passes.push_back (std::make_unique<MaterialPass> (MaterialPass {
-		.blending = blending[pass.modes & 3],
-		.cullmode = (pass.modes & 4) ? CullingMode_Normal : CullingMode_Disable,
-		.depthtest = (pass.modes & 8) ? DepthtestMode_Enabled : DepthtestMode_Disabled,
-		.depthwrite = (pass.modes & 16) ? DepthwriteMode_Enabled : DepthwriteMode_Disabled,
-		.shader = pass.shader,
-		.textures = pass.textures,
-		.usertextures = pass.usertextures,
-		.combos = pass.combos,
-		.constants = pass.constants.empty () ? ShaderConstantMap {}
-		    : pass.typedConstants ? Render::Evaluation::decodeMaterialConstants (pass.constants, project.properties)
-		    : ShaderConstantParser::parse (JSON::parse (pass.constants, limitConstantDepth), project),
-	    }));
+	    material->passes.push_back (
+		std::make_unique<MaterialPass> (MaterialPass {
+		    .blending = blending[pass.modes & 3],
+		    .cullmode = (pass.modes & 4) ? CullingMode_Normal : CullingMode_Disable,
+		    .depthtest = (pass.modes & 8) ? DepthtestMode_Enabled : DepthtestMode_Disabled,
+		    .depthwrite = (pass.modes & 16) ? DepthwriteMode_Enabled : DepthwriteMode_Disabled,
+		    .shader = pass.shader,
+		    .textures = pass.textures,
+		    .usertextures = pass.usertextures,
+		    .combos = pass.combos,
+		    .constants = pass.constants.empty () ? ShaderConstantMap {}
+			: pass.typedConstants
+			? Render::Evaluation::decodeMaterialConstants (pass.constants, project.properties)
+			: ShaderConstantParser::parse (JSON::parse (pass.constants, limitConstantDepth), project),
+		})
+	    );
 	}
 	return material;
     }

@@ -1,6 +1,6 @@
+#include <cmath>
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
-#include <cmath>
 #include <limits>
 #include <optional>
 
@@ -13,9 +13,8 @@ namespace {
 glm::vec3 reflectY (const glm::vec3& vector) { return { vector.x, -vector.y, vector.z }; }
 
 std::optional<glm::mat4> staticView (const Camera::Transforms& transforms) {
-    const auto view = glm::lookAt (
-	glm::dvec3 (transforms.eye), glm::dvec3 (transforms.center), glm::dvec3 (transforms.up)
-    );
+    const auto view
+	= glm::lookAt (glm::dvec3 (transforms.eye), glm::dvec3 (transforms.center), glm::dvec3 (transforms.up));
     for (int column = 0; column < 4; ++column) {
 	for (int row = 0; row < 4; ++row) {
 	    if (!(std::abs (view[column][row]) <= std::numeric_limits<float>::max ())) {
@@ -51,8 +50,8 @@ std::optional<glm::mat4> scaledProjection (const glm::mat4& base, float zoom) {
 
 Camera::Camera (Wallpapers::CScene& scene, const SceneData::Camera& camera) :
     m_width (0), m_height (0),
-    m_transforms { camera.configuration.eye, camera.configuration.center, camera.configuration.up },
-    m_camera (camera), m_scene (scene) {
+    m_transforms { camera.configuration.eye, camera.configuration.center, camera.configuration.up }, m_camera (camera),
+    m_scene (scene) {
     m_baseLookAt = staticView (m_transforms).value_or (glm::mat4 (1.0f));
     m_lookat = m_baseLookAt;
 }
@@ -90,9 +89,8 @@ void Camera::setOrthogonalProjection (const float width, const float height) {
     float nearz = this->m_camera.projection.nearz->value->getFloat ();
     float farz = this->m_camera.projection.farz->value->getFloat ();
 
-    this->m_centeredProjection = glm::ortho<float> (
-	-width / 2.0, width / 2.0, -height / 2.0, height / 2.0, nearz, farz
-    );
+    this->m_centeredProjection
+	= glm::ortho<float> (-width / 2.0, width / 2.0, -height / 2.0, height / 2.0, nearz, farz);
     this->m_unzoomedProjection = glm::translate (this->m_centeredProjection, getEye ());
     this->m_isOrthogonal = true;
     m_zoom = 1.0f;
@@ -139,9 +137,8 @@ void Camera::setLayerProjection (
     }
     m_lookat = glm::mat4 (1.0f);
     // Invert the authored rotation, conjugated by the renderer's Y reflection.
-    const auto rotation = glm::mat4_cast (glm::normalize (
-	glm::quat { orientation.w, orientation.x, -orientation.y, orientation.z }
-    ));
+    const auto rotation
+	= glm::mat4_cast (glm::normalize (glm::quat { orientation.w, orientation.x, -orientation.y, orientation.z }));
     const auto view = glm::translate (rotation, -reflectY (origin));
     const auto clip = m_projection * view;
     for (int row = 0; row < 4; ++row) {

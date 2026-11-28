@@ -123,9 +123,7 @@ TEST_CASE ("PulseAudioPlayingDetector keeps going when no server is running") {
     ScopedPulseServer server ("unix:" + (dir / "missing").string ());
     // this used to wait forever for the connection to become ready
     std::unique_ptr<PulseAudioPlayingDetector> detector;
-    const auto constructTime = timed ([&] {
-	detector = std::make_unique<PulseAudioPlayingDetector> ();
-    });
+    const auto constructTime = timed ([&] { detector = std::make_unique<PulseAudioPlayingDetector> (); });
 
     CHECK (constructTime < MAX_CONSTRUCT_TIME);
 
@@ -144,9 +142,7 @@ TEST_CASE ("PulseAudioPlayingDetector doesn't hang on a server that never answer
     SilentServer silent;
     ScopedPulseServer server (silent.address ());
     std::unique_ptr<PulseAudioPlayingDetector> detector;
-    const auto constructTime = timed ([&] {
-	detector = std::make_unique<PulseAudioPlayingDetector> ();
-    });
+    const auto constructTime = timed ([&] { detector = std::make_unique<PulseAudioPlayingDetector> (); });
 
     CHECK (constructTime < MAX_CONSTRUCT_TIME);
 

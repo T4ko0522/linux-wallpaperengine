@@ -157,9 +157,9 @@ planImagePasses (const Image& image, const Project& project, const RenderSetting
     const auto mayBeVisible = [] (const auto& effect) {
 	const auto& visibility = *effect->visible;
 	return visibility.value->getBool ()
-	       || (!usesCompositeTint (*effect)
-		   && (visibility.property || visibility.value->getScriptSource ()
-		       || (visibility.timelineEvents && visibility.timelineEvents->hasVisibilityKeys)));
+	    || (!usesCompositeTint (*effect)
+		&& (visibility.property || visibility.value->getScriptSource ()
+		    || (visibility.timelineEvents && visibility.timelineEvents->hasVisibilityKeys)));
     };
     if (image.model->passthrough && std::ranges::none_of (image.effects, mayBeVisible)) {
 	return plan;

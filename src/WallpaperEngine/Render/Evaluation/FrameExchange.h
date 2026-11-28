@@ -13,14 +13,14 @@
 #include <utility>
 #include <vector>
 
+#include <glm/gtc/quaternion.hpp>
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
-#include <glm/gtc/quaternion.hpp>
 
-#include "WallpaperEngine/Data/Parsers/ModelParser.h"
-#include "WallpaperEngine/Data/Parsers/ProjectParser.h"
 #include "WallpaperEngine/Data/Model/Project.h"
 #include "WallpaperEngine/Data/Model/Wallpaper.h"
+#include "WallpaperEngine/Data/Parsers/ModelParser.h"
+#include "WallpaperEngine/Data/Parsers/ProjectParser.h"
 
 namespace WallpaperEngine::Data::Parsers {
 struct ImportedImageEffect {
@@ -108,8 +108,8 @@ private:
 
 // Each traversal visits events in MDL record order. Payload views borrow the track.
 void appendPuppetEvents (
-    const PuppetEventTrack& track, int32_t layerId, double from, double to,
-    std::vector<CrossedPuppetEvent>& events, size_t limit
+    const PuppetEventTrack& track, int32_t layerId, double from, double to, std::vector<CrossedPuppetEvent>& events,
+    size_t limit
 );
 
 struct ImportedPuppetMesh {
@@ -172,12 +172,10 @@ struct ImportedParticleBehaviors {
     std::vector<Data::Model::ParticleInitializerUniquePtr> initializers;
     std::vector<Data::Model::ParticleOperatorUniquePtr> operators;
 };
-[[nodiscard]] ImportedParticleBehaviors decodeParticleBehaviors (
-    std::string_view payload, const Data::Model::Properties& properties
-);
-[[nodiscard]] Data::Model::ShaderConstantMap decodeMaterialConstants (
-    std::string_view payload, const Data::Model::Properties& properties
-);
+[[nodiscard]] ImportedParticleBehaviors
+decodeParticleBehaviors (std::string_view payload, const Data::Model::Properties& properties);
+[[nodiscard]] Data::Model::ShaderConstantMap
+decodeMaterialConstants (std::string_view payload, const Data::Model::Properties& properties);
 
 struct ExchangeLimits {
     size_t maxBytes = 64 * 1024 * 1024;
