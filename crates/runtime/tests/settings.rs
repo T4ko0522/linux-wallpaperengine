@@ -20,6 +20,33 @@ fn settings_merges_only_changed_fields() {
     assert_eq!(saved.generation.0, 2);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn span_scale_defaults_in_existing_settings_and_can_be_changed() {
+    use wallpaperengine_runtime::settings::SpanScale;
+
+    let dir = Temp::new();
+    let store = SettingsStore::open(&dir.0).unwrap();
+    store.update_general(GeneralPatch::default()).unwrap();
+    let path = dir.0.join("settings.json");
+    let mut document: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    document["saved"]["general"]
+        .as_object_mut()
+        .unwrap()
+        .remove("span_scale");
+    fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+
+    assert_eq!(store.read().unwrap().general.span_scale, SpanScale::Highest);
+    store
+        .update_general(GeneralPatch {
+            span_scale: Some(SpanScale::Lowest),
+            ..Default::default()
+        })
+        .unwrap();
+    let reopened = SettingsStore::open(&dir.0).unwrap().read().unwrap();
+    assert_eq!(reopened.general.span_scale, SpanScale::Lowest);
+}
 use wallpaperengine_protocol::{FilePath, OutputId, SelectionTarget, Wallpaper, WallpaperSource};
 use wallpaperengine_runtime::settings::{Change, StoreError};
 fn output(s: &str) -> OutputId {

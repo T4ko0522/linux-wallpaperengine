@@ -1238,6 +1238,7 @@ struct RenderLimits {
     image_bytes: usize,
     image_slots: std::num::NonZeroUsize,
     web_shutdown: Duration,
+    span_scale: settings::SpanScale,
 }
 
 impl RenderLimits {
@@ -1259,6 +1260,7 @@ impl RenderLimits {
             )?)
             .ok_or_else(|| io::Error::other("image count must be positive"))?,
             web_shutdown: Duration::from_millis(settings.cef_shutdown_ms),
+            span_scale: settings.span_scale,
         })
     }
 
@@ -1280,6 +1282,7 @@ impl RenderLimits {
         let (service, cpu, gpu, host) = configuration;
         self.apply_cpu(service, cpu, gpu)?;
         host.configure_web(self.image_bytes, self.image_slots, self.web_shutdown)?;
+        host.configure_span_scale(self.span_scale);
         host.configure_cache(wallpaperengine_platform::gpu_cache::CacheLimits {
             in_use_bytes: self.gpu_active,
             unused_bytes: self.gpu_cache,
@@ -1884,6 +1887,7 @@ fn render_configuration<'a>(
             },
         )?;
         host.set_wakeup(wake.clone());
+        host.configure_span_scale(settings.span_scale);
         host.configure_web(
             usize::try_from(settings.image_buffer_bytes)?,
             std::num::NonZeroUsize::new(usize::try_from(settings.image_buffers_per_path)?)

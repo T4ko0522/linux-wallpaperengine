@@ -38,6 +38,7 @@ use wallpaperengine_platform::{
 };
 use wallpaperengine_protocol::*;
 use wallpaperengine_runtime::session::{Mix, SessionId as NativeId};
+use wallpaperengine_runtime::settings::SpanScale;
 use wallpaperengine_scene::{
     Budget, CleanupReceipt, Continuation, Generation, Preparation, PreparedScene, Request, Ticket,
 };
@@ -359,6 +360,7 @@ impl CanvasPointer {
 struct OutputLayout {
     canvas: BufferSize,
     crops: BTreeMap<OutputId, [f32; 4]>,
+    span_scale: SpanScale,
 }
 
 impl OutputLayout {
@@ -374,7 +376,7 @@ impl OutputLayout {
             1.0 - crop[1] - crop[3] + position.1 as f32 / geometry.size.logical.1 as f32 * crop[3];
         Some((x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)))
     }
-    fn new(geometry: &BTreeMap<OutputId, OutputGeometry>) -> Result<Self> {
+    fn new(geometry: &BTreeMap<OutputId, OutputGeometry>, span_scale: SpanScale) -> Result<Self> {
         let rectangles = geometry.iter().map(|(output, geometry)| {
             let (x, y) = geometry.position;
             let (w, h) = geometry.size.logical;
@@ -394,7 +396,12 @@ impl OutputLayout {
         let top = rectangles.clone().map(|(_, _, y, _, _)| y).min().unwrap();
         let right = rectangles.clone().map(|(_, _, _, x, _)| x).max().unwrap();
         let bottom = rectangles.clone().map(|(_, _, _, _, y)| y).max().unwrap();
-        let scale = geometry.values().map(|g| g.size.scale).max().unwrap();
+        let scales = geometry.values().map(|g| g.size.scale);
+        let scale = match span_scale {
+            SpanScale::Highest => scales.max(),
+            SpanScale::Lowest => scales.min(),
+        }
+        .expect("non-empty span geometry");
         let canvas = BufferSize::new(
             (u32::try_from(right - left)?, u32::try_from(bottom - top)?),
             scale,
@@ -413,7 +420,11 @@ impl OutputLayout {
                 )
             })
             .collect();
-        Ok(Self { canvas, crops })
+        Ok(Self {
+            canvas,
+            crops,
+            span_scale,
+        })
     }
 }
 
@@ -475,6 +486,7 @@ struct SharedSceneState {
     web_image_limit: usize,
     web_image_slots: std::num::NonZeroUsize,
     web_shutdown_timeout: Duration,
+    span_scale: SpanScale,
     audio_monitor: Weak<RefCell<SharedAudioMonitor>>,
     media: media::SharedMonitor,
     external_audio: OnceCell<Option<media::AudioActivity>>,
@@ -521,6 +533,7 @@ impl SharedSceneHost {
             compositor_generation: None,
             compositor: None,
             compositor_ready: false,
+            span_scale: SpanScale::default(),
             web_budget: None,
             web_image_limit: 256 * 1024 * 1024,
             web_image_slots: std::num::NonZeroUsize::new(3).unwrap(),
@@ -552,6 +565,10 @@ impl SharedSceneHost {
 
     pub(crate) fn configure_cache(&self, limits: CacheLimits) -> Result<()> {
         self.0.borrow_mut().host.configure_program_cache(limits)
+    }
+
+    pub(crate) fn configure_span_scale(&self, scale: SpanScale) {
+        self.0.borrow_mut().span_scale = scale;
     }
 
     pub(crate) fn dispatch_revision(&self) -> u64 {
@@ -716,6 +733,7 @@ impl<'a> SceneBackend<'a> {
         backend.layout = Some(OutputLayout {
             canvas,
             crops: BTreeMap::new(),
+            span_scale: SpanScale::default(),
         });
         Ok(backend)
     }
@@ -2151,8 +2169,15 @@ impl<'a> SceneBackend<'a> {
                 changed = true;
             }
         }
-        if changed && self.geometry.len() == self.outputs.len() {
-            self.layout = Some(OutputLayout::new(&self.geometry)?);
+        let span_scale = shared.span_scale;
+        if self.geometry.len() == self.outputs.len()
+            && (changed
+                || self
+                    .layout
+                    .as_ref()
+                    .is_some_and(|layout| layout.span_scale != span_scale))
+        {
+            self.layout = Some(OutputLayout::new(&self.geometry, span_scale)?);
             self.last_unblended_presentations.clear();
         }
         self.key = self
@@ -5220,7 +5245,7 @@ void main() {
         let left = OutputId::new("left").unwrap();
         let right = OutputId::new("right").unwrap();
         let vertical = OutputId::new("vertical").unwrap();
-        let layout = OutputLayout::new(&BTreeMap::from([
+        let geometry = BTreeMap::from([
             (
                 left.clone(),
                 OutputGeometry {
@@ -5242,12 +5267,21 @@ void main() {
                     size: BufferSize::new((200, 200), 1).unwrap(),
                 },
             ),
-        ]))
-        .unwrap();
+        ]);
+        let layout = OutputLayout::new(&geometry, SpanScale::Highest).unwrap();
         assert_eq!(layout.canvas.pixels, (800, 400));
         assert_eq!(layout.crops[&left], [0., 0., 0.25, 0.5]);
         assert_eq!(layout.crops[&right], [0.25, 0., 0.25, 0.5]);
         assert_eq!(layout.crops[&vertical], [0.5, 0., 0.5, 1.]);
+
+        let low = OutputLayout::new(&geometry, SpanScale::Lowest).unwrap();
+        assert_eq!(low.canvas.pixels, (400, 200));
+        assert_eq!(low.canvas.logical, layout.canvas.logical);
+        assert_eq!(low.crops, layout.crops);
+        assert_eq!(
+            low.pointer(&right, geometry[&right], (50., 50.)),
+            layout.pointer(&right, geometry[&right], (50., 50.))
+        );
     }
     #[test]
     fn pointer_coordinates_follow_span_crops_and_logical_rotated_extents() {
@@ -5269,7 +5303,7 @@ void main() {
                 },
             ),
         ]);
-        let layout = OutputLayout::new(&geometry).unwrap();
+        let layout = OutputLayout::new(&geometry, SpanScale::default()).unwrap();
         let (x, y) = layout
             .pointer(&left, geometry[&left], (100.0, 50.0))
             .unwrap();

@@ -67,16 +67,24 @@ pub const MAX_DOCUMENT_BYTES: usize = 16 * 1024 * 1024;
 
 type Result<T> = std::result::Result<T, StoreError>;
 macro_rules! settings {
-    ($($name:ident: $ty:ty = $default:expr),* $(,)?) => {
+    ($($(#[$attribute:meta])* $name:ident: $ty:ty = $default:expr),* $(,)?) => {
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(deny_unknown_fields)]
-        pub struct GeneralSettings { $(pub $name: $ty),* }
+        pub struct GeneralSettings { $($(#[$attribute])* pub $name: $ty),* }
         impl Default for GeneralSettings { fn default() -> Self { Self { $($name: $default),* } } }
         #[derive(Debug, Clone, Default)]
         pub struct GeneralPatch { $(pub $name: Option<$ty>),* }
         impl GeneralPatch { fn apply(self, to: &mut GeneralSettings) { $(if let Some(v) = self.$name { to.$name = v; })* } }
     }
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SpanScale {
+    #[default]
+    Highest,
+    Lowest,
+}
+
 settings! {
     autostart: bool = false,
     fade_ms: u64 = 300,
@@ -95,6 +103,8 @@ settings! {
     result_history: u64 = 4096,
     client_lease_ms: u64 = 600_000,
     cef_shutdown_ms: u64 = 5000,
+    #[serde(default)]
+    span_scale: SpanScale = SpanScale::Highest,
 }
 impl GeneralSettings {
     fn validate(&self) -> Result<()> {
