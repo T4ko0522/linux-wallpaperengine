@@ -55,7 +55,8 @@ add_test(NAME scene-abi-lifecycle COMMAND scene-abi-lifecycle
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/broken-shader
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/particle
     ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/sound
-    ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/broken-sound)
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/broken-sound
+    ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/media/cover.ppm)
 set_tests_properties(scene-abi-lifecycle PROPERTIES TIMEOUT 120)
 
 find_program(SCENE_READELF readelf REQUIRED)

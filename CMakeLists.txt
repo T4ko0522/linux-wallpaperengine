@@ -772,7 +772,8 @@ if(BUILD_TESTING AND WALLPAPER_SANITIZE_LIFECYCLE)
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/broken-shader
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/particle
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/sound
-        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/broken-sound)
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/broken-sound
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/abi/fixtures/media/cover.ppm)
     set_tests_properties(scene-abi-lifecycle-sanitized PROPERTIES TIMEOUT 120
         ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1;UBSAN_OPTIONS=halt_on_error=1")
 endif()

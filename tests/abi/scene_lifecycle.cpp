@@ -23,6 +23,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <string>
 #include <unordered_set>
 
 namespace {
@@ -323,16 +324,19 @@ class PersistentMediaSource final : public WallpaperEngine::Media::MediaSource {
 public:
     void update () override { }
 
-    void emit (const char* label) {
+    void emit (const char* label, const std::string& artworkUrl) {
 	MediaInfo info {};
 	info.available = true;
 	info.title = label;
 	info.album = label;
+	info.url = artworkUrl;
 	publishMediaInfo (std::move (info));
     }
 };
 
-void checkSubscriptionLifetime (const char* projectDirectory, const char* assetsDirectory, bool broken) {
+void checkSubscriptionLifetime (
+    const char* projectDirectory, const char* assetsDirectory, const std::string& artworkUrl, bool broken
+) {
     using namespace WallpaperEngine;
     using namespace Audio::Drivers;
     PersistentMediaSource media;
@@ -364,7 +368,11 @@ void checkSubscriptionLifetime (const char* projectDirectory, const char* assets
 	assert (!JS_IsException (result) && JS_ToBool (js, result) == 1);
 	JS_FreeValue (js, result);
 	JS_RunGC (renderer.getScriptEngine ().getRuntime ());
-	media.emit ("While the scene is alive");
+	const auto before = subscriptions;
+	media.emit ("While the scene is alive", artworkUrl);
+	for (size_t i = 0; i < subscriptions.size (); ++i) {
+	    assert (subscriptions[i].callbacks > before[i].callbacks);
+	}
     } catch (const std::exception&) {
 	if (!broken) {
 	    throw;
@@ -377,7 +385,7 @@ void checkSubscriptionLifetime (const char* projectDirectory, const char* assets
 	assert (observation.live == 0);
     }
     const auto before = subscriptions;
-    media.emit ("After the scene is gone");
+    media.emit ("After the scene is gone", artworkUrl);
     for (size_t i = 0; i < subscriptions.size (); ++i) {
 	assert (subscriptions[i].callbacks == before[i].callbacks);
     }
@@ -385,7 +393,8 @@ void checkSubscriptionLifetime (const char* projectDirectory, const char* assets
 }
 
 int main (int argc, char** argv) {
-    assert (argc == 9);
+    assert (argc == 10);
+    const auto artworkUrl = "file://" + std::filesystem::absolute (argv[9]).string ();
     // Unique sink, no connection to the user's audio server.
     char audioPath[] = "/tmp/lwe-scene-lifecycle.XXXXXX";
     const int output = mkstemp (audioPath);
@@ -396,6 +405,8 @@ int main (int argc, char** argv) {
     std::setvbuf (stdout, nullptr, _IOLBF, 0);
     const char* platform = std::getenv ("LWE_TEST_GL_PLATFORM");
 #if GLFW_VERSION_MAJOR > 3 || (GLFW_VERSION_MAJOR == 3 && GLFW_VERSION_MINOR >= 4)
+    // Keep the hidden FBO test independent of client-side decorations.
+    glfwInitHint (GLFW_WAYLAND_LIBDECOR, GLFW_WAYLAND_DISABLE_LIBDECOR);
     if (platform) {
 	assert (std::strcmp (platform, "wayland") == 0 || std::strcmp (platform, "x11") == 0);
 	glfwInitHint (
@@ -518,6 +529,7 @@ int main (int argc, char** argv) {
 		update.playback_state = 1;
 		update.title = string ("Lifecycle fixture");
 		update.album = string ("Test album");
+		update.artwork_url = string (artworkUrl.c_str ());
 		for (int frame = 0; frame < 3; ++frame) {
 		    update.time += update.delta_time;
 		    update.position = frame;
@@ -586,8 +598,8 @@ int main (int argc, char** argv) {
 	    assert (glIsFramebuffer (hostFramebuffer) && glIsTexture (hostTexture));
 	}
     }
-    checkSubscriptionLifetime (argv[1], argv[1], false);
-    checkSubscriptionLifetime (argv[5], argv[1], true);
+    checkSubscriptionLifetime (argv[1], argv[1], artworkUrl, false);
+    checkSubscriptionLifetime (argv[5], argv[1], artworkUrl, true);
 
     glDeleteFramebuffers (1, &hostFramebuffer);
     glDeleteTextures (1, &hostTexture);
