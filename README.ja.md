@@ -11,22 +11,36 @@ Wallpaper Engine の Scene・Video・Web 壁紙を Linux で再生します。
 - **内蔵 GUI**。`wallpaperengine-gui` でダウンロード済みの Steam Workshop 壁紙とローカルの壁紙を一覧表示します。デスクトップの再生を続けたまま別の壁紙をプレビューし、画面を選んで適用できます。
 - **Rust 製の CLI と再生デーモン**。CLI と GUI は同じ常駐プロセスを操作します。GUI を閉じても壁紙の再生は続き、保存した画面ごとの割り当てはログイン時に復元できます。
 - **Scene の描画**。素材の準備と Scene の評価の一部を Rust で行います。対応する Scene は Rust で直接描画し、それ以外はフォーク元の C++ 描画を使います。
-- **Nix での配布**。CLI と GUI を一つの flake パッケージにまとめています。ビルド済みパッケージは下記のバイナリキャッシュから取得できます。
+- **Nix での配布**。CLI と GUI を一つの flake パッケージにまとめています。
 
 ## 📦 動作要件
 
 - このフォークでデスクトップに適用するには layer-shell に対応した Wayland コンポジターが必要です。フォーク元は X11 のデスクトップにも対応しています。[フォーク元の動作要件](https://github.com/Almamu/linux-wallpaperengine/blob/main/README.md#-system-requirements)
 - 独立ウィンドウでの再生には Xwayland が必要です。
 
-## ❄️ Nix binary cache
+## ❄️ Nix でインストールする
 
-flake は `x86_64-linux` と `aarch64-linux` 向けに `rust-app` パッケージを提供します。Nix 2.27 以上が必要です。
-
-ビルド済みのバイナリは `https://nix.t4ko.pet` で配布しています。利用する場合は、キャッシュの URL と署名用の公開鍵を `nix.conf` に追加してください。
+### バイナリキャッシュ（任意）
 
 ```ini
 extra-substituters = https://nix.t4ko.pet
 extra-trusted-public-keys = nix.t4ko.pet-1:0eRO18L1/5diWYWboKKPTejQGhGCHNITwELiUaX7Kps=
+```
+
+該当するビルドがキャッシュにない場合、Nix はソースからビルドします。
+
+### CLI と GUI をインストールする
+
+```sh
+nix profile install 'git+https://github.com/T4ko0522/linux-wallpaperengine.git?ref=main#rust-app'
+```
+
+GUI は `wallpaperengine-gui` で起動します。CLI のオプションは `wallpaperengine-app --help` で確認できます。
+
+プロファイルに追加せずに GUI を試すには、`nix run` を使います。
+
+```sh
+nix run 'git+https://github.com/T4ko0522/linux-wallpaperengine.git?ref=main#gui'
 ```
 
 ## 🚀 はじめに

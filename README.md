@@ -11,22 +11,36 @@ Play Wallpaper Engine Scene, Video, and Web wallpapers on Linux.
 - **Built-in GUI.** `wallpaperengine-gui` brings downloaded Steam Workshop and local wallpapers into one library. You can preview a wallpaper without interrupting desktop playback, then apply it to a display.
 - **Rust CLI and playback daemon.** The CLI and GUI control the same background process. Wallpapers keep playing after you close the GUI, and saved display assignments can be restored at login.
 - **Scene rendering.** Rust prepares Scene assets and handles part of the scene evaluation. Supported scenes render directly in Rust, and other scenes use the C++ renderer inherited from upstream.
-- **Nix distribution.** The flake packages the CLI and GUI together. Prebuilt packages are available through the binary cache below.
+- **Nix distribution.** The flake packages the CLI and GUI together.
 
 ## 📦 System requirements
 
 - Desktop playback in this fork requires a Wayland compositor with layer-shell support. Upstream also supports X11 desktops. [Upstream system requirements](https://github.com/Almamu/linux-wallpaperengine/blob/main/README.md#-system-requirements)
 - Playback in a standalone window requires Xwayland.
 
-## ❄️ Nix binary cache
+## ❄️ Install with Nix
 
-The flake exposes `rust-app` for `x86_64-linux` and `aarch64-linux`. It requires Nix 2.27 or later.
-
-Prebuilt binaries are available from `https://nix.t4ko.pet`. Add the cache and its public key to `nix.conf`.
+### Binary cache (optional)
 
 ```ini
 extra-substituters = https://nix.t4ko.pet
 extra-trusted-public-keys = nix.t4ko.pet-1:0eRO18L1/5diWYWboKKPTejQGhGCHNITwELiUaX7Kps=
+```
+
+When no cached build matches, Nix builds the package from source.
+
+### Install the CLI and GUI
+
+```sh
+nix profile install 'git+https://github.com/T4ko0522/linux-wallpaperengine.git?ref=main#rust-app'
+```
+
+Launch the GUI with `wallpaperengine-gui`, or run `wallpaperengine-app --help` for CLI options.
+
+Use `nix run` to try the GUI without adding it to your profile.
+
+```sh
+nix run 'git+https://github.com/T4ko0522/linux-wallpaperengine.git?ref=main#gui'
 ```
 
 ## 🚀 Getting started
