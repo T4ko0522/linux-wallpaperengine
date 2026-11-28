@@ -347,7 +347,7 @@ impl RuntimeEvaluation {
         effect_index: u32,
         elapsed: f32,
         current: bool,
-    ) -> Result<Option<bool>, legacy_scene::Error> {
+    ) -> Result<Option<bool>, scene_ffi::Error> {
         self.evaluator
             .sample_effect_visibility(image_id, effect_index, elapsed, current)
             .map_err(callback_error)
@@ -357,7 +357,7 @@ impl RuntimeEvaluation {
         &self,
         input: &[u8],
         output: &mut [u8],
-    ) -> Result<usize, legacy_scene::Error> {
+    ) -> Result<usize, scene_ffi::Error> {
         // The native callback runs synchronously on the render owner. The
         // preparation ticket is already complete and has its own cancel flag.
         let cancel = AtomicBool::new(false);
@@ -470,9 +470,9 @@ fn preparation_error(
     io::Error::new(kind, error)
 }
 
-pub(super) fn callback_error(error: impl std::fmt::Display) -> legacy_scene::Error {
-    legacy_scene::Error {
-        kind: legacy_scene::ErrorKind::Native(legacy_scene::raw::FAILED),
+pub(super) fn callback_error(error: impl std::fmt::Display) -> scene_ffi::Error {
+    scene_ffi::Error {
+        kind: scene_ffi::ErrorKind::Native(scene_ffi::raw::FAILED),
         message: error.to_string().into_bytes(),
     }
 }

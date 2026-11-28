@@ -1,6 +1,5 @@
 #include "PulseAudioPlayingDetector.h"
 #include "WallpaperEngine/Logging/Log.h"
-#include "WallpaperEngine/Render/Drivers/Detectors/FullScreenDetector.h"
 
 #include <unistd.h>
 
@@ -36,19 +35,11 @@ void sinkInputInfoCallback (pa_context* context, const pa_sink_input_info* info,
     }
 }
 
-PulseAudioPlayingDetector::PulseAudioPlayingDetector (const bool automute) : m_automute (automute) {
-    if (this->m_automute) {
-	this->m_mainloop.reset (pa_mainloop_new ());
-	if (this->m_mainloop.get ()) {
-	    this->connect ();
-	}
+PulseAudioPlayingDetector::PulseAudioPlayingDetector () {
+    this->m_mainloop.reset (pa_mainloop_new ());
+    if (this->m_mainloop) {
+	this->connect ();
     }
-}
-
-PulseAudioPlayingDetector::PulseAudioPlayingDetector (
-    const bool automute, const Render::Drivers::Detectors::FullScreenDetector& fullscreenDetector
-) : PulseAudioPlayingDetector (automute) {
-    m_fullscreenDetector = &fullscreenDetector;
 }
 
 PulseAudioPlayingDetector::~PulseAudioPlayingDetector () { this->disconnect (); }
@@ -112,13 +103,6 @@ void PulseAudioPlayingDetector::connectionFailed () {
 }
 
 void PulseAudioPlayingDetector::update () {
-    if (!this->m_automute) {
-	return this->setIsPlaying (false);
-    }
-    if (m_fullscreenDetector && m_fullscreenDetector->anythingFullscreen ()) {
-	return this->setIsPlaying (true);
-    }
-
     // reset playing state
     this->setIsPlaying (false);
 

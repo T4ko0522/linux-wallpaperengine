@@ -1,9 +1,9 @@
-use legacy_scene::raw::ParticleEvaluationInput;
+use scene_ffi::raw::ParticleEvaluationInput;
 use wallpaperengine_scene::evaluation::evaluate_particle;
 
 #[test]
 fn initializers_apply_authored_scaling_and_coordinate_conversion() {
-    use legacy_scene::raw::{
+    use scene_ffi::raw::{
         PARTICLE_INIT_ANGULAR, PARTICLE_INIT_PRODUCT, PARTICLE_INIT_SEQUENCE, PARTICLE_INIT_SIZE,
         PARTICLE_INIT_VELOCITY, ParticleInitializerInput,
     };
@@ -46,7 +46,7 @@ fn initializers_apply_authored_scaling_and_coordinate_conversion() {
 
 #[test]
 fn lifetime_curves_sample_from_the_spawn_value() {
-    use legacy_scene::raw::{
+    use scene_ffi::raw::{
         PARTICLE_CURVE_FADE, PARTICLE_CURVE_LINEAR, ParticleCurve, ParticleCurveRow,
     };
     use wallpaperengine_scene::evaluation::evaluate_particle_curve;
@@ -78,7 +78,7 @@ fn lifetime_curves_sample_from_the_spawn_value() {
 
 #[test]
 fn oscillation_samples_the_curve_base_and_integrates_masked_position() {
-    use legacy_scene::raw::{
+    use scene_ffi::raw::{
         PARTICLE_OSCILLATE_POSITION, PARTICLE_OSCILLATE_SCALAR, ParticleOscillation,
         ParticleOscillationRow,
     };
@@ -190,7 +190,7 @@ fn audio_thresholds_gate_emission_and_preserve_fractional_carry() {
 
 #[test]
 fn movement_runs_on_the_expiry_frame_using_previous_velocity() {
-    use legacy_scene::raw::{PARTICLE_AGE, PARTICLE_MOVE, ParticleStepInput, ParticleStepRow};
+    use scene_ffi::raw::{PARTICLE_AGE, PARTICLE_MOVE, ParticleStepInput, ParticleStepRow};
     use wallpaperengine_scene::evaluation::advance_particles;
     let mut row = [ParticleStepRow {
         position: [20.0, 0.0, 0.0],
@@ -220,7 +220,7 @@ fn movement_runs_on_the_expiry_frame_using_previous_velocity() {
 
 #[test]
 fn angular_movement_uses_previous_velocity_before_applying_force_and_drag() {
-    use legacy_scene::raw::{PARTICLE_ROTATE, ParticleStepInput, ParticleStepRow};
+    use scene_ffi::raw::{PARTICLE_ROTATE, ParticleStepInput, ParticleStepRow};
     use wallpaperengine_scene::evaluation::advance_particles;
 
     let mut rows = [
@@ -257,7 +257,7 @@ fn angular_movement_uses_previous_velocity_before_applying_force_and_drag() {
 
 #[test]
 fn vortex_audio_scales_spin_and_later_forces_use_the_result() {
-    use legacy_scene::raw::{
+    use scene_ffi::raw::{
         PARTICLE_ATTRACT, PARTICLE_MOVE, PARTICLE_VORTEX, ParticleForceField, ParticleStepInput,
         ParticleStepRow,
     };
@@ -308,7 +308,7 @@ fn vortex_audio_scales_spin_and_later_forces_use_the_result() {
 
 #[test]
 fn turbulence_audio_scales_acceleration_without_changing_its_direction() {
-    use legacy_scene::raw::{
+    use scene_ffi::raw::{
         PARTICLE_TURBULENCE, ParticleForceField, ParticleStepInput, ParticleStepRow,
     };
     use wallpaperengine_scene::evaluation::advance_particles;
@@ -347,7 +347,7 @@ fn turbulence_audio_scales_acceleration_without_changing_its_direction() {
 
 #[test]
 fn turbulence_uses_the_same_birth_sample_for_strength_and_all_three_noise_coordinates() {
-    use legacy_scene::raw::{
+    use scene_ffi::raw::{
         PARTICLE_TURBULENCE, ParticleForceField, ParticleStepInput, ParticleStepRow,
     };
     use wallpaperengine_scene::evaluation::advance_particles;
@@ -391,7 +391,7 @@ fn turbulence_uses_the_same_birth_sample_for_strength_and_all_three_noise_coordi
 
 #[test]
 fn child_events_consume_random_values_only_for_eligible_descriptors_in_order() {
-    use legacy_scene::raw::ParticleEventRow;
+    use scene_ffi::raw::ParticleEventRow;
     use wallpaperengine_scene::evaluation::evaluate_child_events;
     let mut rows = [
         ParticleEventRow {
@@ -436,7 +436,7 @@ fn child_events_consume_random_values_only_for_eligible_descriptors_in_order() {
 
 #[test]
 fn death_children_use_the_combined_capacity_and_stop_at_a_filled_row() {
-    use legacy_scene::raw::{PARTICLE_CHILD_SKIP, PARTICLE_CHILD_SPAWN, ParticleEventRow};
+    use scene_ffi::raw::{PARTICLE_CHILD_SKIP, PARTICLE_CHILD_SPAWN, ParticleEventRow};
     use wallpaperengine_scene::evaluation::evaluate_child_events;
     let mut rows = [0, 1, 1].map(|capacity| ParticleEventRow {
         capacity,
@@ -463,7 +463,7 @@ fn death_children_use_the_combined_capacity_and_stop_at_a_filled_row() {
 
 #[test]
 fn death_children_draw_for_certain_and_zero_probabilities_and_accept_equal_values() {
-    use legacy_scene::raw::{PARTICLE_CHILD_SPAWN, ParticleEventRow};
+    use scene_ffi::raw::{PARTICLE_CHILD_SPAWN, ParticleEventRow};
     use wallpaperengine_scene::evaluation::evaluate_child_events;
     let mut rows = [0.0, 1.0, 0.5].map(|probability| ParticleEventRow {
         capacity: 2,
@@ -479,7 +479,7 @@ fn death_children_draw_for_certain_and_zero_probabilities_and_accept_equal_value
 
 #[test]
 fn following_uses_final_position_before_stopping_and_keeps_missing_position() {
-    use legacy_scene::raw::{ParticleFollowRow, ParticleFollowSource};
+    use scene_ffi::raw::{ParticleFollowRow, ParticleFollowSource};
     use wallpaperengine_scene::evaluation::evaluate_child_follow;
     let sources = [
         ParticleFollowSource {
@@ -514,7 +514,7 @@ fn following_uses_final_position_before_stopping_and_keeps_missing_position() {
 }
 #[test]
 fn sprite_sequence_uses_each_particles_lifetime_and_authored_speed() {
-    use legacy_scene::raw::{PARTICLE_ANIMATION_SEQUENCE, ParticleAnimation, ParticleAnimationRow};
+    use scene_ffi::raw::{PARTICLE_ANIMATION_SEQUENCE, ParticleAnimation, ParticleAnimationRow};
     use wallpaperengine_scene::evaluation::evaluate_particle_animation;
 
     let mut rows = [

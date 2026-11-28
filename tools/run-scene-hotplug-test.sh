@@ -30,7 +30,7 @@ log_dir=$(realpath "$log_dir/run")
     fi
     cat "$log_dir/linkage.txt"
     mapfile -t scene_entries < <(awk '
-        $1 ~ /^(liblegacy-scene|liblinux-wallpaperengine-lib)\.so(\.[0-9]+)*$/ && $2 == "=>" { print }
+        $1 ~ /^libscene-native\.so(\.[0-9]+)*$/ && $2 == "=>" { print }
     ' "$log_dir/linkage.txt")
     if (( ${#scene_entries[@]} != 1 )); then
         echo "Scene library evidence failed: expected one Scene provider, found ${#scene_entries[@]}" >&2
@@ -48,9 +48,7 @@ log_dir=$(realpath "$log_dir/run")
         exit 1
     fi
     library=$(realpath -- "$library")
-    read -r soname _ <<< "$entry"
-    if [[ $soname == liblegacy-scene.so || $soname == liblegacy-scene.so.* ]]; then configuration=split; else configuration=monolithic; fi
-    printf 'scene_library_configuration=%s\nscene_library_path=%s\n' "$configuration" "$library"
+    printf 'scene_library_path=%s\n' "$library"
     if ! sha256sum "$library"; then
         echo 'Scene library evidence failed: could not hash resolved library' >&2
         exit 1

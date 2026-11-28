@@ -35,7 +35,7 @@ impl WallClockSnapshot {
             return Err("local wall clock conversion failed".into());
         }
         let local = unsafe { local.assume_init() };
-        // Match WallpaperApplication::updateWallClock: local hour/minute fraction.
+        // Use the local hour and minute for the fraction of the day.
         let daytime = (local.tm_hour * 60 + local.tm_min) as f32 / (24.0 * 60.0);
         Self::new(millis, daytime)
     }

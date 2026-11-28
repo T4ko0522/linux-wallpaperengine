@@ -91,7 +91,7 @@ pkgs.rustPlatform.buildRustPackage {
   # Platform loads EGL and GBM dynamically from compile-time trusted paths.
   LWE_EGL_LIBRARY = "${lib.getLib pkgs.libglvnd}/lib/libEGL.so.1";
   LWE_GBM_LIBRARY = "${lib.getLib pkgs.libgbm}/lib/libgbm.so.1";
-  LWE_LEGACY_SCENE_LIB_DIR = "${scene}/lib";
+  LWE_SCENE_NATIVE_LIB_DIR = "${scene}/lib";
   # The app embeds this trusted executable path at compile time, as for EGL.
   LWE_WEB_HOST = "${webHost}/bin/wallpaperengine-web-host";
 

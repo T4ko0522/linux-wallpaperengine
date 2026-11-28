@@ -603,7 +603,7 @@ fn compile(
     cpu: &Budget,
 ) -> io::Result<Option<CompiledShader>> {
     let json =
-        legacy_scene::convert_standalone_shader(vertex, fragment).map_err(io::Error::other)?;
+        scene_ffi::convert_standalone_shader(vertex, fragment).map_err(io::Error::other)?;
     read.checkpoint(0).map_err(project_error)?;
     let value: serde_json::Value = serde_json::from_str(&json)?;
     let Some(connections) = value["connections"].as_array() else {

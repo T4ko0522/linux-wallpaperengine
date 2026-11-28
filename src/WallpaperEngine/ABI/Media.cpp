@@ -72,7 +72,7 @@ struct lwe_audio_activity {
 	std::condition_variable_any wake;
 	std::unique_lock lock (mutex);
 	try {
-	    WallpaperEngine::Audio::Drivers::Detectors::PulseAudioPlayingDetector detector (true);
+	    WallpaperEngine::Audio::Drivers::Detectors::PulseAudioPlayingDetector detector;
 	    while (!stop.stop_requested ()) {
 		detector.update ();
 		publish (detector.anythingPlaying ());

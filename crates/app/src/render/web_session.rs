@@ -35,7 +35,7 @@ pub(super) struct WebSession {
     last_pointer: Option<((f32, f32), u32, bool)>,
     paused: Option<bool>,
     last_environment: Option<Instant>,
-    last_media: Option<Rc<legacy_scene::media::Snapshot>>,
+    last_media: Option<Rc<scene_ffi::media::Snapshot>>,
 }
 
 enum Paint {
@@ -179,8 +179,8 @@ impl WebSession {
     pub(super) fn update_environment(
         &mut self,
         now: Instant,
-        bands: Option<legacy_scene::AudioBands>,
-        media: Rc<legacy_scene::media::Snapshot>,
+        bands: Option<scene_ffi::AudioBands>,
+        media: Rc<scene_ffi::media::Snapshot>,
     ) -> io::Result<()> {
         let artwork_changed = artwork_identity_changed(self.last_media.as_deref(), &media);
         let artwork_url = artwork_changed.then_some(if media.available {
@@ -559,8 +559,8 @@ fn web_value(kind: &wallpaperengine_scene::input::PropertyKind) -> Option<serde_
 }
 
 fn artwork_identity_changed(
-    previous: Option<&legacy_scene::media::Snapshot>,
-    current: &legacy_scene::media::Snapshot,
+    previous: Option<&scene_ffi::media::Snapshot>,
+    current: &scene_ffi::media::Snapshot,
 ) -> bool {
     previous.is_none_or(|previous| {
         previous.available != current.available
@@ -572,7 +572,7 @@ fn artwork_identity_changed(
     })
 }
 
-fn media_environment(media: &legacy_scene::media::Snapshot) -> serde_json::Value {
+fn media_environment(media: &scene_ffi::media::Snapshot) -> serde_json::Value {
     serde_json::json!({
         "status": {"enabled": media.available},
         "properties": {"title": media.title, "artist": media.artist, "albumTitle": media.album},
@@ -601,7 +601,7 @@ mod tests {
 
     #[test]
     fn artwork_identity_detects_track_ids_with_identical_display_metadata() {
-        let mut previous = legacy_scene::media::Snapshot {
+        let mut previous = scene_ffi::media::Snapshot {
             available: true,
             title: "same title".into(),
             artist: "same artist".into(),
@@ -610,7 +610,7 @@ mod tests {
             track_id: "/first".into(),
             ..Default::default()
         };
-        let mut next = legacy_scene::media::Snapshot {
+        let mut next = scene_ffi::media::Snapshot {
             available: true,
             title: "same title".into(),
             artist: "same artist".into(),
@@ -627,7 +627,7 @@ mod tests {
 
     #[test]
     fn media_notifications_use_seconds_and_preserve_track_text() {
-        let snapshot = legacy_scene::media::Snapshot {
+        let snapshot = scene_ffi::media::Snapshot {
             available: true,
             playback_state: 2,
             title: "track \"quoted\"".into(),

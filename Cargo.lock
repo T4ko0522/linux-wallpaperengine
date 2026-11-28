@@ -7240,13 +7240,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "wallpaperengine-legacy-scene",
  "wallpaperengine-media",
  "wallpaperengine-platform",
  "wallpaperengine-protocol",
  "wallpaperengine-resources",
  "wallpaperengine-runtime",
  "wallpaperengine-scene",
+ "wallpaperengine-scene-ffi",
 ]
 
 [[package]]
@@ -7265,15 +7265,6 @@ dependencies = [
  "wallpaperengine-platform",
  "wallpaperengine-protocol",
  "wallpaperengine-runtime",
-]
-
-[[package]]
-name = "wallpaperengine-legacy-scene"
-version = "0.1.0"
-dependencies = [
- "glow 0.16.0",
- "serde_json",
- "wallpaperengine-platform",
 ]
 
 [[package]]
@@ -7345,8 +7336,17 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
- "wallpaperengine-legacy-scene",
  "wallpaperengine-resources",
+ "wallpaperengine-scene-ffi",
+]
+
+[[package]]
+name = "wallpaperengine-scene-ffi"
+version = "0.1.0"
+dependencies = [
+ "glow 0.16.0",
+ "serde_json",
+ "wallpaperengine-platform",
 ]
 
 [[package]]

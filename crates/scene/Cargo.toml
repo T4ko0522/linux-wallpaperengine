@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 wallpaperengine-resources = { path = "../resources" }
-legacy_scene = { package = "wallpaperengine-legacy-scene", path = "../legacy-scene" }
+scene_ffi = { package = "wallpaperengine-scene-ffi", path = "../scene-ffi" }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 serde.workspace = true
 sha2 = "0.10.9"

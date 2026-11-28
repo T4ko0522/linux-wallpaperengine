@@ -93,7 +93,7 @@ pub struct MeshPlanInput {
     packet_storage: Reservation,
     native_storage: Reservation,
     sources: Option<PlanSources>,
-    debug: legacy_scene::RenderDebug,
+    debug: scene_ffi::RenderDebug,
 }
 
 #[derive(Debug)]
@@ -119,11 +119,11 @@ impl MeshPlanInput {
             packet_storage,
             native_storage,
             sources: None,
-            debug: legacy_scene::RenderDebug::default(),
+            debug: scene_ffi::RenderDebug::default(),
         })
     }
 
-    pub fn with_render_debug(mut self, debug: legacy_scene::RenderDebug) -> Result<Self, Error> {
+    pub fn with_render_debug(mut self, debug: scene_ffi::RenderDebug) -> Result<Self, Error> {
         let bytes = debug
             .skip_objects
             .len()
@@ -878,7 +878,7 @@ fn worker(core: Arc<Core>) {
 /// on the calling CPU worker. Do not move an unconsumed handle to a render loop.
 /// The host uses the staged ABI to prepare a program set before render attach.
 pub struct PlanHandoff {
-    plan: legacy_scene::Plan,
+    plan: scene_ffi::Plan,
     generation: Generation,
     expected: u64,
     _permit: Arc<Permit>,
@@ -899,8 +899,8 @@ impl PlanHandoff {
     pub fn prepare_programs<'lease>(
         &self,
         share_group: u64,
-        programs: &[legacy_scene::CompletedProgram<'lease, '_>],
-    ) -> Result<legacy_scene::ProgramSet<'lease>, Error> {
+        programs: &[scene_ffi::CompletedProgram<'lease, '_>],
+    ) -> Result<scene_ffi::ProgramSet<'lease>, Error> {
         self.check_current()?;
         self.plan
             .prepare_programs(share_group, programs)
@@ -910,8 +910,8 @@ impl PlanHandoff {
     pub fn validate_programs(
         &self,
         share_group: u64,
-        programs: &[legacy_scene::ProgramDescriptor<'_>],
-    ) -> Result<legacy_scene::ValidatedProgramSet, Error> {
+        programs: &[scene_ffi::ProgramDescriptor<'_>],
+    ) -> Result<scene_ffi::ValidatedProgramSet, Error> {
         self.check_current()?;
         self.plan
             .validate_programs(share_group, programs)
@@ -922,10 +922,10 @@ impl PlanHandoff {
     /// a failed, unconsumed plan to a CPU worker before dropping/retrying it.
     pub fn attach<'context, 'host>(
         self,
-        context: &'context legacy_scene::CurrentContext<'host>,
-        options: &legacy_scene::Options<'_>,
-        programs: legacy_scene::ProgramSet<'context>,
-    ) -> Result<legacy_scene::Scene<'context, 'host>, Box<HandoffAttachError<'context>>> {
+        context: &'context scene_ffi::CurrentContext<'host>,
+        options: &scene_ffi::Options<'_>,
+        programs: scene_ffi::ProgramSet<'context>,
+    ) -> Result<scene_ffi::Scene<'context, 'host>, Box<HandoffAttachError<'context>>> {
         if self.generation.current() != self.expected {
             return Err(Box::new(HandoffAttachError {
                 error: Error::StaleGeneration,
@@ -957,7 +957,7 @@ impl PlanHandoff {
 pub struct HandoffAttachError<'lease> {
     pub error: Error,
     pub plan: Option<PlanHandoff>,
-    pub programs: legacy_scene::ProgramSet<'lease>,
+    pub programs: scene_ffi::ProgramSet<'lease>,
 }
 
 type ContinuationResult<T> = Result<PlanOutput<T>, Error>;
@@ -1205,7 +1205,7 @@ impl<T: Send + 'static> Drop for ReadyPlan<'_, T> {
         self.reclaim_output();
     }
 }
-impl ReadyPlan<'_, legacy_scene::ValidatedProgramSet> {
+impl ReadyPlan<'_, scene_ffi::ValidatedProgramSet> {
     /// Attach using the CPU-validated set. Failed attachment hands all
     /// remaining CPU resources back to the scheduler before returning.
     /// If invalidated during native construction, destroy on the current
@@ -1213,33 +1213,33 @@ impl ReadyPlan<'_, legacy_scene::ValidatedProgramSet> {
     ///
     /// # Safety
     /// The caller must uphold the current-context, loader, program provenance
-    /// and lifetime requirements of `legacy_scene::Plan::attach_owned`.
+    /// and lifetime requirements of `scene_ffi::Plan::attach_owned`.
     pub unsafe fn attach_owned(
         self,
-        options: &legacy_scene::Options<'_>,
+        options: &scene_ffi::Options<'_>,
         resolver: impl FnMut(&std::ffi::CStr) -> *mut std::ffi::c_void + 'static,
-    ) -> Result<legacy_scene::OwnedScene, OwnedHandoffAttachError> {
+    ) -> Result<scene_ffi::OwnedScene, OwnedHandoffAttachError> {
         unsafe { self.attach_owned_inner(options, resolver, None) }
     }
     /// Attach through a retained host audio bridge, preserving scheduler cleanup.
     ///
     /// # Safety
-    /// All requirements of `legacy_scene::Plan::attach_owned_managed_audio`
+    /// All requirements of `scene_ffi::Plan::attach_owned_managed_audio`
     /// apply, including main-thread pumping until callback quiescence.
     pub unsafe fn attach_owned_managed_audio(
         self,
-        options: &legacy_scene::Options<'_>,
+        options: &scene_ffi::Options<'_>,
         resolver: impl FnMut(&std::ffi::CStr) -> *mut std::ffi::c_void + 'static,
-        bridge: &legacy_scene::raw::AudioBridge,
-    ) -> Result<legacy_scene::OwnedScene, OwnedHandoffAttachError> {
+        bridge: &scene_ffi::raw::AudioBridge,
+    ) -> Result<scene_ffi::OwnedScene, OwnedHandoffAttachError> {
         unsafe { self.attach_owned_inner(options, resolver, Some(bridge)) }
     }
     unsafe fn attach_owned_inner(
         mut self,
-        options: &legacy_scene::Options<'_>,
+        options: &scene_ffi::Options<'_>,
         resolver: impl FnMut(&std::ffi::CStr) -> *mut std::ffi::c_void + 'static,
-        bridge: Option<&legacy_scene::raw::AudioBridge>,
-    ) -> Result<legacy_scene::OwnedScene, OwnedHandoffAttachError> {
+        bridge: Option<&scene_ffi::raw::AudioBridge>,
+    ) -> Result<scene_ffi::OwnedScene, OwnedHandoffAttachError> {
         if let Err(error) = self.check_current() {
             let cleanup = self.discard();
             return Err(OwnedHandoffAttachError { error, cleanup });
@@ -1300,7 +1300,7 @@ impl std::fmt::Display for OwnedHandoffAttachError {
 }
 impl std::error::Error for OwnedHandoffAttachError {}
 
-fn native_error(error: legacy_scene::Error) -> Error {
+fn native_error(error: scene_ffi::Error) -> Error {
     Error::Native(String::from_utf8_lossy(&error.message).into_owned())
 }
 

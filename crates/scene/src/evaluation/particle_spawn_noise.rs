@@ -1,6 +1,6 @@
 use super::particle_noise::curl_noise;
 use glam::{Mat3, Vec3};
-use legacy_scene::raw::ParticleInitializerInput;
+use scene_ffi::raw::ParticleInitializerInput;
 use std::f32::consts::PI;
 
 const MIN_DIRECTION_LENGTH: f32 = 0.0001;
@@ -68,7 +68,7 @@ fn rotate(direction: Vec3, axis: Vec3, radians: f32) -> Vec3 {
 #[cfg(test)]
 mod tests {
     use crate::evaluation::evaluate_particle_initializer;
-    use legacy_scene::raw::{PARTICLE_INIT_TURBULENT, ParticleInitializerInput};
+    use scene_ffi::raw::{PARTICLE_INIT_TURBULENT, ParticleInitializerInput};
 
     #[test]
     fn turbulent_spawn_velocity_matches_native_rotation_projection_and_fallbacks() {

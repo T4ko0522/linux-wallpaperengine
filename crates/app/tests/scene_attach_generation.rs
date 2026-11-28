@@ -1,6 +1,6 @@
 //! Live Niri test. Build and preload the adjacent GLEW diagnostic DSO:
 //! `c++ -shared -fPIC scene_attach_generation.cpp -o observer.so -lGLEW -lGL -ldl`.
-use legacy_scene::{Options, ProgramDescriptor, Text, ValidatedProgramSet};
+use scene_ffi::{Options, ProgramDescriptor, Text, ValidatedProgramSet};
 use std::{
     cell::Cell,
     ffi::c_void,

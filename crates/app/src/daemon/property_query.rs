@@ -495,7 +495,7 @@ fn read_structure(
     executable: &std::path::Path,
     cancel: &AtomicBool,
 ) -> Result<String, ProtocolError> {
-    use legacy_scene::{Plan, PlanOptions, RenderDebug, Text};
+    use scene_ffi::{Plan, PlanOptions, RenderDebug, Text};
     let failure = |message: String| ProtocolError {
         code: ErrorCode::LoadFailed,
         message,

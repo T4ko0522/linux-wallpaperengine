@@ -1,5 +1,5 @@
 //! Retained native bridge; only the process-main AudioRuntime touches devices.
-use legacy_scene::raw;
+use scene_ffi::raw;
 use std::{
     ffi::c_void,
     sync::{

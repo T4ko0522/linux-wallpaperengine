@@ -1,6 +1,6 @@
 //! Select contiguous ranges from a prepared timeline event table.
 
-use legacy_scene::raw::{FAILED, INVALID_ARGUMENT, OK, TimelineEventCursor, TimelineEventRange};
+use scene_ffi::raw::{FAILED, INVALID_ARGUMENT, OK, TimelineEventCursor, TimelineEventRange};
 use std::slice;
 
 /// Select due timeline events for the current elapsed time.
@@ -176,7 +176,7 @@ mod tests {
                 &mut written,
             )
         };
-        assert_eq!(status, legacy_scene::raw::OK);
+        assert_eq!(status, scene_ffi::raw::OK);
         assert_eq!(written, 1);
         assert_eq!((range.cycle, range.first, range.count), (0.0, 1, 2));
         assert_eq!((cursor.cycle, cursor.next), (0.0, 3));

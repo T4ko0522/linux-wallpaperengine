@@ -1,8 +1,8 @@
 # シーン C ABI v3
 
-`include/wallpaperengine/scene.h` を C または Rust FFI から利用する。シンボルは `liblegacy-scene.so`（CMake target `legacy-scene`）が提供する。旧CLIの `linux-wallpaperengine-lib` もこれを共有リンクし、同じ `CScene` を呼ぶ。対象は Scene。Web と Video はこの ABI に含めない。
+`include/wallpaperengine/scene.h` を C または Rust FFI から利用する。シンボルは `libscene-native.so`（CMake target `scene-native`）が提供する。Rust の `scene-ffi` クレートがこの共有ライブラリをリンクする。対象は Scene。
 
-`WALLPAPER_SCENE_ONLY=ON` でCEF・旧アプリ・出力ドライバーから分離してビルドできる。Scene内のMP4／動画TEXは `GLPlayer`／`MemoryStreamProtocol` を使うためlibmpv に依存する。現行の復号を継続する場合と Rust media からフレームを供給する場合の比較条件は [Scene 内動画の計画](rewrite/plan/video/TODO.md)にまとめる。
+`cmake --preset dev` で Scene ライブラリと試験を構成し、`cmake --build build/dev --target scene-native` でビルドする。Scene内のMP4／動画TEXは `GLPlayer`／`MemoryStreamProtocol` を使うためlibmpv に依存する。現行の復号を継続する場合と Rust media からフレームを供給する場合の比較条件は [Scene 内動画の計画](rewrite/plan/video/TODO.md)にまとめる。
 
 ## 所有権と呼出順
 
@@ -11,7 +11,7 @@
 3. `lwe_scene_update_frame` に時刻・入力・メディア・FFT のスナップショットを渡し、`lwe_scene_render` で借用 FBO に描く。present はホストが行う。`resize` は描画先のサイズ。`set_property` と `set_properties` は文字列でプロパティ値を更新する。
 4. 最後の出力を外すときも、元のコンテキストを current にして `stop`、`destroy` の順に呼ぶ。その後でホストの FBO とコンテキストを破棄する。`destroy` は停止を内包し、ハンドルを NULL にする。
 
-同期create／旧CLIは、音声出力を要求してもdeviceを開けない場合に音声を省略して生成する。staged attachは `audio_enabled=true` で音声初期化に失敗すると `LWE_FAILED` を返し、消費済みplanと取得資源を回収する。
+同期createは、音声出力を要求してもdeviceを開けない場合に音声を省略して生成する。staged attachは `audio_enabled=true` で音声初期化に失敗すると `LWE_FAILED` を返し、消費済みplanと取得資源を回収する。
 
 `lwe_scene_set_audio_gain(scene, generation, gain, mute)` はowner thread・セッション世代・停止状態を検査し、有限なgain 0〜1とmute 0／1を受け取る。拒否時は値を保持する。device未確保なら `audio_enabled=false` や同期createの無音フォールバックも含め `LWE_FAILED` を返す。元のvolumeでmixしたPCMへgainを乗算し、muteを優先する。staged attachは音声device／stream起動前からgain 0、同期createは既定1。ゲインやミュートで無音にしても PCM は消費する。`lwe_scene_set_audio_paused` は世代を照合して PCM の消費を停止・再開する。個別stream／scriptvolumeは未完了。RustのScene gain接続は限定検証済みだが、正式300ms AV同期は未合格。
 
@@ -31,7 +31,7 @@ specは固定幅u32の5フィールド。native endian・interleaved F32、48kHz
 
 順序はopen paused→renderer／streams構築→startで、初期gainは0。ホストはstartまでcallbackを呼ばない。render ownerからのopen／start／closeはprocess main threadへ同期proxyし、ホストはopen前にclose処理枠を予約する。停止完了までmainのpumpを継続し、その前にrender／control workerをjoinしない。startは先行書込みをcallback threadへ公開し、失敗を返す場合もcallbackが開始済みになり得る。vtableは例外・panic・Scene再入を禁止し、render ownerでのretain／releaseは失敗しないこと。
 
-openの成否にかかわらず非NULL deviceはclose義務を持つ。NULLでのopen失敗はcallbackも将来のopen完了もないことをホストが保証し、結果を確定できなければホスト側でabortする。stopはstream mutexを保持せず `close_and_quiesce` を待ち、全callback終了・再発なしの確認後に元GL ownerでrenderer／streamsを破棄し、contextをreleaseする。close失敗やopen成功＋NULL deviceはuserdata等を解放せずabortする。管理serviceの生存中は、音声有効の旧create／attach／CLIを併用しない。
+openの成否にかかわらず非NULL deviceはclose義務を持つ。NULLでのopen失敗はcallbackも将来のopen完了もないことをホストが保証し、結果を確定できなければホスト側でabortする。stopはstream mutexを保持せず `close_and_quiesce` を待ち、全callback終了・再発なしの確認後に元GL ownerでrenderer／streamsを破棄し、contextをreleaseする。close失敗やopen成功＋NULL deviceはuserdata等を解放せずabortする。管理serviceの生存中は、音声有効の非管理create／attachを併用しない。
 
 gain／muteは一つのlock-free atomic値で渡し、callbackのstream mutex取得失敗は無音になる。ただし既存 `AudioStream::mix` の `SDL_MixAudioFormat` 呼出と消費済みvector／dequeの解放は残るため、callbackがSDL非依存・allocator操作なしとはいえない。Rust AudioRuntimeのSDL独占契約には、main初期化後の管理device callback内で使う固定版F32 mixerだけの例外を設けた。有効・初期化済み・整列済み・非重複のbuffer、排他的destination／不変source、f32サイズの倍数のbyte長、volume 0〜128が条件であり、他formatやSDL操作全般を許可しない。根拠はsdl2-compat 2.32.68／SDL3 3.4.10に限定し、依存更新とadapter接続時に再確認する。Rust FFIの型と `Plan::attach_owned_managed_audio` は限定検証済み。mediaのgeneric open-paused／start／closeとapp bridge／ReadyPlanをdaemon mainのAudioRuntimeへ接続した。製品の音声無効 Scene は通常の staged attach を使う。音声有効 Scene は AudioClient がある場合に managed attach を使い、AudioClient がなければ要求を拒否する。同期proxyの待機も残り、native限定試験の成功は非ブロッキング・AV同期・製品フェードの合格ではない（[検証記録](rewrite/VALIDATION.md)）。
 
@@ -83,7 +83,7 @@ attachはJSON parse・source hash・reflection JSON生成を行わず、実GL pr
 
 通常uniformはdrawごとに設定し、変更したuniform／配列要素は初期値へ復元する。既知のshader selector propertyは値検証・変更前に `LWE_REPREPARATION_REQUIRED` を返すため、新snapshot／世代で準備して差し替える。SceneScript制御のselectorはattachで明示拒否し、通常の計画済みtext scriptingは維持する。
 
-旧同期createは比較・旧CLI用に残る。RustのCPU準備・GPU cache・使用参照は単一出力のmanaged音声CLI Scene backendまで接続し、Scene準備・描画のCPU／GPU予算を共有する。全体予算の一体化・動的更新は未完了。通常CLIの通し検証は隔離nested niri・private音声sinkの単一出力で成功したが、必須環境全体の受け入れは未完了。製品準備へ同期create fallbackを追加しない。動画TEX／MP4のlegacy libmpv内部shader処理は借用経路のcompileゼロ検証に含まれない。
+同期createは C ABI と Rust FFI の試験で検証する。RustのCPU準備・GPU cache・使用参照は単一出力のmanaged音声CLI Scene backendまで接続し、Scene準備・描画のCPU／GPU予算を共有する。全体予算の一体化・動的更新は未完了。通常CLIの通し検証は隔離nested niri・private音声sinkの単一出力で成功したが、必須環境全体の受け入れは未完了。製品準備へ同期create fallbackを追加しない。動画TEX／MP4のlegacy libmpv内部shader処理は借用経路のcompileゼロ検証に含まれない。
 
 ## Rust フレーム評価器の登録
 
@@ -115,14 +115,12 @@ Image のアニメーション TEX は `lwe_scene_set_texture_animation_evaluato
 
 `scene-abi-lifecycle` は画像・テキスト・パペット／エフェクト・未発火タイマーを持つテキスト・シェーダー生成失敗・粒子・音声・音声取得後の生成失敗の8ケースをwarmup後に各16回実行する。buffer／VAO／texture／FBO／shader／program の生成と削除を追跡し、stop／destroy 後に GL 名が残らず、借用 FBO／texture が有効なことを確認する。粒子の既知画素、SDLの実callbackによる非ゼロPCM出力、音声生成失敗直後の正常生成、音声open失敗直後・巻戻し前のSDL deviceと既存FFmpeg入力の生存、生成失敗後のclose、SDL close後のcallback停止、シーンより長生きする MediaSource から破棄後に通知する検査も含む。音声はSDLのファイル出力を使う。実施結果と未検証範囲は[検証記録](rewrite/VALIDATION.md#p1--c-依存整理と-c-abi)を参照する。
 
-Nix開発シェルで対象をビルドし、比較シェルのXvfb／llvmpipeで実行する。sanitizerが成功した構成に合わせ、X11バックエンドを明示する。
+Nix 開発シェルで対象をビルドし、隔離した Xvfb／llvmpipe で実行する。X11 バックエンドを明示する。
 
 ```sh
-nix develop path:. -c cmake -S . -B build/dev -DBUILD_TESTING=ON -DWALLPAPER_SANITIZE_LIFECYCLE=ON
-nix develop path:. -c cmake --build build/dev --target scene-abi-contract scene-abi-render scene-abi-media scene-script-clock-test scene-abi-lifecycle scene-abi-lifecycle-sanitized
-nix develop path:.#comparison -c env LWE_TEST_GL_PLATFORM=x11 LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ctest --test-dir build/dev -R '^(scene-abi-(contract|render|media|lifecycle(-sanitized)?)|scene-script-clock)$' --output-on-failure
+nix develop -c cmake --preset dev
+nix develop -c cmake --build build/dev --target scene-abi-contract scene-abi-render scene-abi-media scene-script-clock-test scene-abi-lifecycle
+nix develop .#comparison -c env LWE_TEST_GL_PLATFORM=x11 LIBGL_ALWAYS_SOFTWARE=1 xvfb-run -a ctest --test-dir build/dev -R '^(scene-abi-(contract|render|media|lifecycle)|scene-script-clock)$' --output-on-failure
 ```
 
 描画テストには GLFW が使える表示環境が必要。GLFW 3.4 以上では `LWE_TEST_GL_PLATFORM=x11` または `wayland` でバックエンドを明示できる。省略時は GLFW の既定選択を使い、選択されたバックエンドと GPU を標準出力へ記録する。
-
-sanitized ターゲットはテスト・SceneScript のホストオブジェクト・TextureCache・CParticle・CSound・AudioContext／AudioStream／AudioDriver／SDLAudioDriver を ASan／UBSan で計装し、プロセスの割り当てを LSan で検査する。レンダラー全体のアクセス検査やドライバー内部のメモリ測定ではない。ソフトウェア描画の隔離環境で実行する。WaylandではGLFW修正後も288 bytesの残留でLSan不合格。今回の実行ではleak-check直前の生存Fontconfig設定による所有と、相対offsetをLSanが追えないことを確認したが、外部資源の明示回収やLSan合格を意味しない。修正前の480 bytesとの比較・依存の適用範囲・再現手順は[ローカル調査記録](../.cache/rewrite/p1-wayland-lifetime/RESULTS.md)を参照する。

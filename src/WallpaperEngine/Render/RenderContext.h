@@ -19,7 +19,6 @@ namespace Media {
 
 namespace Render {
     class AlbumTexture;
-    class CWallpaper;
     class TextureCache;
     class TextureProvider;
 
@@ -32,10 +31,7 @@ namespace Render {
 	);
 	~RenderContext ();
 
-	void setWallpaper (const std::string& display, std::shared_ptr<CWallpaper> wallpaper);
-	void setPause (bool newState) const;
 	void setFrame (const RenderFrame& frame);
-	void setAssetLocators (std::vector<const Assets::AssetLocator*> assetLocators);
 	void setImportedTextures (
 	    std::map<std::string, Data::Assets::TextureUniquePtr> textures, const Assets::AssetLocator& locator
 	);
@@ -45,7 +41,6 @@ namespace Render {
 	[[nodiscard]] void* getProcAddress (const char* name) const;
 	[[nodiscard]] std::shared_ptr<const TextureProvider> resolveTexture (const std::string& name) const;
 	[[nodiscard]] const AlbumTexture& currentAlbumThumbnail () const;
-	[[nodiscard]] const std::map<std::string, std::shared_ptr<CWallpaper>>& getWallpapers () const;
 	[[nodiscard]] Media::MediaSource& getMediaSource () const;
 
     private:
@@ -55,7 +50,6 @@ namespace Render {
 	std::function<void*(const char*)> m_getProcAddress;
 	RenderFrame m_frame;
 	std::unique_ptr<TextureCache> m_textureCache;
-	std::map<std::string, std::shared_ptr<CWallpaper>> m_wallpapers;
     };
 } // namespace Render
 } // namespace WallpaperEngine

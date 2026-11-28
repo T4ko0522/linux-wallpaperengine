@@ -309,11 +309,11 @@ struct Session {
     Session (const std::string& root, const char* fixture) {
 	auto project = root + "/tests/abi/fixtures/" + fixture;
 	auto assets = root + "/tests/rewrite/fixtures/authored-size";
-	lwe_scene_plan_options po { sizeof (po), 1, 42, text (project), text (assets), nullptr, 0 };
+	lwe_scene_plan_options po { sizeof (po), LWE_SCENE_PLAN_VERSION, 42, text (project), text (assets), nullptr, 0 };
 	ok (lwe_scene_plan_create (&po, &plan));
 	set = prepareAudioPlan (plan, programs);
 	options.struct_size = sizeof options;
-	options.abi_version = 1;
+	options.abi_version = LWE_SCENE_ATTACH_VERSION;
 	options.share_group = 1;
 	options.program_set = set;
 	auto& o = options.scene;
@@ -466,7 +466,7 @@ int main (int argc, char** argv) {
 	    invalid.struct_size = 0;
 	    assert (s.attach (invalid) == LWE_INVALID_ARGUMENT && s.plan);
 	    invalid = bridge;
-	    invalid.abi_version = 2;
+	    invalid.abi_version = LWE_SCENE_AUDIO_BRIDGE_VERSION + 1;
 	    assert (s.attach (invalid) == LWE_UNSUPPORTED_VERSION && s.plan);
 	    invalid = bridge;
 	    invalid.context = nullptr;

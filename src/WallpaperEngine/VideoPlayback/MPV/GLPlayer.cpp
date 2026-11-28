@@ -5,7 +5,7 @@
 #include "WallpaperEngine/Render/RenderContext.h"
 
 #include <mpv/render_gl.h>
-#include <mpv/stream_cb.h>
+#include <utility>
 
 using namespace WallpaperEngine::VideoPlayback::MPV;
 using WallpaperEngine::Data::Utils::ScopeGuard;
@@ -16,24 +16,11 @@ void* get_proc_address (void* ctx, const char* name) {
 }
 
 GLPlayer::GLPlayer (
-    RenderContext& context, GLuint outputTexture, const std::filesystem::path& file, const int64_t baseWidth,
-    const int64_t baseHeight, const GLuint fbo
-) : ContextAware (context), m_outputTexture (outputTexture), m_width (baseWidth), m_height (baseHeight), m_file (file) {
-    this->m_fbo = fbo;
-    this->m_doWeOwnFramebuffer = this->m_fbo == GL_NONE;
-
-    this->prepareGL ();
-}
-
-GLPlayer::GLPlayer (
     RenderContext& context, const GLuint outputTexture, MemoryStreamProtocolUniquePtr stream, const int64_t baseWidth,
-    const int64_t baseHeight, const GLuint fbo
+    const int64_t baseHeight
 ) :
     ContextAware (context), m_outputTexture (outputTexture), m_width (baseWidth), m_height (baseHeight),
     m_stream (std::move (stream)) {
-    this->m_fbo = fbo;
-    this->m_doWeOwnFramebuffer = this->m_fbo == GL_NONE;
-
     this->prepareGL ();
 }
 
@@ -41,11 +28,7 @@ GLPlayer::~GLPlayer () {
     // clean up any kept resources
     this->stop ();
 
-    // only clean up framebuffer if we own it
-    if (this->m_doWeOwnFramebuffer) {
-	// free gl resources too
-	glDeleteFramebuffers (1, &this->m_fbo);
-    }
+    glDeleteFramebuffers (1, &this->m_fbo);
 }
 
 void GLPlayer::incrementUsageCount () {
@@ -76,14 +59,6 @@ void GLPlayer::setUntimed () {
     this->m_untimed = true;
 }
 
-void GLPlayer::clearUntimed () {
-    if (this->m_handle) {
-	sLog.exception ("Cannot set untimed mode after playback has started");
-    }
-
-    this->m_untimed = false;
-}
-
 void GLPlayer::setMuted () {
     this->m_muted = true;
 
@@ -92,35 +67,11 @@ void GLPlayer::setMuted () {
     }
 }
 
-void GLPlayer::clearMuted () {
-    this->m_muted = false;
-
-    if (this->m_handle) {
-	mpv_set_property_string (this->m_handle, "mute", "no");
-    }
-}
-
 void GLPlayer::setVolume (double volume) {
     this->m_volume = volume;
 
     if (this->m_handle) {
 	mpv_set_property (this->m_handle, "volume", MPV_FORMAT_DOUBLE, &this->m_volume);
-    }
-}
-
-void GLPlayer::setPaused () {
-    this->m_paused = true;
-
-    if (this->m_handle) {
-	mpv_set_property_string (this->m_handle, "pause", "yes");
-    }
-}
-
-void GLPlayer::clearPaused () {
-    this->m_paused = false;
-
-    if (this->m_handle) {
-	mpv_set_property_string (this->m_handle, "pause", "no");
     }
 }
 
@@ -138,12 +89,7 @@ void GLPlayer::render () const {
 	    break;
 	}
 
-	if (event->event_id == MPV_EVENT_PLAYBACK_RESTART) {
-	    // libmpv queues the first decoded video frame before restarting playback.
-	    this->m_playbackStarted = true;
-	}
 	if (event->event_id == MPV_EVENT_END_FILE) {
-	    this->m_playbackStarted = false;
 	    this->m_videoConfigured = false;
 	}
 
@@ -179,10 +125,7 @@ void GLPlayer::render () const {
 
     // no need to flip as it'll be handled by the wallpaper rendering code
     int flip_y = 0;
-    // The host loop is paced by the compositor's frame callbacks (vsync). Do not
-    // let libmpv block until the frame's target time: with several outputs each
-    // owning a player on one thread, that serialises every screen onto the
-    // video's frame grid and judders 24fps content on 60Hz outputs.
+    // The host controls frame timing for the Scene and all its textures.
     int block_for_target_time = 0;
 
     mpv_render_param params[] = { { MPV_RENDER_PARAM_OPENGL_FBO, &fbo },
@@ -190,20 +133,10 @@ void GLPlayer::render () const {
 				  { MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block_for_target_time },
 				  { MPV_RENDER_PARAM_INVALID, nullptr } };
 
-    const int result = mpv_render_context_render (this->m_renderContext, params);
-    this->m_hasVideoFrame = this->m_videoConfigured && this->m_playbackStarted && result >= 0;
+    mpv_render_context_render (this->m_renderContext, params);
 }
 
-int GLPlayer::getWidth () const { return this->m_width; }
-int GLPlayer::getHeight () const { return this->m_height; }
-
-bool GLPlayer::hasVideoFrame () const { return this->m_hasVideoFrame; }
-
 void GLPlayer::prepareGL () {
-    if (!this->m_doWeOwnFramebuffer || this->m_fbo != GL_NONE) {
-	return;
-    }
-
     glGenFramebuffers (1, &this->m_fbo);
     ScopeGuard releaseFramebuffer ([this] { glDeleteFramebuffers (1, &this->m_fbo); });
     glBindFramebuffer (GL_FRAMEBUFFER, this->m_fbo);
@@ -241,7 +174,7 @@ void GLPlayer::init () {
     mpv_set_option_string (this->m_handle, "vo", "libmpv");
     mpv_set_option_string (this->m_handle, "profile", "fast");
     mpv_set_option_string (this->m_handle, "untimed", this->m_untimed ? "yes" : "no");
-    if (this->m_stream && this->m_muted) {
+    if (this->m_muted) {
 	mpv_set_option_string (this->m_handle, "aid", "no");
     }
 
@@ -267,49 +200,30 @@ void GLPlayer::init () {
 
     // mute the video if required
     mpv_set_property_string (this->m_handle, "mute", this->m_muted ? "yes" : "no");
-    // ensure play/pause status is respected too
-    mpv_set_property_string (this->m_handle, "pause", this->m_paused ? "yes" : "no");
+    mpv_set_property_string (this->m_handle, "pause", "no");
 }
-
-void GLPlayer::setSource (const std::filesystem::path& file) { this->m_file = file; }
-
-void GLPlayer::setSource (MemoryStreamProtocolUniquePtr source) { this->m_stream = std::move (source); }
 
 void GLPlayer::play () {
     if (this->m_handle != nullptr) {
 	sLog.exception ("Cannot play the same GLPlayer twice");
     }
 
-    if (!this->m_file.has_value () && !this->m_stream.has_value ()) {
+    if (!this->m_stream) {
 	sLog.exception ("Cannot play a GLPlayer without a source");
     }
 
     ScopeGuard rollback ([this] { this->stop (); });
     this->init ();
 
-    if (this->m_file.has_value ()) {
-	// build the path to the video file
-	const char* command[] = { "loadfile", this->m_file.value ().c_str (), nullptr };
-
-	if (mpv_command (this->m_handle, command) < 0) {
-	    sLog.exception ("Cannot load video to play");
-	}
-    } else if (this->m_stream) {
-	this->m_stream.value ()->registerReadCallback (this->m_handle);
-
-	// start playing the video
-	const char* command[] = { "loadfile", "buffer://", nullptr };
-
-	if (mpv_command (this->m_handle, command) < 0) {
-	    sLog.exception ("Cannot load video texture to play");
-	}
+    this->m_stream->registerReadCallback (this->m_handle);
+    const char* command[] = { "loadfile", "buffer://", nullptr };
+    if (mpv_command (this->m_handle, command) < 0) {
+	sLog.exception ("Cannot load video texture to play");
     }
     rollback.cancel ();
 }
 
 void GLPlayer::stop () {
-    this->m_hasVideoFrame = false;
-    this->m_playbackStarted = false;
     this->m_videoConfigured = false;
 
     // clean up mpv and get it ready to start again at some point

@@ -1,9 +1,7 @@
 #include "RenderContext.h"
 
-#include "CWallpaper.h"
 #include "TextureCache.h"
 
-#include <ranges>
 #include <utility>
 
 namespace WallpaperEngine::Render {
@@ -16,21 +14,7 @@ RenderContext::RenderContext (
 
 RenderContext::~RenderContext () = default;
 
-void RenderContext::setWallpaper (const std::string& display, std::shared_ptr<CWallpaper> wallpaper) {
-    this->m_wallpapers.insert_or_assign (display, std::move (wallpaper));
-}
-
-void RenderContext::setPause (const bool newState) const {
-    for (const auto& wallpaper : this->m_wallpapers | std::views::values) {
-	wallpaper->setPause (newState);
-    }
-}
-
 void RenderContext::setFrame (const RenderFrame& frame) { this->m_frame = frame; }
-
-void RenderContext::setAssetLocators (std::vector<const Assets::AssetLocator*> assetLocators) {
-    this->m_assetLocators = std::move (assetLocators);
-}
 
 void RenderContext::setImportedTextures (
     std::map<std::string, Data::Assets::TextureUniquePtr> textures, const Assets::AssetLocator& locator
@@ -56,10 +40,6 @@ std::shared_ptr<const TextureProvider> RenderContext::resolveTexture (const std:
 
 const AlbumTexture& RenderContext::currentAlbumThumbnail () const {
     return m_textureCache->currentAlbumThumbnail ();
-}
-
-const std::map<std::string, std::shared_ptr<CWallpaper>>& RenderContext::getWallpapers () const {
-    return this->m_wallpapers;
 }
 
 Media::MediaSource& RenderContext::getMediaSource () const { return this->m_mediaSource; }

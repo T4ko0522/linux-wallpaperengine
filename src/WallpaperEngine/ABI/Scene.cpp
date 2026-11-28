@@ -290,8 +290,6 @@ struct lwe_scene {
 	    settings.disableParallax = options.disable_parallax != 0;
 	    static constexpr std::array decoders { "auto", "nvdec-copy", "no" };
 	    settings.hwdec = decoders.at (options.hardware_decoder);
-	    settings.audio.enabled = options.audio_enabled != 0;
-	    settings.audio.volume = static_cast<int> (options.volume);
 	    context = std::make_unique<Render::RenderContext> (
 		settings, plan ? plan->media : media,
 		std::vector<const Assets::AssetLocator*> { project->assetLocator.get () },

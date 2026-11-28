@@ -1,7 +1,7 @@
 //! Standalone main-thread fixture; compile with build_probe.py, not libtest.
 #[path = "../../src/render/scene_audio.rs"]
 mod scene_audio;
-use legacy_scene::raw;
+use scene_ffi::raw;
 use std::{
     ffi::c_void,
     sync::{

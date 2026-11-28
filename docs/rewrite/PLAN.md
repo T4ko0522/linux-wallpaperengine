@@ -56,7 +56,7 @@ MDLV0017／0019 などの入力と、親子変換・イベントなどの評価�
 
 通常 CLI で検証した範囲では、Scene 全体の構成に応じて RustScene で直接描くか、Rust の入力・評価と C++ 描画を組み合わせるかを選定済み。固定 Image＋Text の撮影時間には明確な差がなく、定常再生時の負荷は別途測定する。[機能ごとの選定結果](plan/README.md#p3p4-の経路選定)・[比較条件と検証結果](VALIDATION.md#p3p4--scene-経路の選定2026-11-26)
 
-機能を広げる場合は、同じ作品について C++ 描画を継続した場合の互換性・負荷・修正範囲と比較する。完了条件は、選んだ経路で通常再生、対象 fixture、5パッチと P3 の回帰、必須実機の該当条件が通ること。C++ 描画を選ぶ機能では、使う ABI と `legacy-scene` の所有権・寿命も検証対象に含む。[Image・Effect・Bloom](plan/image-effects/TODO.md)・[Text](plan/text/TODO.md)・[SceneScript](plan/scene-script/TODO.md)
+機能を広げる場合は、同じ作品について C++ 描画を継続した場合の互換性・負荷・修正範囲と比較する。完了条件は、選んだ経路で通常再生、対象 fixture、5パッチと P3 の回帰、必須実機の該当条件が通ること。C++ 描画を選ぶ機能では、使う ABI と `scene-ffi` の所有権・寿命も検証対象に含む。[Image・Effect・Bloom](plan/image-effects/TODO.md)・[Text](plan/text/TODO.md)・[SceneScript](plan/scene-script/TODO.md)
 
 ### P5 — 対象Issueの残件と製品化
 

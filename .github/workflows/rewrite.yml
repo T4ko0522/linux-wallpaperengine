@@ -1,4 +1,4 @@
-name: Rewrite baselines
+name: Rust and native builds
 
 on:
   pull_request:
@@ -12,15 +12,13 @@ on:
       - 'src/**'
       - 'include/**'
       - 'native/**'
-      - 'protocols/**'
       - '.gitmodules'
       - 'LICENSE'
       - 'tests/**'
       - 'tools/*rewrite*'
-      - 'tools/steam_wallpaper_comparison.py'
-      - 'tools/run-steam-wallpaper-comparison.sh'
       - '.github/workflows/rewrite.yml'
-      - '.github/workflows/cmake.yml'
+      - 'Cargo.*'
+      - 'crates/**'
   push:
     branches: [main]
     paths:
@@ -33,56 +31,43 @@ on:
       - 'src/**'
       - 'include/**'
       - 'native/**'
-      - 'protocols/**'
       - '.gitmodules'
       - 'LICENSE'
       - 'tests/**'
       - 'tools/*rewrite*'
-      - 'tools/steam_wallpaper_comparison.py'
-      - 'tools/run-steam-wallpaper-comparison.sh'
       - '.github/workflows/rewrite.yml'
-      - '.github/workflows/cmake.yml'
+      - 'Cargo.*'
+      - 'crates/**'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  formatting:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Check native Scene formatting
+        uses: jidicula/clang-format-action@654a770daa28443dd111d133e4083e21c1075674 # v4.18.0
+        with:
+          check-path: 'src'
+          exclude-regex: '(src/External)'
   build:
     runs-on: ubuntu-24.04
-    strategy:
-      fail-fast: false
-      matrix:
-        package: [default, tests, baseline-upstream, baseline-dotfiles]
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
           submodules: recursive
+      # The flake includes submodules, and QuickJS marks test262 as update=none.
+      - name: Fetch the pinned QuickJS test suite
+        run: git -C src/External/quickjs submodule update --init --checkout --depth 1 test262
       - uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
-      - name: Build pinned package
-        run: nix build --print-build-logs .#${{ matrix.package }}
-      - name: Run C++ tests
-        if: matrix.package == 'tests'
-        run: ./result/bin/linux-wallpaperengine-tests
-      - name: Capture fixtures and test Web runtime on X11
-        if: matrix.package == 'default'
-        env:
-          WALLPAPERENGINE_WEB_TEST_PLAYLIST: '1'
-        run: >-
-          nix develop .#comparison -c bash tools/run-rewrite-comparison.sh
-          ./result/bin/linux-wallpaperengine build/comparison --web-runtime-tests
-      - name: Capture pinned baseline fixtures on X11
-        if: startsWith(matrix.package, 'baseline-')
-        run: >-
-          nix develop .#comparison -c bash tools/run-rewrite-comparison.sh
-          ./result/bin/linux-wallpaperengine build/comparison --baseline
-      - name: Upload comparison results
-        if: always() && matrix.package != 'tests'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: comparison-${{ matrix.package }}
-          path: build/comparison/
+      - name: Build Rust CLI and GUI with native dependencies
+        run: nix build --print-build-logs .#default
   tooling:
     runs-on: ubuntu-24.04
     steps:
@@ -90,6 +75,9 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
+      # The flake includes submodules, and QuickJS marks test262 as update=none.
+      - name: Fetch the pinned QuickJS test suite
+        run: git -C src/External/quickjs submodule update --init --checkout --depth 1 test262
       - uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
       - name: Check configuration
         run: nix flake check --no-build --all-systems
@@ -97,9 +85,9 @@ jobs:
         run: nix build --print-build-logs .#checks.x86_64-linux.dev-environment
       - name: Configure development build
         run: |
-          nix develop -c cmake --preset dev -DWALLPAPER_SANITIZE_LIFECYCLE=ON
-          nix develop -c ninja -C build/dev -n linux-wallpaperengine tests
-      - name: Test CEF selection
+          nix develop -c cmake --preset dev
+          nix develop -c ninja -C build/dev -n scene-native
+      - name: Test MPV discovery
         run: nix develop -c python -m unittest discover -s tests/cmake -v
       - name: Test media source without and with a session bus
         run: |
@@ -109,11 +97,12 @@ jobs:
         run: |
           cases=(
             scene-abi-contract:scene-abi-contract
+            scene-native:scene-native-linkage
+            scene-native-unit-test:scene-native-unit
             scene-abi-render:scene-abi-render
             scene-abi-media:scene-abi-media
             scene-abi-particle-evaluation:scene-abi-particle-evaluation
             scene-abi-lifecycle:scene-abi-lifecycle
-            scene-abi-lifecycle-sanitized:scene-abi-lifecycle-sanitized
             scene-abi-plan:scene-abi-plan
             scene-abi-plan-variants:scene-abi-plan-variants
             scene-abi-plan-oracle:scene-abi-plan-oracle
@@ -144,7 +133,9 @@ jobs:
           nix develop .#comparison -c ctest --test-dir build/dev -R '^audio-capture-(reconnect|buffer)$' --output-on-failure --no-tests=error
       - name: Test issue synchronization
         run: nix develop -c python -m unittest discover -s tests/rewrite_issues -v
-      - name: Test comparison fixtures
-        run: nix develop -c python -m unittest discover -s tests/rewrite -p test_fixtures.py -v
-      - name: Test Steam sequence comparison
-        run: nix develop -c python -m unittest discover -s tests/rewrite -p test_steam_comparison.py -v
+      - name: Test Rust Scene FFI
+        run: >-
+          nix develop .#quality -c cargo test --locked -p wallpaperengine-scene-ffi
+          --lib --test layout --test native --test text --test staged
+      - name: Test Rust Scene FFI documentation
+        run: nix develop .#quality -c cargo test --locked -p wallpaperengine-scene-ffi --doc

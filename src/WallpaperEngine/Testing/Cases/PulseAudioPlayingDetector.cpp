@@ -1,8 +1,6 @@
 #include <catch2/catch_test_macros.hpp>
 
-#include "WallpaperEngine/Application/ApplicationContext.h"
 #include "WallpaperEngine/Audio/Drivers/Detectors/PulseAudioPlayingDetector.h"
-#include "WallpaperEngine/Render/Drivers/Detectors/FullScreenDetector.h"
 
 #include <algorithm>
 #include <chrono>
@@ -17,13 +15,9 @@
 #include <unistd.h>
 
 using namespace WallpaperEngine;
-using Application::ApplicationContext;
 using Audio::Drivers::Detectors::PulseAudioPlayingDetector;
-using Render::Drivers::Detectors::FullScreenDetector;
 
 namespace {
-const char* detectorArgv[] = { "linux-wallpaperengine" };
-
 // generous so a busy CI runner doesn't trip them; what they catch is blocking for seconds
 // (forever before the fix, or a connect attempt waiting out its 2 second timeout)
 constexpr std::chrono::milliseconds MAX_CONSTRUCT_TIME { 500 };
@@ -98,13 +92,6 @@ private:
     int m_fd = -1;
 };
 
-class AlwaysFullscreen final : public FullScreenDetector {
-public:
-    using FullScreenDetector::FullScreenDetector;
-
-    [[nodiscard]] bool anythingFullscreen () const override { return true; }
-};
-
 template <typename Function> std::chrono::milliseconds timed (Function function) {
     const auto start = std::chrono::steady_clock::now ();
 
@@ -134,13 +121,10 @@ std::chrono::milliseconds runFrames (PulseAudioPlayingDetector& detector, const 
 TEST_CASE ("PulseAudioPlayingDetector keeps going when no server is running") {
     const auto dir = makeTempDir ();
     ScopedPulseServer server ("unix:" + (dir / "missing").string ());
-    ApplicationContext context (1, const_cast<char**> (detectorArgv));
-    FullScreenDetector fullscreen (context);
-
     // this used to wait forever for the connection to become ready
     std::unique_ptr<PulseAudioPlayingDetector> detector;
     const auto constructTime = timed ([&] {
-	detector = std::make_unique<PulseAudioPlayingDetector> (context.settings.audio.automute, fullscreen);
+	detector = std::make_unique<PulseAudioPlayingDetector> ();
     });
 
     CHECK (constructTime < MAX_CONSTRUCT_TIME);
@@ -159,12 +143,9 @@ TEST_CASE ("PulseAudioPlayingDetector keeps going when no server is running") {
 TEST_CASE ("PulseAudioPlayingDetector doesn't hang on a server that never answers") {
     SilentServer silent;
     ScopedPulseServer server (silent.address ());
-    ApplicationContext context (1, const_cast<char**> (detectorArgv));
-    FullScreenDetector fullscreen (context);
-
     std::unique_ptr<PulseAudioPlayingDetector> detector;
     const auto constructTime = timed ([&] {
-	detector = std::make_unique<PulseAudioPlayingDetector> (context.settings.audio.automute, fullscreen);
+	detector = std::make_unique<PulseAudioPlayingDetector> ();
     });
 
     CHECK (constructTime < MAX_CONSTRUCT_TIME);
@@ -175,29 +156,4 @@ TEST_CASE ("PulseAudioPlayingDetector doesn't hang on a server that never answer
     CHECK (worstUpdate < MAX_UPDATE_TIME);
     CHECK_FALSE (detector->isConnected ());
     CHECK_FALSE (detector->anythingPlaying ());
-}
-
-TEST_CASE ("PulseAudioPlayingDetector settings still apply without a server") {
-    const auto dir = makeTempDir ();
-    ScopedPulseServer server ("unix:" + (dir / "missing").string ());
-    ApplicationContext context (1, const_cast<char**> (detectorArgv));
-
-    SECTION ("anything fullscreen counts as playing") {
-	AlwaysFullscreen fullscreen (context);
-	PulseAudioPlayingDetector detector (context.settings.audio.automute, fullscreen);
-
-	detector.update ();
-
-	CHECK (detector.anythingPlaying ());
-    }
-
-    SECTION ("automute turned off never counts as playing") {
-	AlwaysFullscreen fullscreen (context);
-	PulseAudioPlayingDetector detector (false, fullscreen);
-	detector.update ();
-
-	CHECK_FALSE (detector.anythingPlaying ());
-    }
-
-    std::filesystem::remove_all (dir);
 }

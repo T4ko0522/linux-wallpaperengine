@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <glm/vec2.hpp>
 #include <optional>
 #include <string>
 #include <vector>
@@ -20,11 +21,6 @@ struct RenderSettings {
 	std::vector<int> skipObjects;
 	std::vector<int> skipEffects;
     } debug;
-    struct {
-	bool enabled = false;
-	int volume = 0;
-    } audio;
-    int maximumFPS = 30;
     std::string hwdec = "auto";
 };
 

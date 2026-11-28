@@ -17,7 +17,7 @@ use super::{
     },
 };
 use crate::daemon::{Backend, BackendCommand, BackendEvent};
-use legacy_scene::{AudioBands, AudioMonitor, media};
+use scene_ffi::{AudioBands, AudioMonitor, media};
 use std::{
     cell::{OnceCell, RefCell},
     collections::VecDeque,
@@ -2080,29 +2080,27 @@ impl<'a> SceneBackend<'a> {
                         Phase::Cleanup(Some(attachment.cancel()))
                     }
                     Some(Ok(attachment)) => {
-                        let options = legacy_scene::Options {
+                        let options = scene_ffi::Options {
                             generation: slot.generation.current(),
                             audio_enabled: slot.wallpaper.playback.audio_enabled,
                             volume: slot.wallpaper.playback.volume.get() as u32,
                             disable_particles: !slot.wallpaper.playback.particles_enabled,
                             disable_parallax: !slot.wallpaper.playback.parallax_enabled,
                             hardware_decoder: match slot.wallpaper.playback.hwdec {
-                                HardwareDecoder::Auto => legacy_scene::HardwareDecoder::Auto,
-                                HardwareDecoder::NvdecCopy => {
-                                    legacy_scene::HardwareDecoder::NvdecCopy
-                                }
-                                HardwareDecoder::No => legacy_scene::HardwareDecoder::No,
+                                HardwareDecoder::Auto => scene_ffi::HardwareDecoder::Auto,
+                                HardwareDecoder::NvdecCopy => scene_ffi::HardwareDecoder::NvdecCopy,
+                                HardwareDecoder::No => scene_ffi::HardwareDecoder::No,
                             },
                             scaling: match slot.wallpaper.presentation.scaling {
-                                Scaling::Stretch => legacy_scene::Scaling::Stretch,
-                                Scaling::Default => legacy_scene::Scaling::Default,
-                                Scaling::Fit => legacy_scene::Scaling::Fit,
-                                Scaling::Fill => legacy_scene::Scaling::Fill,
+                                Scaling::Stretch => scene_ffi::Scaling::Stretch,
+                                Scaling::Default => scene_ffi::Scaling::Default,
+                                Scaling::Fit => scene_ffi::Scaling::Fit,
+                                Scaling::Fill => scene_ffi::Scaling::Fill,
                             },
                             clamp: match slot.wallpaper.presentation.clamp {
-                                Clamp::Clamp => legacy_scene::Clamp::Edge,
-                                Clamp::Border => legacy_scene::Clamp::Border,
-                                Clamp::Repeat => legacy_scene::Clamp::Repeat,
+                                Clamp::Clamp => scene_ffi::Clamp::Edge,
+                                Clamp::Border => scene_ffi::Clamp::Border,
+                                Clamp::Repeat => scene_ffi::Clamp::Repeat,
                             },
                             initial_daytime: wall.daytime(),
                             unix_time_ms: wall.unix_time_ms(),
@@ -3494,13 +3492,12 @@ impl<'a> SceneBackend<'a> {
                         self.last_unblended_presentations.clear();
                     }
                     result.map(|_| ()).map_err(|error| {
-                        let code = match error.downcast_ref::<legacy_scene::Error>().map(|e| e.kind)
-                        {
-                            Some(legacy_scene::ErrorKind::InvalidText)
-                            | Some(legacy_scene::ErrorKind::Native(
-                                legacy_scene::raw::INVALID_ARGUMENT,
+                        let code = match error.downcast_ref::<scene_ffi::Error>().map(|e| e.kind) {
+                            Some(scene_ffi::ErrorKind::InvalidText)
+                            | Some(scene_ffi::ErrorKind::Native(
+                                scene_ffi::raw::INVALID_ARGUMENT,
                             )) => ErrorCode::InvalidArgument,
-                            Some(legacy_scene::ErrorKind::RepreparationRequired) => {
+                            Some(scene_ffi::ErrorKind::RepreparationRequired) => {
                                 ErrorCode::UnsupportedOperation
                             }
                             _ if error.downcast_ref::<std::io::Error>().is_some_and(|error| {
@@ -3785,8 +3782,8 @@ impl SceneCatalog {
     }
 }
 
-pub(crate) fn render_debug(options: &[RenderDebug]) -> legacy_scene::RenderDebug {
-    let mut debug = legacy_scene::RenderDebug::default();
+pub(crate) fn render_debug(options: &[RenderDebug]) -> scene_ffi::RenderDebug {
+    let mut debug = scene_ffi::RenderDebug::default();
     for option in options {
         match *option {
             RenderDebug::BaseOnly {} => debug.base_only = true,

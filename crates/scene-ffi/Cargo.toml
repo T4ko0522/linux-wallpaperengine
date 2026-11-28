@@ -1,0 +1,27 @@
+[package]
+name = "wallpaperengine-scene-ffi"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license-file.workspace = true
+publish = false
+links = "scene-native"
+
+[lib]
+name = "scene_ffi"
+
+[features]
+desktop-diagnostics = ["dep:wallpaperengine-platform", "dep:glow", "dep:serde_json"]
+
+[dependencies]
+wallpaperengine-platform = { path = "../platform", optional = true }
+glow = { version = "=0.16.0", optional = true }
+serde_json = { workspace = true, optional = true }
+
+[[test]]
+name = "desktop"
+required-features = ["desktop-diagnostics"]
+
+[[test]]
+name = "staged_desktop"
+required-features = ["desktop-diagnostics"]

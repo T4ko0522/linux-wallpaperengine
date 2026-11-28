@@ -9364,8 +9364,8 @@
         "https://github.com/Almamu/linux-wallpaperengine/issues/280#issuecomment-2799872806",
         "https://github.com/Almamu/linux-wallpaperengine/issues/280#issuecomment-2867785336",
         "https://github.com/Almamu/linux-wallpaperengine/issues/280#issuecomment-3277973225",
-        "../README.md",
-        "../packaging/archlinux/PKGBUILD",
+        "https://github.com/Almamu/linux-wallpaperengine/blob/b016d7d1fdcf4e5fd2f9c9fa420a8aaa07fee02d/README.md",
+        "https://github.com/Almamu/linux-wallpaperengine/blob/b016d7d1fdcf4e5fd2f9c9fa420a8aaa07fee02d/packaging/archlinux/PKGBUILD",
         "../src/WallpaperEngine/Application/ApplicationContext.cpp",
         "https://github.com/Almamu/linux-wallpaperengine/issues/276"
       ],
@@ -9375,7 +9375,7 @@
       "present_in_snapshot": true,
       "reproduction": "AUR を導入して PATH 上のコマンドを Workshop ID 付きで起動し、実出力を指定した --screen-root と10分超の継続描画を確認する。",
       "environment": "Arch／Hyprland／AUR、Steam 取得済み素材。",
-      "upstream_findings": "報告者は ./ 相対起動に失敗し、ID 付きで窓が出た。追報は --screen-root 指定でも別窓、約10分後に SIGSEGV が発生し、応答なしの通知も出た。現行 README に用途別例、PKGBUILD にパッケージ起動経路。",
+      "upstream_findings": "報告者は ./ 相対起動に失敗し、ID 付きで窓が出た。追報は --screen-root 指定でも別窓、約10分後に SIGSEGV が発生し、応答なしの通知も出た。調査時点の上流 README に用途別例、PKGBUILD にパッケージ起動経路。",
       "wait_reason": "導入案内を実機で確認し、追報の起動引数・スタックを得てクラッシュを独立に切り分ける。",
       "review_basis": {
         "source_sha256": "c1875c815dbaa2f9da63fd5e32800e52b69430a822e80be855c2630c2327b518",
@@ -10201,7 +10201,7 @@
         "https://github.com/Almamu/linux-wallpaperengine/issues/309",
         "../CMakeLists.txt",
         "../src/WallpaperEngine/Render/Drivers/VideoFactories.cpp",
-        "../packaging/archlinux/PKGBUILD",
+        "https://github.com/Almamu/linux-wallpaperengine/blob/b016d7d1fdcf4e5fd2f9c9fa420a8aaa07fee02d/packaging/archlinux/PKGBUILD",
         "https://github.com/Almamu/linux-wallpaperengine/pull/487"
       ],
       "source_sha256": "ea8251b3d2dfc2e5486e59ff90135805e4cb6b30273dd7f1b7b5110836612dc7",
@@ -10426,8 +10426,8 @@
       "acceptance": "実質変更がある場合にテストビルドを通して公開し、同じ内容や pkgver のみの更新では公開しない。",
       "evidence": [
         "https://github.com/Almamu/linux-wallpaperengine/issues/325",
-        "../.github/workflows/arch.yml",
-        "../packaging/archlinux/PKGBUILD",
+        "https://github.com/Almamu/linux-wallpaperengine/blob/b016d7d1fdcf4e5fd2f9c9fa420a8aaa07fee02d/.github/workflows/arch.yml",
+        "https://github.com/Almamu/linux-wallpaperengine/blob/b016d7d1fdcf4e5fd2f9c9fa420a8aaa07fee02d/packaging/archlinux/PKGBUILD",
         "https://github.com/Almamu/linux-wallpaperengine/commit/3127306ea0aa48b122839f278c4d0c90dd8a3b32"
       ],
       "source_sha256": "3d7e63f38dfcb51352d5fd695976a004b69e6f3ddec9ce415629c60bc8641fb5",
@@ -10436,7 +10436,7 @@
       "present_in_snapshot": true,
       "reproduction": "同一 PKGBUILD の再実行、pkgver のみ更新、実依存変更の3ケースで AUR 向け差分と公開判定を確認する。",
       "environment": "Arch、AUR VCS パッケージ、GitHub Actions のローカル設定。",
-      "upstream_findings": "報告は空更新と pkgver だけの更新を例示。3127306 がビルド成功トリガーを削除し action を v4.1.1 に更新した。現行は手動と main の包装パス更新で発火し test_flags に --nobuild を渡す。要望の公開条件とテストビルドは確認できない。",
+      "upstream_findings": "報告は空更新と pkgver だけの更新を例示。3127306 がビルド成功トリガーを削除し action を v4.1.1 に更新した。調査時点では手動と main のパッケージ定義更新で実行し test_flags に --nobuild を渡す。要望の公開条件とテストビルドは確認できない。",
       "wait_reason": "ローカルの判定テストで3ケースを確認し、AUR 側の実行履歴は許可された時点で照合する。",
       "review_basis": {
         "source_sha256": "3d7e63f38dfcb51352d5fd695976a004b69e6f3ddec9ce415629c60bc8641fb5",
@@ -11024,8 +11024,8 @@
         "https://github.com/Almamu/linux-wallpaperengine/issues/358",
         "../CMakeLists.txt",
         "../.gitmodules",
-        "../README.md",
-        "../packaging/archlinux/PKGBUILD"
+        "https://github.com/Almamu/linux-wallpaperengine/blob/b016d7d1fdcf4e5fd2f9c9fa420a8aaa07fee02d/README.md",
+        "https://github.com/Almamu/linux-wallpaperengine/blob/b016d7d1fdcf4e5fd2f9c9fa420a8aaa07fee02d/packaging/archlinux/PKGBUILD"
       ],
       "source_sha256": "480ed71b8edf7f337963d668ea8d1f4a3e0ebd5a1b9b8d07ecd16b843dac79d6",
       "comment_count": 5,
@@ -11456,7 +11456,7 @@
       "evidence": [
         "https://github.com/Almamu/linux-wallpaperengine/issues/383",
         "../CMakeLists.txt",
-        "../packaging/archlinux/PKGBUILD",
+        "https://github.com/Almamu/linux-wallpaperengine/blob/b016d7d1fdcf4e5fd2f9c9fa420a8aaa07fee02d/packaging/archlinux/PKGBUILD",
         "../src/WallpaperEngine/Render/Drivers/VideoFactories.cpp",
         "https://github.com/Almamu/linux-wallpaperengine/pull/487"
       ],
@@ -12273,7 +12273,7 @@
       "evidence": [
         "https://github.com/Almamu/linux-wallpaperengine/issues/443",
         "../CMakeLists.txt",
-        "../packaging/archlinux/PKGBUILD"
+        "https://github.com/Almamu/linux-wallpaperengine/blob/b016d7d1fdcf4e5fd2f9c9fa420a8aaa07fee02d/packaging/archlinux/PKGBUILD"
       ],
       "source_sha256": "5ab379ee96e3ca0e551e0f57bfd75e1bd104ee647abe893244c62c31e16371e5",
       "comment_count": 4,
@@ -12416,7 +12416,7 @@
       "evidence": [
         "https://github.com/Almamu/linux-wallpaperengine/issues/457",
         "../CMakeLists.txt",
-        "../packaging/archlinux/PKGBUILD"
+        "https://github.com/Almamu/linux-wallpaperengine/blob/b016d7d1fdcf4e5fd2f9c9fa420a8aaa07fee02d/packaging/archlinux/PKGBUILD"
       ],
       "source_sha256": "9bf293465ef5ace58b88cdd82349c49084762413f956cd748a5399ded6724796",
       "comment_count": 4,
@@ -12424,7 +12424,7 @@
       "present_in_snapshot": true,
       "reproduction": "GLEW 2.2 でリンク済みの AUR バイナリを 2.3 更新後に起動し、同環境で再ビルドした ELF の依存と比較する。",
       "environment": "Arch AUR、Wayland、GLEW 2.2/2.3。",
-      "upstream_findings": "動いていたバイナリが更新後に libGLEW.so.2.2 を要求。別投稿者は再ビルドで成功。現行 Arch レシピに glew 依存があり、libGLEW の動的ロード失敗は GL コンテキスト以前。",
+      "upstream_findings": "動いていたバイナリが更新後に libGLEW.so.2.2 を要求。別投稿者は再ビルドで成功。調査時点の上流 Arch レシピに glew 依存があり、libGLEW の動的ロード失敗は GL コンテキスト以前。",
       "wait_reason": "#443 と併せて SONAME と再ビルドの適用条件を確認する。",
       "review_basis": {
         "source_sha256": "9bf293465ef5ace58b88cdd82349c49084762413f956cd748a5399ded6724796",
@@ -14661,7 +14661,7 @@
       "present_in_snapshot": true,
       "reproduction": "テキスト入りの報告素材を同じ解像度・拡大率で再現し、親変換・アンカー・フォントサイズを個別に比較する。",
       "environment": "CachyOS 7.0.9、niri、Noctalia、Wayland。",
-      "upstream_findings": "#571 はテキスト描画互換性を拡張。現行 CText は resolveTransform と computeEffectivePixelSize を通す。報告の位置とサイズが #718 や #735 と同じ原因かは未確定。",
+      "upstream_findings": "#571 はテキスト描画互換性を拡張。現行 CText は resolveTransform で親変換を解決し、pixelSize でマスクの字形サイズを決める。報告の位置とサイズが #718 や #735 と同じ原因かは未確定。",
       "wait_reason": "壁紙 ID、フォント、表示倍率、参照画像の条件を取得し、小スケールと親階層を別々に回帰検証する。",
       "review_basis": {
         "source_sha256": "242d781bf35917533fab650b63f629f2d2f508d65c460bfbb035757909598848",
@@ -15540,7 +15540,8 @@
       "acceptance": "FFmpeg SONAME 更新後に AUR 配布物が対応する依存で起動し、古いキャッシュの再ビルド手順を案内する。",
       "evidence": [
         "本文とコメント 5298475685・5302723384、Closed #368/#369",
-        "packaging/archlinux/PKGBUILD、.github/workflows/arch.yml"
+        "https://github.com/Almamu/linux-wallpaperengine/blob/b016d7d1fdcf4e5fd2f9c9fa420a8aaa07fee02d/packaging/archlinux/PKGBUILD",
+        "https://github.com/Almamu/linux-wallpaperengine/blob/b016d7d1fdcf4e5fd2f9c9fa420a8aaa07fee02d/.github/workflows/arch.yml"
       ],
       "source_sha256": "c31be683c3294693c551bf0bf9f4b29a045072eba590d548895d48a9dc900d4d",
       "comment_count": 3,
@@ -15548,7 +15549,7 @@
       "present_in_snapshot": true,
       "reproduction": "FFmpeg 8→9 更新環境で r601.be77336 とリビルド済み r627.b016d7d1 の DT_NEEDED と起動を比較する。",
       "environment": "CachyOS 7.1.6、AUR linux-wallpaperengine-git、報告上 libavcodec .62→.63。",
-      "upstream_findings": "本文の再ビルドで改善、#368/#369 の .61→.62 の履歴をローカルスナップショットで確認。ローカル PKGBUILD は ffmpeg を依存としソースをビルドする。Actions 失敗の時系列はコメントの報告。",
+      "upstream_findings": "本文の再ビルドで改善、#368/#369 の .61→.62 の履歴をローカルスナップショットで確認。調査時点の上流 PKGBUILD は ffmpeg を依存としソースをビルドする。Actions 失敗の時系列はコメントの報告。",
       "wait_reason": "パッケージキャッシュと最新ライブラリでのビルドを分け、ABI 更新時の再ビルド・配布方法を確認する。",
       "review_basis": {
         "source_sha256": "c31be683c3294693c551bf0bf9f4b29a045072eba590d548895d48a9dc900d4d",

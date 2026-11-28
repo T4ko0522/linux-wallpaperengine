@@ -65,7 +65,7 @@ mod tests {
     }
 }
 
-use legacy_scene::{Frame, Options, ProgramDescriptor, Text, ValidatedProgramSet};
+use scene_ffi::{Frame, Options, ProgramDescriptor, Text, ValidatedProgramSet};
 use std::sync::Arc;
 use wallpaperengine_platform::{
     Extent, Result,
@@ -154,7 +154,7 @@ pub fn prepare_scene<'a>(
                     + std::mem::size_of::<ProgramLease>()
                     + std::mem::size_of::<wallpaperengine_platform::gpu_cache::ProgramSnapshot>()
                     + std::mem::size_of::<ProgramDescriptor>()
-                    + std::mem::size_of::<legacy_scene::raw::CompletedProgram>(),
+                    + std::mem::size_of::<scene_ffi::raw::CompletedProgram>(),
             )
             .and_then(|n| {
                 prepared.shaders().iter().try_fold(n, |n, s| {
@@ -474,7 +474,7 @@ impl SceneAttachment<'_> {
     }
 }
 struct OwnedScene {
-    scene: Option<legacy_scene::OwnedScene>,
+    scene: Option<scene_ffi::OwnedScene>,
     leases: Vec<ProgramLease>,
     native: Option<NativeLifetime>,
     binding: RenderBinding,
@@ -525,7 +525,7 @@ impl OwnedScene {
                 .set_particle_animation_evaluator(generation, eval::evaluate_particle_animation)?;
             scene.set_particle_evaluator(
                 generation,
-                legacy_scene::ParticleEvaluator {
+                scene_ffi::ParticleEvaluator {
                     evaluate: eval::evaluate_particle,
                     step: eval::advance_particles,
                     curve: eval::evaluate_particle_curve,
@@ -550,7 +550,7 @@ impl OwnedScene {
     fn call<T>(
         &mut self,
         proof: &RenderContext<'_>,
-        op: impl FnOnce(&mut legacy_scene::OwnedScene) -> std::result::Result<T, legacy_scene::Error>,
+        op: impl FnOnce(&mut scene_ffi::OwnedScene) -> std::result::Result<T, scene_ffi::Error>,
     ) -> Result<T> {
         self.binding.validate(proof)?;
         let result = op(self.scene.as_mut().ok_or("Scene released")?);
@@ -722,7 +722,7 @@ impl Drop for SceneContext {
 /// ```compile_fail
 /// use wallpaperengine_app::render::scene::SceneAttachment;
 /// use wallpaperengine_platform::wayland::RenderContext;
-/// fn escape(a: SceneAttachment<'_>, p: &RenderContext<'_>, o: &legacy_scene::Options<'_>) {
+/// fn escape(a: SceneAttachment<'_>, p: &RenderContext<'_>, o: &scene_ffi::Options<'_>) {
 ///     let native_owner = a.attach(p, o);
 ///     drop(native_owner);
 /// }
@@ -991,10 +991,10 @@ pub(super) struct SceneFrame {
     pub paused: bool,
     pub audio_suppressed: bool,
     pub wall: super::scene_clock::WallClockSnapshot,
-    pub bands: legacy_scene::AudioBands,
+    pub bands: scene_ffi::AudioBands,
     /// Top-left-origin normalized canvas position and left/right button mask.
     pub mouse: (f32, f32, u32),
-    pub media: Option<std::rc::Rc<legacy_scene::media::Snapshot>>,
+    pub media: Option<std::rc::Rc<scene_ffi::media::Snapshot>>,
 }
 pub(super) struct FrameReport {
     pub failed: Vec<wallpaperengine_runtime::session::SessionId>,
@@ -1332,7 +1332,7 @@ impl SceneHost {
                                 Text::new(&property.value)?,
                             ))
                         })
-                        .collect::<std::result::Result<Vec<_>, legacy_scene::Error>>()?;
+                        .collect::<std::result::Result<Vec<_>, scene_ffi::Error>>()?;
                     slot.scene.set_properties(&proof, &values).map(|()| true)
                 }
                 Some(WallpaperSlot::RustScene(slot)) => {

@@ -1,6 +1,6 @@
 use super::particle_noise::curl_noise;
 use glam::Vec3;
-use legacy_scene::raw::{
+use scene_ffi::raw::{
     PARTICLE_ATTRACT, PARTICLE_TURBULENCE, PARTICLE_VORTEX, ParticleForceField, ParticleStepInput,
     ParticleStepRow,
 };

@@ -21,38 +21,20 @@ cat "$HOTPLUG_TEST_LINKAGE"
 exit "$HOTPLUG_TEST_LDD_STATUS"
 SH
 chmod +x "$work/bin/ldd"
-printf 'synthetic new library\n' > "$work/liblegacy-scene.so"
+printf 'synthetic new library\n' > "$work/libscene-native.so"
 printf 'synthetic old library\n' > "$work/liblinux-wallpaperengine-lib.so"
 cat > "$work/bin/niri" <<'SH'
 #!/usr/bin/env bash
 exit 0
 SH
 chmod +x "$work/bin/niri"
-for configuration in split monolithic; do
-    if [[ $configuration == split ]]; then name=liblegacy-scene.so; else name=liblinux-wallpaperengine-lib.so; fi
-    printf '%s => %s (0x00000001)\n' "$name" "$work/$name" > "$HOTPLUG_TEST_LINKAGE"
-    PATH="$work/bin:$PATH" bash "$root/tools/run-scene-hotplug-test.sh" "$host" --preflight "$work/$configuration" 5 > "$work/$configuration.out" 2>&1
-    hash=$(sha256sum "$work/$name")
-    grep -Fq "$hash" "$work/$configuration/run/manifest.txt" || { echo "FAIL: missing $configuration Scene library hash" >&2; exit 1; }
-    grep -Fq "scene_library_configuration=$configuration" "$work/$configuration/run/manifest.txt"
-done
-# A directory name must not override the resolved provider's SONAME.
-mkdir "$work/liblegacy-scene.so-directory"
-cp "$work/liblinux-wallpaperengine-lib.so" "$work/liblegacy-scene.so-directory/liblinux-wallpaperengine-lib.so"
-printf 'liblinux-wallpaperengine-lib.so => %s/liblegacy-scene.so-directory/liblinux-wallpaperengine-lib.so (0x00000001)\n' "$work" > "$HOTPLUG_TEST_LINKAGE"
-PATH="$work/bin:$PATH" bash "$root/tools/run-scene-hotplug-test.sh" "$host" --preflight "$work/special-directory" 5 > "$work/special-directory.out" 2>&1
-if ! grep -Fq 'scene_library_configuration=monolithic' "$work/special-directory/run/manifest.txt"; then
-    echo 'FAIL: directory name incorrectly changed the Scene provider configuration' >&2
-    exit 1
-fi
-hash=$(sha256sum "$work/liblegacy-scene.so-directory/liblinux-wallpaperengine-lib.so")
-grep -Fq "$hash" "$work/special-directory/run/manifest.txt"
-for failure in absent unresolved mixed missing_file ldd_error; do
+for failure in absent legacy_only unresolved duplicate missing_file ldd_error; do
     case $failure in
         absent) printf 'libc.so.6 => /unused/libc.so.6 (0x00000001)\n' > "$HOTPLUG_TEST_LINKAGE" ;;
-        unresolved) printf 'liblegacy-scene.so => not found\n' > "$HOTPLUG_TEST_LINKAGE" ;;
-        mixed) printf 'liblegacy-scene.so => %s/liblegacy-scene.so (0x00000001)\nliblinux-wallpaperengine-lib.so => %s/liblinux-wallpaperengine-lib.so (0x00000002)\n' "$work" "$work" > "$HOTPLUG_TEST_LINKAGE" ;;
-        missing_file) printf 'liblegacy-scene.so => /nonexistent/scene-test.so (0x00000001)\n' > "$HOTPLUG_TEST_LINKAGE" ;;
+        unresolved) printf 'libscene-native.so => not found\n' > "$HOTPLUG_TEST_LINKAGE" ;;
+        legacy_only) printf 'liblinux-wallpaperengine-lib.so => %s/liblinux-wallpaperengine-lib.so (0x00000001)\n' "$work" > "$HOTPLUG_TEST_LINKAGE" ;;
+        duplicate) printf 'libscene-native.so => %s/libscene-native.so (0x00000001)\nlibscene-native.so.1 => %s/libscene-native.so (0x00000002)\n' "$work" "$work" > "$HOTPLUG_TEST_LINKAGE" ;;
+        missing_file) printf 'libscene-native.so => /nonexistent/scene-test.so (0x00000001)\n' > "$HOTPLUG_TEST_LINKAGE" ;;
         ldd_error) HOTPLUG_TEST_LDD_STATUS=1 ;;
     esac
     if PATH="$work/bin:$PATH" bash "$root/tools/run-scene-hotplug-test.sh" "$host" --preflight "$work/$failure" 5 > "$work/$failure.out" 2>&1; then
@@ -63,9 +45,11 @@ for failure in absent unresolved mixed missing_file ldd_error; do
     grep -q 'Scene library evidence failed' "$work/$failure.out"
 done
 HOTPLUG_TEST_LDD_STATUS=0
-printf 'liblegacy-scene.so => %s/liblegacy-scene.so (0x00000001)\n' "$work" > "$HOTPLUG_TEST_LINKAGE"
+printf 'libscene-native.so => %s/libscene-native.so (0x00000001)\n' "$work" > "$HOTPLUG_TEST_LINKAGE"
 PATH="$work/bin:$PATH" bash "$root/tools/run-scene-hotplug-test.sh" "$host" --preflight "$work/success" 5 > "$work/success.out" 2>&1
 [[ $(cat "$work/success/run/exit-status.txt") == 0 ]]
+hash=$(sha256sum "$work/libscene-native.so")
+grep -Fq "$hash" "$work/success/run/manifest.txt"
 cat > "$work/bin/tee" <<'SH'
 #!/usr/bin/env bash
 # Consume the host stream, then exercise a real failed write independently of its content.
@@ -84,4 +68,4 @@ if [[ $status == 0 ]]; then
 fi
 [[ $(cat "$work/failure/run/exit-status.txt") != 0 ]]
 grep -q 'Evidence save failed' "$work/failure.out"
-echo 'PASS synthetic split/monolithic hashes, invalid linkage rejection, and tee write failure'
+echo 'PASS native Scene library hash, invalid linkage rejection, and tee write failure'

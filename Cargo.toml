@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/protocol", "crates/app", "crates/runtime", "crates/legacy-scene", "crates/platform", "crates/media", "crates/scene", "crates/resources", "crates/gui"]
+members = ["crates/protocol", "crates/app", "crates/runtime", "crates/scene-ffi", "crates/platform", "crates/media", "crates/scene", "crates/resources", "crates/gui"]
 resolver = "3"
 exclude = ["crates/media/vendor/libmpv2"]
 

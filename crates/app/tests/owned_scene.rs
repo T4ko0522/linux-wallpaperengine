@@ -1,6 +1,6 @@
 //! Explicit small-surface integration; does not exercise the product daemon.
 use glow::HasContext;
-use legacy_scene::{Frame, Options, Text};
+use scene_ffi::{Frame, Options, Text};
 use std::{
     path::{Path, PathBuf},
     time::{Duration, Instant},

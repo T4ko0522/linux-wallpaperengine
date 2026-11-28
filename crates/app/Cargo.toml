@@ -22,7 +22,7 @@ wallpaperengine-media = { path = "../media" }
 wallpaperengine-resources = { path = "../resources" }
 
 wallpaperengine-scene = { path = "../scene" }
-legacy_scene = { package = "wallpaperengine-legacy-scene", path = "../legacy-scene" }
+scene_ffi = { package = "wallpaperengine-scene-ffi", path = "../scene-ffi" }
 
 
 [build-dependencies]

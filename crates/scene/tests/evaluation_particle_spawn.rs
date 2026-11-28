@@ -1,4 +1,4 @@
-use legacy_scene::raw::{
+use scene_ffi::raw::{
     PARTICLE_INIT_BOX_POSITION, PARTICLE_INIT_DISK_POSITION, PARTICLE_INIT_RADIAL_VELOCITY,
     PARTICLE_INIT_SPHERE_POSITION, ParticleInitializerInput,
 };

@@ -1,5 +1,5 @@
 use crate::{Budget, Error, budget::Reservation, input::ScenePackages};
-use legacy_scene::{
+use scene_ffi::{
     PackageEntry, PackageSource, Plan, PlanOptions, Text, compiler_identity_into,
     compiler_identity_size,
 };
@@ -45,12 +45,12 @@ impl NativePlan {
         generation: u64,
         budget: &Budget,
         meshes: Option<(&[u8], Option<PreparedPackages>)>,
-        debug: &legacy_scene::RenderDebug,
+        debug: &scene_ffi::RenderDebug,
     ) -> Result<Self, Error> {
         // Both borrowed property arrays coexist during Plan::create. The
         // original strings remain covered by the scheduler's input charge.
         let entry_size =
-            size_of::<(Text<'_>, Text<'_>)>() + size_of::<legacy_scene::raw::PlanProperty>();
+            size_of::<(Text<'_>, Text<'_>)>() + size_of::<scene_ffi::raw::PlanProperty>();
         let bytes = properties
             .len()
             .checked_mul(entry_size)
@@ -132,8 +132,8 @@ pub(crate) fn identity(budget: &Budget) -> Result<(String, Reservation), Error> 
 
 fn copy(
     budget: &Budget,
-    required: Result<usize, legacy_scene::Error>,
-    read: impl FnOnce(&mut [u8]) -> Result<usize, legacy_scene::Error>,
+    required: Result<usize, scene_ffi::Error>,
+    read: impl FnOnce(&mut [u8]) -> Result<usize, scene_ffi::Error>,
 ) -> Result<(String, Reservation), Error> {
     let required = required.map_err(native_error)?;
     if required == 0 || required > MAX_JSON + 1 {
@@ -148,6 +148,6 @@ fn copy(
     Ok((json, reservation))
 }
 
-fn native_error(error: legacy_scene::Error) -> Error {
+fn native_error(error: scene_ffi::Error) -> Error {
     Error::Native(String::from_utf8_lossy(&error.message).into_owned())
 }

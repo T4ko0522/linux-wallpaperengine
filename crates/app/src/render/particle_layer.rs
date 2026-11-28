@@ -127,7 +127,7 @@ pub(super) fn prepare(
     let (Some(vertex), Some(fragment)) = (stage("vert")?, stage("frag")?) else {
         return Ok(None);
     };
-    let Ok(converted) = legacy_scene::convert_standalone_shader(&vertex, &fragment) else {
+    let Ok(converted) = scene_ffi::convert_standalone_shader(&vertex, &fragment) else {
         return Ok(None);
     };
     read.checkpoint(0).map_err(super::project::project_error)?;

@@ -3,15 +3,12 @@
   "configurePresets": [
     {
       "name": "dev",
-      "displayName": "Nix development",
+      "displayName": "Native Scene development",
       "generator": "Ninja",
       "binaryDir": "${sourceDir}/build/dev",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Debug",
-        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
-        "BUILD_TESTING": "ON",
-        "KISSFFT_TEST": "OFF",
-        "KISSFFT_TOOLS": "OFF"
+        "BUILD_TESTING": "ON"
       }
     }
   ]

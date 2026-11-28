@@ -174,7 +174,7 @@ fn writes_script_property_text_as_a_string_and_numeric_text_as_a_vector() {
 
 #[test]
 fn camera_zoom_timeline_is_available_without_reopening_scene_json() {
-    use legacy_scene::{Plan, PlanOptions, Text};
+    use scene_ffi::{Plan, PlanOptions, Text};
     use wallpaperengine_scene::{
         evaluation::prepare_project_asset_packet,
         input::{ProjectKind, ProjectMetadata},
@@ -226,7 +226,7 @@ fn camera_zoom_timeline_is_available_without_reopening_scene_json() {
 
 #[test]
 fn common_zoom_is_available_without_a_camera_object_or_scene_json() {
-    use legacy_scene::{Plan, PlanOptions, Text};
+    use scene_ffi::{Plan, PlanOptions, Text};
     use wallpaperengine_scene::{
         evaluation::prepare_project_asset_packet,
         input::{ProjectKind, ProjectMetadata, SettingValue},
@@ -335,7 +335,7 @@ fn prepares_builtin_bloom_effect_and_external_materials() {
 
 #[test]
 fn generated_bloom_image_can_be_planned_after_scene_and_material_inputs_are_removed() {
-    use legacy_scene::{Plan, PlanOptions, Text};
+    use scene_ffi::{Plan, PlanOptions, Text};
     use wallpaperengine_scene::{
         evaluation::prepare_project_asset_packet,
         input::{ProjectKind, ProjectMetadata},
@@ -431,7 +431,7 @@ impl Drop for Fixture {
 
 #[test]
 fn prepares_generated_image_materials_for_property_controlled_passes() {
-    use legacy_scene::{Plan, PlanOptions, Text};
+    use scene_ffi::{Plan, PlanOptions, Text};
 
     let fixture = Fixture::new();
     fixture.put(

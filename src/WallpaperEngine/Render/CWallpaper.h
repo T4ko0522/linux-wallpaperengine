@@ -16,14 +16,6 @@
 #include "FBOProvider.h"
 #include "WallpaperState.h"
 
-namespace WallpaperEngine::Application {
-class WallpaperApplication;
-}
-
-namespace WallpaperEngine::WebBrowser {
-class WebBrowserContext;
-}
-
 namespace WallpaperEngine::Render {
 namespace Helpers {
     class ContextAware;
@@ -36,29 +28,13 @@ using namespace WallpaperEngine::Data::Model;
 using namespace WallpaperEngine::FileSystem;
 
 class CWallpaper : public Helpers::ContextAware, public FBOProvider, public TypeCaster {
-    friend class WallpaperEngine::Application::WallpaperApplication;
-
 public:
-    /** Information for span-mode rendering: one wallpaper across multiple viewports */
-    struct SpanInfo {
-	/** Bounding box of the entire span group (x, y, width, height) in global desktop coordinates */
-	glm::ivec4 totalBounds;
-    };
-
     virtual ~CWallpaper () override;
 
     /**
      * Performs a render pass of the wallpaper
      */
-    void render (
-	const glm::ivec4& viewport, const bool vflip, const glm::ivec2& globalPosition = { 0, 0 },
-	const glm::ivec2& logicalSize = { 0, 0 }
-    );
-
-    /**
-     * Pause the renderer
-     */
-    virtual void setPause (bool newState);
+    void render (const glm::ivec4& viewport, bool vflip);
 
     /**
      * @return The container to resolve files for this wallpaper
@@ -109,16 +85,6 @@ public:
     void setDestinationFramebuffer (GLuint framebuffer);
 
     /**
-     * Sets span info for this wallpaper, enabling span-mode rendering
-     */
-    void setSpanInfo (const SpanInfo& spanInfo);
-
-    /**
-     * @return The span info if set, or nullptr
-     */
-    [[nodiscard]] const SpanInfo* getSpanInfo () const;
-
-    /**
      * @return The width of this wallpaper
      */
     [[nodiscard]] virtual int getWidth () const = 0;
@@ -127,25 +93,6 @@ public:
      * @return The height of this wallpaper
      */
     [[nodiscard]] virtual int getHeight () const = 0;
-
-    /** Whether the wallpaper has rendered content that can be captured. */
-    [[nodiscard]] virtual bool isScreenshotReady () const { return this->m_lastRenderedFrame.has_value (); }
-
-    /**
-     * Creates a new instance of CWallpaper based on the information provided by the read backgrounds
-     *
-     * @param wallpaper
-     * @param context
-     * @param audioContext
-     * @param scalingMode
-     *
-     * @return
-     */
-    static std::unique_ptr<CWallpaper> fromWallpaper (
-	const Wallpaper& wallpaper, RenderContext& context, AudioContext& audioContext,
-	WebBrowser::WebBrowserContext* browserContext, const WallpaperState::TextureUVsScaling& scalingMode,
-	const uint32_t& clampMode
-    );
 
 protected:
     CWallpaper (
@@ -194,9 +141,6 @@ private:
     AudioContext& m_audioContext;
     /** Current Wallpaper state */
     WallpaperState m_state;
-    /** Span info for multi-monitor spanning (optional) */
-    std::optional<SpanInfo> m_spanInfo = std::nullopt;
-    /** Frame counter to avoid redundant renderFrame calls when shared across viewports */
     std::optional<uint64_t> m_lastRenderedFrame;
 };
 } // namespace WallpaperEngine::Render

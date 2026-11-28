@@ -13,44 +13,11 @@
         "x86_64-linux"
         "aarch64-linux"
       ];
-      workspaceSource = nixpkgs.lib.fileset.toSource {
-        root = ./.;
-        fileset = nixpkgs.lib.fileset.unions [
-          ./CMakeLists.txt
-          ./CMakeModules
-          ./LICENSE
-          ./include
-          ./native
-          ./tests/abi
-          ./tests/rewrite/fixtures
-          ./protocols
-          ./src
-        ];
-      };
       perSystem = forLinuxSystems (
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          cef = pkgs.cef-binary.override {
-            version = "135.0.17";
-            gitRevision = "cbc1c5b";
-            chromiumVersion = "135.0.7049.52";
-            srcHashes = {
-              aarch64-linux = "sha256-LK5JvtcmuwCavK7LnWmMF2UDpM5iIZOmsuZS/t9koDs=";
-              x86_64-linux = "sha256-JKwZgOYr57GuosM31r1Lx3DczYs35HxtuUs5fxPsTcY=";
-            };
-          };
           webCef = import ./nix/web-cef.nix { inherit pkgs; };
-          mkPackage = import ./nix/package.nix { inherit pkgs cef; };
-          fetchBaseline =
-            { rev, hash }:
-            pkgs.fetchFromGitHub {
-              owner = "Almamu";
-              repo = "linux-wallpaperengine";
-              fetchSubmodules = true;
-              inherit rev hash;
-            };
-          baselineWebShutdownPatch = ./nix/patches/close-baseline-web-before-cef-shutdown.patch;
           qualityTools = with pkgs; [
             actionlint
             cargo
@@ -82,40 +49,7 @@
               scene = packages.scene;
               webHost = packages.web-host;
             };
-            default = mkPackage {
-              src = workspaceSource;
-              version = "0-unstable";
-            };
-            baseline-upstream = mkPackage {
-              src = fetchBaseline {
-                rev = "a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe";
-                hash = "sha256-4m+YUvVCN3VzL4/338qW/o4k0la0IJeAUCefHRkHHJk=";
-              };
-              version = "0-baseline-a0ddce5-web-shutdown";
-              frozen = true;
-              patches = [ baselineWebShutdownPatch ];
-            };
-            baseline-dotfiles = mkPackage {
-              src = fetchBaseline {
-                rev = "b016d7d1fdcf4e5fd2f9c9fa420a8aaa07fee02d";
-                hash = "sha256-ExWAYdSFW5plPuS3/jxTPMXIly6zVb5GojE3e37imZM=";
-              };
-              version = "0-baseline-b016d7d1-web-shutdown";
-              frozen = true;
-              patches = [
-                ./nix/patches/puppet-warp-skeletal-animation.patch
-                ./nix/patches/preserve-authored-image-size.patch
-                ./nix/patches/mdls0003-per-bone-metadata.patch
-                ./nix/patches/compose-puppet-animation-layers.patch
-                ./nix/patches/effects-before-puppet-skin.patch
-                baselineWebShutdownPatch
-              ];
-            };
-            tests = mkPackage {
-              src = workspaceSource;
-              version = "0-unstable";
-              testsOnly = true;
-            };
+            default = packages.rust-app;
           };
         in
         {
@@ -123,9 +57,17 @@
           checks.dev-environment =
             pkgs.runCommand "development-environment-check"
               {
-                nativeBuildInputs = [ pkgs.stdenv.cc ] ++ packages.default.nativeBuildInputs ++ developmentTools;
-                buildInputs = packages.default.buildInputs;
-                CEF_ROOT = cef;
+                nativeBuildInputs = [
+                  pkgs.stdenv.cc
+                  pkgs.glfw
+                  pkgs.python3
+                ]
+                ++ packages.scene.nativeBuildInputs
+                ++ packages.web-host.nativeBuildInputs
+                ++ packages.rust-app.nativeBuildInputs
+                ++ developmentTools;
+                buildInputs = packages.scene.buildInputs ++ packages.rust-app.buildInputs ++ [ pkgs.glfw ];
+                CEF_ROOT = webCef;
               }
               ''
                 bash ${./tools/check-dev-environment.sh}
@@ -144,9 +86,6 @@
                   fileset = pkgs.lib.fileset.unions [
                     ./tests
                     ./tools/sync_rewrite_issues.py
-                    ./tools/rewrite-fixtures.py
-                    ./tools/steam_wallpaper_comparison.py
-                    ./CMakeModules/ResolveCEF.cmake
                     ./CMakeModules/FindMPV.cmake
                   ];
                 };
@@ -163,32 +102,46 @@
               '';
 
           devShells.default = pkgs.mkShell {
-            inputsFrom = [ packages.default ];
-            packages = developmentTools;
+            inputsFrom = [
+              packages.scene
+              packages.web-host
+              packages.rust-app
+            ];
+            packages = developmentTools ++ [
+              pkgs.glfw
+              pkgs.python3
+              pkgs.dbus
+            ];
             RUST_SRC_PATH = "${pkgs.rustPlatform.rustLibSrc}";
-            CEF_ROOT = cef;
+            CEF_ROOT = webCef;
+            LWE_SCENE_NATIVE_LIB_DIR = "${packages.scene}/lib";
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ packages.scene ];
+            LWE_EGL_LIBRARY = packages.rust-app.LWE_EGL_LIBRARY;
+            LWE_GBM_LIBRARY = packages.rust-app.LWE_GBM_LIBRARY;
+            LWE_WEB_HOST = packages.rust-app.LWE_WEB_HOST;
           };
           devShells.quality = pkgs.mkShell {
             packages = qualityTools ++ [ pkgs.pkg-config ];
             buildInputs = packages.rust-app.buildInputs;
-            LWE_LEGACY_SCENE_LIB_DIR = "${packages.scene}/lib";
+            LWE_SCENE_NATIVE_LIB_DIR = "${packages.scene}/lib";
+            LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ packages.scene ];
+            LWE_EGL_LIBRARY = packages.rust-app.LWE_EGL_LIBRARY;
+            LWE_GBM_LIBRARY = packages.rust-app.LWE_GBM_LIBRARY;
+            LWE_WEB_HOST = packages.rust-app.LWE_WEB_HOST;
           };
           devShells.comparison = pkgs.mkShellNoCC {
             packages = with pkgs; [
               dbus
               cmake
               ffmpeg
-              (lib.getBin imagemagick)
-              mesa-demos
               pulseaudio
               python3
-              xdotool
               xvfb-run
             ];
             LIBGL_DRIVERS_PATH = "${pkgs.mesa}/lib/dri";
             __EGL_VENDOR_LIBRARY_FILENAMES = "${pkgs.mesa}/share/glvnd/egl_vendor.d/50_mesa.json";
             __GLX_VENDOR_LIBRARY_NAME = "mesa";
-            # ASan's dlopen interceptor needs SDL2-compat's SDL3 dependency on the search path.
+            # Keep Mesa and the SDL2 compatibility runtime on the test loader path.
             LD_LIBRARY_PATH = pkgs.lib.makeLibraryPath [
               pkgs.mesa
               (pkgs.sdl3.override { traySupport = false; })
