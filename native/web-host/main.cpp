@@ -741,12 +741,11 @@ int worker (int argc, char** argv) {
     browser_settings.windowless_frame_rate = fps;
     browser_settings.javascript_access_clipboard = STATE_DISABLED;
     browser_settings.javascript_dom_paste = STATE_DISABLED;
-    auto browser
-	= CefBrowserHost::CreateBrowserSync (window, client, "about:blank", browser_settings, nullptr, context);
+    // Start the entry directly so an about:blank paint cannot outlive navigation.
+    auto browser = CefBrowserHost::CreateBrowserSync (window, client, url, browser_settings, nullptr, context);
     if (!browser) {
 	throw std::runtime_error ("CEF browser creation failed");
     }
-    browser->GetMainFrame ()->LoadURL (url);
     channel.send (
 	{ { "event", "ready" }, { "version", 3 }, { "pcm_session", integer (*init, "pcm_session", UINT64_MAX) } }
     );

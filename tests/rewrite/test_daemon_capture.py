@@ -312,6 +312,11 @@ class DaemonCaptureTest(unittest.TestCase):
         (project / "index.html").write_text(
             '<style>html{background:linear-gradient(red 50%, blue 50%)}</style>'
         )
-        self.capture("./web", 0, "web.png")
-        self.assertEqual(self.pixel("web.png", y=20), (255, 0, 0))
-        self.assertEqual(self.pixel("web.png", y=75), (0, 0, 255))
+        for attempt in range(4):
+            with self.subTest(attempt=attempt):
+                name = f"web-{attempt}.png"
+                self.capture("./web", 0, name)
+                self.assertEqual(
+                    (self.pixel(name, y=20), self.pixel(name, y=75)),
+                    ((255, 0, 0), (0, 0, 255)),
+                )
