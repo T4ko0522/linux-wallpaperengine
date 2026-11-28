@@ -24,6 +24,7 @@ use wallpaperengine_runtime::{
     *,
 };
 type NativeId = session::SessionId;
+pub(super) type SettingsRead = Result<Arc<settings::Snapshot>, Arc<StoreError>>;
 // Two complete assignments (saved/displayed) plus a reserved 64 KiB for the
 // single output, at most two sessions, diagnostic text and every wire envelope.
 const MAX_ASSIGNMENT_BYTES: usize = (MAX_BODY_BYTES - 64 * 1024) / 2;
@@ -359,9 +360,12 @@ pub struct SettingsExecution<B, C = Clock> {
     completions: Vec<ValidatedMessage>,
     terminal: Vec<(RequestKey, TerminalOutcome)>,
     visible: settings::Snapshot,
+    published: Option<PublishedGroup>,
     initialized: bool,
     initial_read_pending: bool,
     next_initial_read: BootTimeMs,
+    local_settings_poll: bool,
+    metadata_read: Option<SettingsRead>,
     publication_error: Option<ProtocolError>,
     request_generation: RequestGeneration,
     error: Option<ProtocolError>,
@@ -385,6 +389,11 @@ pub struct SettingsExecution<B, C = Clock> {
     owner_lost: bool,
     follow_enabled: bool,
 }
+struct PublishedGroup {
+    displayed: Option<NativeId>,
+    state: Arc<Snapshot>,
+}
+
 impl<B, C> Drop for SettingsExecution<B, C> {
     fn drop(&mut self) {
         // Startup failures and unwinding can bypass explicit shutdown. Stop
@@ -413,6 +422,7 @@ impl<B: Backend> SettingsExecution<B> {
             backend,
             Clock(Instant::now()),
         )?;
+        execution.local_settings_poll = false;
         if !restore {
             execution.observed = Some(playback(&snapshot, &execution.output));
             execution.visible = snapshot;
@@ -470,9 +480,12 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             completions: vec![],
             terminal: vec![],
             visible: settings::Snapshot::default(),
+            published: None,
             initialized: false,
             initial_read_pending: true,
             next_initial_read: now,
+            local_settings_poll: true,
+            metadata_read: None,
             publication_error: Some(ProtocolError {
                 code: ErrorCode::Io,
                 message: "initial settings read is pending; execution state is not yet available"
@@ -503,6 +516,10 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
     }
     pub(crate) fn backend_mut(&mut self) -> &mut B {
         &mut self.backend
+    }
+
+    pub(super) fn queue_settings_read(&mut self, read: SettingsRead) {
+        self.metadata_read = Some(read);
     }
     pub(crate) fn backend(&self) -> &B {
         &self.backend
@@ -641,19 +658,54 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             }
         })
     }
-    fn publish(&self, hub: &mut StateHub) -> Result<(), ErrorCode> {
+    fn update_visible(&mut self, snapshot: settings::Snapshot) {
+        if self.visible != snapshot {
+            self.visible = snapshot;
+            self.published = None;
+        }
+    }
+    fn publish(&mut self, hub: &mut StateHub) -> Result<(), ErrorCode> {
         if !self.initialized {
             return Ok(());
         }
-        let displayed = self
+        let displayed_lease = self
             .transition
             .displayed()
-            .and_then(|g| self.leases.values().find(|l| l.attempt == g))
-            .map(|l| l.assignment.clone());
+            .and_then(|attempt| self.leases.values().find(|lease| lease.attempt == attempt));
+        let displayed_id = displayed_lease.map(|lease| lease.lease.id());
+        let connected = self.connected && self.backend.output_observed();
+        let current = hub.snapshot();
+        let sessions = || {
+            self.leases.values().filter_map(|lease| {
+                let lifecycle = self.transition.lifecycle(lease.lease.id())?;
+                Some((lease, lifecycle))
+            })
+        };
+        if self.leases.len() > 2 {
+            return Err(ErrorCode::CapacityExceeded);
+        }
+        if let Some(previous) = &self.published
+            && Arc::ptr_eq(&current, &previous.state)
+            && previous.displayed == displayed_id
+            && current.outputs.iter().all(|output| {
+                output.connected == connected
+                    && output.current_intent == self.current_intent
+                    && output.request_generation == self.request_generation
+                    && output.error == self.error
+            })
+            && sessions()
+                .map(|(lease, lifecycle)| (&lease.protocol_id, lifecycle, &lease.error))
+                .eq(current
+                    .sessions
+                    .iter()
+                    .map(|session| (&session.session_id, session.lifecycle, &session.error)))
+        {
+            return Ok(());
+        }
+        let displayed = displayed_lease.map(|lease| &lease.assignment);
         let saved = self.saved_assignment();
         if saved.as_ref().is_some_and(|a| !assignment_fits(a))
-            || displayed.as_ref().is_some_and(|a| !assignment_fits(a))
-            || self.leases.len() > 2
+            || displayed.is_some_and(|a| !assignment_fits(a))
         {
             return Err(ErrorCode::CapacityExceeded);
         }
@@ -662,9 +714,9 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             .iter()
             .map(|output| OutputState {
                 output_id: output.clone(),
-                connected: self.connected && self.backend.output_observed(),
+                connected,
                 saved: self.saved_assignment_for(&self.visible, output),
-                displayed: displayed.clone(),
+                displayed: displayed.cloned(),
                 saved_intent: if self.visible.intents.get(output)
                     == Some(&settings::PlaybackIntent::Stopped)
                 {
@@ -677,28 +729,25 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 error: self.error.clone(),
             })
             .collect();
-        let sessions = self
-            .leases
-            .values()
-            .filter_map(|l| {
-                self.transition
-                    .lifecycle(l.lease.id())
-                    .map(|lifecycle| SessionState {
-                        session_id: l.protocol_id.clone(),
-                        purpose: SessionPurpose::Production,
-                        outputs: l.assignment.target.outputs().to_vec(),
-                        lifecycle,
-                        error: l.error.clone(),
-                    })
+        let sessions = sessions()
+            .map(|(l, lifecycle)| SessionState {
+                session_id: l.protocol_id.clone(),
+                purpose: SessionPurpose::Production,
+                outputs: l.assignment.target.outputs().to_vec(),
+                lifecycle,
+                error: l.error.clone(),
             })
             .collect::<Vec<_>>();
-        let current = hub.snapshot();
         if current.config_generation != self.visible.generation
             || current.outputs != outputs
             || current.sessions != sessions
         {
             super::publish_state(hub, self.visible.generation, outputs, sessions)?;
         }
+        self.published = Some(PublishedGroup {
+            displayed: displayed_id,
+            state: hub.snapshot(),
+        });
         Ok(())
     }
     fn actions(&mut self, actions: Vec<Action<Ticket>>, ledger: &mut Ledger<Clock>) {
@@ -1258,10 +1307,35 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         if snapshot.generation >= self.visible.generation {
             self.observed = Some(playback(&snapshot, &self.output));
             self.follow_cursor.claim(&snapshot, false);
-            self.visible = snapshot;
+            self.update_visible(snapshot);
         }
         self.initialized = true;
     }
+
+    fn handle_settings_read(
+        &mut self,
+        result: Result<settings::Snapshot, &StoreError>,
+        ledger: &mut Ledger<Clock>,
+    ) {
+        self.initial_read_pending = false;
+        self.next_initial_read = BootTimeMs(self.clock.now().0.saturating_add(100));
+        match result {
+            Ok(snapshot) => {
+                self.read_error = None;
+                self.initialized = true;
+                self.observe_external(snapshot, ledger);
+            }
+            Err(error) => {
+                self.read_error = Some(ProtocolError {
+                    code: store_code(error),
+                    message: "settings read failed; execution state is unavailable; retrying read"
+                        .into(),
+                });
+                self.publication_error = self.read_error.clone();
+            }
+        }
+    }
+
     fn reply(&mut self, reply: Reply, ledger: &mut Ledger<Clock>) {
         match reply {
             Reply::Playlist(session, result) => self.playlist_loaded(session, result, ledger),
@@ -1350,30 +1424,15 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                                 self.work[i].playback = Some(saved);
                             }
                             if snapshot.generation >= self.visible.generation {
-                                self.visible = snapshot;
+                                self.update_visible(snapshot);
                             }
                         }
                         Err(e) => self.work[i].error = Some(store_code(&e)),
                     }
                 }
             }
-            Reply::Initial(Ok(snapshot)) => {
-                self.initial_read_pending = false;
-                self.read_error = None;
-                self.initialized = true;
-                self.next_initial_read = BootTimeMs(self.clock.now().0.saturating_add(100));
-                self.observe_external(snapshot, ledger);
-            }
-            Reply::Initial(Err(error)) => {
-                self.initial_read_pending = false;
-                self.next_initial_read = BootTimeMs(self.clock.now().0.saturating_add(100));
-                self.read_error = Some(ProtocolError {
-                    code: store_code(&error),
-                    message: "settings read failed; execution state is unavailable; retrying read"
-                        .into(),
-                });
-                self.publication_error = self.read_error.clone();
-            }
+            Reply::Initial(Ok(snapshot)) => self.handle_settings_read(Ok(snapshot), ledger),
+            Reply::Initial(Err(error)) => self.handle_settings_read(Err(&error), ledger),
             Reply::StopChecked(key, result) => {
                 if let Some(i) = self.index(&key) {
                     match result {
@@ -1557,7 +1616,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             return;
         }
         let saved = playback(&snapshot, &self.output);
-        self.visible = snapshot;
+        self.update_visible(snapshot);
         let changed = self
             .observed
             .as_ref()
@@ -1991,7 +2050,10 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
         if self.restart_required() {
             return Err(ErrorCode::Io);
         }
-        if !self.initial_read_pending && self.clock.now().0 >= self.next_initial_read.0 {
+        if self.local_settings_poll
+            && !self.initial_read_pending
+            && self.clock.now().0 >= self.next_initial_read.0
+        {
             self.next_initial_read = BootTimeMs(self.clock.now().0.saturating_add(100));
             self.initial_read_pending = self.worker.submit(Job::Read).is_ok();
         }
@@ -2029,6 +2091,9 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
             };
             self.reply(reply, ledger);
             self.check_owner()?;
+        }
+        if let Some(read) = self.metadata_read.take() {
+            self.handle_settings_read(read.as_deref().cloned().map_err(AsRef::as_ref), ledger);
         }
         self.launch(ledger);
         for _ in 0..CAPACITY {

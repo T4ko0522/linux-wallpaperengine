@@ -550,19 +550,16 @@ impl Previews {
             work.stop.store(true, Ordering::Release);
         }
     }
-    pub fn sessions(&self) -> impl Iterator<Item = SessionState> + '_ {
+    pub fn sessions(&self) -> impl Iterator<Item = (&SessionId, Lifecycle)> + '_ {
         self.work.iter().filter_map(|work| {
-            Some(SessionState {
-                session_id: work.session.clone()?,
-                purpose: SessionPurpose::Preview,
-                outputs: vec![],
-                lifecycle: if work.stop.load(Ordering::Acquire) {
+            Some((
+                work.session.as_ref()?,
+                if work.stop.load(Ordering::Acquire) {
                     Lifecycle::Stopping
                 } else {
                     Lifecycle::Running
                 },
-                error: None,
-            })
+            ))
         })
     }
     pub fn tick(&mut self, ledger: &mut Ledger<Clock>, completions: &mut Vec<ValidatedMessage>) {
@@ -857,7 +854,7 @@ mod tests {
         assert_eq!(
             previews
                 .sessions()
-                .map(|session| session.session_id)
+                .map(|(session, _)| session.clone())
                 .collect::<Vec<_>>(),
             [SessionId::new("second").unwrap()]
         );

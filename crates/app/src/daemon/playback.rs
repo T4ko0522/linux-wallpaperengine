@@ -1,4 +1,5 @@
 //! Product desktop playback activation. Settings metadata precedes any render owner.
+use super::execution::SettingsRead;
 use super::playback_capture::{self, Capture, CaptureEvent, CaptureJob};
 use super::playback_preview::{self, ActivePreview, PreviewEvent, PreviewJob, Previews};
 use super::playback_window::{ActiveWindow, WindowEvent, WindowJob};
@@ -215,6 +216,13 @@ pub struct Playback {
     next_read: Instant,
     metadata_error: Option<ProtocolError>,
     publication_error: Option<ProtocolError>,
+    published: Option<PublishedPlayback>,
+}
+
+struct PublishedPlayback {
+    state: Arc<Snapshot>,
+    groups: Vec<Arc<Snapshot>>,
+    local_sessions: Vec<(SessionId, SessionPurpose, Lifecycle)>,
 }
 
 struct CaptureWork {
@@ -266,6 +274,7 @@ impl Playback {
             next_read: Instant::now(),
             metadata_error: None,
             publication_error: None,
+            published: None,
         })
     }
     pub fn with_audio_client(mut self, audio: AudioClient) -> Self {
@@ -672,11 +681,45 @@ impl Playback {
         }
         Ok(outputs)
     }
-    fn publish(&self, hub: &mut StateHub) -> Result<(), ErrorCode> {
+    fn local_sessions(&self) -> impl Iterator<Item = (&SessionId, SessionPurpose, Lifecycle)> {
+        self.previews
+            .sessions()
+            .map(|(session, lifecycle)| (session, SessionPurpose::Preview, lifecycle))
+            .chain(self.windows.iter().filter_map(|(_, work)| {
+                Some((
+                    work.as_ref()?.session.as_ref()?,
+                    SessionPurpose::Window,
+                    Lifecycle::Running,
+                ))
+            }))
+    }
+
+    fn publish(&mut self, hub: &mut StateHub) -> Result<(), ErrorCode> {
+        let current = hub.snapshot();
+        if let Some(previous) = &self.published
+            && Arc::ptr_eq(&current, &previous.state)
+            && current.config_generation == self.snapshot.generation
+            && self.groups.len() == previous.groups.len()
+            && self
+                .groups
+                .values()
+                .zip(&previous.groups)
+                .all(|(group, snapshot)| Arc::ptr_eq(&group.state.snapshot(), snapshot))
+            && self.local_sessions().eq(previous
+                .local_sessions
+                .iter()
+                .map(|(id, purpose, lifecycle)| (id, *purpose, *lifecycle)))
+        {
+            return Ok(());
+        }
         let mut outputs = self.metadata_outputs()?;
         let mut sessions = Vec::new();
-        for group in self.groups.values() {
-            let snapshot = group.state.snapshot();
+        let groups: Vec<_> = self
+            .groups
+            .values()
+            .map(|group| group.state.snapshot())
+            .collect();
+        for snapshot in &groups {
             for output in &snapshot.outputs {
                 let mut output = output.clone();
                 if let Some(metadata) = outputs.get(&output.output_id) {
@@ -689,24 +732,33 @@ impl Playback {
             }
             sessions.extend(snapshot.sessions.iter().cloned());
         }
-        sessions.extend(self.previews.sessions());
-        sessions.extend(self.windows.iter().filter_map(|(_, work)| {
-            Some(SessionState {
-                session_id: work.as_ref()?.session.clone()?,
-                purpose: SessionPurpose::Window,
-                outputs: vec![],
-                lifecycle: Lifecycle::Running,
-                error: None,
-            })
-        }));
+        let local_sessions: Vec<_> = self
+            .local_sessions()
+            .map(|(id, purpose, lifecycle)| (id.clone(), purpose, lifecycle))
+            .collect();
+        sessions.extend(
+            local_sessions
+                .iter()
+                .map(|(id, purpose, lifecycle)| SessionState {
+                    session_id: id.clone(),
+                    purpose: *purpose,
+                    outputs: vec![],
+                    lifecycle: *lifecycle,
+                    error: None,
+                }),
+        );
         let outputs = outputs.into_values().collect::<Vec<_>>();
-        let current = hub.snapshot();
         if current.outputs != outputs
             || current.sessions != sessions
             || current.config_generation != self.snapshot.generation
         {
             super::publish_state(hub, self.snapshot.generation, outputs, sessions)?;
         }
+        self.published = Some(PublishedPlayback {
+            state: hub.snapshot(),
+            groups,
+            local_sessions,
+        });
         Ok(())
     }
 }
@@ -1039,12 +1091,12 @@ impl Execution for Playback {
         self.retired.retain(|group| !group.execution.retired());
         if let Some((requests, replies)) = self.metadata.as_ref().and_then(|m| m.channels.as_ref())
         {
-            if let Ok(snapshot) = replies.try_recv() {
-                match snapshot {
+            if let Ok(read) = replies.try_recv() {
+                match &read {
                     Ok(snapshot) => {
                         self.metadata_error = None;
                         if snapshot.generation > self.snapshot.generation {
-                            self.snapshot = snapshot;
+                            self.snapshot = snapshot.as_ref().clone();
                         }
                     }
                     Err(error) => {
@@ -1053,6 +1105,9 @@ impl Execution for Playback {
                             message: error.to_string(),
                         })
                     }
+                }
+                for group in self.groups.values_mut() {
+                    group.execution.queue_settings_read(read.clone());
                 }
             }
             if Instant::now() >= self.next_read {
@@ -1966,10 +2021,8 @@ impl Backend for LazyScene<'_> {
     }
 }
 
-type MetadataReply = Result<settings::Snapshot, settings::StoreError>;
-
 struct Metadata {
-    channels: Option<(mpsc::SyncSender<()>, mpsc::Receiver<MetadataReply>)>,
+    channels: Option<(mpsc::SyncSender<()>, mpsc::Receiver<SettingsRead>)>,
     stopping: Arc<AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -1983,7 +2036,11 @@ impl Metadata {
             .name("settings-metadata".into())
             .spawn(move || {
                 while receive.recv().is_ok() {
-                    if stopped.load(Ordering::Acquire) || send.send(store.read()).is_err() {
+                    if stopped.load(Ordering::Acquire)
+                        || send
+                            .send(store.read().map(Arc::new).map_err(Arc::new))
+                            .is_err()
+                    {
                         break;
                     }
                 }
@@ -2023,6 +2080,49 @@ impl Drop for Metadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_reload_reaches_every_group_without_republishing_an_idle_revision() {
+        let path = std::env::temp_dir().join(format!("lwe-group-settings-{}", std::process::id()));
+        let mut playback = Playback::open(&path, false).unwrap();
+        for name in ["left", "right"] {
+            let target = SelectionTarget::Independent {
+                outputs: vec![OutputId::new(name).unwrap()],
+            };
+            playback.activate(target, false).unwrap();
+        }
+        let boot = BootId::new("settings-test").unwrap();
+        let mut ledger = Ledger::new(boot.clone(), Clock(Instant::now()));
+        let mut hub = StateHub::new(boot, Default::default());
+        playback.tick(&mut ledger, &mut hub).unwrap();
+        let update = SettingsStore::open(&path)
+            .unwrap()
+            .update_general(settings::GeneralPatch {
+                span_scale: Some(settings::SpanScale::Lowest),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let until = Instant::now() + Duration::from_secs(3);
+        loop {
+            playback.tick(&mut ledger, &mut hub).unwrap();
+            if playback
+                .groups
+                .values()
+                .all(|group| group.state.snapshot().config_generation == update.generation)
+            {
+                break;
+            }
+            assert!(Instant::now() < until);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let published = hub.snapshot();
+        assert_eq!(published.config_generation, update.generation);
+        playback.tick(&mut ledger, &mut hub).unwrap();
+        assert!(Arc::ptr_eq(&published, &hub.snapshot()));
+        playback.shutdown().unwrap();
+        std::fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn persisted_control_limits_reach_the_live_ledger_without_losing_accepted_keys() {
