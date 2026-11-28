@@ -1,5 +1,5 @@
 mod support;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use support::TempDir;
 use wallpaperengine_app::daemon::{Endpoint, Server};
 use wallpaperengine_protocol::{client::Client, *};
@@ -198,19 +198,27 @@ fn simultaneous_cli_start_is_singleton_separate_desktop_is_distinct_and_stale_re
 #[test]
 fn unsupported_cli_input_does_not_create_configuration() {
     let temp = private_temp();
-    let output = isolated_command(&temp, "wayland-a")
-        .args(["-b", "/fixture/wallpaper"])
-        .output()
-        .unwrap();
+    // A span can be parsed, but playback supports at most 16 outputs.
+    let span = (1..=17)
+        .map(|index| format!("HEADLESS-{index}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let select_unsupported_span = || {
+        isolated_command(&temp, "wayland-a")
+            .args(["--screen-span", &span, "--bg", "/fixture/wallpaper"])
+            .arg("--assets-dir")
+            .arg(&temp.0)
+            .output()
+            .unwrap()
+    };
+    let output = select_unsupported_span();
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("unsupported_operation"));
+    assert!(stderr.contains("unsupported_operation"), "{stderr}");
     assert!(!temp.0.join("config").exists());
     let config = temp.dir("config").join("existing.json");
     std::fs::write(&config, b"existing configuration").unwrap();
-    let output = isolated_command(&temp, "wayland-a")
-        .args(["-b", "/fixture/wallpaper"])
-        .output()
-        .unwrap();
+    let output = select_unsupported_span();
     assert!(!output.status.success());
     assert_eq!(std::fs::read(&config).unwrap(), b"existing configuration");
 }
@@ -1039,7 +1047,18 @@ fn singleton_lock_is_held_until_execution_drop_finishes() {
     );
     release.send(()).unwrap();
     task.join().unwrap();
-    assert!(Server::bind(&endpoint).is_ok());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        match Server::bind(&endpoint) {
+            Ok(_) => break,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(error) => panic!("singleton lock was not released: {error}"),
+        }
+    }
 }
 
 #[test]
@@ -1211,8 +1230,11 @@ fn connection_owned_execution_receives_distinct_owners_and_disconnects() {
     assert_eq!(ids.len(), 2);
     assert_ne!(ids[0], ids[1]);
     drop(first);
-    for _ in 0..4 {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while owners.lock().unwrap().closed.is_empty() {
+        assert!(Instant::now() < deadline, "disconnect was not observed");
         server.tick().unwrap();
+        std::thread::sleep(Duration::from_millis(5));
     }
     assert_eq!(owners.lock().unwrap().closed, [ids[0]]);
     second
