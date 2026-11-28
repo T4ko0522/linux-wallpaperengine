@@ -34,6 +34,7 @@ public:
     );
 
     ~CScene () override;
+    std::shared_ptr<CFBO> refractFramebuffer ();
 
     [[nodiscard]] Scripting::ScriptEngine& getScriptEngine () const;
     [[nodiscard]] Camera& getCamera () const;
@@ -142,5 +143,7 @@ private:
     std::shared_ptr<const CFBO> _rt_Bloom = nullptr;
     std::shared_ptr<const CFBO> _rt_shadowAtlas = nullptr;
     std::vector<Objects::CImage*> m_puppetClockImages;
+    // Particles own the shared snapshot only while a refraction pass is alive.
+    std::weak_ptr<CFBO> m_refractFramebuffer;
 };
 } // namespace WallpaperEngine::Render::Wallpaper

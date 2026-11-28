@@ -2231,12 +2231,8 @@ void CParticle::setupPass () {
     // black reads on NVIDIA. By placing a copy FBO with the same name in our FBOProvider,
     // CPass resolves g_Texture3 to the copy instead. We blit the scene content before each render.
     if (m_hasRefract) {
-	auto sceneFBO = getScene ().getFBO ();
-	float w = static_cast<float> (sceneFBO->getRealWidth ());
-	float h = static_cast<float> (sceneFBO->getRealHeight ());
-	m_refractFBO = m_passFBOProvider->create (
-	    "_rt_FullFrameBuffer", TextureFormat_ARGB8888, TextureFlags_ClampUVs, 1.0f, { w, h }, { w, h }
-	);
+        m_refractFBO = getScene ().refractFramebuffer ();
+        m_passFBOProvider->share ("_rt_FullFrameBuffer", m_refractFBO);
     }
 
     // Create CPass with the WP particle shader

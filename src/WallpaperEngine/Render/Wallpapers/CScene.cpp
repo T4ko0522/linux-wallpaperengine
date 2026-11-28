@@ -197,7 +197,7 @@ CScene::CScene (
 
     this->_rt_shadowAtlas = this->create (
 	"_rt_shadowAtlas", TextureFormat_ARGB8888, TextureFlags_ClampUVs, 1.0, { sceneWidth, sceneHeight },
-	{ sceneWidth, sceneHeight }
+	{ sceneWidth, sceneHeight }, true
     );
     this->alias ("_alias_lightCookie", "_rt_shadowAtlas");
 
@@ -217,15 +217,15 @@ CScene::CScene (
     // create extra framebuffers for the bloom effect
     this->_rt_4FrameBuffer = this->create (
 	"_rt_4FrameBuffer", TextureFormat_ARGB8888, TextureFlags_ClampUVs, 1.0, { sceneWidth / 4, sceneHeight / 4 },
-	{ sceneWidth / 4, sceneHeight / 4 }
+	{ sceneWidth / 4, sceneHeight / 4 }, true
     );
     this->_rt_8FrameBuffer = this->create (
 	"_rt_8FrameBuffer", TextureFormat_ARGB8888, TextureFlags_ClampUVs, 1.0, { sceneWidth / 8, sceneHeight / 8 },
-	{ sceneWidth / 8, sceneHeight / 8 }
+	{ sceneWidth / 8, sceneHeight / 8 }, true
     );
     this->_rt_Bloom = this->create (
 	"_rt_Bloom", TextureFormat_ARGB8888, TextureFlags_ClampUVs, 1.0, { sceneWidth / 8, sceneHeight / 8 },
-	{ sceneWidth / 8, sceneHeight / 8 }
+	{ sceneWidth / 8, sceneHeight / 8 }, true
     );
 
     //
@@ -729,4 +729,17 @@ const std::vector<CObject*>& CScene::getObjectsByRenderOrder () const { return t
 const CObject* CScene::getObject (int id) const {
     const auto object = this->m_objects.find (id);
     return object == this->m_objects.end () ? nullptr : object->second.get ();
+}
+
+std::shared_ptr<CFBO> CScene::refractFramebuffer () {
+    auto framebuffer = m_refractFramebuffer.lock ();
+    if (!framebuffer) {
+        const auto scene = getFBO ();
+        framebuffer = std::make_shared<CFBO> (
+            "_rt_FullFrameBuffer", TextureFormat_ARGB8888, TextureFlags_ClampUVs, 1.0f,
+            scene->getRealWidth (), scene->getRealHeight (), scene->getRealWidth (), scene->getRealHeight (), true
+        );
+        m_refractFramebuffer = framebuffer;
+    }
+    return framebuffer;
 }

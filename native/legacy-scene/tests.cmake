@@ -138,3 +138,23 @@ target_include_directories(scene-texture-animation-test PRIVATE ${PROJECT_SOURCE
 target_compile_options(scene-texture-animation-test PRIVATE -UNDEBUG)
 add_test(NAME scene-texture-animation COMMAND scene-texture-animation-test)
 set_tests_properties(scene-texture-animation PROPERTIES TIMEOUT 15)
+
+# Surfaceless EGL avoids creating a window in the user's desktop session.
+find_package(OpenGL REQUIRED COMPONENTS OpenGL EGL)
+if(GLEW_USE_STATIC_LIBS)
+    set(FRAMEBUFFER_GLEW_TARGET GLEW::glew_s)
+else()
+    set(FRAMEBUFFER_GLEW_TARGET GLEW::glew)
+endif()
+add_executable(scene-framebuffer-memory
+    ${PROJECT_SOURCE_DIR}/tests/abi/scene_framebuffer_memory.cpp
+    ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Render/CFBO.cpp
+    ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Render/FBOProvider.cpp
+    ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Logging/Log.cpp)
+target_include_directories(scene-framebuffer-memory PRIVATE
+    ${PROJECT_SOURCE_DIR}/src ${PROJECT_SOURCE_DIR}/src/External/json/include)
+target_link_libraries(scene-framebuffer-memory PRIVATE glm::glm ${FRAMEBUFFER_GLEW_TARGET} OpenGL::OpenGL OpenGL::EGL)
+target_compile_definitions(scene-framebuffer-memory PRIVATE GLEW_NO_GLU)
+target_compile_options(scene-framebuffer-memory PRIVATE -UNDEBUG)
+add_test(NAME scene-framebuffer-memory COMMAND scene-framebuffer-memory)
+set_tests_properties(scene-framebuffer-memory PROPERTIES TIMEOUT 20)

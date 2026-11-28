@@ -15,9 +15,10 @@ public:
     std::shared_ptr<CFBO> create (const FBO& base, uint32_t flags, glm::vec2 size);
     std::shared_ptr<CFBO> create (
 	const std::string& name, TextureFormat format, uint32_t flags, float scale, glm::vec2 realSize,
-	glm::vec2 textureSize
+	glm::vec2 textureSize, bool deferred = false
     );
     std::shared_ptr<CFBO> alias (const std::string& newName, const std::string& original);
+    void share (const std::string& name, std::shared_ptr<CFBO> framebuffer);
     [[nodiscard]] std::shared_ptr<CFBO> find (const std::string& name) const;
 
 private:

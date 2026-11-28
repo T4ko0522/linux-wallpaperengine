@@ -9,9 +9,10 @@ using namespace WallpaperEngine::Render;
 namespace WallpaperEngine::Render {
 class CFBO final : public TextureProvider {
 public:
+    // Deferred targets keep their metadata and allocate on the first GL handle request.
     CFBO (
 	std::string name, const TextureFormat format, const uint32_t flags, const float scale, uint32_t realWidth,
-	uint32_t realHeight, uint32_t textureWidth, uint32_t textureHeight
+	uint32_t realHeight, uint32_t textureWidth, uint32_t textureHeight, bool deferred = false
     );
     ~CFBO () override;
 
@@ -39,10 +40,13 @@ public:
     void update () const override;
     bool isReady () const override;
 
+    [[nodiscard]] bool isAllocated () const { return m_texture != GL_NONE; }
+
 private:
-    GLuint m_framebuffer = GL_NONE;
+    void allocate () const;
+    mutable GLuint m_framebuffer = GL_NONE;
     GLuint m_depthbuffer = GL_NONE;
-    GLuint m_texture = GL_NONE;
+    mutable GLuint m_texture = GL_NONE;
     glm::vec4 m_resolution = {};
     float m_scale = 0;
     std::string m_name = "";

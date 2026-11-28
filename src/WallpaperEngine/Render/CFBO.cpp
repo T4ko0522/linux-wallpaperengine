@@ -7,11 +7,58 @@ using WallpaperEngine::Data::Utils::ScopeGuard;
 
 CFBO::CFBO (
     std::string name, const TextureFormat format, const uint32_t flags, const float scale, uint32_t realWidth,
-    uint32_t realHeight, uint32_t textureWidth, uint32_t textureHeight
+    uint32_t realHeight, uint32_t textureWidth, uint32_t textureHeight, bool deferred
 ) : m_scale (scale), m_name (std::move (name)), m_format (format), m_flags (flags) {
+    this->m_resolution = { textureWidth, textureHeight, realWidth, realHeight };
+
+    // create the textureframe entries
+    const auto frame = std::make_shared<Frame> ();
+
+    frame->frameNumber = 0;
+    frame->frametime = 0;
+    frame->height1 = textureHeight;
+    frame->height2 = realHeight;
+    frame->width1 = textureWidth;
+    frame->width2 = realWidth;
+    frame->x = 0;
+    frame->y = 0;
+
+    this->m_frames.push_back (frame);
+    if (!deferred) {
+	allocate ();
+    }
+}
+
+void CFBO::allocate () const {
+    if (m_texture != GL_NONE) {
+	return;
+    }
+    GLint draw = 0, read = 0, texture = 0, unpack = 0;
+    GLboolean mask[4];
+    const bool scissor = glIsEnabled (GL_SCISSOR_TEST);
+    glGetIntegerv (GL_DRAW_FRAMEBUFFER_BINDING, &draw);
+    glGetIntegerv (GL_READ_FRAMEBUFFER_BINDING, &read);
+    glGetIntegerv (GL_TEXTURE_BINDING_2D, &texture);
+    glGetIntegerv (GL_PIXEL_UNPACK_BUFFER_BINDING, &unpack);
+    glGetBooleanv (GL_COLOR_WRITEMASK, mask);
+    ScopeGuard restore ([&] {
+	glBindFramebuffer (GL_DRAW_FRAMEBUFFER, draw);
+	glBindFramebuffer (GL_READ_FRAMEBUFFER, read);
+	glBindTexture (GL_TEXTURE_2D, texture);
+	glBindBuffer (GL_PIXEL_UNPACK_BUFFER, unpack);
+	glColorMaski (0, mask[0], mask[1], mask[2], mask[3]);
+	if (scissor) {
+	    glEnable (GL_SCISSOR_TEST);
+	}
+    });
+    glDisable (GL_SCISSOR_TEST);
+    glColorMaski (0, GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+    glBindBuffer (GL_PIXEL_UNPACK_BUFFER, 0);
     ScopeGuard rollback ([this] {
 	glDeleteTextures (1, &this->m_texture);
 	glDeleteFramebuffers (1, &this->m_framebuffer);
+	m_texture = GL_NONE;
+	m_framebuffer = GL_NONE;
     });
     // create an empty texture so the FBO is transparent
     constexpr GLenum drawBuffers[1] = { GL_COLOR_ATTACHMENT0 };
@@ -23,16 +70,18 @@ CFBO::CFBO (
     // bind the new texture to set settings on it
     glBindTexture (GL_TEXTURE_2D, this->m_texture);
     // give OpenGL an empty image
-    glTexImage2D (GL_TEXTURE_2D, 0, GL_RGBA8, textureWidth, textureHeight, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D (
+	GL_TEXTURE_2D, 0, GL_RGBA8, getTextureWidth (0), getTextureHeight (0), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr
+    );
     // label stuff for debugging
 #if !NDEBUG
     glObjectLabel (GL_TEXTURE, this->m_texture, -1, this->m_name.c_str ());
 #endif /* DEBUG */
     // set filtering parameters, otherwise the texture is not rendered
-    if (flags & TextureFlags_ClampUVs) {
+    if (m_flags & TextureFlags_ClampUVs) {
 	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
 	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    } else if (flags & TextureFlags_ClampUVsBorder) {
+    } else if (m_flags & TextureFlags_ClampUVsBorder) {
 	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_BORDER);
 	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_BORDER);
     } else {
@@ -40,7 +89,7 @@ CFBO::CFBO (
 	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_REPEAT);
     }
 
-    if (flags & TextureFlags_NoInterpolation) {
+    if (m_flags & TextureFlags_NoInterpolation) {
 	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
 	glTexParameteri (GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     } else {
@@ -62,27 +111,9 @@ CFBO::CFBO (
 
     // Layer framebuffers must start transparent. The scene clear color is often opaque,
     // and using it here makes empty layer areas render as solid rectangles.
-    GLfloat previousClearColor[4] = {};
-    glGetFloatv (GL_COLOR_CLEAR_VALUE, previousClearColor);
-    glClearColor (0.0f, 0.0f, 0.0f, 0.0f);
-    glClear (GL_COLOR_BUFFER_BIT);
-    glClearColor (previousClearColor[0], previousClearColor[1], previousClearColor[2], previousClearColor[3]);
+    constexpr GLfloat transparent[4] = {};
+    glClearBufferfv (GL_COLOR, 0, transparent);
 
-    this->m_resolution = { textureWidth, textureHeight, realWidth, realHeight };
-
-    // create the textureframe entries
-    const auto frame = std::make_shared<Frame> ();
-
-    frame->frameNumber = 0;
-    frame->frametime = 0;
-    frame->height1 = textureHeight;
-    frame->height2 = realHeight;
-    frame->width1 = textureWidth;
-    frame->width2 = realWidth;
-    frame->x = 0;
-    frame->y = 0;
-
-    this->m_frames.push_back (frame);
     rollback.cancel ();
 }
 
@@ -100,11 +131,17 @@ TextureFormat CFBO::getFormat () const { return this->m_format; }
 
 uint32_t CFBO::getFlags () const { return this->m_flags; }
 
-GLuint CFBO::getFramebuffer () const { return this->m_framebuffer; }
+GLuint CFBO::getFramebuffer () const {
+    allocate ();
+    return this->m_framebuffer;
+}
 
 GLuint CFBO::getDepthbuffer () const { return this->m_depthbuffer; }
 
-GLuint CFBO::getTextureID (uint32_t imageIndex) const { return this->m_texture; }
+GLuint CFBO::getTextureID (uint32_t imageIndex) const {
+    allocate ();
+    return this->m_texture;
+}
 
 uint32_t CFBO::getTextureWidth (uint32_t imageIndex) const { return this->m_resolution.x; }
 

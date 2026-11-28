@@ -2,7 +2,6 @@
 #include <algorithm>
 #include <cmath>
 #include <glm/common.hpp>
-#include <gmpxx.h>
 #include <limits>
 
 using namespace WallpaperEngine::Render;
@@ -12,8 +11,8 @@ FBOProvider::FBOProvider (const FBOProvider* parent) : m_parent (parent) { }
 
 namespace {
 std::array<uint32_t, 2> scaledExtent (const FBO& base, glm::vec2 size) {
-    if (!std::isfinite (size.x) || !std::isfinite (size.y) || size.x <= 0 || size.y <= 0
-	|| !std::isfinite (base.scale) || base.scale <= 0) {
+    if (!std::isfinite (size.x) || !std::isfinite (size.y) || size.x <= 0 || size.y <= 0 || !std::isfinite (base.scale)
+	|| base.scale <= 0) {
 	throw std::runtime_error ("invalid effect framebuffer size or scale");
     }
     glm::dvec2 extent = glm::dvec2 (size / base.scale);
@@ -41,10 +40,11 @@ std::shared_ptr<CFBO> FBOProvider::create (const FBO& base, uint32_t flags, cons
 
 std::shared_ptr<CFBO> FBOProvider::create (
     const std::string& name, TextureFormat format, uint32_t flags, float scale, glm::vec2 realSize,
-    glm::vec2 textureSize
+    glm::vec2 textureSize, bool deferred
 ) {
     return this->m_fbos[name] = std::make_shared<CFBO> (
-	       name, TextureFormat_ARGB8888, flags, scale, realSize.x, realSize.y, textureSize.x, textureSize.y
+	       name, TextureFormat_ARGB8888, flags, scale, realSize.x, realSize.y, textureSize.x, textureSize.y,
+	       deferred
 	   );
 }
 
@@ -62,4 +62,8 @@ std::shared_ptr<CFBO> FBOProvider::find (const std::string& name) const {
     }
 
     return this->m_parent->find (name);
+}
+
+void FBOProvider::share (const std::string& name, std::shared_ptr<CFBO> framebuffer) {
+    m_fbos[name] = std::move (framebuffer);
 }
