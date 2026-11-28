@@ -36,7 +36,7 @@ use theme_preferences::ThemePreferences;
 use wallpaperengine_app::daemon::playback::settings_directory;
 use wallpaperengine_protocol::{
     Dimensions, OutputId, ProjectSource, PropertyConstraints, PropertyDefinition, PropertyName,
-    PropertyValue, RawProperty, WallpaperSource,
+    PropertyValue, RawProperty, Scaling, WallpaperSource,
 };
 
 const GALLERY_PADDING: f32 = 24.;
@@ -131,6 +131,7 @@ struct Library {
     outputs: Vec<OutputId>,
     output: Option<OutputId>,
     playback_preferences: PlaybackPreferences,
+    preview_scaling: Option<Scaling>,
     login: LoginSetting,
     busy: bool,
     error: Option<String>,
@@ -146,8 +147,11 @@ struct Library {
 }
 
 impl Library {
-    fn apply_playback(&mut self, cx: &mut Context<Self>) {
-        let preferences = self.playback_preferences.clone();
+    fn apply_playback(&mut self, scaling: Option<Scaling>, cx: &mut Context<Self>) {
+        let mut preferences = self.playback_preferences.clone();
+        if let Some(scaling) = scaling {
+            preferences.presentation.scaling = scaling;
+        }
         let selected = self.selected.clone();
         let properties = self.edits.clone();
         let output = self.output.clone();
@@ -278,6 +282,7 @@ impl Library {
             let _ = window.drop_image(image);
         }
         self.selected = Some(project);
+        self.preview_scaling = None;
         self.edits.clear();
         self.properties.clear();
         self.preview(window, cx);
@@ -291,6 +296,7 @@ impl Library {
             let _ = window.drop_image(image);
         }
         self.selected = None;
+        self.preview_scaling = None;
         self.error = None;
         cx.notify();
     }
@@ -798,6 +804,9 @@ impl Library {
     ) -> impl IntoElement + use<> {
         let colors = *cx.global::<MaterialTheme>();
         let image_width = preview_width(width);
+        let selected_scaling = self
+            .preview_scaling
+            .unwrap_or(self.playback_preferences.presentation.scaling);
         let preview = if let Some(image) = self.image.clone() {
             img(image)
                 .size_full()
@@ -877,7 +886,33 @@ impl Library {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(project.title.clone()),
             )
-            .child(displays);
+            .child(displays)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_sm().child("Scaling"))
+                    .child(
+                        div().flex().flex_wrap().gap_1().children(
+                            settings_playback::SCALING_CHOICES
+                                .into_iter()
+                                .enumerate()
+                                .map(|(index, (scaling, label))| {
+                                    let selected = selected_scaling == scaling;
+                                    button(("preview-scaling", index), label)
+                                        .accessibility_label(format!("{label} scaling"))
+                                        .when(selected, |button| button.secondary())
+                                        .toggled(selected)
+                                        .disabled(self.busy)
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.preview_scaling = Some(scaling);
+                                            cx.notify();
+                                        }))
+                                }),
+                        ),
+                    ),
+            );
 
         let label = if self.playback_preferences.mode == DisplayMode::Window {
             "Open wallpaper window"
@@ -890,7 +925,9 @@ impl Library {
             button("apply", label)
                 .primary()
                 .disabled(self.busy)
-                .on_click(cx.listener(|this, _, _, cx| this.apply_playback(cx))),
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.apply_playback(this.preview_scaling, cx);
+                })),
         );
 
         let content = content.when(!self.properties.is_empty(), |content| {

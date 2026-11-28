@@ -343,7 +343,7 @@ impl SettingsDialog {
         }
         if apply {
             self.library
-                .update(cx, |library, cx| library.apply_playback(cx));
+                .update(cx, |library, cx| library.apply_playback(None, cx));
         }
         Ok(())
     }

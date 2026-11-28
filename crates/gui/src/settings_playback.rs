@@ -22,6 +22,13 @@ use crate::{
     settings_dialog::SettingsDialog,
 };
 
+pub(crate) const SCALING_CHOICES: [(Scaling, &str); 4] = [
+    (Scaling::Default, "Default"),
+    (Scaling::Fit, "Fit"),
+    (Scaling::Fill, "Fill"),
+    (Scaling::Stretch, "Stretch"),
+];
+
 #[derive(Clone, Copy)]
 pub(crate) enum PlaybackSection {
     Presentation,
@@ -66,17 +73,7 @@ pub(crate) struct PlaybackControls {
 impl PlaybackControls {
     pub(crate) fn new(draft: &PlaybackPreferences, window: &mut Window, cx: &mut App) -> Self {
         Self {
-            scaling: choice(
-                [
-                    (Scaling::Default, "Default"),
-                    (Scaling::Stretch, "Stretch"),
-                    (Scaling::Fit, "Fit"),
-                    (Scaling::Fill, "Fill"),
-                ],
-                draft.presentation.scaling,
-                window,
-                cx,
-            ),
+            scaling: choice(SCALING_CHOICES, draft.presentation.scaling, window, cx),
             clamp: choice(
                 [
                     (Clamp::Clamp, "Clamp"),
