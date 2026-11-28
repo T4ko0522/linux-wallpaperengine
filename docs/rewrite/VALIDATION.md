@@ -1,6 +1,17 @@
 # Rust rewrite 検証記録
 
-2026-11-26 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
+2026-11-28 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
+
+## P2 — リリース前の追加検証（2026-11-28）
+
+- **Web 撮影と回収**。RTX 4070／隔離 Sway の通常 CLI で Web の 0 ms 撮影を反復すると、上下の検査点が両方白になる試行が32回中4回あった。修正版 CEF ホストを組み込んだ CLI では、RTX 4070 で48回、llvmpipe で16回の全検査点が一致した。実 CEF の関連19試験で、正常終了、親異常終了、応答停止、リサイズ中の回収、初期プロパティと再読込を確認した。回収試験の CPU 予算期待値には画像・プロファイル・PCM の共有領域を含めた。[修正前](../../.cache/rewrite/p2-release-followup/web-red.log) · [修正後](../../.cache/rewrite/p2-release-followup/web-matched.log) · [回収試験](../../.cache/rewrite/p2-release-followup/cef-candidate-protocol.log)
+- **Nix 配置と Video**。既存の Nix ビルド `56b403e` で、報告素材 `3314492008` の 0 ms PNG と 900 ms JPEG を 3840×2160 で保存し、元動画との上下方向と設定状態を確認した。既存の CEF 158.0.6 Nix ホストは ELF の直接依存で `libcef.so` が `libc.so.6` より前にあり、ICU・locale を使って起動・終了した。報告素材 `3005368270`、今回の修正を含む最終 Nix ビルド、#628 の Arch／Mint 配布実行物は未確認。[実素材の撮影](../../.cache/rewrite/p2-release-followup/nix-reported-video.log) · [Nix ホストの起動](../../.cache/rewrite/p2-release-followup/cef-chromium-clean.log)
+- **音声入力と MPRIS**。隔離 PulseAudio の44.1 kHz・ステレオ u8 で録音用に交渉した値は 882／66,150 bytes（10／750 ms）。約59秒の callback 時点の読み取り可能量は中央値・p95・最大とも882 bytesで、音声に応じた Scene の画素変化を確認した。隔離 D-Bus では、存在しないソケットを明示しても利用不可を一度報告し描画を継続した。実 mpv の曲変更・一時停止・再開・終了を SceneScript が反映し、位置問い合わせは約2.001秒間隔だった。12秒間のフレーム提出間隔 p95 はバス不在34.63 ms、mpv 接続時34.65 ms。[録音入力](../../.cache/rewrite/p2-audio-followup/pulse-current-check/summary.json) · [MPRIS](../../.cache/rewrite/p2-audio-followup/scene-4/summary.json)
+- **プレイリストと出力**。隔離 Sway の3出力で独立と span の秒指定による実切替を画素で確認した。部分切断時に `--status` が出力ごとの接続・表示状態を返すよう修正した。残る2出力では切替が続き、部分復帰で既存セッションに合流した。全切断ではセッションを回収し、同名復帰では保存済み割当の先頭項目から再生した。模擬 Wayland v3 の名前解決は通過した。分指定の独立ウィンドウ試験は、隔離 Sway と隔離 niri の両方で初回表示の成功応答を受け取る前に24秒で打ち切った。[仮想出力の切断・復帰](../../.cache/rewrite/p2-release-followup/span-status-green-recheck.log) · [独立ウィンドウ](../../.cache/rewrite/p2-release-followup/niri-window.log)
+- **稼働中の独立↔span 再割当**。隔離 Sway／llvmpipe の3出力で通常 CLI と Scene 壁紙を使い、準備失敗時に旧画素・セッション・保存済み割当を維持することを両方向で確認した。成功時は各出力で中間色の間も旧割当が保存され、フェード完了後に新しい割当が保存された。1出力だけを独立させたときは、残る2出力で元の span の画素とセッションを維持し、その後3出力を再統合できた。複数の `--screen-root` は引数順に個別要求として完了する。再割当中に対象が重なる Stop などの要求は `request_conflict` を返す。[試験](../../tests/rewrite/test_daemon_reassignment.py) · [隔離 Sway の結果](../../.cache/rewrite/p2-reassignment/e2e-reviewed.log)
+- **GPU 予算**。通常 CLI で Scene 再生中に使用中 GPU 予算の上限を1 byteへ下げると、次の Scene の準備が失敗し、旧壁紙の画素と表示・保存済みの割当を維持した。上限を1 GiBへ戻すと同じ Scene への切替が成功した。[予算変更の結果](../../.cache/rewrite/p2-release-followup/budget-current-recheck.log)
+- **Web の提示頻度**。RTX 4070／隔離 Sway の1080p・60 Hz単画面で、動く Canvas を各8秒観測した。設定1・15・24・30 FPSの実提示は1.00・14.87・23.87・29.75 FPSだった。修正版 CEF ホストでの追試は59 FPS設定で57.50・57.87 FPS、60 FPS設定で58.87 FPSだった。追試前には59 FPS設定で46.00 FPSの試行もあり、必須構成でのばらつきは未判定。[設定別の結果](../../.cache/rewrite/p2-release-followup/web-fps/summary.json) · [追試](../../.cache/rewrite/p2-release-followup/web-fps-matched/summary.json)
+- **Scene の10分連続再生**。RTX 4070／隔離 Sway の1080p単画面で、Workshop `3299228616` を30 FPS指定で600秒観測した。実提示は27.87 FPSで、50 msを超えた提示間隔は369件（2.21%）。プロセスの PSS は343.54から389.83 MiBに増え、後半の GPU FB は340〜398 MBだった。停止後にデーモンの消滅を確認した。3画面の物理提示、30 FPS時の提示間隔の合否、PSS 増加の要因は引き続き確認対象とする。[連続再生の結果](../../.cache/rewrite/p2-release-followup/soak-gpu-rerun/summary.json)
 
 ## 動的 Text — 時計の字形更新（2026-11-26）
 
@@ -368,9 +379,17 @@ SceneScript の `Date` とタイマーは生成時からホストのフレーム
 
 GLFW上流の6行の修正をbackportし、Waylandの192 bytes/windowを解消した。Nix評価でdefault／testsのみ修正版を使い、固定比較2系統は元版を維持することを確認した。既存lifecycle実行ファイルへの修正版差替えでは残留が480から288 bytes／2 allocationsへ減ったが、LSanは不合格のままである。今回の実lifecycleのleak-check直前には、生存するFontconfig設定が288 bytesを所有することをGDBで確認し、256＋32 bytesのアドレスが後続のLSan報告と一致した。相対offsetによる所有関係をLSanが追えないことを確認したが、外部資源を明示回収した証拠ではなく、LSan不合格は維持する。観測の限界・証拠・再現手順は[ローカル調査記録](../../.cache/rewrite/p1-wayland-lifetime/RESULTS.md)に保持する。
 
+2026-11-28 に現行の `liblegacy-scene.so` で寿命試験を再検証した。アルバムアート URL を渡してメタデータと画像の両方の通知を発生させ、停止・破棄後に購読、音声入力、Scene の GL オブジェクトがそれぞれ0になることを確認した。非表示の FBO 試験では GLFW のクライアント装飾を無効にした。隔離 Wayland／llvmpipe に接続した ASan／UBSan 計装の試験ホストは、LSan の報告なしで終了した。同じ実行ファイルで装飾を有効にした対照では、Fontconfig の288 bytesが再現した。装飾を使うホストで共有設定を安全に明示回収できる終了順は未確認。[寿命試験](../../.cache/rewrite/p1-fontconfig-followup/scene-wayland-sanitized.log) · [装飾ありの対照](../../.cache/rewrite/p1-fontconfig-followup/scene-wayland-libdecor-control.log)
+
+RTX 4070／NVIDIA 620.73.04 の隔離 Wayland でも8ケースのウォームアップと各16反復が通過した。計装なしの試験ホストの PSS はウォームアップ後の最初の観測から終了直前まで `136,779 → 139,822 KiB`、範囲は `134,918–142,492 KiB`。`nvidia-smi pmon` のプロセス別 FB は19標本で `6–7 MB` だった。描画は非表示 FBO で行い、実デスクトップでの長時間推移は引き続き確認対象とする。[ログ](../../.cache/rewrite/p1-fontconfig-followup/scene-wayland-gpu.log) · [GPU 標本](../../.cache/rewrite/p1-fontconfig-followup/scene-wayland-gpu-pmon.tsv)
+
 専用 hotplug ホストの人工イベント列と実 Wayland の preflight で、期待画素と GL 資源・EGL コンテキストの解放を確認した。[準備試験](../../.cache/rewrite/p1-hotplug-integration/tests.log) · [物理切断の結果](#画面外撮影物理切断互換性の検証2026-11-16)
 
 独立レビューで、ABI のプロパティ入力検証、共通の16進色解析、アルバムアート解除後の描画候補保持を修正した。現在の ABI は GLEW の共有状態に合わせ、同時に生存するセッションを同じ GL コンテキストに限定する。P2 では C++ セッションを同じ描画コンテキストに限定したまま、独立した GL ローダーを使う準備用共有コンテキストと完成済みプログラムの受渡しを追加する。GLEW と準備側の関数・機能判定の干渉を防ぐ。現行 ABI の同一描画コンテキスト制約の撤廃は必須ではない。
+
+### P1 完了判定（2026-11-28）
+
+隔離 Wayland の寿命試験と実 GPU での反復結果を根拠に、C ABI の停止・破棄後の callback と自前資源の回収を確認し、P1 を完了と判定した。装飾ありの Fontconfig の明示回収はフォローアップに移す。実デスクトップでの長時間稼働時の PSS と GPU メモリは、製品の耐久試験で引き続き確認する。[フォローアップと耐久試験](plan/session/TODO.md)
 
 ## P2 — 基盤の実装（2026-11-13）
 
@@ -518,7 +537,7 @@ Videoの入力試験2件、カタログ4件、libmpvの音量・停止と制御�
 
 実機niriのDP-2、HDMI-A-1、90度回転したDP-1で、通常CLIからScene・Video・Webを別々に選択し、Web・Scene・Videoへ切り替えた。独立セッション3件を停止後、同じデーモンで3画面のspanをScene→Video→Webの順に選択した。各spanは1セッションで、4920×1920のキャンバスから各画面の領域を出力した。各切替で3出力へのswap提出を記録し、停止後に試験前のniriレイヤー構成へ戻った。物理提示時刻、画素互換性、実音声はこの試験では測定していない。
 
-独立とspanは同じ描画スレッド、EGL描画コンテキスト、CPU／GPU予算を共有する。稼働中の独立再生からspanへの切替には先に各出力の停止が必要。保存済みspanから一部出力を独立させる操作と、実機hotplugは今回の受け入れに含めていない。通常Nixパッケージ、正式AV・性能と耐久試験は未検証。[ローカル検証ログ](../../.cache/rewrite/p2-multi-output/final-live.log)
+独立とspanは同じ描画スレッド、EGL描画コンテキスト、CPU／GPU予算を共有する。この時点では独立再生からspanへの切替に各出力の停止が必要だった。稼働中の両方向の再割当と部分分割は[後続の検証](#p2--リリース前の追加検証2026-11-28)に記す。この試験時点では実機hotplug、通常Nixパッケージ、正式AV・性能と耐久試験も未検証だった。[ローカル検証ログ](../../.cache/rewrite/p2-multi-output/final-live.log)
 
 ## P3 — 入力基盤（2026-11-13）
 

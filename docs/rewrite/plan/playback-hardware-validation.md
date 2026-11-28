@@ -63,7 +63,8 @@ CEF 158.0.6 の `web_dmabuf_copies_before_return_and_preserves_pixels_after_resi
 ## 修正後の再検証
 
 - **4K Scene**。RTX 4070、NVIDIA 620.73.04、隔離 Sway の3840×2160・60 Hz出力で、同じ素材を各12秒×3回比較した。全試行で上下分割ありの **266 MB** から全寸法の合成で **230 MB** に戻った。実提示は試行ごとに約12〜52 FPSにばらついた。Mesa では既存の画素試験と、予算不足時に旧面を保持してリサイズを再試行する試験が通過した。[リサイズ試験](../../../crates/app/tests/scene_backend.rs)
-- **CEF**。Chromium がフォーク後にスタック保護値を書き換えるため、更新前の値を照合していた Web ホストの `main` に CEF の `NO_STACK_PROTECTOR` を適用した。CEF 158.0.6 でページの読込、子プロセスのアイドル終了、ホストの正常停止を再現し、旧版で2件出た `stack smashing detected` は修正版で0件だった。修正版で DMA-BUF の半透明画素、リサイズ、50%描画の合成と撮影、停止後の予算回収も通過した。[修正](../../../native/web-host/main.cpp) · [回帰試験](../../../tests/web-host/chromium_shutdown_test.py) · [DMA-BUF の試験](../../../crates/app/src/render/scene/web_gpu_tests.rs)
+- **CEF**。Chromium がフォーク後にスタック保護値を書き換えるため、更新前の値を照合していた Web ホストの `main` に CEF の `NO_STACK_PROTECTOR` を適用した。CEF 158.0.6 でページの読込、子プロセスのアイドル終了、ホストの正常停止を再現し、旧版で2件出た `stack smashing detected` は修正版で0件だった。修正版で、共有メモリと DMA-BUF の半透明画素、共有メモリでの描画先再作成、DMA-BUF のリサイズ、50%描画の合成・撮影、停止後の予算回収が通過した。[修正](../../../native/web-host/main.cpp) · [回帰試験](../../../tests/web-host/chromium_shutdown_test.py) · [画素試験](../../../crates/app/src/render/scene/web_gpu_tests.rs)
+- **Scene の互換性**。隔離 Sway・Mesa で Timeline、Text、Particle、Puppet などの fixture 9件が通過した。既存の負荷比較に使った実壁紙の Scene 5本（1377757095、2839639593、2901706564、3400879974、1406075299）は、通常 CLI での適用と0・500 msの撮影が成功した。
 - **再接続と起動**。隔離 PulseAudio の再起動100回で、Scene の録音ストリームが毎回1本に復帰した。隔離 Sway では仮想出力の無効化・再有効化100回で、切断中にセッションが消え、同名復帰時に保存済み壁紙の再生が戻った。保存設定を使い、`--autostart` が無効時に終了し、有効時に割当を復元することも確認した。物理出力と実ログインの受け入れは未実施。
 
 ## 計測素材と記録
