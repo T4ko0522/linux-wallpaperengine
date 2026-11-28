@@ -463,13 +463,22 @@ mod tests {
         std::fs::write(directory.path().join("settings.json"), b"assignments").unwrap();
         std::fs::write(directory.path().join("gui-theme.json"), b"theme").unwrap();
 
-        let mut preferences = PlaybackPreferences::default();
-        preferences.mode = DisplayMode::Window;
-        preferences.window.position = Some(Position { x: -600, y: 12 });
-        preferences.playback.hwdec = HardwareDecoder::NvdecCopy;
-        preferences.playback.fps = FrameRate::new(60).unwrap();
-        preferences.playlist = Some(PlaylistName::new("Rain").unwrap());
-        preferences.audio_processing = Some(true);
+        let defaults = PlaybackPreferences::default();
+        let preferences = PlaybackPreferences {
+            mode: DisplayMode::Window,
+            window: WindowGeometry {
+                position: Some(Position { x: -600, y: 12 }),
+                ..defaults.window
+            },
+            playback: PlaybackOptions {
+                hwdec: HardwareDecoder::NvdecCopy,
+                fps: FrameRate::new(60).unwrap(),
+                ..defaults.playback
+            },
+            playlist: Some(PlaylistName::new("Rain").unwrap()),
+            audio_processing: Some(true),
+            ..defaults
+        };
         preferences.save_to(directory.path()).unwrap();
 
         assert_eq!(

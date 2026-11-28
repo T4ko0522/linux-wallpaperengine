@@ -45,7 +45,9 @@ impl WebRenderScale {
     }
     /// Scale a positive output pixel dimension, rounding upward.
     pub fn scale_dimension(self, dimension: u32) -> u32 {
-        ((u64::from(dimension) * u64::from(self.0) + 99) / 100).max(1) as u32
+        (u64::from(dimension) * u64::from(self.0))
+            .div_ceil(100)
+            .max(1) as u32
     }
 }
 impl TryFrom<u32> for WebRenderScale {

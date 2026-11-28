@@ -163,6 +163,10 @@ impl Asset for Thumbnail {
     type Source = Arc<Self>;
     type Output = std::result::Result<Arc<RenderImage>, ImageCacheError>;
 
+    #[expect(
+        clippy::manual_async_fn,
+        reason = "Asset::load must return a 'static future without capturing the App borrow"
+    )]
     fn load(
         source: Self::Source,
         _: &mut App,

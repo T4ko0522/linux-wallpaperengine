@@ -138,7 +138,7 @@ enum Phase<'a> {
         programs: VideoPrograms,
         cleanup: VideoCleanup,
     },
-    Web(WebSession),
+    Web(Box<WebSession>),
     WebCleanup {
         receipt: PlaybackReceipt,
         gpu_released: bool,
@@ -1727,7 +1727,7 @@ impl<'a> SceneBackend<'a> {
                                         )
                                     })();
                                     match result {
-                                        Ok(web) => Phase::Web(web),
+                                        Ok(web) => Phase::Web(Box::new(web)),
                                         Err(error) => {
                                             self.failed(id, slot, error);
                                             Phase::Cleanup(None)

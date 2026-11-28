@@ -163,7 +163,10 @@ mod tests {
             first.release(&proof);
             assert!(unsafe { proof.is_texture(first_name) });
             assert_eq!(budget.used(), 8);
-            let pixels = shared.texture().view().read_rgba(&proof, &Budget::default())?;
+            let pixels = shared
+                .texture()
+                .view()
+                .read_rgba(&proof, &Budget::default())?;
             assert_eq!(pixels.rgba, red);
             shared.release(&proof);
             assert!(!unsafe { proof.is_texture(first_name) });

@@ -36,9 +36,9 @@ impl NativeFenceApi {
             .ok_or("missing EGL entry point eglDupNativeFenceFDANDROID")?;
         // EGL guarantees the signatures for the resolved extension functions.
         Ok(Self {
-            create: unsafe { std::mem::transmute(create) },
-            destroy: unsafe { std::mem::transmute(destroy) },
-            duplicate: unsafe { std::mem::transmute(duplicate) },
+            create: unsafe { std::mem::transmute::<extern "system" fn(), Create>(create) },
+            destroy: unsafe { std::mem::transmute::<extern "system" fn(), Destroy>(destroy) },
+            duplicate: unsafe { std::mem::transmute::<extern "system" fn(), Duplicate>(duplicate) },
         })
     }
 

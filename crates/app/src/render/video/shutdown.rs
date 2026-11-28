@@ -1,33 +1,3 @@
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn stalled_shutdown_fires_without_waiting_for_the_render_thread() {
-        let (expired, event) = mpsc::channel();
-        let _watch = StopWatchdog::start(Duration::from_millis(10), move || {
-            expired.send(()).unwrap();
-        })
-        .unwrap();
-
-        assert_eq!(event.recv_timeout(Duration::from_secs(2)), Ok(()));
-    }
-
-    #[test]
-    fn completed_shutdown_disarms_the_timeout() {
-        let (expired, event) = mpsc::channel();
-        let watch = StopWatchdog::start(Duration::from_secs(5), move || {
-            expired.send(()).unwrap();
-        })
-        .unwrap();
-        drop(watch);
-
-        // The watchdog releases the sender when it acknowledges cancellation.
-        assert_eq!(
-            event.recv_timeout(Duration::from_secs(2)),
-            Err(mpsc::RecvTimeoutError::Disconnected)
-        );
-    }
-}
 use std::{
     io,
     sync::mpsc::{self, RecvTimeoutError, Sender},
@@ -58,5 +28,36 @@ impl StopWatchdog {
                 }
             })?;
         Ok(Self { _cancel: cancel })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stalled_shutdown_fires_without_waiting_for_the_render_thread() {
+        let (expired, event) = mpsc::channel();
+        let _watch = StopWatchdog::start(Duration::from_millis(10), move || {
+            expired.send(()).unwrap();
+        })
+        .unwrap();
+
+        assert_eq!(event.recv_timeout(Duration::from_secs(2)), Ok(()));
+    }
+
+    #[test]
+    fn completed_shutdown_disarms_the_timeout() {
+        let (expired, event) = mpsc::channel();
+        let watch = StopWatchdog::start(Duration::from_secs(5), move || {
+            expired.send(()).unwrap();
+        })
+        .unwrap();
+        drop(watch);
+
+        // The watchdog releases the sender when it acknowledges cancellation.
+        assert_eq!(
+            event.recv_timeout(Duration::from_secs(2)),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
     }
 }

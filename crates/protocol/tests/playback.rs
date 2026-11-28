@@ -252,11 +252,22 @@ fn web_render_scale_round_trips_and_rejects_out_of_range_values() {
     let mut input = wallpaper();
     input["playback"]["web_render_scale"] = json!(50);
     let decoded = decode(&request(input)).unwrap();
-    let Message::Request { operation: Operation::Select { wallpaper: result, .. }, .. } = decoded.into_message() else { panic!() };
+    let Message::Request {
+        operation: Operation::Select {
+            wallpaper: result, ..
+        },
+        ..
+    } = decoded.into_message()
+    else {
+        panic!()
+    };
     assert_eq!(result.playback.web_render_scale.get(), 50);
     assert_eq!(result.playback.web_render_scale.scale_dimension(1919), 960);
     assert_eq!(result.playback.web_render_scale.scale_dimension(1), 1);
-    assert_eq!(serde_json::to_value(&result).unwrap()["playback"]["web_render_scale"], json!(50));
+    assert_eq!(
+        serde_json::to_value(&result).unwrap()["playback"]["web_render_scale"],
+        json!(50)
+    );
     for invalid in [json!(0), json!(101), json!(1.5), json!(-1)] {
         let mut input = wallpaper();
         input["playback"]["web_render_scale"] = invalid;

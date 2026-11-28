@@ -146,9 +146,9 @@ impl PlaybackFrame {
                 .is_some_and(|base| patch.id().follows(base)),
             FrameUpdate::Mapped(frame) => {
                 !request.direct_upload
-                    || !request
+                    || request
                         .uploaded
-                        .is_some_and(|base| base.generation == frame.id().generation)
+                        .is_none_or(|base| base.generation != frame.id().generation)
             }
         }
     }

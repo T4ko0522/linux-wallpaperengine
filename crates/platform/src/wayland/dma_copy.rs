@@ -89,9 +89,9 @@ impl DmaImport {
             return None;
         }
         Some(Self {
-            create: unsafe { std::mem::transmute(create) },
-            destroy: unsafe { std::mem::transmute(destroy) },
-            bind: unsafe { std::mem::transmute(bind) },
+            create: unsafe { std::mem::transmute::<extern "system" fn(), CreateImage>(create) },
+            destroy: unsafe { std::mem::transmute::<extern "system" fn(), DestroyImage>(destroy) },
+            bind: unsafe { std::mem::transmute::<extern "system" fn(), BindImage>(bind) },
             formats,
             native_fence: advertised
                 .split_ascii_whitespace()

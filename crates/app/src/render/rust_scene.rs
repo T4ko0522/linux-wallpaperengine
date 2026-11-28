@@ -1573,9 +1573,7 @@ impl RustScene {
                         }
                     }
                     let texture_for = |input| match input {
-                        TextureInput::Asset(index) => {
-                            self.textures[image.assets[index]].texture()
-                        }
+                        TextureInput::Asset(index) => self.textures[image.assets[index]].texture(),
                         TextureInput::Layer(index) => {
                             self.layers[image.layer_start + index].texture()
                         }

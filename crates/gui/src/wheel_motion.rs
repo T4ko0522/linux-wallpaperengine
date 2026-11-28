@@ -19,7 +19,7 @@ impl WheelMotion {
         if delta == 0. || !delta.is_finite() {
             return;
         }
-        let max = max.max(0.).min(f32::MAX);
+        let max = max.clamp(0., f32::MAX).max(0.); // Treat NaN bounds as zero.
         let current = current.max(0.).min(max);
         let same_direction = self
             .animation
@@ -39,7 +39,7 @@ impl WheelMotion {
 
     pub(crate) fn advance(&mut self, max: f32, now: Instant) -> Option<f32> {
         let motion = self.animation?;
-        let max = max.max(0.).min(f32::MAX);
+        let max = max.clamp(0., f32::MAX).max(0.); // Treat NaN bounds as zero.
         let start = motion.from.min(max);
         let target = motion.target.min(max);
         let elapsed = now.saturating_duration_since(motion.started);
@@ -164,5 +164,16 @@ mod tests {
             scroll.advance(f32::INFINITY, start + Duration::from_millis(150)),
             Some(f32::MAX)
         );
+    }
+
+    #[test]
+    fn nan_bounds_are_treated_as_zero() {
+        let start = Instant::now();
+        let mut scroll = WheelMotion::default();
+        scroll.retarget(50., 10., f32::NAN, start);
+        assert!(!scroll.is_active());
+        scroll.retarget(0., 50., 100., start);
+        assert_eq!(scroll.advance(f32::NAN, start), Some(0.));
+        assert!(!scroll.is_active());
     }
 }
