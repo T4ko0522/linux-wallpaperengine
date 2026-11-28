@@ -411,7 +411,10 @@ impl RenderWorker {
             };
             match event {
                 BackendEvent::OwnerLost => return self.owner_lost(),
-                BackendEvent::Released { session } => self.live.retain(|id| *id != session),
+                BackendEvent::Released { session } => {
+                    self.live.retain(|id| *id != session);
+                    reclaim_unused_memory();
+                }
                 _ => {}
             }
             self.pending = Some(event);
@@ -469,6 +472,45 @@ impl RenderWorker {
     }
 }
 
+// Native and Rust allocations share glibc arenas. Returning a session's
+// allocations can otherwise leave tens of MiB resident after playback stops.
+// The render thread only signals this process-wide, bounded worker.
+fn reclaim_unused_memory() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        use std::sync::OnceLock;
+        use std::time::Instant;
+
+        static REQUESTS: OnceLock<Option<mpsc::SyncSender<()>>> = OnceLock::new();
+        let sender = REQUESTS.get_or_init(|| {
+            let (send, requests) = mpsc::sync_channel(1);
+            thread::Builder::new()
+                .name("heap-reclaim".into())
+                .spawn(move || {
+                    let mut next = Instant::now() + Duration::from_millis(250);
+                    while requests.recv().is_ok() {
+                        while let Some(remaining) = next.checked_duration_since(Instant::now()) {
+                            match requests.recv_timeout(remaining) {
+                                Ok(()) => {}
+                                Err(mpsc::RecvTimeoutError::Timeout) => break,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                            }
+                        }
+                        // No application locks or native owners cross into this worker.
+                        // malloc_trim returns only free pages and preserves live objects.
+                        unsafe { libc::malloc_trim(0) };
+                        next = Instant::now() + Duration::from_secs(5);
+                    }
+                })
+                .ok()
+                .map(|_| send)
+        });
+        if let Some(sender) = sender {
+            let _ = sender.try_send(());
+        }
+    }
+}
+
 impl Drop for RenderWorker {
     fn drop(&mut self) {
         if thread::panicking()
@@ -507,6 +549,84 @@ mod tests {
             self.remaining = self.remaining.checked_sub(1)?;
             Some(BackendEvent::OutputsReconnected)
         }
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn released_session_returns_unused_heap_pages() {
+        const CHILD: &str = "LWE_TEST_HEAP_RECLAIM_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "daemon::threaded_backend::tests::released_session_returns_unused_heap_pages",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            return;
+        }
+        fn anonymous_kib() -> usize {
+            std::fs::read_to_string("/proc/self/status")
+                .unwrap()
+                .lines()
+                .find_map(|line| line.strip_prefix("RssAnon:"))
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap()
+                .parse()
+                .unwrap()
+        }
+        struct Released(bool);
+        impl Backend for Released {
+            fn supports(&self, _: &Operation) -> bool {
+                true
+            }
+            fn command(&mut self, _: BackendCommand) {}
+            fn tick(&mut self) {}
+            fn poll(&mut self) -> Option<BackendEvent> {
+                std::mem::take(&mut self.0).then_some(BackendEvent::Released {
+                    session: wallpaperengine_runtime::session::SessionLease::allocate()
+                        .unwrap()
+                        .id(),
+                })
+            }
+        }
+        // Isolate allocator policy in this subprocess and retain a tail allocation
+        // so free cannot immediately return the large arena allocation itself.
+        let (allocation, tail) = unsafe {
+            assert_ne!(libc::mallopt(libc::M_MMAP_THRESHOLD, 64 << 20), 0);
+            assert_ne!(libc::mallopt(libc::M_TRIM_THRESHOLD, 64 << 20), 0);
+            let allocation = libc::malloc(32 << 20);
+            assert!(!allocation.is_null());
+            libc::memset(allocation, 0x42, 32 << 20);
+            let tail = libc::malloc(4096);
+            assert!(!tail.is_null());
+            std::hint::black_box((allocation, tail))
+        };
+        let resident = anonymous_kib();
+        unsafe { libc::free(allocation) };
+        assert!(anonymous_kib() > resident.saturating_sub(8 * 1024));
+        let (mut control, mut worker) = ThreadedBackend::pair(|_| true, Arc::new(|| {}));
+        assert!(worker.step(&mut Released(true)));
+        assert!(matches!(
+            control.poll(),
+            Some(BackendEvent::Released { .. })
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while anonymous_kib() > resident.saturating_sub(24 * 1024) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "released pages remain resident"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        unsafe { libc::free(tail) };
+        let _receipt = control.shutdown();
+        assert!(!worker.step(&mut Released(false)));
     }
 
     #[test]
