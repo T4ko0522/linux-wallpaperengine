@@ -1696,6 +1696,7 @@ impl<'a> SceneBackend<'a> {
                                             }
                                         }
                                         config.properties = properties.initial();
+                                        config.property_assets = properties.property_assets();
                                         config.entry = entry;
                                         config.fps = slot.wallpaper.playback.fps.get() as i32;
                                         let audio = if slot.wallpaper.playback.audio_enabled {

@@ -159,12 +159,9 @@ impl Cursor {
 fn project_path(project: &ProjectSource) -> io::Result<FilePath> {
     let path = match project {
         ProjectSource::Path { path } => Path::new(path.as_str()).to_owned(),
-        ProjectSource::Workshop { id } => SteamDiscovery::new(
-            std::env::var_os("HOME")
-                .ok_or_else(|| invalid("HOME is required for Steam discovery"))?,
-            std::env::current_exe()?,
-        )?
-        .workshop_directory(id.as_str())?,
+        ProjectSource::Workshop { id } => {
+            SteamDiscovery::from_environment()?.workshop_directory(id.as_str())?
+        }
     };
     if !path.is_absolute() {
         return Err(invalid("playlist initial project path must be absolute"));

@@ -21,6 +21,137 @@ fn config() -> SessionConfig {
     config.properties = json!({"fixturetoggle":{"value":true}});
     config
 }
+
+#[test]
+#[ignore = "requires the dedicated CEF host"]
+fn preset_file_and_directory_are_available_through_scoped_urls() {
+    let directory = std::env::temp_dir().join(format!("web-preset-assets-{}", std::process::id()));
+    let root = directory.join("wallpaper");
+    let preset = directory.join("preset");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(preset.join("images")).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(directory);
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(preset.join("logo a.png"), png.get_ref()).unwrap();
+    std::fs::write(preset.join("images/background.png"), png.get_ref()).unwrap();
+    std::os::unix::fs::symlink("images", preset.join("alias")).unwrap();
+    std::fs::write(preset.join("private.txt"), "private").unwrap();
+    std::fs::write(preset.join("private.png"), png.get_ref()).unwrap();
+    let html = r#"
+        <body style="background:rgb(255,0,0)"><div id="background" style="position:absolute;left:0;top:0;width:50%;height:100%"></div>
+        <script>
+        window.wallpaperPropertyListener = { async applyUserProperties(p) {
+            const load = src => new Promise(resolve => {
+                const image = new Image(); image.onload = () => resolve(true);
+                image.onerror = () => resolve(false); image.src = src;
+            });
+            const logo = await load('file:///' + p.logo.value);
+            const background = await load('file:///' + p.background.value + '/background.png');
+            document.getElementById('background').style.backgroundImage = 'url("file:///' + p.background.value + '/background.png")';
+            const privateFile = await fetch('file:///__lwe_property/0/private.txt')
+                .then(response => response.ok, () => false);
+            const absolute = await load(__OUTSIDE_URL__);
+            const alias = await load('file:///' + p.alias.value + '/background.png');
+            const missing = await load('file:///' + p.missing.value);
+            const otherOrigin = await new Promise(resolve => {
+                addEventListener('message', event => resolve(event.data), {once:true});
+                const frame = document.createElement('iframe');
+                frame.src = 'data:text/html,' + encodeURIComponent('<script>function load(u){return new Promise(r=>{let i=new Image();i.onload=()=>r(true);i.onerror=()=>r(false);i.src=u})}Promise.all([load("file:///' + p.logo.value + '"),load("wp://root/' + p.logo.value + '")]).then(v=>parent.postMessage(v.some(Boolean),"*"));<\/script>');
+                document.body.appendChild(frame);
+            });
+            if (logo && background && !privateFile && !absolute && !alias && !missing && !otherOrigin) document.body.style.background = 'rgb(80,160,40)';
+        }};
+        </script></body>
+    "#;
+    let outside_url = format!("file://{}", preset.join("private.png").display());
+    let html = html.replace(
+        "__OUTSIDE_URL__",
+        &serde_json::to_string(&outside_url).unwrap(),
+    );
+    std::fs::write(root.join("index.html"), html).unwrap();
+    let mut cfg = config();
+    cfg.root = root;
+    cfg.properties = json!({
+        "logo": {"value":"__lwe_property/0/logo%20a.png"},
+        "background": {"value":"__lwe_property/1"},
+        "alias": {"value":"__lwe_property/2"},
+        "missing": {"value":"__lwe_property/3/missing.png"}
+    });
+    cfg.property_assets = vec![
+        web::PropertyAsset {
+            root: preset.clone(),
+            relative: "logo a.png".into(),
+            directory: false,
+        },
+        web::PropertyAsset {
+            root: preset.clone(),
+            relative: "images".into(),
+            directory: true,
+        },
+        web::PropertyAsset {
+            root: preset.clone(),
+            relative: "alias".into(),
+            directory: true,
+        },
+        web::PropertyAsset {
+            root: preset,
+            relative: "missing.png".into(),
+            directory: false,
+        },
+    ];
+    let mut session = Session::spawn(cfg, SharedBudget::default()).unwrap();
+    let frame = wait_frame(&mut session, [40, 160, 80, 255]);
+    let size = frame.extent();
+    let offset = ((size.height() / 2 * size.width() + size.width() / 4) * 4) as usize;
+    assert_eq!(&frame.pixels()[offset..offset + 4], &[0, 0, 255, 255]);
+    drop(frame);
+    assert_eq!(stop(&mut session).reason, StopReason::Graceful);
+}
+
+#[test]
+#[ignore = "requires the dedicated CEF host"]
+fn ordinary_web_assets_keep_the_property_prefix_without_mounts() {
+    let root = std::env::temp_dir().join(format!("web-property-prefix-{}", std::process::id()));
+    std::fs::create_dir_all(root.join("__lwe_property")).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(1, 1, image::Rgba([255, 0, 0, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    std::fs::write(root.join("__lwe_property/image.png"), png.into_inner()).unwrap();
+    std::fs::write(
+        root.join("index.html"),
+        r#"
+        <body style="background:red"><script>
+        const image = new Image();
+        image.onload = () => document.body.style.background = 'rgb(80,160,40)';
+        image.src = 'wp://root/__lwe_property/image.png';
+        </script></body>
+    "#,
+    )
+    .unwrap();
+    let mut cfg = config();
+    cfg.root = root;
+    cfg.properties = json!({});
+    let mut session = Session::spawn(cfg, SharedBudget::default()).unwrap();
+    drop(wait_frame(&mut session, [40, 160, 80, 255]));
+    assert_eq!(stop(&mut session).reason, StopReason::Graceful);
+}
 fn wait_frame(session: &mut Session, color: [u8; 4]) -> Frame {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {

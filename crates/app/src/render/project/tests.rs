@@ -691,3 +691,50 @@ fn disabled_scene_features_use_native_render_settings() {
     let project = wait_for(|| ticket.poll()).unwrap();
     assert!(matches!(project.kind, LoadedKind::Scene { .. }));
 }
+
+#[test]
+fn scene_preset_prepares_inherited_properties_and_preserves_explicit_override() {
+    let home = Fixture::new("scene", "unused.json");
+    let workshop = home
+        .0
+        .join(".local/share/Steam/steamapps/workshop/content/431960");
+    let base = workshop.join("100");
+    let preset = workshop.join("200");
+    fs::create_dir_all(&base).unwrap();
+    fs::create_dir_all(&preset).unwrap();
+    fs::write(base.join("project.json"), r#"{"type":"scene","title":"base","file":"scene.json","general":{"properties":{"enabled":{"type":"bool","value":false}}}}"#).unwrap();
+    fs::write(
+        base.join("scene.json"),
+        r#"{"camera":{"center":"0 0 0","eye":"0 0 1","up":"0 1 0"},"general":{},"objects":[]}"#,
+    )
+    .unwrap();
+    fs::write(
+        preset.join("project.json"),
+        r#"{"dependency":"100","title":"preset","preset":{"enabled":true}}"#,
+    )
+    .unwrap();
+    let discovery = crate::discovery::SteamDiscovery::new(&home.0, home.0.join("app")).unwrap();
+    let budget = Budget::default();
+    let cancel = AtomicBool::new(false);
+    let classified = classify_with_discovery(
+        preset,
+        vec![raw_property("enabled", "false")],
+        &budget,
+        &cancel,
+        None,
+        Some(&discovery),
+    )
+    .unwrap();
+    let project = classified
+        .prepare(&base, 3, &budget, &cancel, false)
+        .unwrap();
+    assert_eq!(project.root, base.canonicalize().unwrap());
+    assert_eq!(
+        project.scene_properties[0].kind,
+        PropertyKind::Boolean(true)
+    );
+    let LoadedKind::Scene { properties, .. } = project.kind else {
+        panic!("expected Scene project");
+    };
+    assert_eq!(properties, [raw_property("enabled", "false")]);
+}

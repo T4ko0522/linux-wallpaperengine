@@ -10,6 +10,7 @@
 #include "include/cef_client.h"
 #include "include/cef_devtools_message_observer.h"
 #include "include/cef_parser.h"
+#include "include/cef_origin_whitelist.h"
 #include "include/cef_permission_handler.h"
 #include "include/cef_render_process_handler.h"
 #include "include/cef_resource_handler.h"
@@ -154,10 +155,11 @@ std::string string (const Json& value, const char* key, size_t limit = 4096) {
     return text;
 }
 // Decode only the URL path; AssetRoot opens it beneath its retained directory FD.
-std::string asset_path (const std::string& url) {
+std::string asset_path (const std::string& url, bool fileScheme = false) {
     CefURLParts parts;
-    if (!CefParseURL (url, parts) || CefString (&parts.scheme).ToString () != "wp"
-	|| CefString (&parts.host).ToString () != "root") {
+    if (!CefParseURL (url, parts)
+	|| CefString (&parts.scheme).ToString () != (fileScheme ? "file" : "wp")
+	|| CefString (&parts.host).ToString () != (fileScheme ? "" : "root")) {
 	throw std::runtime_error ("invalid wallpaper URL");
     }
     auto path = CefURIDecode (
@@ -171,6 +173,22 @@ std::string asset_path (const std::string& url) {
 	throw std::runtime_error ("invalid asset path");
     }
     return path.substr (1);
+}
+bool valid_property_path (std::string_view path) {
+    if (path.empty () || path.front () == '/' || path.find ('\0') != path.npos) {
+	return false;
+    }
+    for (;;) {
+	const auto slash = path.find ('/');
+	const auto part = path.substr (0, slash);
+	if (part.empty () || part == "." || part == "..") {
+	    return false;
+	}
+	if (slash == path.npos) {
+	    return true;
+	}
+	path.remove_prefix (slash + 1);
+    }
 }
 class Resource final : public CefResourceHandler {
 public:
@@ -223,11 +241,48 @@ private:
 };
 class Factory final : public CefSchemeHandlerFactory {
 public:
-    explicit Factory (std::shared_ptr<web_host::AssetRoot> root) : root_ (std::move (root)) { }
+    struct PropertyAsset {
+	std::shared_ptr<web_host::AssetRoot> root;
+	std::shared_ptr<web_host::AssetFile> file;
+	std::string name;
+    };
+    Factory (std::shared_ptr<web_host::AssetRoot> root, std::vector<PropertyAsset> assets, bool fileScheme = false) :
+	root_ (std::move (root)), assets_ (std::move (assets)), fileScheme_ (fileScheme) { }
     CefRefPtr<CefResourceHandler>
-    Create (CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString&, CefRefPtr<CefRequest> request) override {
+    Create (CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> frame, const CefString&, CefRefPtr<CefRequest> request) override {
 	try {
-	    auto path = asset_path (request->GetURL ());
+	    if (fileScheme_ && (!frame || !frame->GetURL ().ToString ().starts_with ("wp://root/"))) {
+		throw std::runtime_error ("invalid property asset origin");
+	    }
+	    auto path = asset_path (request->GetURL (), fileScheme_);
+	    constexpr std::string_view prefix = "__lwe_property/";
+	    if (!assets_.empty () && path.starts_with (prefix)) {
+		if (!frame || !frame->GetURL ().ToString ().starts_with ("wp://root/")) {
+		    throw std::runtime_error ("invalid property asset origin");
+		}
+		for (size_t index = 0; index < assets_.size (); ++index) {
+		    const auto mount = std::string (prefix) + std::to_string (index) + "/";
+		    if (!path.starts_with (mount)) {
+			continue;
+		    }
+		    const auto relative = path.substr (mount.size ());
+		    const auto& asset = assets_[index];
+		    if (asset.file) {
+			if (relative != asset.name) {
+			    throw std::runtime_error ("unavailable property asset");
+			}
+			return new Resource (asset.file->duplicate (), relative);
+		    }
+		    if (!asset.root) {
+			throw std::runtime_error ("unavailable property asset");
+		    }
+		    return new Resource (asset.root->open (relative), relative);
+		}
+		throw std::runtime_error ("unknown property asset");
+	    }
+	    if (fileScheme_) {
+		throw std::runtime_error ("unavailable file URL");
+	    }
 	    return new Resource (root_->open (path), path);
 	} catch (const std::exception&) {
 	    return new Resource ();
@@ -236,6 +291,8 @@ public:
 
 private:
     std::shared_ptr<web_host::AssetRoot> root_;
+    std::vector<PropertyAsset> assets_;
+    bool fileScheme_;
     IMPLEMENT_REFCOUNTING (Factory);
 };
 class App final : public CefApp, public CefRenderProcessHandler {
@@ -711,6 +768,34 @@ int worker (int argc, char** argv) {
     );
     channel.closePcmFd ();
     auto root = std::make_shared<web_host::AssetRoot> (string (*init, "root"));
+    std::vector<Factory::PropertyAsset> propertyAssets;
+    if (init->contains ("property_assets")) {
+	const auto& assets = (*init)["property_assets"];
+	if (!assets.is_array ()) {
+	    throw std::runtime_error ("invalid property assets");
+	}
+	for (const auto& asset : assets) {
+	    if (!asset.is_object () || !asset.contains ("directory") || !asset["directory"].is_boolean ()) {
+		throw std::runtime_error ("invalid property asset");
+	    }
+	    const fs::path rootPath = string (asset, "root");
+	    const auto relative = string (asset, "relative");
+	    if (!rootPath.is_absolute () || !valid_property_path (relative)) {
+		throw std::runtime_error ("invalid property asset path");
+	    }
+	    try {
+		if (asset["directory"].get<bool> ()) {
+		    propertyAssets.push_back ({ std::make_shared<web_host::AssetRoot> (rootPath, relative), {}, {} });
+		} else {
+		    web_host::AssetRoot source (rootPath, web_host::AssetRoot::RootPolicy::NoSymlinks);
+		    auto file = std::make_shared<web_host::AssetFile> (source.open (relative, true));
+		    propertyAssets.push_back ({ {}, std::move (file), fs::path (relative).filename ().string () });
+		}
+	    } catch (const std::exception&) {
+		propertyAssets.push_back ({ {}, {}, {} });
+	    }
+	}
+    }
     auto entry = string (*init, "entry");
     if (entry.empty () || entry.front () == '/' || entry.find ("://") != std::string::npos) {
 	throw std::runtime_error ("invalid entry");
@@ -732,7 +817,15 @@ int worker (int argc, char** argv) {
 	throw std::runtime_error ("CEF initialize failed");
     }
     auto context = CefRequestContext::CreateContext (CefRequestContextSettings (), nullptr);
-    context->RegisterSchemeHandlerFactory ("wp", "root", new Factory (root));
+    if (!context->RegisterSchemeHandlerFactory ("wp", "root", new Factory (root, propertyAssets))) {
+	throw std::runtime_error ("cannot register wallpaper scheme");
+    }
+    if (!propertyAssets.empty ()) {
+	if (!context->RegisterSchemeHandlerFactory ("file", "", new Factory (root, propertyAssets, true))
+	    || !CefAddCrossOriginWhitelistEntry ("wp://root", "file", "", false)) {
+	    throw std::runtime_error ("cannot register property asset scheme");
+	}
+    }
     CefRefPtr<Client> client = new Client (images.get (), dma.get (), channel, pcm, width, height, (*init)["properties"], fps);
     CefWindowInfo window;
     window.SetAsWindowless (0);

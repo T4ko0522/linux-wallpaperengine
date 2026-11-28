@@ -19,7 +19,8 @@ pub use image::{
     SharedBudget,
 };
 pub use session::{
-    Session, SessionConfig, SessionStartProgress, SessionStartReceipt, Shutdown, StopReason,
+    PropertyAsset, Session, SessionConfig, SessionStartProgress, SessionStartReceipt, Shutdown,
+    StopReason,
 };
 
 mod artwork;

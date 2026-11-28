@@ -5,6 +5,126 @@ use support::TempDir;
 use wallpaperengine_app::{discovery::SteamDiscovery, playlist::*};
 
 #[test]
+fn steam_discovers_app_and_workshop_in_separate_library_folders() {
+    let temp = TempDir::new();
+    let app = temp.dir("external-app/steamapps/common/wallpaper_engine/assets");
+    let item = temp.dir("external-workshop/steamapps/workshop/content/431960/123");
+    fs::write(item.join("project.json"), "{}").unwrap();
+    let steamapps = temp.dir(".steam/steam/steamapps");
+    fs::write(
+        steamapps.join("libraryfolders.vdf"),
+        format!(
+            "\"libraryfolders\" {{ \"1\" {{ \"path\" \"{}\" \"apps\" {{ \"431960\" \"1\" }} }} \"2\" {{ \"path\" \"{}\" }} }}",
+            temp.0.join("external-app").display(),
+            temp.0.join("external-workshop").display()
+        ),
+    )
+    .unwrap();
+    let discovery = SteamDiscovery::new(&temp.0, temp.0.join("bin/app")).unwrap();
+    assert_eq!(discovery.assets_directory(None), app);
+    assert_eq!(discovery.app_directory().unwrap(), app.parent().unwrap());
+    assert_eq!(discovery.workshop_directory("123").unwrap(), item);
+    assert_eq!(discovery.workshop_projects().collect::<Vec<_>>(), [item]);
+}
+
+#[test]
+fn steam_reads_old_library_lists_and_ignores_invalid_and_duplicate_entries() {
+    let temp = TempDir::new();
+    let external = temp.dir("external/steamapps/workshop/content/431960/456");
+    fs::write(external.join("project.json"), "{}").unwrap();
+    let app = temp.dir(".steam/steam/steamapps/common/wallpaper_engine/assets");
+    let standard = temp.dir(".local/share/Steam/steamapps/workshop/content/431960/456");
+    fs::write(standard.join("project.json"), "{}").unwrap();
+    let steamapps = temp.dir(".steam/steam/steamapps");
+    fs::write(
+        steamapps.join("libraryfolders.vdf"),
+        "\"libraryfolders\" { broken",
+    )
+    .unwrap();
+    let config = temp.dir(".steam/steam/config");
+    fs::write(config.join("libraryfolders.vdf"), format!(
+        "// older format\n\"LibraryFolders\" {{ \"1\" \"{}\" \"2\" \"{}\" \"3\" \"relative\" }}",
+        temp.0.join("external").display(), temp.0.join("external").display()
+    )).unwrap();
+    let discovery = SteamDiscovery::new(&temp.0, temp.0.join("app")).unwrap();
+    assert_eq!(discovery.assets_directory(None), app);
+    assert_eq!(discovery.workshop_directory("456").unwrap(), standard);
+    assert_eq!(
+        discovery.workshop_projects().collect::<Vec<_>>(),
+        [standard, external]
+    );
+}
+
+#[test]
+fn steam_prefers_first_extra_library_and_decodes_escaped_paths() {
+    let temp = TempDir::new();
+    let first = temp.dir("disk \\\"one/steamapps/common/wallpaper_engine/assets");
+    temp.dir("disk-two/steamapps/common/wallpaper_engine/assets");
+    let config = temp.dir(".local/share/Steam/config");
+    let escaped = temp
+        .0
+        .join("disk \\\"one")
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    fs::write(
+        config.join("libraryfolders.vdf"),
+        format!(
+            "\"libraryfolders\" {{ \"1\" {{ \"path\" \"{escaped}\" }} \"2\" \"{}\" }}",
+            temp.0.join("disk-two").display()
+        ),
+    )
+    .unwrap();
+    let discovery = SteamDiscovery::new(&temp.0, temp.0.join("bin/app")).unwrap();
+    assert_eq!(discovery.assets_directory(None), first);
+}
+
+#[test]
+fn steam_explicit_directories_override_app_and_workshop_independently() {
+    let temp = TempDir::new();
+    let app = temp.dir("custom-app");
+    let workshop = temp.dir("custom-workshop");
+    let item = temp.dir("custom-workshop/123");
+    fs::write(item.join("project.json"), "{}").unwrap();
+    temp.dir(".steam/steam/steamapps/common/wallpaper_engine/assets");
+    temp.dir(".local/share/Steam/steamapps/workshop/content/431960/123");
+    let discovery = SteamDiscovery::new(&temp.0, temp.0.join("bin/app"))
+        .unwrap()
+        .with_directories(Some(app.clone()), Some(workshop));
+    assert_eq!(discovery.app_directory().unwrap(), app);
+    assert_eq!(discovery.config_path().unwrap(), app.join("config.json"));
+    assert_eq!(discovery.assets_directory(None), app.join("assets"));
+    assert_eq!(
+        discovery.assets_directory(Some(Path::new("/explicit"))),
+        Path::new("/explicit")
+    );
+    assert_eq!(discovery.workshop_directory("123").unwrap(), item);
+    assert_eq!(discovery.workshop_projects().collect::<Vec<_>>(), [item]);
+    assert_eq!(
+        discovery.workshop_directory("missing").unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+
+    let app_only = SteamDiscovery::new(&temp.0, temp.0.join("bin/app"))
+        .unwrap()
+        .with_directories(Some(app), None);
+    assert_eq!(
+        app_only.workshop_directory("123").unwrap(),
+        temp.0
+            .join(".local/share/Steam/steamapps/workshop/content/431960/123")
+    );
+    let workshop_only = SteamDiscovery::new(&temp.0, temp.0.join("bin/app"))
+        .unwrap()
+        .with_directories(None, Some(temp.0.join("custom-workshop")));
+    assert_eq!(
+        workshop_only.assets_directory(None),
+        temp.0
+            .join(".steam/steam/steamapps/common/wallpaper_engine/assets")
+    );
+}
+
+#[test]
 fn steam_app_and_workshop_have_distinct_priorities_and_assets_fallback() {
     let temp = TempDir::new();
     let discovery = SteamDiscovery::new(&temp.0, temp.0.join("bin/app")).unwrap();

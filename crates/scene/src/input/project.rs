@@ -35,6 +35,50 @@ impl RawProject {
     pub fn as_json(&self) -> &Value {
         &self.0
     }
+    /// Returns the Workshop dependency declared by a preset.
+    pub fn dependency(&self) -> Result<Option<&str>, ParseError> {
+        match self.0.get("dependency") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(id)) if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) => {
+                Ok(Some(id))
+            }
+            _ => Err(invalid()),
+        }
+    }
+
+    /// Apply a preset over a fully resolved project, preserving property definitions.
+    pub fn apply_preset(&mut self, preset: &RawProject) -> Result<Vec<String>, ParseError> {
+        let preset = preset.0.as_object().ok_or_else(invalid)?;
+        let project = self.0.as_object_mut().ok_or_else(invalid)?;
+        for key in ["title", "preview", "workshopid"] {
+            if let Some(value) = preset.get(key) {
+                project.insert(key.to_owned(), value.clone());
+            }
+        }
+        let Some(values) = preset.get("preset").filter(|value| !value.is_null()) else {
+            return Ok(Vec::new());
+        };
+        let values = values.as_object().ok_or_else(invalid)?;
+        let Some(properties) = project
+            .get_mut("general")
+            .and_then(Value::as_object_mut)
+            .and_then(|general| general.get_mut("properties"))
+            .and_then(Value::as_object_mut)
+        else {
+            return Ok(Vec::new());
+        };
+        let mut applied = Vec::new();
+        for (name, value) in values {
+            if value.is_null() {
+                continue;
+            }
+            if let Some(property) = properties.get_mut(name).and_then(Value::as_object_mut) {
+                property.insert("value".to_owned(), value.clone());
+                applied.push(name.clone());
+            }
+        }
+        Ok(applied)
+    }
     pub fn validate(self) -> Result<ProjectMetadata, ParseError> {
         let mut data = object(self.0)?;
         let kind = match string(required(&mut data, "type")?)?

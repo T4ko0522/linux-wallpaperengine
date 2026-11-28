@@ -17,6 +17,7 @@ public:
 
     int64_t size () const noexcept { return size_; }
     int read (void* buffer, int count);
+    AssetFile duplicate () const;
 
 private:
     friend class AssetRoot;
@@ -29,12 +30,15 @@ private:
 
 class AssetRoot {
 public:
+    enum class RootPolicy { NoSymlinks };
     explicit AssetRoot (const std::filesystem::path& root);
+    AssetRoot (const std::filesystem::path& root, RootPolicy policy);
+    AssetRoot (const std::filesystem::path& root, const std::string& directory);
     AssetRoot (const AssetRoot&) = delete;
     AssetRoot& operator= (const AssetRoot&) = delete;
     ~AssetRoot ();
 
-    AssetFile open (const std::string& relativePath) const;
+    AssetFile open (const std::string& relativePath, bool noSymlinks = false) const;
 
 private:
     int fd_;

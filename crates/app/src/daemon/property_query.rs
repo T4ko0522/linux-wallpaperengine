@@ -1,8 +1,10 @@
 //! Bounded metadata work, independent of sockets and rendering/settings execution.
 use super::{Clock, Execution};
-use crate::discovery::SteamDiscovery;
+use crate::{discovery::SteamDiscovery, project_source};
 use std::{
+    collections::BTreeSet,
     io,
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -13,7 +15,7 @@ use std::{
 use wallpaperengine_protocol::*;
 use wallpaperengine_runtime::{CancelStatus, CompletionToken, Dispatch, Ledger, Phase, StateHub};
 use wallpaperengine_scene::input::{
-    self, AssetName, DirectoryAssets, InputLimits, RawProject, ReadBudget,
+    self, AssetName, DirectoryAssets, InputLimits, ProjectMetadata, RawProject, ReadBudget,
 };
 const CAPACITY: usize = 8;
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -446,23 +448,84 @@ fn query_paths(
     Ok((root, common_path))
 }
 
+struct QueryProject {
+    root: PathBuf,
+    assets: PathBuf,
+    metadata: ProjectMetadata,
+    preset_properties: BTreeSet<String>,
+}
+
+fn query_project(
+    query: &ProjectQuery,
+    discovery: Option<&SteamDiscovery>,
+    executable: &std::path::Path,
+    cancel: &AtomicBool,
+) -> Result<QueryProject, ProtocolError> {
+    let mut budget = ReadBudget::new(4 * MAX_BODY_BYTES as u64, cancel);
+    budget.checkpoint(0).map_err(input_error)?;
+    let (root, assets) = query_paths(query, discovery, executable)?;
+    let mut project_mount = Mount::open(&root, &mut budget).map_err(input_error)?;
+    let mut common = Mount::open(&assets, &mut budget).map_err(input_error)?;
+    let name = AssetName::new(b"project.json".to_vec()).expect("constant asset");
+    let bytes = project_bytes(
+        &mut project_mount,
+        &mut common,
+        query,
+        &name,
+        &mut budget,
+        cancel,
+    )
+    .map_err(input_error)?;
+    let project = RawProject::parse(&bytes, LIMITS, &mut budget).map_err(input_error)?;
+    if project.dependency().map_err(input_error)?.is_some() {
+        let resolved = project_source::inspect(&root, discovery, cancel).map_err(|error| {
+            if let Some(parse) = error
+                .get_ref()
+                .and_then(|cause| cause.downcast_ref::<input::ParseError>())
+            {
+                return input_error(parse.clone());
+            }
+            ProtocolError {
+                code: if error.kind() == io::ErrorKind::NotFound {
+                    ErrorCode::NotFound
+                } else {
+                    ErrorCode::LoadFailed
+                },
+                message: error.to_string(),
+            }
+        })?;
+        let preset_properties = resolved.property_roots.into_keys().collect();
+        return Ok(QueryProject {
+            root: resolved.root,
+            assets,
+            metadata: resolved.metadata,
+            preset_properties,
+        });
+    }
+    Ok(QueryProject {
+        root,
+        assets,
+        metadata: project.validate().map_err(input_error)?,
+        preset_properties: BTreeSet::new(),
+    })
+}
+
 fn read_properties(
     query: &ProjectQuery,
     discovery: Option<&SteamDiscovery>,
     executable: &std::path::Path,
     cancel: &AtomicBool,
 ) -> Result<Vec<PropertyDefinition>, ProtocolError> {
-    let mut budget = ReadBudget::new(4 * MAX_BODY_BYTES as u64, cancel);
-    budget.checkpoint(0).map_err(input_error)?;
-    let (root, common_path) = query_paths(query, discovery, executable)?;
-    let mut root = Mount::open(&root, &mut budget).map_err(input_error)?;
-    let mut common = Mount::open(&common_path, &mut budget).map_err(input_error)?;
-    let name = AssetName::new(b"project.json".to_vec()).expect("constant asset");
-    let bytes = project_bytes(&mut root, &mut common, query, &name, &mut budget, cancel)
-        .map_err(input_error)?;
-    let project = RawProject::parse(&bytes, LIMITS, &mut budget)
-        .and_then(RawProject::validate)
-        .map_err(input_error)?;
+    let project = query_project(query, discovery, executable, cancel)?;
+    query_properties(project.metadata, query, cancel)
+}
+
+fn query_properties(
+    project: ProjectMetadata,
+    query: &ProjectQuery,
+    cancel: &AtomicBool,
+) -> Result<Vec<PropertyDefinition>, ProtocolError> {
+    let budget = ReadBudget::new(0, cancel);
     let raw: std::collections::BTreeMap<_, _> = query
         .raw_properties
         .iter()
@@ -500,15 +563,21 @@ fn read_structure(
         code: ErrorCode::LoadFailed,
         message,
     };
-    let properties = read_properties(query, discovery, executable, cancel)?;
-    let (root, assets) = query_paths(query, discovery, executable)?;
+    let QueryProject {
+        root,
+        assets,
+        metadata,
+        preset_properties,
+    } = query_project(query, discovery, executable, cancel)?;
+    let properties = query_properties(metadata, query, cancel)?;
     let overrides: Vec<_> = properties
         .iter()
         .filter(|property| {
-            query
-                .raw_properties
-                .iter()
-                .any(|raw| raw.name == property.name)
+            preset_properties.contains(property.name.as_str())
+                || query
+                    .raw_properties
+                    .iter()
+                    .any(|raw| raw.name == property.name)
         })
         .filter_map(|property| {
             let value = match property.current.as_ref()? {

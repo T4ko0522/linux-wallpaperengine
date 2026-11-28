@@ -69,6 +69,8 @@ void readAfterReplacement (const fs::path& directory, const AssetRoot& root) {
     writeFile (directory / "replace", "new contents");
     check (openFile.size () == 14, "initial size changed after replacing the pathname");
     check (readFile (openFile) == "first contents", "opened file followed a later pathname replacement");
+    auto duplicate = openFile.duplicate ();
+    check (readFile (duplicate) == "first contents", "duplicated file did not restart at offset zero");
 }
 
 void rejected (const AssetRoot& root, const std::string& path) {
@@ -87,6 +89,10 @@ void constrainResolution (const fs::path& directory, const AssetRoot& root) {
     fs::create_symlink ("../outside", directory / "outside-link");
     auto allowed = root.open ("inside-link");
     check (readFile (allowed) == "inside contents", "relative in-root symlink did not resolve");
+    try {
+	auto unexpected = root.open ("inside-link", true);
+	throw std::logic_error ("property file followed a symlink");
+    } catch (const std::system_error&) { }
 
     rejected (root, "outside-link");
     rejected (root, "../outside");
@@ -96,6 +102,23 @@ void constrainResolution (const fs::path& directory, const AssetRoot& root) {
     rejected (root, ".");
     check (mkfifo ((directory / "fifo").c_str (), 0600) == 0, "fixture FIFO creation failed");
     rejected (root, "fifo");
+}
+
+void pinnedDirectory (const fs::path& directory) {
+    fs::create_directory (directory / "selected");
+    writeFile (directory / "selected" / "image", "selected image");
+    const AssetRoot selected (directory, "selected");
+    fs::rename (directory / "selected", directory / "moved");
+    fs::create_directory_symlink (directory.parent_path (), directory / "selected");
+    auto image = selected.open ("image");
+    check (readFile (image) == "selected image", "directory followed replacement path");
+    rejected (selected, "../outside");
+    const auto rootLink = directory.parent_path () / "preset-root-link";
+    fs::create_directory_symlink (directory, rootLink);
+    try {
+	const AssetRoot unexpected (rootLink, AssetRoot::RootPolicy::NoSymlinks);
+	throw std::logic_error ("preset root followed a symlink");
+    } catch (const std::system_error&) { }
 }
 
 void concurrentLinkReplacement (const fs::path& directory, const AssetRoot& root) {
@@ -144,6 +167,7 @@ int main () try {
     readAfterReplacement (directory, root);
     std::cout << "opened file survived pathname replacement\n";
     constrainResolution (directory, root);
+    pinnedDirectory (directory);
     std::cout << "in-root link opened, escape paths, magic link, and special files rejected\n";
     concurrentLinkReplacement (directory, root);
 } catch (const std::exception& error) {

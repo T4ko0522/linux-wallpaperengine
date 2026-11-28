@@ -1,6 +1,7 @@
 //! Web playback and the render-owned upload handoff.
 use super::scene::{SceneHost, WebUpload};
 use std::{
+    collections::BTreeMap,
     io,
     os::fd::{AsFd, BorrowedFd},
     path::PathBuf,
@@ -478,18 +479,63 @@ impl Readiness {
 pub(super) struct WebProperties {
     definitions: Vec<wallpaperengine_scene::input::PropertyDefinition>,
     initial: serde_json::Value,
+    property_assets: Vec<web::PropertyAsset>,
 }
 impl WebProperties {
     pub(super) fn new(
         definitions: Vec<wallpaperengine_scene::input::PropertyDefinition>,
         overrides: &[wallpaperengine_protocol::RawProperty],
+        property_roots: BTreeMap<String, PathBuf>,
     ) -> io::Result<Self> {
         let mut properties = Self {
             definitions,
             initial: serde_json::json!({}),
+            property_assets: Vec::new(),
         };
         for definition in &properties.definitions {
-            if let Some(value) = web_value(&definition.kind) {
+            let overridden = overrides
+                .iter()
+                .any(|value| value.name.as_str() == definition.name);
+            let asset = match &definition.kind {
+                wallpaperengine_scene::input::PropertyKind::File(value) => Some((value, false)),
+                wallpaperengine_scene::input::PropertyKind::Directory(value) => Some((value, true)),
+                _ => None,
+            };
+            let mounted = if !overridden {
+                asset.and_then(|(value, directory)| {
+                    let root = property_roots.get(&definition.name)?;
+                    if wallpaperengine_scene::input::AssetName::new(value.as_bytes()).is_err() {
+                        return Some(serde_json::json!(""));
+                    }
+                    let index = properties.property_assets.len();
+                    let suffix = if directory {
+                        String::new()
+                    } else {
+                        let name = value.rsplit('/').next()?;
+                        let encoded: String = name
+                            .as_bytes()
+                            .iter()
+                            .map(|byte| {
+                                if byte.is_ascii_alphanumeric() || b"-._~".contains(byte) {
+                                    (*byte as char).to_string()
+                                } else {
+                                    format!("%{byte:02X}")
+                                }
+                            })
+                            .collect();
+                        format!("/{encoded}")
+                    };
+                    properties.property_assets.push(web::PropertyAsset {
+                        root: root.clone(),
+                        relative: value.clone(),
+                        directory,
+                    });
+                    Some(serde_json::json!(format!("__lwe_property/{index}{suffix}")))
+                })
+            } else {
+                None
+            };
+            if let Some(value) = mounted.or_else(|| web_value(&definition.kind)) {
                 properties.initial[&definition.name] = serde_json::json!({"value":value});
             }
         }
@@ -508,6 +554,9 @@ impl WebProperties {
     }
     pub(super) fn initial(&self) -> serde_json::Value {
         self.initial.clone()
+    }
+    pub(super) fn property_assets(&self) -> Vec<web::PropertyAsset> {
+        self.property_assets.clone()
     }
     fn override_value(
         &self,
@@ -584,6 +633,43 @@ fn media_environment(media: &scene_ffi::media::Snapshot) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preset_file_properties_resolve_only_inside_their_origin() {
+        use wallpaperengine_scene::input::{PropertyDefinition, PropertyKind};
+        let root = std::env::temp_dir().join(format!("lwe-web-properties-{}", std::process::id()));
+        let preset = root.join("preset");
+        std::fs::create_dir_all(preset.join("files")).unwrap();
+        std::fs::write(preset.join("files/logo a.png"), b"image").unwrap();
+        std::fs::write(root.join("outside"), b"outside").unwrap();
+        let preset = preset.canonicalize().unwrap();
+        let definition = |name: &str, kind| PropertyDefinition {
+            name: name.into(),
+            text: name.into(),
+            kind,
+        };
+        let definitions = vec![
+            definition("logo", PropertyKind::File("files/logo a.png".into())),
+            definition("background", PropertyKind::Directory("files".into())),
+            definition("escape", PropertyKind::File("../outside".into())),
+        ];
+        let roots = ["logo", "background", "escape"]
+            .into_iter()
+            .map(|name| (name.to_owned(), preset.clone()))
+            .collect();
+        let properties = WebProperties::new(definitions, &[], roots).unwrap();
+        assert_eq!(
+            properties.initial()["logo"]["value"],
+            "__lwe_property/0/logo%20a.png"
+        );
+        assert_eq!(
+            properties.initial()["background"]["value"],
+            "__lwe_property/1"
+        );
+        assert_eq!(properties.initial()["escape"]["value"], "");
+        assert_eq!(properties.property_assets().len(), 2);
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn image_revision_advances_after_each_uploaded_frame_and_survives_resize() {

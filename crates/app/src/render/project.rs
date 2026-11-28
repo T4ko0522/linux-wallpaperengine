@@ -21,7 +21,7 @@ use wallpaperengine_scene::{
     Budget, Reservation,
     input::{
         AssetName, DirectoryAssets, ErrorKind, InputLimits, ParseError, ProjectKind,
-        ProjectMetadata, PropertyDefinition, PropertyKind, RawProject, ReadBudget,
+        ProjectMetadata, PropertyDefinition, PropertyKind, ReadBudget,
     },
 };
 
@@ -494,12 +494,30 @@ fn classify_with_host(
     cancel: &AtomicBool,
     host: Option<&str>,
 ) -> io::Result<ClassifiedProject> {
+    let discovery = match crate::discovery::SteamDiscovery::from_environment() {
+        Ok(discovery) => Some(discovery),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    classify_with_discovery(root, properties, budget, cancel, host, discovery.as_ref())
+}
+
+fn classify_with_discovery(
+    root: PathBuf,
+    properties: impl Into<PropertyOverrides>,
+    budget: &Budget,
+    cancel: &AtomicBool,
+    host: Option<&str>,
+    discovery: Option<&crate::discovery::SteamDiscovery>,
+) -> io::Result<ClassifiedProject> {
+    let resolved = crate::project_source::resolve(&root, discovery, budget, cancel)?;
+    let root = resolved.root;
+    let project = resolved.metadata;
+    let property_roots = resolved.property_roots;
     let mut reads = ReadBudget::new(3 * MAX_DOCUMENT_BYTES, cancel);
-    reads.checkpoint(0).map_err(project_error)?;
     let reservation = budget
         .reserve(PARSE_RESERVATION)
         .map_err(io::Error::other)?;
-    let root = root.canonicalize()?;
     validate_root(&root)?;
     if root.to_str().is_none() {
         return Err(io::Error::new(
@@ -508,13 +526,6 @@ fn classify_with_host(
         ));
     }
     let assets = DirectoryAssets::open(&root, LIMITS).map_err(project_error)?;
-    let metadata_name = AssetName::new(b"project.json".to_vec()).map_err(project_error)?;
-    let bytes = assets
-        .read(&metadata_name, &mut reads)
-        .map_err(project_error)?;
-    let project = RawProject::parse(&bytes, LIMITS, &mut reads)
-        .and_then(RawProject::validate)
-        .map_err(project_error)?;
     let PropertyOverrides {
         raw: mut properties,
         typed,
@@ -553,8 +564,11 @@ fn classify_with_host(
                     .read(&asset_name, &mut reads)
                     .map_err(project_error)?,
             );
-            let properties =
-                super::web_session::WebProperties::new(project.properties, &properties)?;
+            let properties = super::web_session::WebProperties::new(
+                project.properties,
+                &properties,
+                property_roots,
+            )?;
             ClassifiedKind::Web {
                 entry,
                 host,

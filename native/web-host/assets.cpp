@@ -41,16 +41,58 @@ AssetRoot::AssetRoot (const std::filesystem::path& root) {
     }
 }
 
+AssetRoot::AssetRoot (const std::filesystem::path& root, RootPolicy) {
+    if (!root.is_absolute () || root.native ().find ('\0') != std::string::npos) {
+	throw std::runtime_error ("invalid preset root");
+    }
+    const open_how request {
+	.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+	.mode = 0,
+	.resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS,
+    };
+    do {
+	fd_ = static_cast<int> (syscall (SYS_openat2, AT_FDCWD, root.c_str (), &request, sizeof request));
+    } while (fd_ < 0 && errno == EINTR);
+    if (fd_ < 0) {
+	throw std::system_error (errno, std::generic_category (), "open preset root");
+    }
+}
+
+AssetRoot::AssetRoot (const std::filesystem::path& root, const std::string& directory) :
+    AssetRoot (root, RootPolicy::NoSymlinks) {
+    if (!validRelativePath (directory)) {
+	close (fd_);
+	fd_ = -1;
+	throw std::runtime_error ("invalid wallpaper directory");
+    }
+    const open_how request {
+	.flags = O_RDONLY | O_DIRECTORY | O_CLOEXEC,
+	.mode = 0,
+	.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
+    };
+    int fd;
+    do {
+	fd = static_cast<int> (syscall (SYS_openat2, fd_, directory.c_str (), &request, sizeof request));
+    } while (fd < 0 && errno == EINTR);
+    const int error = errno;
+    close (fd_);
+    fd_ = -1;
+    if (fd < 0) {
+	throw std::system_error (error, std::generic_category (), "open wallpaper directory");
+    }
+    fd_ = fd;
+}
+
 AssetRoot::~AssetRoot () { close (fd_); }
 
-AssetFile AssetRoot::open (const std::string& relativePath) const {
+AssetFile AssetRoot::open (const std::string& relativePath, bool noSymlinks) const {
     if (!validRelativePath (relativePath)) {
 	throw std::runtime_error ("invalid wallpaper asset path");
     }
     const open_how request {
 	.flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOCTTY,
 	.mode = 0,
-	.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS,
+	.resolve = static_cast<uint64_t> (RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | (noSymlinks ? RESOLVE_NO_SYMLINKS : 0)),
     };
     int fd;
     do {
@@ -71,6 +113,14 @@ AssetFile AssetRoot::open (const std::string& relativePath) const {
 	throw std::runtime_error ("wallpaper asset is not a regular file");
     }
     return AssetFile (fd, status.st_size);
+}
+
+AssetFile AssetFile::duplicate () const {
+    const int fd = fcntl (fd_, F_DUPFD_CLOEXEC, 0);
+    if (fd < 0) {
+	throw std::system_error (errno, std::generic_category (), "duplicate wallpaper asset");
+    }
+    return AssetFile (fd, size_);
 }
 
 AssetFile::AssetFile (AssetFile&& other) noexcept :

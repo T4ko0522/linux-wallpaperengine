@@ -186,6 +186,31 @@ impl Drop for Fixture {
     }
 }
 const PROJECT: &str = r#"{"type":"web","title":"fixture","file":"index.html","general":{"properties":{"enabled":{"type":"bool","value":false,"text":"Enabled"},"text":{"type":"textinput","value":"initial","text":"Text"},"combo":{"type":"combo","value":9007199254740993,"options":[{"value":9007199254740993,"label":"Large"},{"value":18446744073709551615,"label":"Largest"}]}}}}"#;
+
+#[test]
+fn real_cli_lists_inherited_properties_with_workshop_preset_values() {
+    let fixture = Fixture::new();
+    let host = fixture
+        .root
+        .join(".local/share/Steam/steamapps/workshop/content/431960/123");
+    fs::create_dir_all(&host).unwrap();
+    fs::write(host.join("project.json"), PROJECT).unwrap();
+    fixture.project(r#"{"title":"Preset","dependency":"123","preset":{"enabled":true}}"#);
+
+    let output = Fixture::command_at(&fixture.root)
+        .args(["./wallpaper", "--list-properties"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let properties = String::from_utf8(output.stdout).unwrap();
+    assert!(properties.contains("enabled - boolean\n\tText: Enabled\n\tValue: 1\n"));
+    assert!(properties.contains("text - textinput"));
+}
+
 #[test]
 fn real_cli_lists_relative_project_without_rendering_or_settings_changes() {
     let fixture = Fixture::new();

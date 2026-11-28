@@ -16,6 +16,12 @@ use std::{
 };
 
 const MAX_MESSAGE: usize = 64 * 1024;
+#[derive(Debug, Clone)]
+pub struct PropertyAsset {
+    pub root: PathBuf,
+    pub relative: String,
+    pub directory: bool,
+}
 #[derive(Clone)]
 pub struct SessionConfig {
     pub host: PathBuf,
@@ -25,6 +31,7 @@ pub struct SessionConfig {
     pub slot_capacity: usize,
     pub fps: i32,
     pub properties: Value,
+    pub property_assets: Vec<PropertyAsset>,
     pub shutdown_timeout: Duration,
 }
 impl SessionConfig {
@@ -37,6 +44,7 @@ impl SessionConfig {
             slot_capacity: extent.byte_len(),
             fps: 30,
             properties: json!({}),
+            property_assets: Vec::new(),
             shutdown_timeout: Duration::from_secs(5),
         }
     }
@@ -199,6 +207,27 @@ impl Session {
             return Err(invalid("extent exceeds slot capacity"));
         }
         let mut init = json!({"version":3, "op":"init", "root":root, "entry":config.entry, "width":extent.width(),"height":extent.height(),"generation":1,"pcm_session":pcm.session(),"fps":config.fps.clamp(1,60),"properties":config.properties});
+        let mut assets = Vec::with_capacity(config.property_assets.len());
+        for asset in config.property_assets {
+            let root = asset.root;
+            if !root.is_absolute()
+                || asset.relative.is_empty()
+                || asset
+                    .relative
+                    .split('/')
+                    .any(|part| part.is_empty() || part == "." || part == "..")
+                || asset.relative.contains('\0')
+            {
+                return Err(invalid("invalid Web property asset"));
+            }
+            let root = root
+                .to_str()
+                .ok_or_else(|| invalid("Web property asset is not UTF-8"))?;
+            assets.push(
+                json!({"root": root, "relative": asset.relative, "directory": asset.directory}),
+            );
+        }
+        init["property_assets"] = json!(assets);
         let paint_fd = match &paint {
             Some((child, _)) => {
                 init["paint"] = json!("dmabuf");
