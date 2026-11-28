@@ -54,6 +54,11 @@
         in
         {
           inherit packages;
+          apps.gui = {
+            type = "app";
+            program = "${packages.default}/bin/wallpaperengine-gui";
+            meta.description = "Open the Linux Wallpaper Engine library";
+          };
           checks.dev-environment =
             pkgs.runCommand "development-environment-check"
               {
@@ -152,6 +157,7 @@
     in
     {
       packages = forLinuxSystems (system: perSystem.${system}.packages);
+      apps = forLinuxSystems (system: perSystem.${system}.apps);
       formatter = forLinuxSystems (system: nixpkgs.legacyPackages.${system}.nixfmt);
       checks = forLinuxSystems (system: perSystem.${system}.checks);
       devShells = forLinuxSystems (system: perSystem.${system}.devShells);
