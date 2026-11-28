@@ -1,6 +1,17 @@
 # Rust rewrite 検証記録
 
-2026-11-28 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
+2026-11-29 更新。[実装計画](PLAN.md)の実施結果と未検証範囲を記録する。段階全体の判定には[受け入れ条件](ACCEPTANCE.md)を適用する。
+
+## 機能別計画の追加検証（2026-11-29）
+
+- **セッション**。隔離 Sway の独立3出力で CPU 準備予算を下げ、切替の拒否、3出力の画素と保存済み割当の維持、予算を戻した後の切替を確認した。ダミー Wayland を使った停止時の測定では、保存割当3件の制御スレッドが毎秒6 msだった。[準備予算](plan/session/perf/preparation-budget.md) · [制御スレッド](plan/session/perf/playback-state.md)
+- **出力の復帰と競合**。隔離 Sway の3出力で、停止した独立出力と部分切断した span は同名復帰後も停止を維持し、稼働中だった独立出力は再生を再開した。独立出力の結合中に1出力を停止し、切替候補を回収して残り2出力を維持した。span の分割中に span を停止すると全出力が止まった。設定予約の待機中にも停止でき、3条件とも旧割当を保持したまま対象に停止を保存した。描画を新しい span へ引き渡した後は、保存待ちに1出力への停止を受け付け、span 全体を停止した。設定ファイルの置換を一度失敗させると `save_failed` を返し、停止を維持したまま `RetrySave` で保存できた。[回帰試験](../../tests/rewrite/test_daemon_reassignment.py) · [試験結果](../../.cache/rewrite/plan-completion/reassignment-stop-green.log) · [保存再試行の結果](../../.cache/rewrite/plan-completion/reassignment-stop-retry.log)
+- **独立ウィンドウと提示頻度**。無音のウィンドウでは、受領したフレームと現在の実効ゲインを同じ基準で比較するよう修正した。隔離 niri／Xwayland で初回表示と分指定での切替・回収が通過した。RTX 4070 の仮想1080p出力3つでは、1・15・30・60 FPS 設定の提示頻度を独立と span で測定した。[ウィンドウの測定](plan/output/perf/window-playlist-timing.md) · [提示頻度](plan/output/perf/frame-cadence.md#153060-fps-の測定)
+- **Scene とメディア**。更新した Scene ライブラリと CLI で、タイムライン、Puppet、カメラ、Effect の通常 CLI 試験10件が通過した。CEF の現行プロトコルに合わせた13件の試験が通過した。有音ページでは、一時停止中に JavaScript と Web Audio の時計が進むことを CEF 158 で再現した。600秒の録音キュー比較では p95 が40から10 msになった。[Scene の試験](../../tests/rewrite/test_scene_shader_timeline.py) · [Web の残作業](plan/web/TODO.md) · [録音キュー](plan/audio/perf/capture-backlog.md)
+- **GUI**。隔離 Sway の3出力で本番再生を維持しながら別の Scene をプレビューした。ペインを拡幅すると画像の表示幅が304から457画素に変わった。GUI を閉じるとプレビューだけが消え、本番3セッションと保存済み割当を維持した。並行して開始した撮影は GUI 終了後に保存された。[プレビューの検証範囲](plan/gui-preview/TODO.md)
+- **試験構成**。Scene のみの CMake 構成では、サーフェスを作らない framebuffer 試験を定義する側で GLM と GLEW のリンクターゲットを解決した。隔離 Mesa で framebuffer の限定試験が通過した。[CMake の試験定義](../../native/scene-native/tests.cmake)
+
+物理画面と音響機器を使う試験は今回の作業範囲から外した。Windows 原版との厳密な照合、報告作品が未入手の項目、配布ビルドの最終検証は、機能別計画に残した。[機能別計画](plan/README.md)
 
 ## P2 — リリース前の追加検証（2026-11-28）
 
@@ -8,7 +19,7 @@
 - **Nix 配置と Video**。既存の Nix ビルド `56b403e` で、報告素材 `3314492008` の 0 ms PNG と 900 ms JPEG を 3840×2160 で保存し、元動画との上下方向と設定状態を確認した。既存の CEF 158.0.6 Nix ホストは ELF の直接依存で `libcef.so` が `libc.so.6` より前にあり、ICU・locale を使って起動・終了した。報告素材 `3005368270`、今回の修正を含む最終 Nix ビルド、#628 の Arch／Mint 配布実行物は未確認。[実素材の撮影](../../.cache/rewrite/p2-release-followup/nix-reported-video.log) · [Nix ホストの起動](../../.cache/rewrite/p2-release-followup/cef-chromium-clean.log)
 - **音声入力と MPRIS**。隔離 PulseAudio の44.1 kHz・ステレオ u8 で録音用に交渉した値は 882／66,150 bytes（10／750 ms）。約59秒の callback 時点の読み取り可能量は中央値・p95・最大とも882 bytesで、音声に応じた Scene の画素変化を確認した。隔離 D-Bus では、存在しないソケットを明示しても利用不可を一度報告し描画を継続した。実 mpv の曲変更・一時停止・再開・終了を SceneScript が反映し、位置問い合わせは約2.001秒間隔だった。12秒間のフレーム提出間隔 p95 はバス不在34.63 ms、mpv 接続時34.65 ms。[録音入力](../../.cache/rewrite/p2-audio-followup/pulse-current-check/summary.json) · [MPRIS](../../.cache/rewrite/p2-audio-followup/scene-4/summary.json)
 - **プレイリストと出力**。隔離 Sway の3出力で独立と span の秒指定による実切替を画素で確認した。部分切断時に `--status` が出力ごとの接続・表示状態を返すよう修正した。残る2出力では切替が続き、部分復帰で既存セッションに合流した。全切断ではセッションを回収し、同名復帰では保存済み割当の先頭項目から再生した。模擬 Wayland v3 の名前解決は通過した。分指定の独立ウィンドウ試験は、隔離 Sway と隔離 niri の両方で初回表示の成功応答を受け取る前に24秒で打ち切った。[仮想出力の切断・復帰](../../.cache/rewrite/p2-release-followup/span-status-green-recheck.log) · [独立ウィンドウ](../../.cache/rewrite/p2-release-followup/niri-window.log)
-- **稼働中の独立↔span 再割当**。隔離 Sway／llvmpipe の3出力で通常 CLI と Scene 壁紙を使い、準備失敗時に旧画素・セッション・保存済み割当を維持することを両方向で確認した。成功時は各出力で中間色の間も旧割当が保存され、フェード完了後に新しい割当が保存された。1出力だけを独立させたときは、残る2出力で元の span の画素とセッションを維持し、その後3出力を再統合できた。複数の `--screen-root` は引数順に個別要求として完了する。再割当中に対象が重なる Stop などの要求は `request_conflict` を返す。[試験](../../tests/rewrite/test_daemon_reassignment.py) · [隔離 Sway の結果](../../.cache/rewrite/p2-reassignment/e2e-reviewed.log)
+- **稼働中の独立↔span 再割当**。隔離 Sway／llvmpipe の3出力で通常 CLI と Scene 壁紙を使い、準備失敗時に旧画素・セッション・保存済み割当を維持することを両方向で確認した。成功時は各出力で中間色の間も旧割当が保存され、フェード完了後に新しい割当が保存された。1出力だけを独立させたときは、残る2出力で元の span の画素とセッションを維持し、その後3出力を再統合できた。複数の `--screen-root` は引数順に個別要求として完了する。この時点で競合時の停止は `request_conflict` を返していた。修正後の結果は[追加検証](#機能別計画の追加検証2026-11-29)に記す。[隔離 Sway の結果](../../.cache/rewrite/p2-reassignment/e2e-reviewed.log)
 - **GPU 予算**。通常 CLI で Scene 再生中に使用中 GPU 予算の上限を1 byteへ下げると、次の Scene の準備が失敗し、旧壁紙の画素と表示・保存済みの割当を維持した。上限を1 GiBへ戻すと同じ Scene への切替が成功した。[予算変更の結果](../../.cache/rewrite/p2-release-followup/budget-current-recheck.log)
 - **Web の提示頻度**。RTX 4070／隔離 Sway の1080p・60 Hz単画面で、動く Canvas を各8秒観測した。設定1・15・24・30 FPSの実提示は1.00・14.87・23.87・29.75 FPSだった。修正版 CEF ホストでの追試は59 FPS設定で57.50・57.87 FPS、60 FPS設定で58.87 FPSだった。追試前には59 FPS設定で46.00 FPSの試行もあり、必須構成でのばらつきは未判定。[設定別の結果](../../.cache/rewrite/p2-release-followup/web-fps/summary.json) · [追試](../../.cache/rewrite/p2-release-followup/web-fps-matched/summary.json)
 - **Scene の10分連続再生**。RTX 4070／隔離 Sway の1080p単画面で、Workshop `3299228616` を30 FPS指定で600秒観測した。実提示は27.87 FPSで、50 msを超えた提示間隔は369件（2.21%）。プロセスの PSS は343.54から389.83 MiBに増え、後半の GPU FB は340〜398 MBだった。停止後にデーモンの消滅を確認した。3画面の物理提示、30 FPS時の提示間隔の合否、PSS 増加の要因は引き続き確認対象とする。[連続再生の結果](../../.cache/rewrite/p2-release-followup/soak-gpu-rerun/summary.json)
@@ -191,7 +202,7 @@ RGB888・RGB565・R16F・RG16F・RGB16F・RGBA16F の生 mipmap を Rust の準�
 - **P3-1／Particle** — 箱・円盤・球の発生位置と球の外向き初速を Rust に移した。C++ は乱数状態と抽選順を維持し、範囲内の単位乱数や速度を渡す。追加7件と既存 Particle 15件が通過した。Xvfb／llvmpipe の描画 ABI で各形状の callback、初速の配送、旧 v9 の登録拒否を確認した。[対象ビルドと Rust 試験](../../.cache/rewrite/p3-particle-spawn-final.log)
 - **P3-2／P3-3** — MDL 入力39件、パペット評価6件、タイムライン評価15件、既存 Steam 実素材を使う追加4件が通過した。報告素材 `3796026374` と `3113287126` はローカル未配置。既存スキャナーでローカルの `scene.pkg` 86件、66モデル・82クリップを確認し、作者指定の非空マーカーは見つからなかった。報告素材と作者指定イベントは実素材の入手後に再開する。
 - **P3-3／#731** — 原版 build `26168761` を隔離 Wine／Xvfb で動かし、英語の中央・右上とベトナム語・ロシア語の右上で AM/PM 表示を確認した。作品のコピーで時計色を赤・緑・青に設定すると原版の表示色が言語ごとに切り替わった。Linux 通常 CLI では各条件の右上に時刻数字が見えたが、原版の色付き AM/PM は画像で識別できなかった。解像度と撮影時刻が異なるため、時計全体の一致は未判定。[画像・比較条件・素材ハッシュ](../../.cache/rewrite/p3-731-original/RESULTS.md)
-- **P3-5** — 通常 Rust CLI の Scene 準備は型付きパケット付きの `submit_with_meshes` を使う。パケットなしの `Preparation::submit` はリポジトリ内ではテストが使用する。旧同期 C ABI は ABI 試験と比較用呼び出しが残り、Nix の既定パッケージも C++ CLI を提供している。既存の呼び出し元を同定し、旧処理の撤去は未完了。
+- **P3-5** — この時点で、通常 Rust CLI の Scene 準備は型付きパケット付きの `submit_with_meshes` を使用し、パケットなしの `Preparation::submit` はテストが使用していた。旧同期 C ABI は ABI 試験と比較用呼び出しに残り、当時の Nix の既定パッケージは C++ CLI を提供していた。現在の既定パッケージは `rust-app`。[パッケージ定義](../../flake.nix)
 
 ## P2 — 音切れ対策後の録音
 
@@ -1014,3 +1025,34 @@ Python ctypesで同じテクスチャを使い各転送ごとにglFinishした�
 未完了は、実際の非同期準備中のフレーム時間、CEFの正式AV同期・統合時の二重出力防止、共有メモリとGPUIを含む統合転送、各キャッシュ条件の製品切替時間、画面切断・再接続と耐久試験。これらは[受け入れ条件の固定閾値](ACCEPTANCE.md#固定した既定値と合否閾値2026-11-13)で実装時に検証する。
 
 測定ソース・生ログ・Cargo.lock・バイナリ／素材のSHA-256・再実行手順は[ローカル実証記録](/home/t4ko/.codex/visualizations/2026/11/12/01a1cfd5-f5b2-7fe0-abb6-7c1aee26bc33/architecture-probes/README.md)に保存した。このパスは測定ホスト固有で、リポジトリには実壁紙素材を同梱しない。
+
+## 旧 C++ CLI の比較記録
+
+以下は旧 C++ CLI と固定ベースラインの比較時点の記録。
+
+Xvfb／Mesa で統合版と固定ベースラインの画素を比較した結果を示す。以下の比較用2系統はCEF終了修正を含む。表の数値は期待色と一致したサンプル数。3系統とも正常終了した。
+
+| ケース | 統合版 | `a0ddce5` | 5パッチ適用済み `b016d7d1` |
+| --- | --- | --- | --- |
+| `authored-size` | 9/9 | 9/9 | 9/9 |
+| `puppet-effects` | 6/6 | 1/6 | 3/6 |
+| `parented-text` | 10/10 | 4/10 | 7/10 |
+
+現行版のWebは初期プロパティ通知後の緑を含めて期待画素に一致し、終了コード0だった。固定ベースラインの実測色は製品の期待値には採用しない。
+
+Web の初期通知ではプロパティの型とコンボの選択ラベルを保持する。数値コンボの小数を整数へ切り捨てる旧処理は修正したため、宣言値 `2.5` に対応するCLI指定とSceneの条件キーは `2.5` を使う（旧処理の `2` には一致しない）。実行中の動的プロパティ更新や専用ディレクトリAPIは対象外。
+
+通常CLIの1分間隔のプレイリストでも Scene→Web→Scene の画素遷移、次のWebのHTML欠落時の旧Scene維持、SIGTERM後の正常終了とCEF終了を確認した。これは静的fixtureでの結果で、音声付きSceneの停止やWayland・実GPUの保証は含まない。
+
+測定と目視確認の結果は次のとおり。終了修正版の全12プロセスは終了コード0だった。初回の300枚の比較で見つかった文字反転を修正し、影響する静的Sceneだけを各系統25枚ずつ再撮影した。
+
+| Workshop ID | 用途 | 確認結果 |
+| --- | --- | --- |
+| `3452980452` | 静的Sceneの外観 | 文字の上下反転を修正。現行とdotfiles基準は25枚すべてRGB一致。upstreamには文字位置と引用符の差が残る。 |
+| `1415834125` | 動的Scene | 3系統とも24/24区間で変化。車・人物・夕景の構図が一致し、雪や雲などの変化を目視確認。位相・乱数による差を含む。 |
+| `3165339302` | 動画 | 3系統とも24/24区間で変化。階段と人物の構図、まばたきや髪の変化を確認。再生位相は未制御。 |
+| `3650880224` | WebGL | 現行はキャラクターを描画し24/24区間で変化。両基準版は素材が待つ初期プロパティ通知に未対応で25枚すべて黒。外観・動きの一致は比較不能。 |
+
+Webは比較環境だけでANGLE GLを指定し、素材の2K・idle設定を要求する。旧基準版には初期プロパティ通知がないため、同じCLI指定でも適用できない。黒画面を一致扱いせず、この素材を含む比較コマンドは失敗を返す。有効な系列も自動で外観一致とはせず、`review_required` として画像と測定値を確認する。
+
+廃止前の sanitizer ターゲットでは、テスト・SceneScript のホストオブジェクト・TextureCache・CParticle・CSound・AudioContext／AudioStream／AudioDriver／SDLAudioDriver を ASan／UBSan で計装し、プロセスの割り当てを LSan で検査した。検査範囲は計装したコードで、ソフトウェア描画の隔離環境を使用した。Wayland では GLFW 修正後も288 bytesの残留で LSan 不合格だった。leak-check 直前の生存 Fontconfig 設定による所有と、相対 offset を LSan が追えないことを確認した。外部資源の明示回収は未検証だった。修正前の480 bytesとの比較・依存の適用範囲・再現手順は[ローカル調査記録](../../.cache/rewrite/p1-wayland-lifetime/RESULTS.md)を参照する。
