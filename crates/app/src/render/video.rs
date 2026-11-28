@@ -1,10 +1,13 @@
 //! Video ownership: shared preparation, private candidates and deferred release.
 #[path = "video/programs.rs"]
 mod programs;
+#[path = "video/shutdown.rs"]
+mod shutdown;
 #[path = "video/targets.rs"]
 mod targets;
 use super::compositor::TextureView;
 pub use programs::VideoPrograms;
+pub(super) use shutdown::StopWatchdog;
 use std::{cell::RefCell, rc::Rc, time::Duration};
 use targets::VideoTargets;
 use wallpaperengine_media::{FrameStatus, PreparedVideo, State, StopReceipt, VideoSession};

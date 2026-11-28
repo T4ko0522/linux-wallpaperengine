@@ -4,7 +4,11 @@ use super::project::{LoadedKind, ProjectCleanup, ProjectPreparer, ProjectReceipt
 use super::scene_clock::WallClockSnapshot;
 use super::scene_evaluation::PreparedEvaluation;
 use super::web_session::WebSession;
-use super::{VideoCleanup, video::VideoPrograms, video_session};
+use super::{
+    VideoCleanup,
+    video::{StopWatchdog, VideoPrograms},
+    video_session,
+};
 use super::{
     compositor,
     scene::{self, SceneCancellation, SceneFrame, SceneHost, SceneShaders, SceneValidation},
@@ -19,7 +23,7 @@ use std::{
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
+    io::{Read, Write},
     path::PathBuf,
 };
 use wallpaperengine_media::{
@@ -37,6 +41,8 @@ use wallpaperengine_runtime::session::{Mix, SessionId as NativeId};
 use wallpaperengine_scene::{
     Budget, CleanupReceipt, Continuation, Generation, Preparation, PreparedScene, Request, Ticket,
 };
+
+const VIDEO_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Pre-resolved Scene inputs for this limited backend. Construct before the
 /// control loop; supports never reads files. Native preparation revalidates kind.
@@ -150,6 +156,7 @@ struct Slot<'a> {
     generation: Generation,
     wallpaper: Box<Wallpaper>,
     phase: Phase<'a>,
+    video_stop: Option<StopWatchdog>,
     evaluation: Option<PreparedEvaluation>,
     scene_properties: Vec<wallpaperengine_scene::input::PropertyDefinition>,
     static_rust_scene: bool,
@@ -169,6 +176,44 @@ struct Slot<'a> {
     displayed: bool,
 }
 impl Slot<'_> {
+    fn watch_video_stop(&mut self, id: NativeId) {
+        self.video_stop.get_or_insert_with(|| {
+            StopWatchdog::start(VIDEO_STOP_TIMEOUT, move || {
+                // A stuck native call can still be using the context and its
+                // callbacks. Process exit reclaims both threads and their GL state.
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Video session {} did not release native resources in {} seconds",
+                    id.get(),
+                    VIDEO_STOP_TIMEOUT.as_secs()
+                );
+                std::process::abort();
+            })
+            .unwrap_or_else(|error| {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "cannot watch Video session {} shutdown: {error}",
+                    id.get()
+                );
+                std::process::abort();
+            })
+        });
+    }
+
+    fn begin_stop(&mut self, id: NativeId) {
+        if matches!(
+            self.phase,
+            Phase::VideoPreparing(_)
+                | Phase::VideoUnattached(_)
+                | Phase::Video { .. }
+                | Phase::VideoCleanup { .. }
+        ) {
+            self.watch_video_stop(id);
+        }
+        self.stopping = true;
+        self.present = None;
+    }
+
     fn audio_suppressed(&self) -> bool {
         self.paused || self.auto_muted || !self.wallpaper.playback.audio_enabled
     }
@@ -1137,8 +1182,7 @@ impl<'a> SceneBackend<'a> {
         }
         self.failed_frame = true;
         slot.failed = true;
-        slot.stopping = true;
-        slot.present = None;
+        slot.begin_stop(id);
     }
     fn reject_prepare(&mut self, id: NativeId) {
         self.events.push_back(BackendEvent::Failed { session: id });
@@ -1248,6 +1292,7 @@ impl<'a> SceneBackend<'a> {
                         generation,
                         wallpaper,
                         phase: Phase::Project(ticket),
+                        video_stop: None,
                         evaluation: None,
                         scene_properties: Vec::new(),
                         static_rust_scene: false,
@@ -1469,6 +1514,7 @@ impl<'a> SceneBackend<'a> {
                 ProjectCleanup::Pending => Phase::ProjectCleanup(receipt),
             },
             Phase::VideoPreparing(mut ticket) if slot.stopping => {
+                slot.watch_video_stop(id);
                 match ticket.cancel().and_then(|()| ticket.poll_cancel()) {
                     Ok(true) => return true,
                     Ok(false) => (),
@@ -1510,6 +1556,7 @@ impl<'a> SceneBackend<'a> {
                                     wait: None,
                                 },
                                 Err(error) => {
+                                    slot.watch_video_stop(id);
                                     self.video_failed(id, slot, error);
                                     Phase::VideoCleanup { programs, cleanup }
                                 }
@@ -1517,6 +1564,7 @@ impl<'a> SceneBackend<'a> {
                         }
                         Err(error) => {
                             self.failed(id, slot, error);
+                            slot.watch_video_stop(id);
                             Phase::VideoUnattached(prepared.shutdown())
                         }
                     }
@@ -1525,6 +1573,7 @@ impl<'a> SceneBackend<'a> {
             Phase::Video {
                 programs, cleanup, ..
             } if slot.stopping => {
+                slot.watch_video_stop(id);
                 self.stop_video(id);
                 Phase::VideoCleanup { programs, cleanup }
             }
@@ -1574,6 +1623,7 @@ impl<'a> SceneBackend<'a> {
                         }
                     }
                     Err(error) => {
+                        slot.watch_video_stop(id);
                         self.video_failed(id, slot, error);
                         if !self.transport_failed {
                             self.stop_video(id);
@@ -1583,6 +1633,7 @@ impl<'a> SceneBackend<'a> {
                 }
             }
             Phase::VideoCleanup { programs, cleanup } => {
+                slot.watch_video_stop(id);
                 let result = (|| -> Result<bool> {
                     if shared.0.borrow().host.generation().is_some() {
                         shared.0.borrow_mut().host.pump_video(&programs)?;
@@ -1601,6 +1652,7 @@ impl<'a> SceneBackend<'a> {
                 Phase::VideoCleanup { programs, cleanup }
             }
             Phase::VideoUnattached(mut receipt) => {
+                slot.watch_video_stop(id);
                 match receipt.poll() {
                     Ok(true) => return true,
                     Ok(false) => (),
@@ -2161,8 +2213,8 @@ impl<'a> SceneBackend<'a> {
     fn lose_output(&mut self) {
         if !self.surfaces.is_empty() || self.offscreen && self.key.is_some() {
             self.events.push_back(BackendEvent::OutputsLost);
-            for slot in self.slots.values_mut() {
-                slot.stopping = true;
+            for (&id, slot) in &mut self.slots {
+                slot.begin_stop(id);
             }
             if let Err(error) = self.retire_surface() {
                 self.diagnostic(error);
@@ -3117,8 +3169,7 @@ impl Backend for SceneBackend<'_> {
             } => self.prepare(session, generation, wallpaper),
             BackendCommand::Stop { session } => {
                 if let Some(slot) = self.slots.get_mut(&session) {
-                    slot.stopping = true;
-                    slot.present = None;
+                    slot.begin_stop(session);
                 }
             }
             BackendCommand::Mix { session, mix } => {
@@ -3330,11 +3381,14 @@ impl Drop for SceneBackend<'_> {
         let mut video_preparations = Vec::new();
         let mut video_receipts = Vec::new();
         let mut unattached = Vec::new();
+        let mut video_watches = Vec::new();
         let mut scene_receipts = Vec::new();
         let mut image_receipts = Vec::new();
         let mut unverified = false;
         let shared = self.host.clone();
-        for (id, slot) in std::mem::take(&mut self.slots) {
+        for (id, mut slot) in std::mem::take(&mut self.slots) {
+            slot.begin_stop(id);
+            video_watches.extend(slot.video_stop.take());
             unverified |= shared.0.borrow_mut().host.stop_session(id).is_err();
             match slot.phase {
                 Phase::Shaders(shaders) => scene_receipts.push(shaders.cancel()),
@@ -3362,21 +3416,6 @@ impl Drop for SceneBackend<'_> {
         }
         let retired = self.retire_surface().is_ok() && self.lost_group_released;
         unverified |= !retired;
-        for request in image_receipts {
-            unverified |= !wait_cleanup(|| {
-                shared.0.borrow_mut().host.poll_program_cache()?;
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(request.is_acknowledged())
-            });
-        }
-        for receipt in scene_receipts {
-            unverified |= !wait_cleanup(|| -> Result<bool> {
-                let mut shared = shared.0.borrow_mut();
-                if shared.host.generation().is_some() {
-                    shared.host.poll_program_cache()?;
-                }
-                Ok(receipt.is_done())
-            });
-        }
         for mut ticket in video_preparations {
             unverified |= ticket.cancel().is_err() || !wait_cleanup(|| ticket.poll_cancel());
         }
@@ -3394,6 +3433,22 @@ impl Drop for SceneBackend<'_> {
                     shared.host.poll_video_cleanup(id)?;
                 }
                 cleanup.poll()
+            });
+        }
+        drop(video_watches);
+        for request in image_receipts {
+            unverified |= !wait_cleanup(|| {
+                shared.0.borrow_mut().host.poll_program_cache()?;
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(request.is_acknowledged())
+            });
+        }
+        for receipt in scene_receipts {
+            unverified |= !wait_cleanup(|| -> Result<bool> {
+                let mut shared = shared.0.borrow_mut();
+                if shared.host.generation().is_some() {
+                    shared.host.poll_program_cache()?;
+                }
+                Ok(receipt.is_done())
             });
         }
         for (id, receipt) in receipts {
