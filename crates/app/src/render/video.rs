@@ -212,6 +212,11 @@ impl OwnedVideo {
     pub(super) fn video_aspect(&self) -> Option<f32> {
         self.session.as_ref().and_then(VideoSession::video_aspect)
     }
+    pub(super) fn video_pixel_extent(&self) -> Option<(i32, i32)> {
+        self.session
+            .as_ref()
+            .and_then(VideoSession::video_pixel_extent)
+    }
     pub fn next_frame_delay(&self, proof: &RenderContext<'_>) -> Result<Option<Duration>> {
         self.binding.validate(proof)?;
         self.session

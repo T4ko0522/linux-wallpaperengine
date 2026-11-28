@@ -343,6 +343,7 @@ pub struct VideoSession<'host> {
     error: Option<String>,
     observed_volume: Option<f64>,
     video_aspect: Option<f32>,
+    video_extent: [Option<i32>; 2],
     video_rotation: i64,
     controls: Queue,
     frame_seen: bool,
@@ -519,6 +520,7 @@ impl<'host> VideoSession<'host> {
             error: None,
             observed_volume: None,
             video_aspect: None,
+            video_extent: [None; 2],
             video_rotation: 0,
             controls: Queue::default(),
             frame_seen: false,
@@ -544,9 +546,15 @@ impl<'host> VideoSession<'host> {
         self.active()?
             .observe_property("video-out-params/aspect", libmpv2::Format::Double, 0)
             .map_err(|error| error.to_string())?;
-        self.active()?
-            .observe_property("video-out-params/rotate", libmpv2::Format::Int64, 0)
-            .map_err(|error| error.to_string())?;
+        for property in [
+            "video-out-params/w",
+            "video-out-params/h",
+            "video-out-params/rotate",
+        ] {
+            self.active()?
+                .observe_property(property, libmpv2::Format::Int64, 0)
+                .map_err(|error| error.to_string())?;
+        }
         self.enqueue([Action::Load])
     }
     fn enqueue<const N: usize>(&mut self, actions: [Action; N]) -> Result<()> {
@@ -609,12 +617,27 @@ impl<'host> VideoSession<'host> {
     /// Display aspect includes the sample aspect ratio and the video's rotation.
     pub fn video_aspect(&self) -> Option<f32> {
         self.video_aspect.map(|aspect| {
-            if self.video_rotation.rem_euclid(180) == 90 {
+            if self.video_swaps_axes() {
                 aspect.recip()
             } else {
                 aspect
             }
         })
+    }
+
+    /// Pixel extent after video filters and rotation, before aspect correction.
+    pub fn video_pixel_extent(&self) -> Option<(i32, i32)> {
+        let [width, height] = self.video_extent;
+        let (width, height) = (width?, height?);
+        Some(if self.video_swaps_axes() {
+            (height, width)
+        } else {
+            (width, height)
+        })
+    }
+
+    fn video_swaps_axes(&self) -> bool {
+        self.video_rotation.rem_euclid(180) == 90
     }
     fn frame_requested(&self) -> bool {
         self.loaded && (self.frame_pending || self.frame_status == FrameStatus::Pending)
@@ -642,6 +665,7 @@ impl<'host> VideoSession<'host> {
             let mut reply = None;
             let mut current_frame = false;
             let mut video_aspect = None;
+            let mut video_extent = None;
             let mut video_rotation = None;
             let event = self.active()?.wait_event(0.0).map(|event| {
                 event
@@ -677,6 +701,15 @@ impl<'host> VideoSession<'host> {
                             0
                         }
                         Event::PropertyChange {
+                            name: name @ ("video-out-params/w" | "video-out-params/h"),
+                            change: libmpv2::events::PropertyData::Int64(value),
+                            ..
+                        } => {
+                            let axis = usize::from(name == "video-out-params/h");
+                            video_extent = Some((axis, value));
+                            0
+                        }
+                        Event::PropertyChange {
                             name: "video-out-params/rotate",
                             change: libmpv2::events::PropertyData::Int64(value),
                             ..
@@ -690,6 +723,9 @@ impl<'host> VideoSession<'host> {
             });
             if let Some(aspect) = video_aspect.filter(|value| (0.0001..=10_000.).contains(value)) {
                 self.video_aspect = Some(aspect);
+            }
+            if let Some((axis, value)) = video_extent {
+                self.video_extent[axis] = i32::try_from(value).ok().filter(|value| *value > 0);
             }
             if let Some(rotation) = video_rotation {
                 self.video_rotation = rotation;

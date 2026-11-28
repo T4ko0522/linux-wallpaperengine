@@ -600,8 +600,8 @@ class DaemonWindowTest(unittest.TestCase):
             "-vf", "drawbox=x=0:y=48:w=160:h=48:color=blue:t=fill",
             "-c:v", "mpeg4", project / "clip.mp4",
         ], check=True, timeout=10)
-        reply = self.cli("./video", "--assets-dir", "assets", "--window", "0x0x160x96",
-                         "--no-audio-processing", "--silent")
+        reply = self.cli("./video", "--assets-dir", "assets", "--window", "0x0x96x160",
+                         "--scaling", "fill", "--no-audio-processing", "--silent")
         result = reply["outcome"]["result"]
         self.assertEqual(result["kind"], "session_opened")
         windows = self.x11.windows_owned_by(self.daemon.pid)

@@ -120,10 +120,21 @@ impl VideoSlot {
         if self.presentation.scaling != Scaling::Stretch && aspect.is_none() {
             return Ok(VideoUpdate::default());
         }
+        let fill = self.presentation.scaling == Scaling::Fill;
+        let (width, height) = if fill {
+            let Some(extent) = self.video.video_pixel_extent() else {
+                return Ok(VideoUpdate::default());
+            };
+            extent
+        } else {
+            size.pixels
+        };
         let resize = !self.current_size(size);
+        let reuse_frame = fill && self.frame_size.is_some();
+        let rebuild = resize && !reuse_frame;
         let mut frame_deadline = None;
         let result = if self.awaiting_swap {
-            if resize {
+            if rebuild {
                 // Reuse the retained Complete image across a resize while
                 // this submission still owns the native presentation credit.
                 self.resize_frame(proof, size, budget).map(|()| {
@@ -134,7 +145,7 @@ impl VideoSlot {
             }
         } else {
             (|| {
-                if requested || resize {
+                if requested || rebuild {
                     let now = Instant::now();
                     if let Some(delay) = self
                         .video
@@ -142,10 +153,7 @@ impl VideoSlot {
                         .filter(|delay| !delay.is_zero())
                     {
                         frame_deadline = now.checked_add(delay);
-                    } else if self
-                        .video
-                        .prepare_frame(proof, size.pixels.0, size.pixels.1, true)?
-                    {
+                    } else if self.video.prepare_frame(proof, width, height, true)? {
                         self.awaiting_swap = true;
                         self.texture_aspect = aspect;
                         self.frame_size = Some(size);
@@ -160,6 +168,11 @@ impl VideoSlot {
             && !(self.displayed && resize && error.is::<wallpaperengine_resources::BudgetError>())
         {
             return Err(error);
+        }
+        if reuse_frame && !self.current_size(size) {
+            // The compositor can crop the same source texture for the new canvas.
+            self.frame_size = Some(size);
+            self.frame_revision += 1;
         }
         Ok(VideoUpdate {
             frame_revision: self.frame_size.map(|_| self.frame_revision),

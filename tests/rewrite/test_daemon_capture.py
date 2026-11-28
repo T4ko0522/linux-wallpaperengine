@@ -284,6 +284,28 @@ class DaemonCaptureTest(unittest.TestCase):
         self.assertGreater(self.pixel("video-first.png")[0], 240)
         self.assertGreater(self.pixel("video-later.png")[2], 240)
 
+    @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_MEDIA"), "enable patched mpv")
+    def test_portrait_video_fill_preserves_center_detail(self):
+        project = self.root / "video"
+        project.mkdir()
+        (project / "project.json").write_text('{"title":"Video detail fixture","type":"video","file":"clip.mkv"}')
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "nullsrc=s=320x180:r=30:d=1",
+            "-vf", "geq=lum='if(between(X,96,223),if(lt(mod(X,4),2),235,16),126)':cb=128:cr=128",
+            "-c:v", "ffv1", project / "clip.mkv",
+        ], check=True, timeout=10)
+        self.cli("./video", "--assets-dir", "assets", "--silent", "--hwdec", "no", "--scaling", "fill",
+                 "--window", "0x0x90x160", "--screenshot", "0", "--screenshot-output", "fill.png")
+        raw = subprocess.check_output([
+            "ffmpeg", "-v", "error", "-i", self.root / "fill.png", "-frames:v", "1",
+            "-threads", "1", "-f", "rawvideo", "-pix_fmt", "gray", "-",
+        ], timeout=10)
+        self.assertEqual(len(raw), 90 * 160)
+        row = raw[80 * 90:81 * 90]
+        # The center crop spans about 101.25 source pixels, or 50 stripe edges.
+        edges = sum(abs(a - b) > 96 for a, b in zip(row, row[1:]))
+        self.assertGreaterEqual(edges, 40, f"{edges} high-contrast edges in {list(row)}")
+
     @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_MEDIA"), "enable patched mpv and CEF")
     def test_video_capture_keeps_top_and_bottom_in_source_order(self):
         project = self.root / "video"

@@ -1659,7 +1659,10 @@ impl SceneHost {
             }
             if let WallpaperSlot::Video(video) = slot
                 && let Some(size) = video.target_size()
-                && video.uv_scale(size) != [1., 1.]
+                && (video.uv_scale(size) != [1., 1.]
+                    || video
+                        .texture()
+                        .is_some_and(|texture| texture.pixels != size.pixels))
             {
                 let layer = slot
                     .layer(CompositionLayer {
@@ -1764,16 +1767,19 @@ impl SceneHost {
             let collection = collection.ok_or("wallpaper collection absent")?;
             let mut current = Vec::with_capacity(ids.len());
             for id in ids {
-                if collection
-                    .slots
-                    .get(id)
-                    .and_then(WallpaperSlot::texture)
-                    .is_some_and(|texture| texture.pixels == size.pixels)
-                {
+                let is_current = match collection.slots.get_mut(id) {
+                    Some(WallpaperSlot::Video(video)) => {
+                        let is_current = video.current_size(size);
+                        video.presented(&proof, is_current)?;
+                        is_current
+                    }
+                    Some(slot) => slot
+                        .texture()
+                        .is_some_and(|texture| texture.pixels == size.pixels),
+                    None => false,
+                };
+                if is_current {
                     current.push(*id);
-                }
-                if let Some(WallpaperSlot::Video(video)) = collection.slots.get_mut(id) {
-                    video.presented(&proof, video.current_size(size))?;
                 }
             }
             Ok(current)
