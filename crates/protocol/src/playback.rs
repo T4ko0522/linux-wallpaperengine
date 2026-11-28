@@ -29,6 +29,37 @@ impl From<FrameRate> for u32 {
     }
 }
 
+/// Web rendering resolution as a percentage of the output pixel dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u32", into = "u32")]
+pub struct WebRenderScale(u32);
+impl WebRenderScale {
+    pub fn new(value: u32) -> Result<Self, Error> {
+        if !(1..=100).contains(&value) {
+            return Err(Error::Invalid("web render scale must be between 1 and 100"));
+        }
+        Ok(Self(value))
+    }
+    pub fn get(self) -> u32 {
+        self.0
+    }
+    /// Scale a positive output pixel dimension, rounding upward.
+    pub fn scale_dimension(self, dimension: u32) -> u32 {
+        ((u64::from(dimension) * u64::from(self.0) + 99) / 100).max(1) as u32
+    }
+}
+impl TryFrom<u32> for WebRenderScale {
+    type Error = Error;
+    fn try_from(value: u32) -> Result<Self, Error> {
+        Self::new(value)
+    }
+}
+impl From<WebRenderScale> for u32 {
+    fn from(value: WebRenderScale) -> Self {
+        value.0
+    }
+}
+
 /// Legacy sound volume, 0..=128; not a percentage or a session fade gain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u8", into = "u8")]
@@ -108,6 +139,7 @@ pub enum RenderDebug {
 #[serde(default, deny_unknown_fields)]
 pub struct PlaybackOptions {
     pub fps: FrameRate,
+    pub web_render_scale: WebRenderScale,
     pub hwdec: HardwareDecoder,
     pub layer: Layer,
     pub pause_on_fullscreen: bool,
@@ -128,6 +160,7 @@ impl Default for PlaybackOptions {
     fn default() -> Self {
         Self {
             fps: FrameRate(30),
+            web_render_scale: WebRenderScale(100),
             hwdec: HardwareDecoder::Auto,
             layer: Layer::Bottom,
             pause_on_fullscreen: true,

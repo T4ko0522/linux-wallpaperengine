@@ -816,9 +816,11 @@ impl<'a> SceneBackend<'a> {
         let Some(frame) = self.render_offscreen(id, time, delta)? else {
             return Err("capture frame is not ready".into());
         };
+        let canvas = self.canvas()?;
         let host = &mut self.host.0.borrow_mut().host;
         if read {
-            host.read_capture(key, id, &self.cpu, &self.gpu).map(Some)
+            host.read_capture(key, id, canvas, &self.cpu, &self.gpu)
+                .map(Some)
         } else {
             host.report_video_presented(key, &[frame], &[id])?;
             Ok(None)
@@ -836,9 +838,10 @@ impl<'a> SceneBackend<'a> {
         let Some(frame) = self.render_offscreen(id, time, delta)? else {
             return Ok(None);
         };
+        let canvas = self.canvas()?;
         let host = &mut self.host.0.borrow_mut().host;
         let pixels = if read {
-            Some(host.read_capture(key, id, &self.cpu, &self.gpu)?)
+            Some(host.read_capture(key, id, canvas, &self.cpu, &self.gpu)?)
         } else {
             None
         };
@@ -892,6 +895,7 @@ impl<'a> SceneBackend<'a> {
                 delta: if slot.paused { 0. } else { delta.as_secs_f32() },
                 mix: slot.playback_mix(),
                 preserve_resize: slot.displayed,
+                web_render_scale: slot.wallpaper.playback.web_render_scale,
                 paused: slot.paused && !self.offscreen,
                 audio_suppressed: slot.audio_suppressed(),
                 wall,
@@ -1125,6 +1129,7 @@ impl<'a> SceneBackend<'a> {
                 gain: slot.playback_gain(),
             },
             preserve_resize: slot.displayed,
+            web_render_scale: slot.wallpaper.playback.web_render_scale,
             paused: slot.paused && !self.offscreen,
             audio_suppressed: slot.audio_suppressed(),
             wall: (self.wall_clock)()?,
@@ -1456,7 +1461,8 @@ impl<'a> SceneBackend<'a> {
                                         {
                                             slot.audio_monitor = Some(shared.audio_monitor()?);
                                         }
-                                        let extent = self.web_extent()?;
+                                        let extent = self
+                                            .web_extent(slot.wallpaper.playback.web_render_scale)?;
                                         let mut config =
                                             SessionConfig::new(host, project.root, extent);
                                         config.shutdown_timeout =
@@ -1472,8 +1478,14 @@ impl<'a> SceneBackend<'a> {
                                                 output.info.modes.iter().filter(|m| m.current)
                                             {
                                                 if let Ok(mode) = Extent::new(
-                                                    mode.dimensions.0 as u32,
-                                                    mode.dimensions.1 as u32,
+                                                    slot.wallpaper
+                                                        .playback
+                                                        .web_render_scale
+                                                        .scale_dimension(mode.dimensions.0 as u32),
+                                                    slot.wallpaper
+                                                        .playback
+                                                        .web_render_scale
+                                                        .scale_dimension(mode.dimensions.1 as u32),
                                                 ) {
                                                     config.slot_capacity =
                                                         config.slot_capacity.max(mode.byte_len());
@@ -1689,7 +1701,7 @@ impl<'a> SceneBackend<'a> {
                 let was_ready = web.ready();
                 let result = (|| -> Result<()> {
                     let key = self.key.ok_or("Web output absent")?;
-                    let extent = self.web_extent()?;
+                    let extent = self.web_extent(slot.wallpaper.playback.web_render_scale)?;
                     let volume = slot.wallpaper.playback.volume.get();
                     let gain_result = web.update_gain(volume, slot.playback_gain());
                     if let Some(trace) = &mut self.av_trace {
@@ -2137,9 +2149,12 @@ impl<'a> SceneBackend<'a> {
             .ok_or_else(|| "wallpaper canvas unconfigured".into())
     }
 
-    fn web_extent(&self) -> Result<Extent> {
+    fn web_extent(&self, scale: WebRenderScale) -> Result<Extent> {
         let size = self.canvas()?;
-        Ok(Extent::new(size.pixels.0 as u32, size.pixels.1 as u32)?)
+        Ok(Extent::new(
+            scale.scale_dimension(size.pixels.0 as u32),
+            scale.scale_dimension(size.pixels.1 as u32),
+        )?)
     }
 
     fn configure_layout(&mut self) -> Result<bool> {
@@ -2562,7 +2577,7 @@ impl<'a> SceneBackend<'a> {
             {
                 let playback = &slot.wallpaper.playback;
                 let (environment, frame_source) = web.wait_hint(
-                    self.web_extent().ok()?,
+                    self.web_extent(playback.web_render_scale).ok()?,
                     slot.paused,
                     playback.volume.get(),
                     slot.playback_gain(),
@@ -2845,6 +2860,7 @@ impl<'a> SceneBackend<'a> {
                         delta,
                         mix: slot.playback_mix(),
                         preserve_resize: slot.displayed,
+                        web_render_scale: slot.wallpaper.playback.web_render_scale,
                         paused: slot.paused,
                         audio_suppressed: slot.audio_suppressed(),
                         wall,

@@ -108,6 +108,7 @@ pub struct Target {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybackOptions {
     pub fps: u32,
+    pub web_render_scale: u32,
     pub hwdec: HardwareDecoder,
     pub layer: Layer,
     pub pause_on_fullscreen: bool,
@@ -128,6 +129,7 @@ impl Default for PlaybackOptions {
     fn default() -> Self {
         Self {
             fps: 30,
+            web_render_scale: 100,
             hwdec: HardwareDecoder::Auto,
             layer: Layer::Bottom,
             pause_on_fullscreen: true,
@@ -474,6 +476,13 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
                 if cli.playback.fps == 0 || cli.playback.fps > i32::MAX as u32 {
                     return Err(invalid("fps must be between 1 and 2147483647"));
                 }
+            }
+            "--web-render-scale" => {
+                let scale = unsigned(value()?, key)?;
+                if !(1..=100).contains(&scale) {
+                    return Err(invalid("web render scale must be between 1 and 100"));
+                }
+                cli.playback.web_render_scale = scale;
             }
             "--hwdec" => {
                 cli.playback.hwdec = match value()? {
@@ -918,6 +927,7 @@ fn playback_wallpaper(
     let b = &options.playback;
     let playback = p::PlaybackOptions {
         fps: p::FrameRate::new(b.fps)?,
+        web_render_scale: p::WebRenderScale::new(b.web_render_scale)?,
         volume: p::Volume::new(b.volume)?,
         layer: match b.layer {
             Layer::Background => p::Layer::Background,

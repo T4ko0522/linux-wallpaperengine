@@ -477,6 +477,8 @@ fn desktop_mapping_preserves_options_and_resolves_caller_paths() {
         "color=0.5 0 1",
         "--fps",
         "45",
+        "--web-render-scale",
+        "50",
     ]);
     let operation = desktop_operation(&options, std::path::Path::new("/caller"), None).unwrap();
     let p::Operation::Select { target, wallpaper } = operation else {
@@ -501,6 +503,7 @@ fn desktop_mapping_preserves_options_and_resolves_caller_paths() {
     assert_eq!(wallpaper.presentation.scaling, p::Scaling::Fill);
     assert_eq!(wallpaper.presentation.clamp, p::Clamp::Border);
     assert_eq!(wallpaper.playback.fps.get(), 45);
+    assert_eq!(wallpaper.playback.web_render_scale.get(), 50);
     assert_eq!(wallpaper.playback.layer, p::Layer::Bottom);
     assert!(wallpaper.playback.automute && wallpaper.playback.mouse_enabled);
     assert_eq!(wallpaper.raw_properties[0].value, "0.5 0 1");
@@ -597,4 +600,18 @@ fn desktop_mapping_validates_later_targets_before_returning_any_selection() {
         "./video",
     ]);
     assert!(desktop_operations(&options, std::path::Path::new("/caller"), None).is_err());
+}
+
+#[test]
+fn web_render_scale_cli_accepts_percent_and_rejects_invalid_values() {
+    use wallpaperengine_app::cli;
+    for invalid in ["0", "101", "1.5", "-1"] {
+        assert!(cli::parse_args(["--web-render-scale", invalid, "--bg", "/wallpaper"]).is_err());
+    }
+    let cli::Command::Run(options) =
+        cli::parse_args(["--web-render-scale", "50", "--bg", "/wallpaper"]).unwrap()
+    else {
+        panic!("expected playback options");
+    };
+    assert_eq!(options.playback.web_render_scale, 50);
 }

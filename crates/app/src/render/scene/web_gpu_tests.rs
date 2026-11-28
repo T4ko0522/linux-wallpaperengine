@@ -136,7 +136,7 @@ fn web_dmabuf_copies_before_return_and_preserves_pixels_after_resize() -> Result
         display,
     )?;
     let session = session_id();
-    let frame = SceneFrame {
+    let mut frame = SceneFrame {
         mouse: (0., 0., 0),
         session,
         generation: 1,
@@ -147,6 +147,7 @@ fn web_dmabuf_copies_before_return_and_preserves_pixels_after_resize() -> Result
             gain: 0.,
         },
         preserve_resize: true,
+        web_render_scale: wallpaperengine_protocol::WebRenderScale::new(100).unwrap(),
         paused: false,
         audio_suppressed: true,
         wall: super::super::scene_clock::WallClockSnapshot::new(0, 0.)?,
@@ -187,6 +188,22 @@ fn web_dmabuf_copies_before_return_and_preserves_pixels_after_resize() -> Result
             })?;
         }
     }
+    host.resize_smoke(key, (128, 128))?;
+    let size = wait(|| {
+        host.poll_events()?;
+        Ok(host
+            .snapshot(key)
+            .and_then(|output| output.size)
+            .filter(|size| size.logical == (128, 128)))
+    })?;
+    frame.web_render_scale = wallpaperengine_protocol::WebRenderScale::new(50).unwrap();
+    let report = host.render_sessions(key, std::slice::from_ref(&frame), size, &gpu)?;
+    assert_eq!(report.current_size, [session]);
+    let capture = host.read_capture(key, session, size, &cpu, &gpu)?;
+    assert_eq!((capture.width, capture.height), (128, 128));
+    assert!(capture.top_left);
+    assert_color(capture.rgba[..4].try_into().unwrap(), [128, 0, 0, 128]);
+    drop(capture);
     let receipt = playback.stop();
     drop(frames);
     wait(|| match receipt.poll() {
@@ -321,7 +338,13 @@ fn web_mapped_upload_recovers_after_the_destination_disappears() -> Result<()> {
             })?;
             assert_eq!(uploaded?, WebUpload::Uploaded);
             drop(pending);
-            let capture = host.read_capture(key, session, &cpu, &gpu)?;
+            let capture = host.read_capture(
+                key,
+                session,
+                host.snapshot(key).unwrap().size.unwrap(),
+                &cpu,
+                &gpu,
+            )?;
             assert_color(capture.rgba[..4].try_into().unwrap(), [0, 128, 0, 128]);
         } else {
             host.stop_session(session)?;
@@ -343,7 +366,13 @@ fn web_mapped_upload_recovers_after_the_destination_disappears() -> Result<()> {
                 host.upload_web(key, session, &frame, &gpu)?,
                 WebUpload::Uploaded
             );
-            let capture = host.read_capture(key, session, &cpu, &gpu)?;
+            let capture = host.read_capture(
+                key,
+                session,
+                host.snapshot(key).unwrap().size.unwrap(),
+                &cpu,
+                &gpu,
+            )?;
             assert_color(capture.rgba[..4].try_into().unwrap(), [128, 0, 0, 128]);
         }
     }
@@ -445,6 +474,7 @@ fn web_gpu_preserves_orientation_and_premultiplied_alpha() -> Result<()> {
             gain: 0.0,
         },
         preserve_resize: true,
+        web_render_scale: wallpaperengine_protocol::WebRenderScale::new(100).unwrap(),
         paused: false,
         audio_suppressed: true,
         wall: super::super::scene_clock::WallClockSnapshot::new(0, 0.0)?,
@@ -485,7 +515,13 @@ fn web_gpu_preserves_orientation_and_premultiplied_alpha() -> Result<()> {
     let last_uploaded = snapshot.number();
     drop(snapshot);
 
-    let capture = host.read_capture(key, session, &cpu, &gpu)?;
+    let capture = host.read_capture(
+        key,
+        session,
+        host.snapshot(key).unwrap().size.unwrap(),
+        &cpu,
+        &gpu,
+    )?;
     assert_eq!((capture.width, capture.height), (64, 64));
     assert!(capture.top_left);
     let lower = 64 * 48 * 4;
@@ -568,8 +604,34 @@ fn web_gpu_preserves_orientation_and_premultiplied_alpha() -> Result<()> {
     assert_eq!(report.current_size, [session]);
     assert_color(pixel_at(&mut host, key, 40, 48)?, [128, 0, 0, 255]);
     assert_color(pixel_at(&mut host, key, 40, 16)?, [0, 0, 255, 255]);
-    let capture = host.read_capture(key, session, &cpu, &gpu)?;
+    let capture = host.read_capture(
+        key,
+        session,
+        host.snapshot(key).unwrap().size.unwrap(),
+        &cpu,
+        &gpu,
+    )?;
     assert_eq!((capture.width, capture.height), (80, 64));
+    assert_color(capture.rgba[..4].try_into().unwrap(), [128, 0, 0, 128]);
+    drop(capture);
+
+    // A half-resolution Web image remains current and capture retains RGBA
+    // when the output dimensions grow independently of the CEF texture.
+    host.resize_smoke(key, (160, 128))?;
+    wait(|| {
+        host.poll_events()?;
+        Ok(host
+            .snapshot(key)
+            .and_then(|output| output.size)
+            .filter(|size| size.logical == (160, 128)))
+    })?;
+    frame.web_render_scale = wallpaperengine_protocol::WebRenderScale::new(50).unwrap();
+    let report = draw(&mut host, key, &frame, &gpu)?;
+    assert_eq!(report.current_size, [session]);
+    let size = host.snapshot(key).unwrap().size.unwrap();
+    let capture = host.read_capture(key, session, size, &cpu, &gpu)?;
+    assert_eq!((capture.width, capture.height), (160, 128));
+    assert!(capture.top_left);
     assert_color(capture.rgba[..4].try_into().unwrap(), [128, 0, 0, 128]);
     drop(capture);
 

@@ -9,7 +9,7 @@ fn wallpaper() -> Value {
         "assets_override":"/custom/assets",
         "presentation":{"scaling":"fill", "clamp":"repeat"},
         "playback": {
-            "fps":144, "hwdec":"nvdec-copy", "volume":128, "layer":"overlay",
+            "fps":144, "web_render_scale":100, "hwdec":"nvdec-copy", "volume":128, "layer":"overlay",
             "pause_on_fullscreen":false, "fullscreen_pause_only_active":true,
             "fullscreen_pause_ignore_app_ids":["firefox"], "audio_enabled":false,
             "automute":false, "audio_processing":false, "mouse_enabled":false,
@@ -57,7 +57,7 @@ fn omitted_options_are_legacy_cli_defaults() {
         json!({
             "source":{"kind":"path","path":"/wallpaper"}, "properties":[], "raw_properties":[],
             "assets_override":null, "presentation":{"scaling":"default","clamp":"clamp"},
-            "playback":{"fps":30,"hwdec":"auto","layer":"bottom", "pause_on_fullscreen":true,
+            "playback":{"fps":30,"web_render_scale":100,"hwdec":"auto","layer":"bottom", "pause_on_fullscreen":true,
                 "fullscreen_pause_only_active":false,"fullscreen_pause_ignore_app_ids":[],
                 "audio_enabled":true,"volume":15,"automute":true,"audio_processing":true,
                 "mouse_enabled":true,"parallax_enabled":true,"particles_enabled":true,
@@ -244,5 +244,22 @@ fn initial_project_cannot_itself_be_a_playlist_or_an_ambiguous_project() {
         input["source"]["initial_project"] = initial;
         assert!(decode(&request(input.clone())).is_err());
         assert!(serde_json::from_value::<Wallpaper>(input).is_err());
+    }
+}
+
+#[test]
+fn web_render_scale_round_trips_and_rejects_out_of_range_values() {
+    let mut input = wallpaper();
+    input["playback"]["web_render_scale"] = json!(50);
+    let decoded = decode(&request(input)).unwrap();
+    let Message::Request { operation: Operation::Select { wallpaper: result, .. }, .. } = decoded.into_message() else { panic!() };
+    assert_eq!(result.playback.web_render_scale.get(), 50);
+    assert_eq!(result.playback.web_render_scale.scale_dimension(1919), 960);
+    assert_eq!(result.playback.web_render_scale.scale_dimension(1), 1);
+    assert_eq!(serde_json::to_value(&result).unwrap()["playback"]["web_render_scale"], json!(50));
+    for invalid in [json!(0), json!(101), json!(1.5), json!(-1)] {
+        let mut input = wallpaper();
+        input["playback"]["web_render_scale"] = invalid;
+        assert!(decode(&request(input)).is_err());
     }
 }

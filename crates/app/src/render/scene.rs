@@ -3,6 +3,26 @@
 mod tests {
     use super::*;
     #[test]
+    fn scaled_web_capture_preserves_premultiplied_rgba_and_orientation() {
+        let cpu = Budget::default();
+        let source = CapturePixels {
+            rgba: vec![128, 0, 0, 128, 0, 0, 255, 255],
+            width: 1,
+            height: 2,
+            top_left: true,
+            cpu: cpu.clone(),
+            _reservation: cpu.reserve(8).unwrap(),
+        };
+        let size = BufferSize::new((2, 4), 1).unwrap();
+        let image = resize_web_capture(source, size).unwrap();
+        assert_eq!((image.width, image.height), (2, 4));
+        assert!(image.top_left);
+        assert_eq!(&image.rgba[..4], &[128, 0, 0, 128]);
+        assert_eq!(&image.rgba[8..12], &[96, 0, 64, 160]);
+        assert_eq!(&image.rgba[24..28], &[0, 0, 255, 255]);
+    }
+
+    #[test]
     fn native_scene_context_is_exclusive_until_last_owner_releases() {
         let first = SceneContext::acquire(123).unwrap();
         let second = SceneContext::acquire(123).unwrap();
@@ -801,6 +821,52 @@ pub(crate) struct CapturePixels {
     pub(crate) cpu: Budget,
     pub(super) _reservation: wallpaperengine_scene::Reservation,
 }
+/// Resize a Web readback without flattening its premultiplied alpha.
+fn resize_web_capture(source: CapturePixels, size: BufferSize) -> Result<CapturePixels> {
+    let (width, height) = size.pixels;
+    let bytes = usize::try_from(width)?
+        .checked_mul(usize::try_from(height)?)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or("capture size overflow")?;
+    let reservation = source.cpu.reserve(bytes)?;
+    let mut rgba = Vec::new();
+    rgba.try_reserve_exact(bytes)?;
+    rgba.resize(bytes, 0);
+    let source_width = source.width as usize;
+    let source_height = source.height as usize;
+    let output_width = width as usize;
+    let output_height = height as usize;
+    for y in 0..output_height {
+        let sy = ((y as f64 + 0.5) * source_height as f64 / output_height as f64 - 0.5)
+            .clamp(0.0, (source_height - 1) as f64);
+        let y0 = sy as usize;
+        let y1 = (y0 + 1).min(source_height - 1);
+        let fy = sy - y0 as f64;
+        for x in 0..output_width {
+            let sx = ((x as f64 + 0.5) * source_width as f64 / output_width as f64 - 0.5)
+                .clamp(0.0, (source_width - 1) as f64);
+            let x0 = sx as usize;
+            let x1 = (x0 + 1).min(source_width - 1);
+            let fx = sx - x0 as f64;
+            for channel in 0..4 {
+                let sample = |px, py| source.rgba[(py * source_width + px) * 4 + channel] as f64;
+                let top = sample(x0, y0) * (1.0 - fx) + sample(x1, y0) * fx;
+                let bottom = sample(x0, y1) * (1.0 - fx) + sample(x1, y1) * fx;
+                rgba[(y * output_width + x) * 4 + channel] =
+                    (top * (1.0 - fy) + bottom * fy).round() as u8;
+            }
+        }
+    }
+    Ok(CapturePixels {
+        rgba,
+        width,
+        height,
+        top_left: source.top_left,
+        cpu: source.cpu.clone(),
+        _reservation: reservation,
+    })
+}
+
 impl SceneSlot {
     fn render(
         &mut self,
@@ -918,6 +984,7 @@ pub(super) struct SceneFrame {
     pub delta: f32,
     pub mix: wallpaperengine_runtime::session::Mix,
     pub preserve_resize: bool,
+    pub web_render_scale: wallpaperengine_protocol::WebRenderScale,
     /// Keep the attached target without evaluating SceneScript or advancing animation.
     pub paused: bool,
     pub audio_suppressed: bool,
@@ -1442,7 +1509,11 @@ impl SceneHost {
                 let result = match slot {
                     WallpaperSlot::Scene(slot) => slot.render(&proof, size, frame, budget),
                     WallpaperSlot::RustScene(slot) => slot.render(&proof, size, budget, frame),
-                    WallpaperSlot::Web(web) => Ok(web.texture.pixels() == size.pixels),
+                    WallpaperSlot::Web(web) => Ok(web.texture.pixels()
+                        == (
+                            frame.web_render_scale.scale_dimension(size.pixels.0 as u32) as i32,
+                            frame.web_render_scale.scale_dimension(size.pixels.1 as u32) as i32,
+                        )),
                     WallpaperSlot::Video(video) => Ok(video.current_size(size)),
                 };
                 match result {
@@ -1521,12 +1592,18 @@ impl SceneHost {
         &mut self,
         key: OutputKey,
         id: wallpaperengine_runtime::session::SessionId,
+        canvas: BufferSize,
         cpu: &Budget,
         gpu: &Budget,
     ) -> Result<CapturePixels> {
         self.host.access_resources(key, |proof, collection| {
             let collection = collection.ok_or("capture collection missing")?;
             let slot = collection.slots.get(&id).ok_or("capture texture missing")?;
+            if let WallpaperSlot::Web(web) = slot
+                && web.texture.pixels() != canvas.pixels
+            {
+                return resize_web_capture(web.texture.view().read_rgba(&proof, cpu)?, canvas);
+            }
             if let WallpaperSlot::Video(video) = slot
                 && let Some(size) = video.target_size()
                 && video.uv_scale(size) != [1., 1.]
