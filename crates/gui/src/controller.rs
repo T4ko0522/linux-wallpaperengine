@@ -523,6 +523,23 @@ pub fn set_autostart(value: bool) -> std::result::Result<bool, String> {
     .map_err(|error| error.to_string())
 }
 
+pub(crate) fn crossfade_ms() -> std::result::Result<u64, String> {
+    store()
+        .and_then(|store| Ok(store.read()?.general.fade_ms))
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn set_crossfade_ms(value: u64) -> std::result::Result<(), String> {
+    (|| -> Result<()> {
+        store()?.update_general(GeneralPatch {
+            fade_ms: Some(value),
+            ..Default::default()
+        })?;
+        Ok(())
+    })()
+    .map_err(|error| error.to_string())
+}
+
 pub fn discover() -> std::result::Result<Catalog, String> {
     (|| -> Result<Catalog> {
         let snapshot = store()?.read()?;

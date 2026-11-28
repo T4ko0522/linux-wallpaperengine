@@ -158,7 +158,7 @@ enum Reply {
         Result<Arc<AcceptedChange>, StoreError>,
         Option<Result<settings::Snapshot, StoreError>>,
     ),
-    Checked(AttemptGeneration, Result<bool, StoreError>),
+    Checked(AttemptGeneration, Result<Option<u64>, StoreError>),
     Saved(Box<SaveReply>),
 }
 struct SaveReply {
@@ -230,12 +230,18 @@ impl Worker {
                             store.read().map(|s| {
                                 let output = &outputs[0];
                                 let actual = playback(&s, output);
-                                actual.generation >= expected.generation
+                                (actual.generation >= expected.generation
                                     && same_saved_target(&actual, &expected)
-                                    && matches_saved_outputs(&s, output, &outputs)
+                                    && matches_saved_outputs(&s, output, &outputs))
+                                .then_some(s.general.fade_ms)
                             }),
                         ),
-                        Job::Check(g, token) => Reply::Checked(g, store.is_current(&token)),
+                        Job::Check(g, token) => Reply::Checked(
+                            g,
+                            store
+                                .general_if_current(&token)
+                                .map(|general| general.map(|general| general.fade_ms)),
+                        ),
                         Job::Save(save, token) => {
                             let (result, committed) = match store.persist_with_receipt(&token) {
                                 Ok(snapshot) => (Ok(snapshot), None),
@@ -1586,6 +1592,9 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 }
             }
             Reply::Checked(g, result) => {
+                if let Ok(Some(fade_ms)) = &result {
+                    self.transition.set_fade_ms(*fade_ms);
+                }
                 if self.following.contains_key(&g) {
                     if let Some(l) = self.leases.values().find(|l| l.attempt == g && !l.stopping) {
                         let actions = if result.is_err() {
@@ -1593,7 +1602,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                         } else {
                             self.transition.begin_fade(
                                 &l.lease,
-                                matches!(result, Ok(true))
+                                matches!(result, Ok(Some(_)))
                                     && self.following[&g].local_frontier == self.latest,
                             )
                         };
@@ -1607,8 +1616,8 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 let Some(l) = self.leases.values().find(|l| l.attempt == g && !l.stopping) else {
                     return;
                 };
-                let current =
-                    matches!(result, Ok(true)) && self.latest.as_ref() == Some(&self.work[i].key);
+                let current = matches!(result, Ok(Some(_)))
+                    && self.latest.as_ref() == Some(&self.work[i].key);
                 let actions = if let Err(e) = result {
                     self.work[i].error = Some(store_code(&e));
                     self.transition.failed(&l.lease)

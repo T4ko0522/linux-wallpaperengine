@@ -3,7 +3,7 @@ use gpui_kit::{
     component::{
         Disableable, IndexPath, Sizable,
         button::Button,
-        input::{InputState, NumberInput, Textarea, TextareaState},
+        input::{Input, InputState, NumberInput, Textarea, TextareaState},
         label::Label,
         select::{SearchableVec, Select, SelectItem, SelectState},
         switch::Switch,
@@ -62,6 +62,8 @@ pub(crate) struct PlaybackControls {
     scaling: Choice<Scaling>,
     clamp: Choice<Clamp>,
     layer: Choice<Layer>,
+    fade_ms: Entity<InputState>,
+    fade_ms_available: bool,
     fps: Entity<InputState>,
     web_scale: Entity<InputState>,
     decoder: Choice<HardwareDecoder>,
@@ -71,7 +73,12 @@ pub(crate) struct PlaybackControls {
 }
 
 impl PlaybackControls {
-    pub(crate) fn new(draft: &PlaybackPreferences, window: &mut Window, cx: &mut App) -> Self {
+    pub(crate) fn new(
+        draft: &PlaybackPreferences,
+        fade_ms: Option<u64>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self {
         Self {
             scaling: choice(SCALING_CHOICES, draft.presentation.scaling, window, cx),
             clamp: choice(
@@ -95,6 +102,12 @@ impl PlaybackControls {
                 window,
                 cx,
             ),
+            fade_ms: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(fade_ms.map(|value| value.to_string()).unwrap_or_default())
+                    .placeholder("Unavailable")
+            }),
+            fade_ms_available: fade_ms.is_some(),
             fps: number(
                 draft.playback.fps.get(),
                 1.,
@@ -130,6 +143,15 @@ impl PlaybackControls {
                 cx,
             ),
         }
+    }
+
+    pub(crate) fn crossfade_ms(&self, cx: &App) -> Result<u64, String> {
+        self.fade_ms
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "Crossfade duration must be a whole number from 0 to 18446744073709551615 milliseconds.".to_owned())
     }
 
     pub(crate) fn validate(&self, draft: &mut PlaybackPreferences, cx: &App) -> Result<(), String> {
@@ -203,7 +225,16 @@ impl PlaybackControls {
             PlaybackSection::Presentation => settings
                 .child(row("Scaling", dropdown(&self.scaling, "Scaling")))
                 .child(row("Edge handling", dropdown(&self.clamp, "Edge handling")))
-                .child(row("Wayland layer", dropdown(&self.layer, "Wayland layer"))),
+                .child(row("Wayland layer", dropdown(&self.layer, "Wayland layer")))
+                .child(row(
+                    "Crossfade duration (ms)",
+                    Input::new(&self.fade_ms)
+                        .small()
+                        .w(px(177.))
+                        .max_w_full()
+                        .disabled(!self.fade_ms_available)
+                        .aria_label("Crossfade duration in milliseconds"),
+                )),
             PlaybackSection::Rendering => settings
                 .child(row(
                     "Frame rate limit (FPS)",

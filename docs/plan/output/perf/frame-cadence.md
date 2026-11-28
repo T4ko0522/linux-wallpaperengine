@@ -125,7 +125,7 @@ RTX 4070／隔離 Sway の 3×1080p・60 Hz で、同じ span グループ内の
 | 各出力で新素材の混合率が初めて正になった提出の提示から、混合率1の提出の最初の提示まで | 282.43〜305.96 ms |
 | CLI 開始から保存成功 | 448.69〜762.62 ms |
 
-各出力のフェード区間は、提出時の混合率と compositor の提示フィードバックを照合した値で、画素は取得していない。保存設定の `fade_ms` に1,000を指定した別試行でも、混合率で求めた区間は293.21〜310.66 msだった。現行の遷移は `fade_ms` の保存値を参照せず、固定の300 msを使う。[1,000 ms 指定の試行](../../../../.cache/rewrite/plan-completion/span-transition-results/result.json) · [遷移の実装](../../../../crates/runtime/src/session/mod.rs)
+各出力のフェード区間は、提出時の混合率と compositor の提示フィードバックを照合した値で、画素は取得していない。保存設定の `fade_ms` に1,000を指定した別試行でも、混合率で求めた区間は293.21〜310.66 msだった。計測時の遷移は固定の300 msで、現在の実装は開始時に保存設定の値を使う。[1,000 ms 指定の試行](../../../../.cache/rewrite/plan-completion/span-transition-results/result.json) · [遷移の実装](../../../../crates/runtime/src/session/mod.rs)
 
 ## 実装に進む条件
 

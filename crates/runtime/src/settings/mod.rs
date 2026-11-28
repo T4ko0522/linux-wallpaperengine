@@ -85,9 +85,11 @@ pub enum SpanScale {
     Lowest,
 }
 
+pub const DEFAULT_FADE_MS: u64 = 300;
+
 settings! {
     autostart: bool = false,
-    fade_ms: u64 = 300,
+    fade_ms: u64 = DEFAULT_FADE_MS,
     cpu_active_bytes: u64 = 2 * 1024 * 1024 * 1024,
     cpu_cache_bytes: u64 = 256 * 1024 * 1024,
     gpu_active_bytes: u64 = 1024 * 1024 * 1024,
@@ -605,6 +607,12 @@ impl SettingsStore {
     pub fn is_current(&self, token: &AcceptedChange) -> Result<bool> {
         let _lock = self.lock()?;
         Ok(self.current(token, &self.load()?))
+    }
+    /// Read the general settings from the same snapshot as the apply check.
+    pub fn general_if_current(&self, token: &AcceptedChange) -> Result<Option<GeneralSettings>> {
+        let _lock = self.lock()?;
+        let doc = self.load()?;
+        Ok(self.current(token, &doc).then_some(doc.saved.general))
     }
     /// Called only after real application succeeds. Also used for save-only retry.
     /// This function never changes or rolls back actual playback.

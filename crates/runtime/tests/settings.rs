@@ -22,6 +22,39 @@ fn settings_merges_only_changed_fields() {
 }
 
 #[test]
+fn fade_duration_survives_reopening_and_is_read_at_the_apply_check() {
+    let dir = Temp::new();
+    let store = SettingsStore::open(&dir.0).unwrap();
+    assert_eq!(store.read().unwrap().general.fade_ms, 300);
+    let change = store.accept(switch(&["DP-1"], false)).unwrap();
+    assert_eq!(
+        store.general_if_current(&change).unwrap().unwrap().fade_ms,
+        300
+    );
+    SettingsStore::open(&dir.0)
+        .unwrap()
+        .update_general(GeneralPatch {
+            fade_ms: Some(1000),
+            ..Default::default()
+        })
+        .unwrap();
+
+    assert_eq!(
+        store.general_if_current(&change).unwrap().unwrap().fade_ms,
+        1000
+    );
+    assert_eq!(
+        SettingsStore::open(&dir.0)
+            .unwrap()
+            .read()
+            .unwrap()
+            .general
+            .fade_ms,
+        1000
+    );
+}
+
+#[test]
 fn span_scale_defaults_in_existing_settings_and_can_be_changed() {
     use wallpaperengine_runtime::settings::SpanScale;
 

@@ -104,6 +104,54 @@ fn has_terminal(actions: &[Action<u64>], ticket: u64, expected: Outcome) -> bool
     actions.iter().any(|a| matches!(a, Action::Terminal { ticket: t, outcome } if *t == ticket && *outcome == expected))
 }
 #[test]
+fn configured_fade_is_shared_and_changes_only_at_the_next_transition() {
+    let (mut core, clock) = setup();
+    let old = running(&mut core, &clock, 1);
+    core.set_fade_ms(1000);
+    let next = prepare(&mut core, 2);
+    assert!(core.first_frame(&next));
+    core.begin_fade(&next, true);
+    let started = clock.0.get();
+
+    core.set_fade_ms(0);
+    clock.0.set(started + 500);
+    assert!(
+        !core
+            .tick()
+            .iter()
+            .any(|a| matches!(a, Action::Present { .. }))
+    );
+    for lease in [&old, &next] {
+        assert_eq!(
+            core.mix(lease.id()),
+            Some(Mix {
+                opacity: 0.5,
+                gain: 0.5
+            })
+        );
+    }
+    clock.0.set(started + 1000);
+    assert!(
+        core.tick()
+            .iter()
+            .any(|a| matches!(a, Action::Present { session } if *session == next.id()))
+    );
+    assert!(core.presented(&next).iter().any(|a| matches!(
+        a, Action::Stop { session } if *session == old.id()
+    )));
+    let token = save_token(core.released(old).unwrap());
+    core.saved(token, SaveResult::Saved);
+
+    let immediate = prepare(&mut core, 3);
+    assert!(core.first_frame(&immediate));
+    assert!(core.begin_fade(&immediate, true).iter().any(|a| matches!(
+        a, Action::Present { session } if *session == immediate.id()
+    )));
+    assert_eq!(core.mix(next.id()).unwrap().opacity, 0.0);
+    assert_eq!(core.mix(immediate.id()).unwrap().opacity, 1.0);
+}
+
+#[test]
 fn replacement_keeps_old_frame_and_only_latest_after_cleanup() {
     let (mut core, clock) = setup();
     let old = running(&mut core, &clock, 1);

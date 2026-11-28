@@ -449,7 +449,10 @@ impl<'a> ActiveWindow<'a> {
     }
 
     /// Content and the presentation owner must both finish before public release.
-    pub(super) fn tick(&mut self, shutting_down: bool) -> Option<Result<()>> {
+    pub(super) fn tick(&mut self, shutting_down: bool, fade_ms: u64) -> Option<Result<()>> {
+        if self.opened {
+            self.transition.set_fade_ms(fade_ms);
+        }
         if shutting_down || self.stop.load(Ordering::Acquire) {
             self.close(Ok(()));
         }

@@ -13,11 +13,13 @@
 mod targets;
 pub use targets::{SpanOutputs, Target, TargetError};
 
-use crate::{MonotonicClock, settings::SavedAssignment};
+use crate::{
+    MonotonicClock,
+    settings::{DEFAULT_FADE_MS, SavedAssignment},
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use wallpaperengine_protocol::{CancellationReason, ConfigGeneration, Lifecycle, PlaybackIntent};
 
-pub const FADE_MS: u64 = 300;
 /// Process-local execution order, distinct from shared request/config generations.
 /// The settings AcceptedChange stays in T and is checked by the adapter.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -173,7 +175,7 @@ struct Saving<T> {
 /// One instance per independent screen or shared span, never per span output.
 /// Target::conflicts identifies conflicting routing domains. A partial-span
 /// change must first plan the unaffected outputs (Target::remaining_outputs).
-/// A single event loop orders tick/stop/ack calls, including at the 300ms boundary.
+/// A single event loop orders tick/stop/ack calls, including at the fade boundary.
 pub struct Transition<T, C> {
     clock: C,
     owner: u64,
@@ -190,6 +192,8 @@ pub struct Transition<T, C> {
     saved: Option<AttemptGeneration>,
     saved_order: Option<AttemptGeneration>,
     retryable: Option<Retry>,
+    configured_fade_ms: u64,
+    fade_ms: u64,
     elapsed: u64,
     last_tick: u64,
     fading: bool,
@@ -226,6 +230,8 @@ impl<T, C: MonotonicClock> Transition<T, C> {
             saved: None,
             saved_order: None,
             retryable: None,
+            configured_fade_ms: DEFAULT_FADE_MS,
+            fade_ms: DEFAULT_FADE_MS,
             elapsed: 0,
             last_tick: 0,
             fading: false,
@@ -569,10 +575,19 @@ impl<T, C: MonotonicClock> Transition<T, C> {
         });
         self.fade_external_change = self.external_change;
         self.fading = true;
+        self.fade_ms = self.configured_fade_ms;
         self.elapsed = 0;
         self.last_tick = self.clock.now().0;
-        self.emit_mix(&mut actions);
+        if self.fade_ms == 0 {
+            actions.extend(self.tick());
+        } else {
+            self.emit_mix(&mut actions);
+        }
         actions
+    }
+    /// Update the duration for the next fade.
+    pub fn set_fade_ms(&mut self, duration: u64) {
+        self.configured_fade_ms = duration;
     }
     pub fn tick(&mut self) -> Vec<Action<T>> {
         let mut actions = Vec::new();
@@ -582,10 +597,14 @@ impl<T, C: MonotonicClock> Transition<T, C> {
                 self.elapsed = self
                     .elapsed
                     .saturating_add(now.saturating_sub(self.last_tick))
-                    .min(FADE_MS);
+                    .min(self.fade_ms);
             }
             self.last_tick = self.last_tick.max(now);
-            let t = self.elapsed as f32 / FADE_MS as f32;
+            let t = if self.fade_ms == 0 {
+                1.0
+            } else {
+                self.elapsed as f32 / self.fade_ms as f32
+            };
             if let Some(s) = &mut self.current {
                 s.mix = 1.0 - t;
             }
@@ -593,7 +612,7 @@ impl<T, C: MonotonicClock> Transition<T, C> {
                 s.mix = t;
             }
             self.emit_mix(&mut actions);
-            if self.elapsed == FADE_MS {
+            if self.elapsed == self.fade_ms {
                 self.awaiting_frame = true;
                 actions.push(Action::Present {
                     session: self.incoming.as_ref().unwrap().id,

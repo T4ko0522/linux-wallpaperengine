@@ -2223,7 +2223,7 @@ impl RenderOwner {
                     let mut index = 0;
                     while index < active_windows.len() {
                         let window = &mut active_windows[index];
-                        if let Some(result) = window.tick(disconnected) {
+                        if let Some(result) = window.tick(disconnected, settings.fade_ms) {
                             if window.owner_lost()
                                 || result.as_ref().is_err_and(|error| {
                                     error.is::<wallpaperengine_platform::wayland::ContextLost>()

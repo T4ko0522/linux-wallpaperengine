@@ -96,6 +96,7 @@ pub(crate) struct SettingsDialog {
     pub(crate) draft: PlaybackPreferences,
     pub(crate) error: Option<String>,
     controls: PlaybackControls,
+    saved_fade_ms: Option<u64>,
     picker: Entity<ColorPickerState>,
     appearance: Appearance,
     source: Entity<InputState>,
@@ -197,12 +198,18 @@ impl SettingsDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let draft = library.read(cx).playback_preferences.clone();
+        let fade_ms = controller::crossfade_ms();
+        let saved_fade_ms = fade_ms.as_ref().ok().copied();
+        let error = fade_ms
+            .err()
+            .map(|error| format!("Could not load crossfade duration. {error}"));
         let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(rgb(theme.seed)));
         Self {
             _picker_updates: cx.observe(&picker, |_, _, cx| cx.notify()),
             _library_updates: cx.observe(&library, |_, _, cx| cx.notify()),
             geometry: GeometryFields::new(draft.window, window, cx),
-            controls: PlaybackControls::new(&draft, window, cx),
+            controls: PlaybackControls::new(&draft, saved_fade_ms, window, cx),
+            saved_fade_ms,
             source: field(window, cx, "Workshop ID or folder path", String::new()),
             raw_property: field(window, cx, "NAME=VALUE", String::new()),
             library,
@@ -210,7 +217,7 @@ impl SettingsDialog {
             draft,
             picker,
             appearance: theme.appearance,
-            error: None,
+            error,
             playlists: Vec::new(),
             playlist_error: None,
             source_pending: false,
@@ -312,6 +319,10 @@ impl SettingsDialog {
     ) -> Result<(), String> {
         let mut preferences = self.draft.clone();
         self.controls.validate(&mut preferences, cx)?;
+        let fade_ms = self
+            .saved_fade_ms
+            .map(|_| self.controls.crossfade_ms(cx))
+            .transpose()?;
         if preferences.mode == DisplayMode::Window {
             preferences.window = self.geometry.read(cx)?;
         }
@@ -328,6 +339,11 @@ impl SettingsDialog {
         preferences
             .save_to(&directory)
             .map_err(|error| format!("Could not save playback settings. {error}"))?;
+        if let Some(fade_ms) = fade_ms.filter(|value| Some(*value) != self.saved_fade_ms) {
+            controller::set_crossfade_ms(fade_ms)
+                .map_err(|error| format!("Could not save crossfade duration. {error}"))?;
+            self.saved_fade_ms = Some(fade_ms);
+        }
         if preferences != self.library.read(cx).playback_preferences {
             self.library.update(cx, |library, cx| {
                 library.playback_preferences = preferences;
