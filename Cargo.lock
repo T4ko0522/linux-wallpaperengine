@@ -7265,6 +7265,7 @@ dependencies = [
  "wallpaperengine-platform",
  "wallpaperengine-protocol",
  "wallpaperengine-runtime",
+ "wallpaperengine-scene",
 ]
 
 [[package]]

@@ -11,7 +11,9 @@ pub use source::{AssetOrigin, AssetSource, LoadedAsset, SceneAssetSources};
 mod project;
 pub use project::{ProjectKind, ProjectMetadata, RawProject};
 mod property;
-pub use property::{ComboOption, ComboValue, PropertyDefinition, PropertyKind, RawProperty};
+pub use property::{
+    ComboOption, ComboValue, PropertyDefinition, PropertyKind, RawProperty, parse_slider_override,
+};
 mod tex;
 mod webp;
 pub use tex::{

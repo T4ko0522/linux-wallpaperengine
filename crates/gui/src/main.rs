@@ -13,12 +13,13 @@ mod wheel_motion;
 
 use controller::{Catalog, Preview, Project, WALLPAPER_IMAGE_CORNER_RATIO};
 use gpui_kit::{
-    Axis, Bounds, Context, Div, DragMoveEvent, ElementId, Empty, FontWeight, Hsla, ObjectFit,
-    PathPromptOptions, Render, RenderImage, ScrollHandle, SharedString, Stateful, Task,
-    UniformListScrollHandle, Window, WindowBounds, WindowOptions,
+    AnyElement, Axis, Bounds, Context, Div, DragMoveEvent, ElementId, Empty, Entity, FontWeight,
+    Hsla, ObjectFit, PathPromptOptions, Render, RenderImage, ScrollHandle, SharedString, Stateful,
+    Task, UniformListScrollHandle, Window, WindowBounds, WindowOptions,
     component::{
         Disableable, IconName, Sizable,
         button::{Button, ButtonVariants},
+        input::{Enter, Escape, Input, InputState},
         resizable::resize_handle,
         switch::Switch,
     },
@@ -29,7 +30,7 @@ use gpui_kit::{
 use material_theme::MaterialTheme;
 use playback_preferences::{DisplayMode, PlaybackPreferences};
 use property_label::PropertyLabel;
-use slider_display::slider_display;
+use slider_display::{slider_display, slider_edit_value, slider_input};
 use smooth_scroll::SmoothWheel;
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 use theme_preferences::ThemePreferences;
@@ -99,6 +100,13 @@ struct InspectorProperty {
     label: PropertyLabel,
 }
 
+struct SliderEdit {
+    name: PropertyName,
+    show_keys: bool,
+    original: String,
+    input: Entity<InputState>,
+}
+
 impl From<PropertyDefinition> for InspectorProperty {
     fn from(mut definition: PropertyDefinition) -> Self {
         let mut label = PropertyLabel::parse(&definition.label);
@@ -137,6 +145,7 @@ struct Library {
     error: Option<String>,
     properties: Vec<InspectorProperty>,
     edits: Vec<RawProperty>,
+    slider_edit: Option<SliderEdit>,
     preferred_inspector_width: Option<f32>,
     gallery_scroll: UniformListScrollHandle,
     gallery_wheel: SmoothWheel,
@@ -283,6 +292,7 @@ impl Library {
         }
         self.selected = Some(project);
         self.preview_scaling = None;
+        self.slider_edit = None;
         self.edits.clear();
         self.properties.clear();
         self.preview(window, cx);
@@ -297,11 +307,13 @@ impl Library {
         }
         self.selected = None;
         self.preview_scaling = None;
+        self.slider_edit = None;
         self.error = None;
         cx.notify();
     }
 
     fn edit(&mut self, name: PropertyName, value: String, window: &Window, cx: &mut Context<Self>) {
+        self.slider_edit = None;
         self.edits.retain(|property| property.name != name);
         self.edits.push(RawProperty { name, value });
         self.preview(window, cx);
@@ -455,6 +467,74 @@ impl Library {
         cx.notify();
     }
 
+    fn slider_readout(
+        &self,
+        name: &PropertyName,
+        value: f64,
+        bounds: (f64, f64),
+        row: (usize, bool),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (index, show_keys) = row;
+        if let Some(edit) = &self.slider_edit
+            && &edit.name == name
+            && edit.show_keys == show_keys
+        {
+            return div()
+                .w(px(120.))
+                .capture_action(cx.listener(move |this, _: &Enter, window, cx| {
+                    cx.stop_propagation();
+                    let Some(edit) = this.slider_edit.take() else {
+                        return;
+                    };
+                    let text = edit.input.read(cx).value();
+                    if text.trim() != edit.original.as_str() {
+                        if let Some(value) = slider_input(&text, bounds) {
+                            this.edit(edit.name, value.to_owned(), window, cx);
+                        } else {
+                            this.error = Some(format!(
+                                "Enter a number between {} and {}.",
+                                slider_edit_value(bounds.0),
+                                slider_edit_value(bounds.1),
+                            ));
+                        }
+                    }
+                    cx.notify();
+                }))
+                .capture_action(cx.listener(|this, _: &Escape, _, cx| {
+                    cx.stop_propagation();
+                    this.slider_edit = None;
+                    cx.notify();
+                }))
+                .child(Input::new(&edit.input).small().aria_label("Property value"))
+                .into_any_element();
+        }
+
+        let name = name.clone();
+        let display = slider_display(value);
+        button(("property-slider-value", index), display.clone())
+            .ghost()
+            .accessibility_label(format!("Edit property value ({display})"))
+            .on_click(
+                cx.listener(move |this, event: &gpui_kit::ClickEvent, window, cx| {
+                    if event.click_count() == 2 || event.is_keyboard() {
+                        let original = slider_edit_value(value);
+                        let input = cx
+                            .new(|cx| InputState::new(window, cx).default_value(original.clone()));
+                        input.update(cx, |input, cx| input.focus(window, cx));
+                        this.slider_edit = Some(SliderEdit {
+                            name: name.clone(),
+                            show_keys,
+                            original,
+                            input,
+                        });
+                        cx.notify();
+                    }
+                }),
+            )
+            .into_any_element()
+    }
+
     fn properties(&self, show_keys: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let colors = *cx.global::<MaterialTheme>();
         div()
@@ -542,7 +622,13 @@ impl Library {
                                         this.edit(down_name.clone(), down.clone(), window, cx)
                                     }),
                                 ))
-                                .child(slider_display(value.get()))
+                                .child(self.slider_readout(
+                                    name,
+                                    value.get(),
+                                    (min.get(), max.get()),
+                                    (index, show_keys),
+                                    cx,
+                                ))
                                 .child(button(("property-plus", index), "+").on_click(
                                     cx.listener(move |this, _, window, cx| {
                                         this.edit(up_name.clone(), up.clone(), window, cx)
@@ -576,7 +662,7 @@ impl Library {
                         let components = rgba
                             .iter()
                             .take(3)
-                            .map(|channel| slider_display(channel.get()))
+                            .map(|channel| slider_edit_value(channel.get()))
                             .collect::<Vec<_>>()
                             .join(" ");
                         row = row.child(div().ml_auto().text_sm().child(components));

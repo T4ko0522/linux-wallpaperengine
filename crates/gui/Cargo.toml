@@ -18,3 +18,4 @@ wallpaperengine-app = { path = "../app" }
 wallpaperengine-platform = { path = "../platform" }
 wallpaperengine-protocol = { path = "../protocol" }
 wallpaperengine-runtime = { path = "../runtime" }
+wallpaperengine-scene = { path = "../scene" }

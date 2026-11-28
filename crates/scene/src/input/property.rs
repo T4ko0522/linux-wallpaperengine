@@ -161,7 +161,8 @@ fn number(v: Value) -> Result<f32, ParseError> {
 fn optional_number(m: &mut Map<String, Value>, key: &str) -> Result<f32, ParseError> {
     optional(m, key).map(number).unwrap_or(Ok(0.0))
 }
-fn parse_slider_override(raw: &str) -> Result<f32, ParseError> {
+/// Parse an override using the scene renderer's numeric conversion rules.
+pub fn parse_slider_override(raw: &str) -> Result<f32, ParseError> {
     use std::{
         ffi::{CString, c_char, c_int, c_void},
         io, ptr,
