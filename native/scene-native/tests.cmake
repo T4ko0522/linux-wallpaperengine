@@ -191,7 +191,9 @@ add_test(NAME media-no-bus COMMAND ${CMAKE_COMMAND} -E env
 set_tests_properties(media-no-bus PROPERTIES TIMEOUT 15)
 find_program(DBUS_RUN_SESSION dbus-run-session)
 if(DBUS_RUN_SESSION)
-    add_test(NAME media-session COMMAND ${DBUS_RUN_SESSION} -- $<TARGET_FILE:media-source-test>)
+    add_test(NAME media-session COMMAND ${DBUS_RUN_SESSION}
+        --config-file=${PROJECT_SOURCE_DIR}/tests/fixtures/dbus-session.conf
+        -- $<TARGET_FILE:media-source-test>)
     set_tests_properties(media-session PROPERTIES TIMEOUT 15)
 endif()
 
