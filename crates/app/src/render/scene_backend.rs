@@ -3754,7 +3754,8 @@ impl Backend for SceneBackend<'_> {
     }
 }
 impl SceneCatalog {
-    const MAX_PRODUCT_FPS: u32 = 60;
+    /// Highest frame rate accepted by product playback.
+    pub const MAX_PRODUCT_FPS: u32 = 60;
 
     /// Desktop selects an FPS per wallpaper. A mixed transition may use the
     /// faster rate while both wallpapers are visible on the same output.

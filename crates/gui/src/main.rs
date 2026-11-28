@@ -1,18 +1,25 @@
 mod controller;
 mod icons;
 mod material_theme;
+mod playback_preferences;
 mod property_label;
 mod property_presentation;
 mod settings_dialog;
+mod settings_playback;
+mod slider_display;
+mod smooth_scroll;
 mod theme_preferences;
+mod wheel_motion;
 
-use controller::{Catalog, Preview, Project, THUMBNAIL_CORNER_RATIO};
+use controller::{Catalog, Preview, Project, WALLPAPER_IMAGE_CORNER_RATIO};
 use gpui_kit::{
-    Bounds, Context, Div, ElementId, FontWeight, Hsla, ObjectFit, PathPromptOptions, Render,
-    RenderImage, SharedString, Stateful, Task, Window, WindowBounds, WindowOptions,
+    Axis, Bounds, Context, Div, DragMoveEvent, ElementId, Empty, FontWeight, Hsla, ObjectFit,
+    PathPromptOptions, Render, RenderImage, ScrollHandle, SharedString, Stateful, Task,
+    UniformListScrollHandle, Window, WindowBounds, WindowOptions,
     component::{
         Disableable, IconName, Sizable,
         button::{Button, ButtonVariants},
+        resizable::resize_handle,
         switch::Switch,
     },
     div, img,
@@ -20,19 +27,25 @@ use gpui_kit::{
     px, size, uniform_list,
 };
 use material_theme::MaterialTheme;
+use playback_preferences::{DisplayMode, PlaybackPreferences};
 use property_label::PropertyLabel;
+use slider_display::slider_display;
+use smooth_scroll::SmoothWheel;
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
 use theme_preferences::ThemePreferences;
 use wallpaperengine_app::daemon::playback::settings_directory;
 use wallpaperengine_protocol::{
-    Dimensions, OutputId, PropertyConstraints, PropertyDefinition, PropertyName, PropertyValue,
-    RawProperty,
+    Dimensions, OutputId, ProjectSource, PropertyConstraints, PropertyDefinition, PropertyName,
+    PropertyValue, RawProperty, WallpaperSource,
 };
 
 const GALLERY_PADDING: f32 = 24.;
 const GALLERY_GAP: f32 = 16.;
 const GALLERY_MIN_CARD_WIDTH: f32 = 216.;
 const INSPECTOR_PADDING: f32 = 20.;
+const INSPECTOR_MIN_WIDTH: f32 = 264.;
+const INSPECTOR_MAX_WIDTH: f32 = 720.;
+const PROPERTY_LABEL_MIN_WIDTH: f32 = 128.;
 
 struct Gallery {
     columns: usize,
@@ -40,13 +53,8 @@ struct Gallery {
 }
 
 impl Gallery {
-    fn new(width: f32, inspecting: bool) -> Self {
-        let reserved = if inspecting {
-            inspector_width(width)
-        } else {
-            0.
-        };
-        let width = (width - reserved - 2. * GALLERY_PADDING).max(1.);
+    fn new(width: f32) -> Self {
+        let width = (width - 2. * GALLERY_PADDING).max(1.);
         let columns =
             (((width + GALLERY_GAP) / (GALLERY_MIN_CARD_WIDTH + GALLERY_GAP)) as usize).max(1);
         let card_width = ((width - (columns - 1) as f32 * GALLERY_GAP) / columns as f32).floor();
@@ -57,12 +65,26 @@ impl Gallery {
     }
 }
 
-fn inspector_width(width: f32) -> f32 {
-    (width * 0.34).clamp(264., 344.)
+fn inspector_width(viewport_width: f32, preferred_width: Option<f32>) -> f32 {
+    let gallery_min_width = GALLERY_MIN_CARD_WIDTH + 2. * GALLERY_PADDING;
+    let maximum =
+        (viewport_width - gallery_min_width).clamp(INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH);
+    let default = (viewport_width * 0.34).min(344.);
+    preferred_width
+        .unwrap_or(default)
+        .clamp(INSPECTOR_MIN_WIDTH, maximum)
 }
 
 fn preview_width(inspector_width: f32) -> f32 {
     inspector_width - 2. * INSPECTOR_PADDING
+}
+
+struct ResizeInspector;
+
+impl Render for ResizeInspector {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        Empty
+    }
 }
 
 #[derive(Default)]
@@ -108,16 +130,65 @@ struct Library {
     selected: Option<Project>,
     outputs: Vec<OutputId>,
     output: Option<OutputId>,
+    playback_preferences: PlaybackPreferences,
     login: LoginSetting,
     busy: bool,
     error: Option<String>,
     properties: Vec<InspectorProperty>,
     edits: Vec<RawProperty>,
+    preferred_inspector_width: Option<f32>,
+    gallery_scroll: UniformListScrollHandle,
+    gallery_wheel: SmoothWheel,
+    inspector_scroll: ScrollHandle,
+    inspector_wheel: SmoothWheel,
     preview: Option<Task<()>>,
     image: Option<Arc<RenderImage>>,
 }
 
 impl Library {
+    fn apply_playback(&mut self, cx: &mut Context<Self>) {
+        let preferences = self.playback_preferences.clone();
+        let selected = self.selected.clone();
+        let properties = self.edits.clone();
+        let output = self.output.clone();
+        self.action(cx, move || {
+            let project = if let Some(name) = &preferences.playlist {
+                controller::playlist_preview(name)?
+            } else {
+                selected.clone().ok_or("Choose a wallpaper first.")?
+            };
+            let properties = if selected.is_some_and(|selected| selected.path == project.path) {
+                properties
+            } else {
+                Vec::new()
+            };
+            let project_path = project.path;
+            let mut wallpaper = preferences.wallpaper(
+                WallpaperSource::Path {
+                    path: project_path.clone(),
+                },
+                project.web,
+                properties,
+            );
+            if let Some(name) = &preferences.playlist {
+                wallpaper = controller::playlist_wallpaper(
+                    wallpaper,
+                    name.clone(),
+                    Some(ProjectSource::Path { path: project_path }),
+                )?;
+            }
+            let operation = preferences.operation(wallpaper, output.as_ref())?;
+            controller::execute_wallpaper(operation)
+        });
+    }
+
+    fn inspector_width(&self, window: &Window) -> f32 {
+        inspector_width(
+            window.viewport_size().width.into(),
+            self.preferred_inspector_width,
+        )
+    }
+
     fn load_catalog(&mut self, result: Result<Catalog, String>) {
         let Catalog {
             mut projects,
@@ -184,13 +255,7 @@ impl Library {
             };
             let _ = this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(project) => {
-                        if !this.projects.iter().any(|item| item.path == project.path) {
-                            this.projects.push(project.clone());
-                            controller::sort_projects(&mut this.projects);
-                        }
-                        this.select(project, window, cx);
-                    }
+                    Ok(project) => this.add_and_select(project, window, cx),
                     Err(error) => this.error = Some(error),
                 }
                 cx.notify();
@@ -199,7 +264,16 @@ impl Library {
         .detach();
     }
 
+    fn add_and_select(&mut self, project: Project, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.projects.iter().any(|item| item.path == project.path) {
+            self.projects.push(project.clone());
+            controller::sort_projects(&mut self.projects);
+        }
+        self.select(project, window, cx);
+    }
+
     fn select(&mut self, project: Project, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspector_wheel.cancel();
         if let Some(image) = self.image.take() {
             let _ = window.drop_image(image);
         }
@@ -210,6 +284,8 @@ impl Library {
     }
 
     fn close_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspector_wheel.cancel();
+        self.inspector_scroll.set_offset(Default::default());
         self.preview.take();
         if let Some(image) = self.image.take() {
             let _ = window.drop_image(image);
@@ -231,14 +307,21 @@ impl Library {
         };
         self.error = None;
         let raw = self.edits.clone();
-        let wallpaper = project.wallpaper(raw.clone());
-        let size = preview_size(f32::from(window.viewport_size().width));
+        let wallpaper = self.playback_preferences.wallpaper(
+            WallpaperSource::Path {
+                path: project.path.clone(),
+            },
+            project.web,
+            raw.clone(),
+        );
+        let assets_override = wallpaper.assets_override.clone();
+        let size = preview_size(self.inspector_width(window));
         let executor = cx.background_executor().clone();
         self.preview = Some(cx.spawn_in(window, async move |this, cx| {
             let properties = executor
                 .spawn(async move {
                     project
-                        .properties(raw)
+                        .properties_with_assets(raw, assets_override)
                         .map(|properties| {
                             properties
                                 .into_iter()
@@ -279,8 +362,8 @@ impl Library {
 
             loop {
                 executor.timer(Duration::from_millis(65)).await;
-                let Ok(size) = this.update_in(cx, |_, window, _| {
-                    preview_size(f32::from(window.viewport_size().width))
+                let Ok(size) = this.update_in(cx, |this, window, _| {
+                    preview_size(this.inspector_width(window))
                 }) else {
                     break;
                 };
@@ -366,8 +449,8 @@ impl Library {
         cx.notify();
     }
 
-    fn properties(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let outline = cx.global::<MaterialTheme>().outline_variant;
+    fn properties(&self, show_keys: bool, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let colors = *cx.global::<MaterialTheme>();
         div()
             .flex()
             .flex_col()
@@ -380,8 +463,24 @@ impl Library {
                     .justify_between()
                     .items_center()
                     .flex_wrap()
-                    .gap_3()
-                    .child(item.label.element(outline).flex_1());
+                    .gap_x_3()
+                    .gap_y_1()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_w(px(PROPERTY_LABEL_MIN_WIDTH))
+                            .child(item.label.element(colors.outline_variant))
+                            .when(show_keys, |label| {
+                                label.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.on_surface_variant)
+                                        .child(name.as_str().to_owned()),
+                                )
+                            }),
+                    );
                 match (&property.constraints, &property.current) {
                     (_, Some(PropertyValue::Bool { value })) => {
                         let name = name.clone();
@@ -406,11 +505,15 @@ impl Library {
                             let label =
                                 selected.map_or(value.clone(), |i| options[i].label.clone());
                             let name = name.clone();
-                            row = row.child(button(("property-combo", index), label).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.edit(name.clone(), next.clone(), window, cx)
-                                }),
-                            ));
+                            row = row.child(
+                                button(("property-combo", index), label)
+                                    .ml_auto()
+                                    .max_w_full()
+                                    .overflow_hidden()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.edit(name.clone(), next.clone(), window, cx)
+                                    })),
+                            );
                         }
                     }
                     (
@@ -424,6 +527,8 @@ impl Library {
                         row = row.child(
                             div()
                                 .flex()
+                                .flex_none()
+                                .ml_auto()
                                 .items_center()
                                 .gap_2()
                                 .child(button(("property-minus", index), "−").on_click(
@@ -431,7 +536,7 @@ impl Library {
                                         this.edit(down_name.clone(), down.clone(), window, cx)
                                     }),
                                 ))
-                                .child(value.get().to_string())
+                                .child(slider_display(value.get()))
                                 .child(button(("property-plus", index), "+").on_click(
                                     cx.listener(move |this, _, window, cx| {
                                         this.edit(up_name.clone(), up.clone(), window, cx)
@@ -444,6 +549,8 @@ impl Library {
                         row = row.child(
                             div()
                                 .flex()
+                                .ml_auto()
+                                .max_w_full()
                                 .items_center()
                                 .flex_wrap()
                                 .gap_2()
@@ -459,6 +566,15 @@ impl Library {
                                 )),
                         );
                     }
+                    (_, Some(PropertyValue::Color { rgba })) if show_keys => {
+                        let components = rgba
+                            .iter()
+                            .take(3)
+                            .map(|channel| slider_display(channel.get()))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        row = row.child(div().ml_auto().text_sm().child(components));
+                    }
                     _ => {}
                 }
                 row
@@ -466,8 +582,8 @@ impl Library {
     }
 }
 
-fn preview_size(viewport_width: f32) -> Dimensions {
-    let available = preview_width(inspector_width(viewport_width));
+fn preview_size(inspector_width: f32) -> Dimensions {
+    let available = preview_width(inspector_width);
     let width = (available / 32.).ceil() as u32 * 32;
     Dimensions {
         width: NonZeroU32::new(width).expect("positive preview width"),
@@ -500,7 +616,7 @@ impl Library {
             .is_some_and(|selected| selected.path == project.path);
         let cover = project.thumbnail_source();
         let thumbnail_height = (width * 9. / 16.).floor();
-        let card_radius = px(1. + (width - 2.) * THUMBNAIL_CORNER_RATIO);
+        let card_radius = px(1. + (width - 2.) * WALLPAPER_IMAGE_CORNER_RATIO);
         div()
             .id(("wallpaper", index))
             .w(px(width))
@@ -594,32 +710,39 @@ impl Library {
                 )
             })
             .when(count > 0, |gallery| {
+                let list = uniform_list(
+                    "wallpaper-gallery",
+                    count.div_ceil(layout.columns),
+                    cx.processor(move |this, rows: std::ops::Range<usize>, _, cx| {
+                        rows.map(|row| {
+                            let start = row * layout.columns;
+                            let end = (start + layout.columns).min(this.projects.len());
+                            div().w_full().flex().gap(px(GALLERY_GAP)).pb_4().children(
+                                (start..end)
+                                    .map(|index| this.wallpaper_card(index, layout.card_width, cx)),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.gallery_scroll)
+                .size_full();
+                let scroll = self.gallery_scroll.0.borrow().base_handle.clone();
                 gallery.child(
-                    uniform_list(
-                        "wallpaper-gallery",
-                        count.div_ceil(layout.columns),
-                        cx.processor(move |this, rows: std::ops::Range<usize>, _, cx| {
-                            rows.map(|row| {
-                                let start = row * layout.columns;
-                                let end = (start + layout.columns).min(this.projects.len());
-                                div().w_full().flex().gap(px(GALLERY_GAP)).pb_4().children(
-                                    (start..end).map(|index| {
-                                        this.wallpaper_card(index, layout.card_width, cx)
-                                    }),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                        }),
-                    )
-                    .flex_1()
-                    .min_h(px(0.))
-                    .w_full(),
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .w_full()
+                        .child(list)
+                        .child(self.gallery_wheel.overlay(scroll)),
                 )
             })
     }
 
     fn display_settings(&self, cx: &mut Context<Self>) -> Div {
         let muted = cx.global::<MaterialTheme>().on_surface_variant;
+        let preferences = &self.playback_preferences;
         let mut settings = div()
             .flex()
             .flex_wrap()
@@ -627,11 +750,19 @@ impl Library {
             .gap_2()
             .children(self.outputs.iter().enumerate().map(|(index, output)| {
                 let output = output.clone();
-                let selected = self.output.as_ref() == Some(&output);
+                let selected = match preferences.mode {
+                    DisplayMode::Single => {
+                        preferences.output.as_ref().or(self.output.as_ref()) == Some(&output)
+                    }
+                    DisplayMode::Span => preferences.span_outputs.contains(&output),
+                    DisplayMode::Window => false,
+                };
                 button(("output", index), output.as_str().to_owned())
                     .when(selected, |button| button.secondary())
                     .toggled(selected)
+                    .disabled(preferences.mode != DisplayMode::Single)
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.playback_preferences.output = Some(output.clone());
                         this.output = Some(output.clone());
                         cx.notify();
                     }))
@@ -643,15 +774,15 @@ impl Library {
                 button("refresh", "Refresh displays")
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             );
-        if let Some(output) = self.output.clone() {
+        if let Ok(targets) = preferences.desktop_targets(self.output.as_ref()) {
             settings = settings.child(
                 button("stop", "Stop")
                     .danger()
                     .icon(gpui_kit::assets::IconName::Power)
                     .disabled(self.busy)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        let output = output.clone();
-                        this.action(cx, move || controller::stop(output));
+                        let targets = targets.clone();
+                        this.action(cx, move || controller::stop_targets(targets));
                     })),
             );
         }
@@ -666,6 +797,7 @@ impl Library {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let colors = *cx.global::<MaterialTheme>();
+        let image_width = preview_width(width);
         let preview = if let Some(image) = self.image.clone() {
             img(image)
                 .size_full()
@@ -685,13 +817,11 @@ impl Library {
         };
         let mut content = div()
             .id("wallpaper-inspector")
-            .w(px(width))
-            .flex_none()
+            .size_full()
             .min_h(px(0.))
-            .border_l_1()
-            .border_color(colors.outline_variant)
             .bg(colors.surface_container)
             .overflow_y_scroll()
+            .track_scroll(&self.inspector_scroll)
             .flex()
             .flex_col()
             .p(px(INSPECTOR_PADDING))
@@ -721,17 +851,22 @@ impl Library {
                                         .on_click(move |_, _, cx| cx.open_url(&url)),
                                 )
                             })
-                            .child(button("close-preview", "Close").on_click(
-                                cx.listener(|this, _, window, cx| this.close_inspector(window, cx)),
-                            )),
+                            .child(
+                                button("close-preview", "Close")
+                                    .icon(IconName::Close)
+                                    .accessibility_label("Close preview")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_inspector(window, cx)
+                                    })),
+                            ),
                     ),
             )
             .child(
                 div()
                     .w_full()
-                    .h(px(preview_width(width) * 9. / 16.))
+                    .h(px(image_width * 9. / 16.))
                     .flex_none()
-                    .rounded_lg()
+                    .rounded(px(image_width * WALLPAPER_IMAGE_CORNER_RATIO))
                     .overflow_hidden()
                     .bg(colors.surface_container_lowest)
                     .child(preview),
@@ -744,21 +879,21 @@ impl Library {
             )
             .child(displays);
 
-        if let Some(output) = self.output.clone() {
-            let wallpaper = project.wallpaper(self.edits.clone());
-            content = content.child(
-                button("apply", "Apply wallpaper")
-                    .primary()
-                    .disabled(self.busy)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        let output = output.clone();
-                        let wallpaper = wallpaper.clone();
-                        this.action(cx, move || controller::apply(output, wallpaper));
-                    })),
-            );
-        }
+        let label = if self.playback_preferences.mode == DisplayMode::Window {
+            "Open wallpaper window"
+        } else if self.playback_preferences.playlist.is_some() {
+            "Apply playlist"
+        } else {
+            "Apply wallpaper"
+        };
+        content = content.child(
+            button("apply", label)
+                .primary()
+                .disabled(self.busy)
+                .on_click(cx.listener(|this, _, _, cx| this.apply_playback(cx))),
+        );
 
-        content.when(!self.properties.is_empty(), |content| {
+        let content = content.when(!self.properties.is_empty(), |content| {
             content
                 .child(
                     div()
@@ -769,8 +904,31 @@ impl Library {
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Properties"),
                 )
-                .child(self.properties(cx))
-        })
+                .child(self.properties(false, cx))
+        });
+
+        div()
+            .relative()
+            .w(px(width))
+            .h_full()
+            .flex_none()
+            .child(content)
+            .child(self.inspector_wheel.overlay(self.inspector_scroll.clone()))
+            .child(
+                resize_handle("resize-preview", Axis::Horizontal)
+                    .on_drag(ResizeInspector, |_, _, _, cx| cx.new(|_| ResizeInspector))
+                    .on_drag_move(cx.listener(
+                        |this, event: &DragMoveEvent<ResizeInspector>, window, cx| {
+                            let viewport_width = f32::from(window.viewport_size().width);
+                            let requested = viewport_width - f32::from(event.event.position.x);
+                            let width = inspector_width(viewport_width, Some(requested.round()));
+                            if this.preferred_inspector_width != Some(width) {
+                                this.preferred_inspector_width = Some(width);
+                                cx.notify();
+                            }
+                        },
+                    )),
+            )
     }
 }
 
@@ -778,7 +936,13 @@ impl Render for Library {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = *cx.global::<MaterialTheme>();
         let width = f32::from(window.viewport_size().width);
-        let layout = Gallery::new(width, self.selected.is_some());
+        let panel_width = self.inspector_width(window);
+        let gallery_width = if self.selected.is_some() {
+            width - panel_width
+        } else {
+            width
+        };
+        let layout = Gallery::new(gallery_width);
         let displays = self.display_settings(cx);
         let mut body = div()
             .flex()
@@ -853,7 +1017,7 @@ impl Render for Library {
             });
 
         if let Some(project) = &self.selected {
-            body = body.child(self.inspector(project, inspector_width(width), displays, cx));
+            body = body.child(self.inspector(project, panel_width, displays, cx));
         } else {
             root = root.child(div().px(px(GALLERY_PADDING)).pt_3().child(displays));
         }
@@ -864,6 +1028,12 @@ impl Render for Library {
 fn main() {
     let mut library = Library::default();
     library.load_catalog(controller::discover());
+    library.playback_preferences = settings_directory()
+        .and_then(|path| PlaybackPreferences::load_from(&path))
+        .unwrap_or_else(|error| {
+            eprintln!("Could not load playback preferences. {error}");
+            PlaybackPreferences::default()
+        });
     let preferences = settings_directory()
         .and_then(|path| ThemePreferences::load_from(&path))
         .unwrap_or_else(|error| {
@@ -886,6 +1056,8 @@ fn main() {
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(660.), px(500.))),
+                    // Wheel scrolling remains interactive without keyboard focus.
+                    inactive_frame_interval: None,
                     app_id: Some("linux-wallpaperengine".to_owned()),
                     ..Default::default()
                 },
@@ -931,10 +1103,21 @@ mod tests {
 
     #[test]
     fn gallery_sizes_thumbnails_for_the_available_width() {
-        let closed = Gallery::new(1280., false);
-        let open = Gallery::new(1280., true);
+        let closed = Gallery::new(1280.);
+        let open = Gallery::new(1280. - inspector_width(1280., None));
         assert_eq!((closed.columns, closed.card_width), (5, 233.));
         assert_eq!((open.columns, open.card_width), (3, 285.));
-        assert_eq!(Gallery::new(660., true).columns, 1);
+        assert_eq!(Gallery::new(660. - inspector_width(660., None)).columns, 1);
+    }
+
+    #[test]
+    fn inspector_resize_keeps_room_for_a_wallpaper_card() {
+        assert_eq!(inspector_width(1280., Some(100.)), 264.);
+        assert_eq!(inspector_width(1280., Some(520.)), 520.);
+        assert_eq!(inspector_width(1280., Some(1000.)), 720.);
+        let width = inspector_width(660., Some(520.));
+        assert_eq!(width, 396.);
+        let gallery = Gallery::new(660. - width);
+        assert_eq!((gallery.columns, gallery.card_width), (1, 216.));
     }
 }

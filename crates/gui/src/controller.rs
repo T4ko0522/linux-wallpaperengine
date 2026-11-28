@@ -6,13 +6,15 @@ use std::{
     io::{self, Cursor, Read},
     num::NonZeroU64,
     path::{Component, Path, PathBuf},
-    sync::{Arc, OnceLock},
+    sync::{Arc, OnceLock, atomic::AtomicBool},
     time::{Duration, Instant},
 };
 use wallpaperengine_app::{
     cli_client,
     daemon::{Endpoint, playback::settings_directory},
     discovery::SteamDiscovery,
+    playlist::PlaylistCatalog,
+    project_source,
 };
 use wallpaperengine_platform::wayland::WaylandHost;
 use wallpaperengine_protocol::{client::Client, *};
@@ -26,8 +28,7 @@ const EXAMPLE_WORKSHOP_IDS: [&str; 3] = ["1132505365", "1406075299", "1212260969
 const MAX_THUMBNAIL_FILE_BYTES: u64 = 12 * 1024 * 1024;
 const MAX_THUMBNAIL_SOURCE_EDGE: u32 = 4096;
 const THUMBNAIL_SIZE: (u32, u32) = (480, 270);
-const THUMBNAIL_CORNER_RADIUS: u32 = 22;
-pub const THUMBNAIL_CORNER_RATIO: f32 = THUMBNAIL_CORNER_RADIUS as f32 / THUMBNAIL_SIZE.0 as f32;
+pub(crate) const WALLPAPER_IMAGE_CORNER_RATIO: f32 = 22. / THUMBNAIL_SIZE.0 as f32;
 
 #[derive(Eq, Hash, PartialEq)]
 struct Thumbnail {
@@ -120,7 +121,7 @@ impl Thumbnail {
             target_height,
             image::imageops::FilterType::Triangle,
         );
-        round_thumbnail_corners(&mut rgba);
+        round_image_corners(&mut rgba);
         for pixel in rgba.pixels_mut() {
             pixel.0.swap(0, 2);
         }
@@ -128,14 +129,23 @@ impl Thumbnail {
     }
 }
 
-fn round_thumbnail_corners(image: &mut image::RgbaImage) {
-    let radius = THUMBNAIL_CORNER_RADIUS as f32;
-    let right = image.width() - 1;
-    let bottom = image.height() - 1;
-    for y in 0..THUMBNAIL_CORNER_RADIUS {
-        for x in 0..THUMBNAIL_CORNER_RADIUS {
+fn round_image_corners(image: &mut image::RgbaImage) {
+    let (width, height) = image.dimensions();
+    let shortest = width.min(height);
+    let radius = (width as f32 * WALLPAPER_IMAGE_CORNER_RATIO).min(shortest as f32 / 2.);
+    let corner_extent = (radius.ceil() as u32).min(shortest / 2);
+    if corner_extent == 0 {
+        return;
+    }
+    let right = width - 1;
+    let bottom = height - 1;
+    for y in 0..corner_extent {
+        for x in 0..corner_extent {
             let distance = (radius - x as f32 - 0.5).hypot(radius - y as f32 - 0.5);
             let coverage = (radius + 0.5 - distance).clamp(0., 1.);
+            if coverage == 1. {
+                continue;
+            }
             for (x, y) in [
                 (x, y),
                 (right - x, y),
@@ -194,7 +204,34 @@ fn parse_workshop_id(id: &str) -> Option<NonZeroU64> {
 }
 
 impl Project {
+    pub(crate) fn open_source(input: &str) -> Result<Self> {
+        let id = input.trim();
+        if id.is_empty() {
+            return Err(io::Error::other("Enter a Workshop ID or a wallpaper folder").into());
+        }
+        if id.bytes().all(|byte| byte.is_ascii_digit()) {
+            if parse_workshop_id(id).is_none() {
+                return Err(io::Error::other("Workshop ID must be a positive integer").into());
+            }
+            let discovery = steam_discovery()?;
+            let path = discovery.workshop_directory(id).map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!("Could not find Workshop item {id}. {error}"),
+                )
+            })?;
+            return Self::open_with_discovery(&path, Some(&discovery));
+        }
+        Self::open(Path::new(input)).map_err(|error| {
+            io::Error::other(format!("Could not open wallpaper folder {input}. {error}")).into()
+        })
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
+        Self::open_with_discovery(path, None)
+    }
+
+    fn open_with_discovery(path: &Path, discovery: Option<&SteamDiscovery>) -> Result<Self> {
         let workshop_id = installed_workshop_id(path);
         let path = path.canonicalize()?;
         let project = path.join("project.json");
@@ -209,8 +246,29 @@ impl Project {
             return Err(io::Error::other("Project metadata exceeds 1 MiB").into());
         }
         let metadata: serde_json::Value = serde_json::from_slice(&json)?;
-        let kind = metadata["type"].as_str().unwrap_or_default();
-        if !matches!(kind, "scene" | "video" | "web") {
+        let resolved = if !metadata["dependency"].is_null() {
+            let configured;
+            let discovery = match discovery {
+                Some(discovery) => discovery,
+                None => {
+                    configured = steam_discovery()?;
+                    &configured
+                }
+            };
+            Some(project_source::inspect(
+                &path,
+                Some(discovery),
+                &AtomicBool::new(false),
+            )?)
+        } else {
+            None
+        };
+        let document = resolved
+            .as_ref()
+            .map_or(&metadata, |preset| &preset.document);
+        let kind = document["type"].as_str().unwrap_or_default();
+        let web = kind.eq_ignore_ascii_case("web");
+        if !(web || kind.eq_ignore_ascii_case("scene") || kind.eq_ignore_ascii_case("video")) {
             return Err(io::Error::other("Unsupported wallpaper type").into());
         }
         let metadata_id = &metadata["workshopid"];
@@ -232,11 +290,11 @@ impl Project {
                 path.to_str()
                     .ok_or_else(|| io::Error::other("Wallpaper path is not UTF-8"))?,
             )?,
-            web: kind == "web",
+            web,
             example: false,
             thumbnail: Thumbnail::resolve(&path, metadata["preview"].as_str()),
             workshop_id,
-            property_presentation: Arc::new(PropertyPresentation::from_project(&metadata)),
+            property_presentation: Arc::new(PropertyPresentation::from_project(document)),
         })
     }
 
@@ -254,21 +312,11 @@ impl Project {
         })))
     }
 
-    pub fn wallpaper(&self, properties: Vec<RawProperty>) -> Wallpaper {
-        let mut wallpaper = Wallpaper::new(WallpaperSource::Path {
-            path: self.path.clone(),
-        });
-        wallpaper.raw_properties = properties;
-        wallpaper.playback.layer = Layer::Background;
-        wallpaper.playback.pause_on_fullscreen = false;
-        wallpaper.playback.automute = false;
-        wallpaper.playback.mouse_enabled = false;
-        wallpaper.playback.audio_processing = !self.web;
-        wallpaper.presentation.scaling = Scaling::Stretch;
-        wallpaper
-    }
-
-    pub fn properties(&self, raw_properties: Vec<RawProperty>) -> Result<Vec<PropertyDefinition>> {
+    pub(crate) fn properties_with_assets(
+        &self,
+        raw_properties: Vec<RawProperty>,
+        assets_override: Option<FilePath>,
+    ) -> Result<Vec<PropertyDefinition>> {
         let Message::Completed {
             outcome:
                 TerminalOutcome::Success {
@@ -281,7 +329,7 @@ impl Project {
                     path: self.path.clone(),
                 },
                 caller_directory: self.path.clone(),
-                assets_override: None,
+                assets_override,
                 raw_properties,
             },
         })?
@@ -320,7 +368,7 @@ fn discover_projects(
     let mut seen = BTreeSet::new();
     let mut projects: Vec<_> = paths
         .iter()
-        .filter_map(|path| Project::open(path).ok())
+        .filter_map(|path| Project::open_with_discovery(path, discovery).ok())
         .filter(|project| seen.insert(project.path.clone()))
         .map(|mut project| {
             project.example = examples.contains(Path::new(project.path.as_str()));
@@ -341,9 +389,92 @@ fn store() -> Result<SettingsStore> {
 }
 
 fn steam_discovery() -> Result<SteamDiscovery> {
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| io::Error::other("HOME is required to discover wallpaper assets"))?;
-    Ok(SteamDiscovery::new(home, std::env::current_exe()?)?)
+    Ok(SteamDiscovery::from_environment()?)
+}
+
+fn read_playlist_catalog(path: &Path) -> io::Result<PlaylistCatalog> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_BODY_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_BODY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Playlist catalog exceeds 1 MiB",
+        ));
+    }
+    let json = std::str::from_utf8(&bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    PlaylistCatalog::parse(json)
+}
+
+pub(crate) fn list_playlists() -> std::result::Result<Vec<PlaylistName>, String> {
+    let discovery = steam_discovery().map_err(|error| error.to_string())?;
+    match discovery
+        .config_path()
+        .and_then(|path| read_playlist_catalog(&path))
+    {
+        Ok(catalog) => Ok(catalog
+            .playlists
+            .into_keys()
+            .filter_map(|name| PlaylistName::new(name).ok())
+            .collect()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(format!("Could not read Steam playlists. {error}")),
+    }
+}
+
+fn playlist_preview_from(catalog_path: &Path, name: &PlaylistName) -> Result<Project> {
+    let catalog = read_playlist_catalog(catalog_path)?;
+    let items = &catalog
+        .playlists
+        .get(name.as_str())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Playlist not found: {}", name.as_str()),
+            )
+        })?
+        .items;
+    items
+        .iter()
+        .find_map(|path| Project::open(path).ok())
+        .ok_or_else(|| {
+            io::Error::other(format!(
+                "Playlist has no valid wallpaper: {}",
+                name.as_str()
+            ))
+            .into()
+        })
+}
+
+pub(crate) fn playlist_preview(name: &PlaylistName) -> std::result::Result<Project, String> {
+    (|| -> Result<Project> {
+        let path = steam_discovery()?.config_path()?;
+        playlist_preview_from(&path, name)
+    })()
+    .map_err(|error| format!("Could not open playlist. {error}"))
+}
+
+pub(crate) fn playlist_wallpaper(
+    mut wallpaper: Wallpaper,
+    name: PlaylistName,
+    initial_project: Option<ProjectSource>,
+) -> std::result::Result<Wallpaper, String> {
+    let catalog_path = (|| -> Result<FilePath> {
+        let path = steam_discovery()?.config_path()?;
+        let path = path
+            .to_str()
+            .ok_or_else(|| io::Error::other("Steam playlist catalog path is not UTF-8"))?;
+        Ok(FilePath::new(path)?)
+    })()
+    .map_err(|error| format!("Could not locate Steam playlists. {error}"))?;
+    wallpaper.source = WallpaperSource::Playlist {
+        name,
+        catalog_path,
+        initial_project,
+    };
+    Ok(wallpaper)
 }
 
 fn steam_property_translations() -> &'static Translations {
@@ -357,9 +488,12 @@ fn steam_property_translations() -> &'static Translations {
     })
 }
 
-fn playback_wallpaper(mut wallpaper: Wallpaper, discovery: &SteamDiscovery) -> Result<Wallpaper> {
+fn playback_wallpaper(
+    mut wallpaper: Wallpaper,
+    discover: impl FnOnce() -> Result<SteamDiscovery>,
+) -> Result<Wallpaper> {
     if wallpaper.assets_override.is_none() {
-        let assets = discovery.assets_directory(None);
+        let assets = discover()?.assets_directory(None);
         let assets = assets
             .to_str()
             .ok_or_else(|| io::Error::other("Wallpaper assets path is not UTF-8"))?;
@@ -425,27 +559,52 @@ fn run(operation: Operation) -> Result<Message> {
     })?)
 }
 
-pub fn apply(output: OutputId, wallpaper: Wallpaper) -> std::result::Result<(), String> {
-    let wallpaper = steam_discovery()
-        .and_then(|discovery| playback_wallpaper(wallpaper, &discovery))
-        .map_err(|error| error.to_string())?;
-    run(Operation::Select {
-        target: SelectionTarget::Independent {
-            outputs: vec![output],
+pub(crate) fn execute_wallpaper(operation: Operation) -> std::result::Result<(), String> {
+    let prepare = |wallpaper| -> std::result::Result<Wallpaper, String> {
+        let wallpaper =
+            playback_wallpaper(wallpaper, steam_discovery).map_err(|error| error.to_string())?;
+        wallpaper.validate().map_err(|error| error.to_string())?;
+        Ok(wallpaper)
+    };
+    let operation = match operation {
+        Operation::Select { target, wallpaper } => Operation::Select {
+            target,
+            wallpaper: prepare(wallpaper)?,
         },
-        wallpaper,
-    })
-    .map(|_| ())
-    .map_err(|error| error.to_string())
+        Operation::Window {
+            wallpaper,
+            geometry,
+        } => Operation::Window {
+            wallpaper: prepare(wallpaper)?,
+            geometry,
+        },
+        _ => return Err("Expected wallpaper playback or a separate wallpaper window".into()),
+    };
+    run(operation)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
 }
 
-pub fn stop(output: OutputId) -> std::result::Result<(), String> {
-    run(Operation::Stop {
-        targets: Targets::Outputs {
-            outputs: vec![output],
-        },
-    })
-    .map(|_| ())
+pub(crate) fn stop_targets(targets: Targets) -> std::result::Result<(), String> {
+    run(Operation::Stop { targets })
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn set_property(
+    targets: Targets,
+    property: RawProperty,
+) -> std::result::Result<(), String> {
+    (|| -> Result<()> {
+        let endpoint = Endpoint::from_environment()?;
+        let mut client = endpoint.connect()?;
+        cli_client::execute(
+            &mut client,
+            Operation::SetProperty { targets, property },
+            || endpoint.connect(),
+        )?;
+        Ok(())
+    })()
     .map_err(|error| error.to_string())
 }
 
@@ -461,7 +620,7 @@ pub struct Preview {
 
 impl Preview {
     pub fn open(wallpaper: Wallpaper, size: Dimensions) -> Result<Self> {
-        let wallpaper = playback_wallpaper(wallpaper, &steam_discovery()?)?;
+        let wallpaper = playback_wallpaper(wallpaper, steam_discovery)?;
         let (endpoint, daemon) = endpoint()?;
         let mut client = endpoint.connect_or_start(&daemon)?;
         let mut next_id = 0;
@@ -619,14 +778,53 @@ fn read_image(frame: PreviewFrame, expected: Dimensions) -> Result<Arc<RenderIma
             first[row * stride..][..stride].swap_with_slice(&mut second[..stride]);
         }
     }
-    let buffer =
+    let mut buffer =
         image::RgbaImage::from_raw(width, height, rgba).expect("validated frame dimensions");
+    round_image_corners(&mut buffer);
     Ok(Arc::new(RenderImage::new([image::Frame::new(buffer)])))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::num::NonZeroU32;
+
+    #[test]
+    fn live_preview_frames_keep_all_four_corners_transparent() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("frame.rgba");
+        let size = Dimensions {
+            width: NonZeroU32::new(320).unwrap(),
+            height: NonZeroU32::new(180).unwrap(),
+        };
+        let (width, height) = (size.width.get() as usize, size.height.get() as usize);
+        std::fs::write(&path, [32, 48, 64, 255].repeat(width * height)).unwrap();
+        let image = read_image(
+            PreviewFrame {
+                id: PreviewFrameId {
+                    generation: 1,
+                    sequence: 1,
+                },
+                path: FilePath::new(path.to_str().unwrap()).unwrap(),
+                size,
+                stride: size.width.get() * 4,
+                top_left: true,
+            },
+            size,
+        )
+        .unwrap();
+        let pixels = image.as_bytes(0).unwrap();
+        let pixel = |x, y| &pixels[(y * width + x) * 4..(y * width + x) * 4 + 4];
+        for (x, y) in [
+            (0, 0),
+            (width - 1, 0),
+            (0, height - 1),
+            (width - 1, height - 1),
+        ] {
+            assert_eq!(pixel(x, y)[3], 0, "preview corner at {x},{y}");
+        }
+        assert_eq!(pixel(width / 2, height / 2), &[64, 48, 32, 255]);
+    }
 
     struct Fixture(PathBuf);
 
@@ -642,6 +840,51 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn wallpaper_source_accepts_local_project_folders() {
+        let root = Fixture::new("source-folder");
+        std::fs::write(
+            root.0.join("project.json"),
+            r#"{"type":"scene","title":"Local wallpaper"}"#,
+        )
+        .unwrap();
+
+        let project = Project::open_source(root.0.to_str().unwrap()).unwrap();
+        assert_eq!(project.title, "Local wallpaper");
+        assert_eq!(
+            project.path.as_str(),
+            root.0.canonicalize().unwrap().to_str().unwrap()
+        );
+    }
+
+    #[test]
+    fn playlist_preview_skips_folders_without_valid_project_metadata() {
+        let root = Fixture::new("playlist-preview");
+        let broken = root.0.join("broken");
+        let ready = root.0.join("ready");
+        std::fs::create_dir(&broken).unwrap();
+        std::fs::create_dir(&ready).unwrap();
+        std::fs::write(
+            ready.join("project.json"),
+            r#"{"type":"web","title":"Playable wallpaper"}"#,
+        )
+        .unwrap();
+        let catalog = root.0.join("config.json");
+        std::fs::write(
+            &catalog,
+            serde_json::json!({"steamuser": {"general": {"playlists": [{
+                "name": "Favorites", "items": [broken, ready]
+            }]}}})
+            .to_string(),
+        )
+        .unwrap();
+
+        let name = PlaylistName::new("Favorites").unwrap();
+        let project = playlist_preview_from(&catalog, &name).unwrap();
+        assert_eq!(project.title, "Playable wallpaper");
+        assert!(project.web);
     }
 
     #[test]
@@ -730,7 +973,13 @@ mod tests {
         std::fs::write(home.0.join("project.json"), r#"{"type":"scene"}"#).unwrap();
         let discovery = SteamDiscovery::new(&home.0, home.0.join("wallpaperengine-gui")).unwrap();
         let project = Project::open(&home.0).unwrap();
-        let wallpaper = playback_wallpaper(project.wallpaper(Vec::new()), &discovery).unwrap();
+        let preferences = crate::playback_preferences::PlaybackPreferences::default();
+        let wallpaper = preferences.wallpaper(
+            WallpaperSource::Path { path: project.path },
+            project.web,
+            Vec::new(),
+        );
+        let wallpaper = playback_wallpaper(wallpaper, || Ok(discovery)).unwrap();
         assert_eq!(
             wallpaper.assets_override.as_ref().map(FilePath::as_str),
             assets.to_str()
@@ -745,14 +994,44 @@ mod tests {
                 muted: true,
             }
         ));
-        assert!(wallpaperengine_app::daemon::playback::supported(
-            &Operation::Select {
-                target: SelectionTarget::Independent {
-                    outputs: vec![OutputId::new("HEADLESS-1").unwrap()],
-                },
-                wallpaper,
-            }
-        ));
+        let output = OutputId::new("HEADLESS-1").unwrap();
+        let operation = preferences.operation(wallpaper, Some(&output)).unwrap();
+        assert!(wallpaperengine_app::daemon::playback::supported(&operation));
+    }
+
+    #[test]
+    fn workshop_catalog_lists_presets_with_their_own_identity() {
+        let home = Fixture::new("workshop-preset");
+        let workshop = home
+            .0
+            .join(".local/share/Steam/steamapps/workshop/content/431960");
+        let preset = workshop.join("2");
+        for (path, metadata) in [
+            (
+                workshop.join("1"),
+                r#"{"title":"Base","type":"Web","file":"index.html"}"#,
+            ),
+            (
+                preset.clone(),
+                r#"{"title":"Preset","dependency":"1","preset":{}}"#,
+            ),
+        ] {
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("project.json"), metadata).unwrap();
+        }
+        let discovery = SteamDiscovery::new(&home.0, home.0.join("wallpaperengine-gui")).unwrap();
+
+        let projects = discover_projects(Some(&discovery), []);
+        let selected = projects
+            .iter()
+            .find(|project| project.title == "Preset")
+            .unwrap();
+        assert!(selected.web);
+        assert_eq!(selected.path.as_str(), preset.to_str().unwrap());
+        assert_eq!(
+            selected.workshop_url().as_deref(),
+            Some("https://steamcommunity.com/sharedfiles/filedetails/?id=2")
+        );
     }
 
     #[test]
