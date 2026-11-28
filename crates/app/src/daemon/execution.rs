@@ -1,11 +1,10 @@
-//! Settings/transition integration for one independent output. Multi-output
-//! routing and native backends are intentionally separate.
+//! Settings and transition integration for one playback group.
 use super::{Clock, Execution};
 mod playlist;
 use crate::playlist::playback::Cursor;
 use playlist::PlaylistState;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     sync::{
         Arc,
@@ -106,6 +105,10 @@ pub enum BackendEvent {
     OutputsLost,
     /// Old cleanup and new surface configure have both completed.
     OutputsReconnected,
+    /// Some members of a live span lost or regained their output surfaces.
+    SpanOutputsChanged {
+        missing: Vec<OutputId>,
+    },
     /// Owner cannot prove cleanup. Stop this execution and restart with a new boot ID.
     OwnerLost,
     Ready {
@@ -136,9 +139,9 @@ enum Job {
     Latest(RequestKey),
     Reconnect(u64),
     FollowGate(RequestKey, ConfigGeneration, Arc<AcceptedChange>),
-    Accept(RequestKey, Change),
+    Accept(RequestKey, Change, BTreeSet<OutputId>),
     Check(AttemptGeneration, Arc<AcceptedChange>),
-    CheckFollow(AttemptGeneration, SavedPlayback),
+    CheckFollow(AttemptGeneration, SavedPlayback, Vec<OutputId>),
     CheckStop(RequestKey, Arc<AcceptedChange>),
     Save(SaveToken, Arc<AcceptedChange>),
 }
@@ -171,7 +174,7 @@ struct Worker {
     failed: bool,
 }
 impl Worker {
-    fn new(store: SettingsStore, output: OutputId, outputs: Vec<OutputId>) -> io::Result<Self> {
+    fn new(store: SettingsStore) -> io::Result<Self> {
         let (send, jobs) = mpsc::sync_channel(CAPACITY);
         let (results, receive) = mpsc::sync_channel(CAPACITY);
         let stopping = Arc::new(AtomicBool::new(false));
@@ -200,11 +203,10 @@ impl Worker {
                         Job::Reconnect(epoch) => Reply::Reconnect(epoch, store.read()),
                         Job::Latest(key) => Reply::Latest(key, store.read()),
                         Job::Read => Reply::Initial(store.read()),
-                        Job::Accept(key, change) => {
+                        Job::Accept(key, change, allowed_outputs) => {
                             let resume = matches!(change, Change::Resume { .. });
-                            let result = store
-                                .accept_within(change, &outputs.iter().cloned().collect())
-                                .map(Arc::new);
+                            let result =
+                                store.accept_within(change, &allowed_outputs).map(Arc::new);
                             let visible = matches!(result, Err(StoreError::DurabilityUnknown(_)))
                                 .then(|| store.read());
                             if resume && result.is_ok() {
@@ -222,13 +224,14 @@ impl Worker {
                         Job::CheckStop(key, token) => {
                             Reply::StopChecked(key, store.is_current(&token))
                         }
-                        Job::CheckFollow(g, expected) => Reply::Checked(
+                        Job::CheckFollow(g, expected, outputs) => Reply::Checked(
                             g,
                             store.read().map(|s| {
-                                let actual = playback(&s, &output);
+                                let output = &outputs[0];
+                                let actual = playback(&s, output);
                                 actual.generation >= expected.generation
                                     && same_saved_target(&actual, &expected)
-                                    && matches_saved_outputs(&s, &output, &outputs)
+                                    && matches_saved_outputs(&s, output, &outputs)
                             }),
                         ),
                         Job::Check(g, token) => Reply::Checked(g, store.is_current(&token)),
@@ -342,9 +345,7 @@ struct Lease {
     playlist_pending: bool,
     request_generation: RequestGeneration,
 }
-/// Opt-in adapter; Server::bind still rejects every production mutation.
-/// This owner handles only the configured independent output. Span/All/preview
-/// operations are rejected rather than claiming unimplemented work.
+/// Coordinates settings and transitions for one independent output or span.
 pub struct SettingsExecution<B, C = Clock> {
     output: OutputId,
     outputs: Vec<OutputId>,
@@ -376,7 +377,9 @@ pub struct SettingsExecution<B, C = Clock> {
     pending_follow: Option<(SavedPlayback, bool)>,
     follow_gate: Option<(RequestKey, ConfigGeneration)>,
     saving: bool,
+    reassignment_pending: bool,
     connected: bool,
+    missing_span_outputs: Vec<OutputId>,
     retry_save: Option<RetrySave>,
     observed: Option<SavedPlayback>,
     read_error: Option<ProtocolError>,
@@ -466,9 +469,9 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         }
         let now = clock.now();
         Ok(Self {
-            output: output.clone(),
+            output,
             backend,
-            worker: Worker::new(store, output, outputs.clone())?,
+            worker: Worker::new(store)?,
             outputs,
             span,
             transition: Transition::new(clock.clone()),
@@ -500,7 +503,9 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             pending_follow: None,
             follow_gate: None,
             saving: false,
+            reassignment_pending: false,
             connected: true,
+            missing_span_outputs: Vec::new(),
             retry_save: None,
             observed: None,
             read_error: None,
@@ -532,6 +537,59 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
     }
     pub(crate) fn evictable(&self) -> bool {
         self.idle() && self.retry_save.is_none()
+    }
+    pub(crate) fn reassignable(&self) -> bool {
+        self.initialized
+            && self.publication_error.is_none()
+            && !self.restart_required()
+            && !self.reassignment_pending
+            && self.work.is_empty()
+            && self.property_update.is_none()
+            && !self.saving
+            && self.following.is_empty()
+            && self.pending_follow.is_none()
+            && self.follow_gate.is_none()
+            && self.deferred_snapshot.is_none()
+            && !self.loss_pending
+            && !self.reconnect_pending
+            && !self.reconnect_wanted
+            && self.reconnect_read.is_none()
+            && self.transition.live_count() == usize::from(self.has_displayed())
+    }
+    pub(crate) fn set_reassignment_pending(&mut self, pending: bool) {
+        self.reassignment_pending = pending;
+    }
+    pub(crate) fn has_displayed(&self) -> bool {
+        self.displayed_lease().is_some()
+    }
+    /// Retain the old session on the outputs that were not reassigned.
+    pub(crate) fn retain_outputs(&mut self, outputs: Vec<OutputId>, snapshot: &settings::Snapshot) {
+        self.output = outputs
+            .first()
+            .expect("nonempty remaining playback group")
+            .clone();
+        self.span = outputs.len() > 1;
+        self.outputs = outputs;
+        self.retry_save = None;
+        self.missing_span_outputs
+            .retain(|output| self.outputs.contains(output));
+        let target = self.target();
+        for lease in self.leases.values_mut() {
+            lease.assignment.target = target.clone();
+        }
+        if snapshot.generation >= self.visible.generation {
+            self.update_visible(snapshot.clone());
+        }
+        let observed = playback(&self.visible, &self.output);
+        if self
+            .pending_follow
+            .as_ref()
+            .is_some_and(|(pending, _)| !same_saved_target(pending, &observed))
+        {
+            self.pending_follow = None;
+        }
+        self.observed = Some(observed);
+        self.published = None;
     }
     pub(crate) fn begin_retirement(&mut self) {
         self.worker.stop();
@@ -643,14 +701,19 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 settings::Ownership::Independent => SelectionTarget::Independent {
                     outputs: vec![output.clone()],
                 },
-                settings::Ownership::Span { id } => SelectionTarget::Span {
-                    outputs: snapshot
+                settings::Ownership::Span { id } => {
+                    let outputs: Vec<_> = snapshot
                         .assignments
                         .iter()
                         .filter(|(_, a)| a.ownership == settings::Ownership::Span { id })
                         .map(|(o, _)| o.clone())
-                        .collect(),
-                },
+                        .collect();
+                    if outputs.len() == 1 {
+                        SelectionTarget::Independent { outputs }
+                    } else {
+                        SelectionTarget::Span { outputs }
+                    }
+                }
             };
             Assignment {
                 target,
@@ -673,7 +736,9 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             .displayed()
             .and_then(|attempt| self.leases.values().find(|lease| lease.attempt == attempt));
         let displayed_id = displayed_lease.map(|lease| lease.lease.id());
-        let connected = self.connected && self.backend.output_observed();
+        let group_connected = self.connected && self.backend.output_observed();
+        let is_connected =
+            |output: &OutputId| group_connected && !self.missing_span_outputs.contains(output);
         let current = hub.snapshot();
         let sessions = || {
             self.leases.values().filter_map(|lease| {
@@ -688,7 +753,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             && Arc::ptr_eq(&current, &previous.state)
             && previous.displayed == displayed_id
             && current.outputs.iter().all(|output| {
-                output.connected == connected
+                output.connected == is_connected(&output.output_id)
                     && output.current_intent == self.current_intent
                     && output.request_generation == self.request_generation
                     && output.error == self.error
@@ -714,9 +779,9 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             .iter()
             .map(|output| OutputState {
                 output_id: output.clone(),
-                connected,
+                connected: is_connected(output),
                 saved: self.saved_assignment_for(&self.visible, output),
-                displayed: displayed.cloned(),
+                displayed: displayed.filter(|_| is_connected(output)).cloned(),
                 saved_intent: if self.visible.intents.get(output)
                     == Some(&settings::PlaybackIntent::Stopped)
                 {
@@ -1149,9 +1214,14 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             let Some(accepted) = self.work[i].accepted.as_ref() else {
                 continue;
             };
-            if accepted.outputs().len() != self.outputs.len()
-                || !self
-                    .outputs
+            let operation = &self.work[i].operation;
+            let outputs = match operation {
+                Operation::Select { target, .. } => target.outputs(),
+                _ => &self.outputs,
+            };
+            if (!matches!(operation, Operation::Select { .. })
+                && accepted.outputs().len() != outputs.len())
+                || !outputs
                     .iter()
                     .all(|output| accepted.outputs().contains(output))
             {
@@ -1663,7 +1733,8 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         self.try_follow(ledger);
     }
     fn try_follow(&mut self, ledger: &mut Ledger<Clock>) {
-        if self.saving
+        if self.reassignment_pending
+            || self.saving
             || self.follow_gate.is_some()
             || self.reconnect_read.is_some()
             || self.reconnect_wanted
@@ -1775,12 +1846,17 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 self.notify_outputs_lost();
                 self.loss_pending = false;
                 self.connected = false;
+                self.missing_span_outputs.clear();
                 let actions = self.transition.outputs_lost();
                 self.actions(actions, ledger);
                 return;
             }
             BackendEvent::OutputsReconnected => {
                 self.notify_outputs_reconnected();
+                return;
+            }
+            BackendEvent::SpanOutputsChanged { missing } => {
+                self.missing_span_outputs.clone_from(missing);
                 return;
             }
             BackendEvent::OwnerLost => {
@@ -1803,6 +1879,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         let actions = match event {
             BackendEvent::OutputsLost
             | BackendEvent::OutputsReconnected
+            | BackendEvent::SpanOutputsChanged { .. }
             | BackendEvent::OwnerLost
             | BackendEvent::PropertyUpdated { .. }
             | BackendEvent::PauseChanged { .. } => unreachable!(),
@@ -1821,7 +1898,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                                 .filter(|_| self.work[i].accepted.is_none())
                         })
                     }) {
-                    Job::CheckFollow(g, saved.clone())
+                    Job::CheckFollow(g, saved.clone(), self.outputs.clone())
                 } else {
                     let i = self.attempt_index(g).expect("ready ticket");
                     Job::Check(g, self.work[i].accepted.as_ref().unwrap().clone())
@@ -1861,6 +1938,105 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             }
         };
         self.actions(actions, ledger);
+    }
+    /// A reassignment may reserve old saved span siblings without rendering there.
+    pub(crate) fn admit_reassignment(
+        &mut self,
+        key: RequestKey,
+        operation: Operation,
+        allowed_outputs: BTreeSet<OutputId>,
+    ) {
+        assert!(matches!(operation, Operation::Select { .. }));
+        self.admit_within(key, operation, allowed_outputs);
+    }
+
+    fn admit_within(
+        &mut self,
+        key: RequestKey,
+        operation: Operation,
+        allowed_outputs: BTreeSet<OutputId>,
+    ) {
+        if matches!(
+            operation,
+            Operation::Select { .. } | Operation::Resume { .. } | Operation::Retry { .. }
+        ) {
+            self.follow_enabled = true;
+        }
+        if !matches!(
+            operation,
+            Operation::Cancel { .. }
+                | Operation::SetProperty { .. }
+                | Operation::SetProperties { .. }
+        ) {
+            if let Some((_, explicit)) = &mut self.pending_follow {
+                *explicit = false;
+            }
+            if let Some((_, explicit)) = &mut self.deferred_snapshot {
+                *explicit = false;
+            }
+        }
+        let change = match &operation {
+            Operation::Select { target, wallpaper } => Some(Change::Switch {
+                target: target.clone(),
+                wallpaper: Box::new(wallpaper.clone()),
+            }),
+            Operation::Resume { .. } => Some(Change::Resume {
+                outputs: self.outputs.clone(),
+            }),
+            Operation::Stop { .. } => Some(Change::Stop {
+                outputs: self.outputs.clone(),
+            }),
+            _ => None,
+        };
+        let error = if matches!(operation, Operation::RetrySave { .. }) {
+            self.latest = Some(key.clone());
+            None
+        } else if matches!(operation, Operation::Retry { .. }) {
+            self.retry_save = None;
+            self.latest = Some(key.clone());
+            self.worker
+                .submit(Job::Latest(key.clone()))
+                .err()
+                .map(|_| ErrorCode::CapacityExceeded)
+        } else if let Some(change) = change {
+            self.retry_save = None;
+            self.latest = Some(key.clone());
+            if !self.transition.can_accept()
+                || self
+                    .worker
+                    .submit(Job::Accept(key.clone(), change, allowed_outputs))
+                    .is_err()
+            {
+                Some(ErrorCode::CapacityExceeded)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let property_target = if matches!(
+            operation,
+            Operation::SetProperty { .. } | Operation::SetProperties { .. }
+        ) {
+            self.displayed_lease().map(|lease| lease.lease.id())
+        } else {
+            None
+        };
+        self.work.push(Work {
+            key,
+            operation,
+            token: None,
+            accepted: None,
+            attempt: None,
+            property_target,
+            error,
+            saved: None,
+            stop_check: None,
+            stop_check_sent: false,
+            diagnostic: None,
+            durability_unknown: false,
+            playback: None,
+        });
     }
 }
 impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C> {
@@ -1955,87 +2131,8 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
         self.publication_error.clone()
     }
     fn admitted(&mut self, key: RequestKey, operation: Operation) {
-        if matches!(
-            operation,
-            Operation::Select { .. } | Operation::Resume { .. } | Operation::Retry { .. }
-        ) {
-            self.follow_enabled = true;
-        }
-        if !matches!(
-            operation,
-            Operation::Cancel { .. }
-                | Operation::SetProperty { .. }
-                | Operation::SetProperties { .. }
-        ) {
-            if let Some((_, explicit)) = &mut self.pending_follow {
-                *explicit = false;
-            }
-            if let Some((_, explicit)) = &mut self.deferred_snapshot {
-                *explicit = false;
-            }
-        }
-        let change = match &operation {
-            Operation::Select { target, wallpaper } => Some(Change::Switch {
-                target: target.clone(),
-                wallpaper: Box::new(wallpaper.clone()),
-            }),
-            Operation::Resume { .. } => Some(Change::Resume {
-                outputs: self.outputs.clone(),
-            }),
-            Operation::Stop { .. } => Some(Change::Stop {
-                outputs: self.outputs.clone(),
-            }),
-            _ => None,
-        };
-        let error = if matches!(operation, Operation::RetrySave { .. }) {
-            self.latest = Some(key.clone());
-            None
-        } else if matches!(operation, Operation::Retry { .. }) {
-            self.retry_save = None;
-            self.latest = Some(key.clone());
-            self.worker
-                .submit(Job::Latest(key.clone()))
-                .err()
-                .map(|_| ErrorCode::CapacityExceeded)
-        } else if let Some(change) = change {
-            self.retry_save = None;
-            self.latest = Some(key.clone());
-            if !self.transition.can_accept()
-                || self
-                    .worker
-                    .submit(Job::Accept(key.clone(), change))
-                    .is_err()
-            {
-                Some(ErrorCode::CapacityExceeded)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let property_target = if matches!(
-            operation,
-            Operation::SetProperty { .. } | Operation::SetProperties { .. }
-        ) {
-            self.displayed_lease().map(|lease| lease.lease.id())
-        } else {
-            None
-        };
-        self.work.push(Work {
-            key,
-            operation,
-            token: None,
-            accepted: None,
-            attempt: None,
-            property_target,
-            error,
-            saved: None,
-            stop_check: None,
-            stop_check_sent: false,
-            diagnostic: None,
-            durability_unknown: false,
-            playback: None,
-        });
+        let allowed_outputs = self.outputs.iter().cloned().collect();
+        self.admit_within(key, operation, allowed_outputs);
     }
     fn start(&mut self, dispatch: Dispatch) {
         if let Some(i) = self.index(&dispatch.key) {

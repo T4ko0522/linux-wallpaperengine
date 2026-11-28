@@ -11,7 +11,10 @@ use super::{
 };
 use super::{
     compositor,
-    scene::{self, SceneCancellation, SceneFrame, SceneHost, SceneShaders, SceneValidation},
+    scene::{
+        self, CompositionLayer, SceneCancellation, SceneFrame, SceneHost, SceneShaders,
+        SceneValidation,
+    },
 };
 use crate::daemon::{Backend, BackendCommand, BackendEvent};
 use legacy_scene::{AudioBands, AudioMonitor, media};
@@ -165,6 +168,7 @@ struct Slot<'a> {
     stopping: bool,
     failed: bool,
     mix: Mix,
+    output_gain: f32,
     av_last_web_gain: Option<(u32, u8, bool)>,
     window_scene_gain: Option<f32>,
     present: Option<BTreeSet<OutputKey>>,
@@ -223,7 +227,7 @@ impl Slot<'_> {
         if self.audio_suppressed() {
             0.
         } else {
-            self.mix.gain
+            self.mix.gain * self.output_gain
         }
     }
 
@@ -278,9 +282,12 @@ pub struct SceneBackend<'a> {
     failed_frame: bool,
     service: &'a Preparation,
     host: SharedSceneHost,
+    group: SurfaceGroup,
+    reassigning: bool,
     key: Option<OutputKey>,
     outputs: Vec<OutputId>,
     surfaces: BTreeMap<OutputId, OutputKey>,
+    transferred: BTreeSet<OutputId>,
     geometry: BTreeMap<OutputId, OutputGeometry>,
     layout: Option<OutputLayout>,
     smoke: Option<(u32, u32)>,
@@ -449,27 +456,49 @@ fn open_surface(
     }
 }
 
-fn open_surfaces(
-    host: &mut SceneHost,
-    outputs: &[OutputId],
-    smoke: Option<(u32, u32)>,
-) -> Result<BTreeMap<OutputId, OutputKey>> {
-    let mut surfaces = BTreeMap::new();
-    for output in outputs {
-        match open_surface(host, output, smoke) {
-            Ok(key) => {
-                surfaces.insert(output.clone(), key);
-            }
-            Err(error) => {
-                for key in surfaces.into_values() {
-                    host.close(key);
-                }
-                host.release_retired()?;
-                return Err(error);
-            }
-        }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SurfaceGroup(u64);
+
+struct SurfaceCandidate {
+    group: SurfaceGroup,
+    progress: f32,
+    content: Option<CompositionLayer>,
+}
+
+struct PhysicalSurface {
+    key: OutputKey,
+    owner: SurfaceGroup,
+    candidate: Option<SurfaceCandidate>,
+    /// The retained owner's last renderable layer, in the owner's canvas.
+    content: Option<CompositionLayer>,
+    content_primary: bool,
+    layer: Layer,
+    last_presenter: SurfaceGroup,
+}
+
+impl PhysicalSurface {
+    fn candidate_for(&self, group: SurfaceGroup) -> Option<&SurfaceCandidate> {
+        self.candidate
+            .as_ref()
+            .filter(|candidate| candidate.group == group)
     }
-    Ok(surfaces)
+
+    fn presenter(&self) -> SurfaceGroup {
+        self.candidate
+            .as_ref()
+            .filter(|candidate| candidate.progress > 0.)
+            .map_or(self.owner, |candidate| candidate.group)
+    }
+
+    fn outgoing(&self, group: SurfaceGroup) -> Option<CompositionLayer> {
+        let progress = self.candidate_for(group)?.progress;
+        self.content
+            .map(|content| CompositionLayer {
+                opacity: content.opacity * (1. - progress),
+                ..content
+            })
+            .filter(|layer| layer.opacity > 0.)
+    }
 }
 
 /// One render-thread owner for every assignment on this desktop.
@@ -478,6 +507,8 @@ pub struct SharedSceneHost(Rc<RefCell<SharedSceneState>>);
 
 struct SharedSceneState {
     host: SceneHost,
+    surfaces: BTreeMap<OutputId, PhysicalSurface>,
+    next_surface_group: u64,
     wake: VideoWake,
     compositor_generation: Option<u64>,
     compositor: Option<ProgramRequest>,
@@ -491,6 +522,131 @@ struct SharedSceneState {
     media: media::SharedMonitor,
     external_audio: OnceCell<Option<media::AudioActivity>>,
     presentation_trace: Option<super::presentation_trace::PresentationTrace>,
+}
+
+impl SharedSceneState {
+    fn open_group(
+        &mut self,
+        group: SurfaceGroup,
+        outputs: &[OutputId],
+        smoke: Option<(u32, u32)>,
+        reassigning: bool,
+    ) -> Result<BTreeMap<OutputId, OutputKey>> {
+        let mut surfaces = BTreeMap::new();
+        for output in outputs {
+            match self.open_group_surface(group, output, smoke, reassigning) {
+                Ok(key) => {
+                    surfaces.insert(output.clone(), key);
+                }
+                Err(error) => {
+                    for (output, key) in surfaces {
+                        self.release_group_surface(group, &output, key);
+                    }
+                    self.host.release_retired()?;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(surfaces)
+    }
+
+    fn open_group_surface(
+        &mut self,
+        group: SurfaceGroup,
+        output: &OutputId,
+        smoke: Option<(u32, u32)>,
+        reassigning: bool,
+    ) -> Result<OutputKey> {
+        self.surfaces
+            .retain(|_, surface| self.host.snapshot(surface.key).is_some());
+        if let Some(surface) = self.surfaces.get_mut(output) {
+            if !reassigning || smoke.is_some() || surface.candidate.is_some() {
+                return Err("output already open".into());
+            }
+            surface.candidate = Some(SurfaceCandidate {
+                group,
+                progress: 0.,
+                content: None,
+            });
+            return Ok(surface.key);
+        }
+        let key = open_surface(&mut self.host, output, smoke)?;
+        self.surfaces.insert(
+            output.clone(),
+            PhysicalSurface {
+                key,
+                owner: group,
+                candidate: None,
+                content: None,
+                content_primary: false,
+                layer: Layer::Background,
+                last_presenter: group,
+            },
+        );
+        Ok(key)
+    }
+
+    fn release_group_surface(&mut self, group: SurfaceGroup, output: &OutputId, key: OutputKey) {
+        let Some(surface) = self
+            .surfaces
+            .get_mut(output)
+            .filter(|surface| surface.key == key)
+        else {
+            return;
+        };
+        if surface.owner == group {
+            // An owner loss invalidates its uncommitted candidate's surface
+            // as well. The candidate observes the loss and releases its work.
+            self.surfaces.remove(output);
+            self.host.close(key);
+        } else if surface.candidate_for(group).is_some() {
+            surface.candidate = None;
+        }
+    }
+
+    fn set_candidate_progress(
+        &mut self,
+        group: SurfaceGroup,
+        outputs: &BTreeMap<OutputId, OutputKey>,
+        progress: f32,
+    ) {
+        for (output, key) in outputs {
+            if let Some(surface) = self
+                .surfaces
+                .get_mut(output)
+                .filter(|surface| surface.key == *key)
+                && let Some(candidate) = surface
+                    .candidate
+                    .as_mut()
+                    .filter(|candidate| candidate.group == group)
+            {
+                candidate.progress = progress;
+            }
+        }
+    }
+
+    fn commit_candidate(
+        &mut self,
+        group: SurfaceGroup,
+        outputs: &BTreeMap<OutputId, OutputKey>,
+        primary: OutputKey,
+    ) {
+        for (output, key) in outputs {
+            if let Some(surface) = self
+                .surfaces
+                .get_mut(output)
+                .filter(|surface| surface.key == *key)
+                && surface.candidate_for(group).is_some()
+            {
+                surface.owner = group;
+                surface.content = surface
+                    .candidate
+                    .take()
+                    .and_then(|candidate| candidate.content);
+                surface.content_primary = surface.key == primary;
+            }
+        }
+    }
 }
 
 struct SharedAudioMonitor {
@@ -529,6 +685,8 @@ impl SharedSceneHost {
         host.set_program_wakeup(wake.clone());
         Ok(Self(Rc::new(RefCell::new(SharedSceneState {
             host,
+            surfaces: BTreeMap::new(),
+            next_surface_group: 1,
             wake,
             compositor_generation: None,
             compositor: None,
@@ -666,7 +824,7 @@ impl<'a> SceneBackend<'a> {
         smoke: Option<(u32, u32)>,
     ) -> Result<(Self, SceneMonitor)> {
         let host = SharedSceneHost::connect(catalog.fps, gpu.clone(), CacheLimits::default())?;
-        Self::connect_outputs(service, catalog, vec![output], cpu, gpu, smoke, host)
+        Self::new(service, catalog, cpu, gpu, host).connect_outputs(vec![output], smoke, false)
     }
 
     pub fn connect_span(
@@ -691,31 +849,41 @@ impl<'a> SceneBackend<'a> {
         gpu: Budget,
         host: SharedSceneHost,
     ) -> Result<(Self, SceneMonitor)> {
-        Self::connect_outputs(service, catalog, outputs, cpu, gpu, None, host)
+        Self::new(service, catalog, cpu, gpu, host).connect_outputs(outputs, None, false)
+    }
+
+    pub(crate) fn connect_reassigning(
+        service: &'a Preparation,
+        catalog: SceneCatalog,
+        outputs: Vec<OutputId>,
+        cpu: Budget,
+        gpu: Budget,
+        host: SharedSceneHost,
+    ) -> Result<(Self, SceneMonitor)> {
+        Self::new(service, catalog, cpu, gpu, host).connect_outputs(outputs, None, true)
     }
 
     fn connect_outputs(
-        service: &'a Preparation,
-        catalog: SceneCatalog,
+        mut self,
         mut outputs: Vec<OutputId>,
-        cpu: Budget,
-        gpu: Budget,
         smoke: Option<(u32, u32)>,
-        host: SharedSceneHost,
+        reassigning: bool,
     ) -> Result<(Self, SceneMonitor)> {
         outputs.sort();
         if outputs.is_empty() || outputs.windows(2).any(|pair| pair[0] == pair[1]) {
             return Err("duplicate Wayland assignment output".into());
         }
-        let surfaces = open_surfaces(&mut host.0.borrow_mut().host, &outputs, smoke)?;
-        let key = surfaces.values().next().copied();
-        let mut backend = Self::new(service, catalog, cpu, gpu, host);
-        backend.outputs = outputs;
-        backend.surfaces = surfaces;
-        backend.key = key;
-        backend.smoke = smoke;
-        let monitor = backend.monitor.clone();
-        Ok((backend, monitor))
+        self.surfaces =
+            self.host
+                .0
+                .borrow_mut()
+                .open_group(self.group, &outputs, smoke, reassigning)?;
+        self.key = self.surfaces.values().next().copied();
+        self.outputs = outputs;
+        self.smoke = smoke;
+        self.reassigning = reassigning;
+        let monitor = self.monitor.clone();
+        Ok((self, monitor))
     }
 
     pub(crate) fn connect_offscreen(
@@ -747,6 +915,8 @@ impl<'a> SceneBackend<'a> {
     ) -> Self {
         let monitor = SceneMonitor(Rc::new(RefCell::new(Observation::default())));
         let mut shared = host.0.borrow_mut();
+        let group = SurfaceGroup(shared.next_surface_group);
+        shared.next_surface_group += 1;
         let web_image_limit = shared.web_image_limit;
         let web_image_slots = shared.web_image_slots;
         let web_budget = shared
@@ -773,9 +943,12 @@ impl<'a> SceneBackend<'a> {
             failed_frame: false,
             service,
             host,
+            group,
+            reassigning: false,
             key: None,
             outputs: Vec::new(),
             surfaces: BTreeMap::new(),
+            transferred: BTreeSet::new(),
             geometry: BTreeMap::new(),
             layout: None,
             smoke: None,
@@ -1248,17 +1421,24 @@ impl<'a> SceneBackend<'a> {
         {
             let opened = {
                 let mut shared = self.host.0.borrow_mut();
-                let host = &mut shared.host;
-                match host.poll_events() {
+                match shared.host.poll_events() {
                     Err(error) => Err(error),
                     Ok(_) => {
-                        let names = host.output_names();
-                        if self
+                        let names = shared.host.output_names();
+                        let outputs: Vec<_> = self
                             .outputs
                             .iter()
-                            .all(|output| names.iter().any(|name| name == output.as_str()))
+                            .filter(|output| !self.transferred.contains(*output))
+                            .cloned()
+                            .collect();
+                        if !outputs.is_empty()
+                            && outputs
+                                .iter()
+                                .all(|output| names.iter().any(|name| name == output.as_str()))
                         {
-                            open_surfaces(host, &self.outputs, self.smoke).map(Some)
+                            shared
+                                .open_group(self.group, &outputs, self.smoke, self.reassigning)
+                                .map(Some)
                         } else {
                             Ok(None)
                         }
@@ -1326,6 +1506,7 @@ impl<'a> SceneBackend<'a> {
                             opacity: 0.,
                             gain: 0.,
                         },
+                        output_gain: 1.,
                         av_last_web_gain: None,
                         window_scene_gain: None,
                         present: None,
@@ -2224,22 +2405,22 @@ impl<'a> SceneBackend<'a> {
         self.reconnect_configuring = false;
         self.reopen_missing = false;
         self.layout = None;
-        self.geometry.clear();
+        self.geometry
+            .retain(|output, _| self.transferred.contains(output));
         self.compositing = false;
         let mut shared = self.host.0.borrow_mut();
-        let host = &mut shared.host;
         let surfaces = std::mem::take(&mut self.surfaces);
         self.lost_group_released = false;
         if self.offscreen
             && let Some(key) = previous_key
         {
-            host.close(key);
+            shared.host.close(key);
         }
-        for key in surfaces.into_values() {
-            host.close(key);
+        for (output, key) in surfaces {
+            shared.release_group_surface(self.group, &output, key);
         }
-        host.release_retired()?;
-        if host.generation().is_none() {
+        shared.host.release_retired()?;
+        if shared.host.generation().is_none() {
             if let Some(request) = shared.compositor.take() {
                 request.cancel();
             }
@@ -2267,25 +2448,40 @@ impl<'a> SceneBackend<'a> {
     fn update_outputs(&mut self, reopen: bool) -> Result<()> {
         let host = self.host.clone();
         let mut shared = host.0.borrow_mut();
-        let host = &mut shared.host;
-        let _ = host.poll_events()?;
+        let _ = shared.host.poll_events()?;
         if self.offscreen {
             return Ok(());
         }
+        // The output remains part of the old canvas while an existing span
+        // continues, but the old group no longer claims its surface.
+        self.surfaces.retain(|output, key| {
+            let handed_off = shared.surfaces.get(output).is_some_and(|surface| {
+                surface.key == *key
+                    && surface.owner != self.group
+                    && surface.candidate_for(self.group).is_none()
+            });
+            if handed_off {
+                self.transferred.insert(output.clone());
+            }
+            !handed_off
+        });
+        let mut span_outputs_changed = false;
         if !self.surfaces.is_empty() {
             let active = self
                 .surfaces
                 .values()
-                .filter(|&&key| host.snapshot(key).is_some())
+                .filter(|&&key| shared.host.snapshot(key).is_some())
                 .count();
-            if active == 0 {
+            if active == 0 || self.reassigning && active < self.surfaces.len() {
                 drop(shared);
-                self.want_reopen = true;
+                self.want_reopen = !self.reassigning;
                 self.lose_output();
                 return Ok(());
             }
             if active < self.surfaces.len() {
-                self.surfaces.retain(|_, key| host.snapshot(*key).is_some());
+                self.surfaces
+                    .retain(|_, key| shared.host.snapshot(*key).is_some());
+                span_outputs_changed = true;
                 self.last_frame_start
                     .retain(|key, _| self.surfaces.values().any(|value| value == key));
                 self.last_unblended_presentations
@@ -2295,45 +2491,71 @@ impl<'a> SceneBackend<'a> {
                         presented.retain(|key| self.surfaces.values().any(|value| value == key));
                     }
                 }
-                host.release_retired()?;
+                shared.host.release_retired()?;
                 self.reopen_missing = true;
             }
         }
         self.want_reopen |= reopen;
         if self.want_reopen && self.surfaces.is_empty() && self.slots.is_empty() {
-            let names = host.output_names();
+            let names = shared.host.output_names();
             let available: Vec<_> = self
                 .outputs
                 .iter()
+                .filter(|output| !self.transferred.contains(*output))
                 .filter(|output| names.iter().any(|name| name == output.as_str()))
                 .cloned()
                 .collect();
             // First configuration needs the full span geometry. After retirement,
             // defer recovery until every member can define the new canvas.
-            if available.len() == self.outputs.len() {
-                self.surfaces = open_surfaces(host, &available, self.smoke)?;
+            if !available.is_empty()
+                && available.len() + self.transferred.len() == self.outputs.len()
+            {
+                self.surfaces =
+                    shared.open_group(self.group, &available, self.smoke, self.reassigning)?;
                 self.reconnect_configuring = true;
                 self.want_reopen = false;
             }
         }
         if self.reopen_missing && !self.surfaces.is_empty() {
-            let names = host.output_names();
+            let names = shared.host.output_names();
             for output in &self.outputs {
                 if !self.surfaces.contains_key(output)
+                    && !self.transferred.contains(output)
                     && names.iter().any(|name| name == output.as_str())
                 {
-                    self.surfaces
-                        .insert(output.clone(), open_surface(host, output, self.smoke)?);
+                    self.surfaces.insert(
+                        output.clone(),
+                        shared.open_group_surface(
+                            self.group,
+                            output,
+                            self.smoke,
+                            self.reassigning,
+                        )?,
+                    );
+                    span_outputs_changed = true;
                 }
             }
-            self.reopen_missing = self.surfaces.len() != self.outputs.len();
+            self.reopen_missing =
+                self.surfaces.len() + self.transferred.len() != self.outputs.len();
+        }
+        if span_outputs_changed {
+            let missing = self
+                .outputs
+                .iter()
+                .filter(|output| !self.surfaces.contains_key(*output))
+                .cloned()
+                .collect();
+            self.events
+                .push_back(BackendEvent::SpanOutputsChanged { missing });
         }
         self.key = self
             .surfaces
             .values()
             .copied()
             .find(|key| {
-                host.snapshot(*key)
+                shared
+                    .host
+                    .snapshot(*key)
                     .is_some_and(|output| output.size.is_some())
             })
             .or_else(|| self.surfaces.values().next().copied());
@@ -2393,6 +2615,13 @@ impl<'a> SceneBackend<'a> {
         {
             let mut shared = self.host.0.borrow_mut();
             for (output, key) in &self.surfaces {
+                if shared
+                    .surfaces
+                    .get(output)
+                    .is_none_or(|surface| surface.owner != self.group || surface.key != *key)
+                {
+                    continue;
+                }
                 for event in shared.host.take_pointer_input(*key) {
                     input.push((output.clone(), event));
                 }
@@ -2520,6 +2749,91 @@ impl<'a> SceneBackend<'a> {
         Ok(())
     }
 
+    fn update_output_gain(&mut self) -> Result<()> {
+        if self.offscreen {
+            return Ok(());
+        }
+        let mut shared = self.host.0.borrow_mut();
+        let gain = self
+            .surfaces
+            .iter()
+            .filter_map(|(output, key)| {
+                let surface = shared
+                    .surfaces
+                    .get(output)
+                    .filter(|surface| surface.key == *key)?;
+                if surface.candidate_for(self.group).is_some() {
+                    Some(1.)
+                } else if surface.owner == self.group {
+                    Some(
+                        surface
+                            .candidate
+                            .as_ref()
+                            .map_or(1., |candidate| 1. - candidate.progress),
+                    )
+                } else {
+                    None
+                }
+            })
+            .fold(0., f32::max);
+        let transferred = self.fully_transferred();
+        // The final fade has already been presented. A remaining physical
+        // surface is still a valid access point for the shared audio controls.
+        let access = self.key.or_else(|| {
+            if transferred {
+                shared
+                    .surfaces
+                    .values()
+                    .find_map(|surface| shared.host.snapshot(surface.key).map(|_| surface.key))
+            } else {
+                None
+            }
+        });
+        for (id, slot) in &mut self.slots {
+            if !slot.stopping && slot.output_gain != gain {
+                slot.output_gain = gain;
+                match (&mut slot.phase, access) {
+                    (Phase::Live { .. }, Some(key)) => {
+                        shared
+                            .host
+                            .set_scene_audio_gain(key, *id, slot.playback_gain())?;
+                    }
+                    (Phase::Video { .. }, Some(key)) if transferred => {
+                        shared.host.update_video_controls(
+                            key,
+                            *id,
+                            video_session::Playback {
+                                paused: slot.paused,
+                                visible: false,
+                                gain: 0.,
+                                volume: slot.wallpaper.playback.volume.get(),
+                                muted: true,
+                            },
+                        )?;
+                    }
+                    (Phase::Web(web), _) if transferred => {
+                        web.update_gain(slot.wallpaper.playback.volume.get(), 0.)?;
+                    }
+                    _ => (),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn fully_transferred(&self) -> bool {
+        !self.transferred.is_empty() && self.transferred.len() == self.outputs.len()
+    }
+
+    fn reset_candidate_mix(&self) {
+        if self.reassigning {
+            self.host
+                .0
+                .borrow_mut()
+                .set_candidate_progress(self.group, &self.surfaces, 0.);
+        }
+    }
+
     fn unblended_presentation(&self) -> Option<UnblendedPresentation> {
         if self.offscreen || self.slots.len() != 1 {
             return None;
@@ -2548,6 +2862,7 @@ impl<'a> SceneBackend<'a> {
 
     pub(crate) fn activity_wait(&self) -> Option<ActivityWait<'_>> {
         if !self.compositing
+            || self.reassigning
             || self.transport_failed
             || !self.events.is_empty()
             || self.monitor.0.borrow().read_pixels
@@ -2705,6 +3020,11 @@ impl<'a> SceneBackend<'a> {
         // when that surface showed the image before becoming primary.
         (needs_primary_swap && self.key == Some(surface))
             || self.last_unblended_presentations.get(&surface) != Some(&image)
+            || self.host.0.borrow().surfaces.values().any(|entry| {
+                entry.key == surface
+                    && entry.owner == self.group
+                    && entry.last_presenter != self.group
+            })
     }
 
     fn additional_frame_interval(&self, fps: u32) -> Option<Duration> {
@@ -2750,13 +3070,16 @@ impl<'a> SceneBackend<'a> {
         }
         self.update_pointer();
         self.update_fullscreen_pause();
+        self.update_output_gain()?;
         self.update_automute()?;
         let mut released = Vec::new();
         {
             let ids: Vec<_> = self.slots.keys().copied().collect();
             for id in ids {
                 let mut slot = self.slots.remove(&id).unwrap();
-                if !self.compositing && self.key.is_some() && !slot.stopping {
+                if !slot.stopping
+                    && (self.fully_transferred() || !self.compositing && self.key.is_some())
+                {
                     self.slots.insert(id, slot);
                     continue;
                 }
@@ -2769,6 +3092,9 @@ impl<'a> SceneBackend<'a> {
                     return Ok(());
                 }
             }
+        }
+        if self.failed_frame {
+            self.reset_candidate_mix();
         }
         if self.slots.is_empty()
             && !self.offscreen
@@ -2890,6 +3216,9 @@ impl<'a> SceneBackend<'a> {
                     self.slots.insert(*id, slot);
                 }
             }
+            if frame_failed {
+                self.reset_candidate_mix();
+            }
             let visible =
                 !self.catalog.dynamic || frames.iter().any(|frame| frame.mix.opacity > 0.);
             let mut submitted = BTreeSet::new();
@@ -2899,6 +3228,7 @@ impl<'a> SceneBackend<'a> {
             let mut shared = shared.0.borrow_mut();
             let SharedSceneState {
                 host,
+                surfaces,
                 presentation_trace,
                 ..
             } = &mut *shared;
@@ -2920,21 +3250,48 @@ impl<'a> SceneBackend<'a> {
                 {
                     continue;
                 }
+                let Some(physical) = surfaces.get_mut(name).filter(|entry| entry.key == surface)
+                else {
+                    continue;
+                };
                 configured.insert(surface);
-                let can_present =
-                    visible && !frame_failed && !self.failed_frame && ready.contains(&surface);
+                let can_present = visible
+                    && !frame_failed
+                    && !self.failed_frame
+                    && physical.presenter() == self.group
+                    && ready.contains(&surface);
+                let current = valid_frames
+                    .iter()
+                    .rev()
+                    .find(|frame| frame.mix.opacity > 0.)
+                    .map(|frame| frame.composition_layer(canvas, crops[name]));
+                if physical.owner == self.group && current.is_some() {
+                    physical.content = current;
+                    physical.content_primary = surface == key;
+                }
+                let outgoing = physical.outgoing(self.group);
                 // Keep diagnostics sampling the render while the frame gate waits.
                 if can_present || read_pixels && surface == key {
                     if can_present {
-                        host.set_layer(surface, surface_layer(self.layer))?;
+                        let next_layer = if physical
+                            .candidate_for(self.group)
+                            .is_some_and(|candidate| candidate.progress < 1.)
+                        {
+                            physical.layer
+                        } else {
+                            self.layer
+                        };
+                        host.set_layer(surface, surface_layer(next_layer))?;
+                        physical.layer = next_layer;
                     }
-                    let readback = host.composite(
-                        surface,
-                        &valid_frames,
-                        canvas,
-                        crops[name],
-                        read_pixels && surface == key,
-                    )?;
+                    let layers = outgoing.into_iter().chain(
+                        valid_frames
+                            .iter()
+                            .filter(|frame| frame.mix.opacity > 0.)
+                            .map(|frame| frame.composition_layer(canvas, crops[name])),
+                    );
+                    let readback =
+                        host.composite_layers(surface, layers, read_pixels && surface == key)?;
                     if surface == key {
                         pixel = readback;
                     }
@@ -2967,6 +3324,19 @@ impl<'a> SceneBackend<'a> {
                     presented
                 };
                 if presented {
+                    physical.last_presenter = self.group;
+                    if physical.content_primary
+                        && let Some(outgoing) = outgoing
+                    {
+                        host.report_reassignment_video_presented(surface, outgoing)?;
+                    }
+                    if let Some(candidate) = physical
+                        .candidate
+                        .as_mut()
+                        .filter(|candidate| candidate.group == self.group)
+                    {
+                        candidate.content = current;
+                    }
                     self.last_frame_start.insert(surface, now);
                     if let Some(image) = presented_image {
                         self.last_unblended_presentations.insert(surface, image);
@@ -3021,9 +3391,18 @@ impl<'a> SceneBackend<'a> {
                         && let Some(submissions) = &mut slot.present
                     {
                         submissions.extend(submitted.iter().copied());
-                        if configured.is_subset(submissions) {
+                        let presented_everywhere = if self.reassigning {
+                            self.surfaces.values().all(|key| submissions.contains(key))
+                        } else {
+                            configured.is_subset(submissions)
+                        };
+                        if presented_everywhere {
                             slot.present = None;
                             slot.displayed = true;
+                            if self.reassigning {
+                                shared.commit_candidate(self.group, &self.surfaces, key);
+                                self.reassigning = false;
+                            }
                             self.events
                                 .push_back(BackendEvent::Presented { session: *id });
                         }
@@ -3211,6 +3590,7 @@ impl Backend for SceneBackend<'_> {
             BackendCommand::Stop { session } => {
                 if let Some(slot) = self.slots.get_mut(&session) {
                     slot.begin_stop(session);
+                    self.reset_candidate_mix();
                 }
             }
             BackendCommand::Mix { session, mix } => {
@@ -3224,6 +3604,13 @@ impl Backend for SceneBackend<'_> {
                                 "opacity": mix.opacity, "gain": mix.gain,
                             })
                         });
+                    }
+                    if self.reassigning {
+                        self.host.0.borrow_mut().set_candidate_progress(
+                            self.group,
+                            &self.surfaces,
+                            mix.opacity,
+                        );
                     }
                 }
             }

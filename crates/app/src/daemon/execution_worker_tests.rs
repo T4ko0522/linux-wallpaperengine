@@ -5,16 +5,124 @@ use std::{
 };
 
 #[test]
+fn reassigning_one_span_member_prepares_without_changing_saved_assignments() {
+    #[derive(Default)]
+    struct RenderBoundary {
+        prepared: Option<NativeId>,
+        events: VecDeque<BackendEvent>,
+    }
+    impl Backend for RenderBoundary {
+        fn supports(&self, _: &Operation) -> bool {
+            true
+        }
+        fn command(&mut self, command: BackendCommand) {
+            if let BackendCommand::Prepare { session, .. } = command {
+                self.prepared = Some(session);
+            }
+        }
+        fn tick(&mut self) {}
+        fn poll(&mut self) -> Option<BackendEvent> {
+            self.events.pop_front()
+        }
+    }
+
+    let path =
+        std::env::temp_dir().join(format!("lwe-settings-reassignment-{}", std::process::id()));
+    let store = SettingsStore::open(&path).unwrap();
+    let first = OutputId::new("first").unwrap();
+    let second = OutputId::new("second").unwrap();
+    let old = Wallpaper {
+        source: WallpaperSource::Path {
+            path: FilePath::new("/old").unwrap(),
+        },
+        properties: vec![],
+        raw_properties: vec![],
+        playback: Default::default(),
+        presentation: Default::default(),
+        assets_override: None,
+    };
+    let outputs = vec![first.clone(), second];
+    let existing = store
+        .accept(Change::Switch {
+            target: SelectionTarget::Span {
+                outputs: outputs.clone(),
+            },
+            wallpaper: Box::new(old.clone()),
+        })
+        .unwrap();
+    let before = store.persist(&existing).unwrap();
+    let target = SelectionTarget::Independent {
+        outputs: vec![first],
+    };
+    let mut execution = SettingsExecution::group(
+        target.clone(),
+        store.clone(),
+        RenderBoundary::default(),
+        before.clone(),
+        false,
+    )
+    .unwrap();
+    let boot = BootId::new("reassignment").unwrap();
+    let mut ledger = Ledger::new(boot.clone(), Clock(Instant::now()));
+    let mut hub = StateHub::new(boot, Default::default());
+    let mut replacement = old;
+    replacement.source = WallpaperSource::Path {
+        path: FilePath::new("/new").unwrap(),
+    };
+    let operation = Operation::Select {
+        target,
+        wallpaper: replacement,
+    };
+    let scope = ledger.acquire_client().unwrap().scope;
+    let key = ledger
+        .submit(
+            validate(Message::Request {
+                id: RequestId::new("new").unwrap(),
+                scope: Some(scope),
+                operation: operation.clone(),
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    execution.admit_reassignment(key.clone(), operation, outputs.into_iter().collect());
+    execution.start(ledger.next_dispatch().unwrap());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let session = loop {
+        let completions = execution.tick(&mut ledger, &mut hub).unwrap();
+        assert!(completions.is_empty(), "{completions:?}");
+        if let Some(session) = execution.backend().prepared {
+            break session;
+        }
+        assert!(Instant::now() < deadline, "preparation was not started");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    assert_eq!(store.read().unwrap(), before);
+    execution.backend_mut().events.extend([
+        BackendEvent::Failed { session },
+        BackendEvent::Released { session },
+    ]);
+    let completions = execution.tick(&mut ledger, &mut hub).unwrap();
+    assert!(matches!(
+        completions.as_slice(),
+        [message] if matches!(
+            message.message(),
+            Message::Completed {
+                key: completed,
+                outcome: TerminalOutcome::Failed { effect: FailureEffect::Unchanged, .. },
+            } if completed == &key
+        )
+    ));
+    assert_eq!(store.read().unwrap(), before);
+    execution.shutdown().unwrap();
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
 fn drop_waits_for_started_accept_and_does_not_run_queued_accepts() {
     let path = std::env::temp_dir().join(format!("lwe-settings-drain-{}", std::process::id()));
     let store = SettingsStore::open(&path).unwrap();
     let output = OutputId::new("worker-output").unwrap();
-    let worker = Worker::new(
-        SettingsStore::open(&path).unwrap(),
-        output.clone(),
-        vec![output.clone()],
-    )
-    .unwrap();
+    let worker = Worker::new(SettingsStore::open(&path).unwrap()).unwrap();
     assert!(matches!(
         worker
             .receive
@@ -36,7 +144,12 @@ fn drop_waits_for_started_accept_and_does_not_run_queued_accepts() {
     let change = || Change::Stop {
         outputs: vec![output.clone()],
     };
-    assert!(worker.submit(Job::Accept(key.clone(), change())).is_ok());
+    let allowed = || [output.clone()].into_iter().collect();
+    assert!(
+        worker
+            .submit(Job::Accept(key.clone(), change(), allowed()))
+            .is_ok()
+    );
     // Observe the actual flock waiter on this unique inode. No guessed delay is
     // used to decide whether the mutation has started.
     let metadata = lock.metadata().unwrap();
@@ -60,7 +173,7 @@ fn drop_waits_for_started_accept_and_does_not_run_queued_accepts() {
         );
         std::thread::sleep(Duration::from_millis(1));
     }
-    assert!(worker.submit(Job::Accept(key, change())).is_ok());
+    assert!(worker.submit(Job::Accept(key, change(), allowed())).is_ok());
     let (done, finished) = mpsc::channel();
     let owner = std::thread::spawn(move || {
         drop(worker);
@@ -91,12 +204,7 @@ fn drop_waits_for_started_accept_and_does_not_run_queued_accepts() {
 #[test]
 fn shutdown_disconnects_reply_backpressure_and_is_idempotent() {
     let path = std::env::temp_dir().join(format!("lwe-settings-pressure-{}", std::process::id()));
-    let mut worker = Worker::new(
-        SettingsStore::open(&path).unwrap(),
-        OutputId::new("pressure").unwrap(),
-        vec![OutputId::new("pressure").unwrap()],
-    )
-    .unwrap();
+    let mut worker = Worker::new(SettingsStore::open(&path).unwrap()).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     // Initial + CAPACITY replies exhaust the reply queue; another CAPACITY
     // requests can remain queued. Joining without closing the receiver hangs.

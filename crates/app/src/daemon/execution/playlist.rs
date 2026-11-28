@@ -96,7 +96,8 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
     }
 
     pub(super) fn advance_playlist(&mut self, ledger: &mut Ledger<Clock>) {
-        if !self.connected
+        if self.reassignment_pending
+            || !self.connected
             || !self.work.is_empty()
             || !self.following.is_empty()
             || self.saving

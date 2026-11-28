@@ -933,14 +933,15 @@ impl WallpaperSlot {
             Self::Video(slot) => slot.texture(),
         }
     }
-    fn layer(&self, opacity: f32, canvas: BufferSize) -> Option<super::compositor::Layer<'_>> {
+    fn layer(&self, source: CompositionLayer) -> Option<super::compositor::Layer<'_>> {
         Some(super::compositor::Layer {
             texture: self.texture()?,
-            opacity,
+            opacity: source.opacity,
             scale: match self {
-                Self::Video(video) => video.uv_scale(canvas),
+                Self::Video(video) => video.uv_scale(source.canvas),
                 _ => [1., 1.],
             },
+            crop: source.crop,
         })
     }
     fn release(self, proof: &RenderContext<'_>) {
@@ -998,6 +999,25 @@ pub(super) struct SceneFrame {
 pub(super) struct FrameReport {
     pub failed: Vec<wallpaperengine_runtime::session::SessionId>,
     pub current_size: Vec<wallpaperengine_runtime::session::SessionId>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct CompositionLayer {
+    pub session: SessionId,
+    pub opacity: f32,
+    pub canvas: BufferSize,
+    pub crop: [f32; 4],
+}
+
+impl SceneFrame {
+    pub(super) fn composition_layer(&self, canvas: BufferSize, crop: [f32; 4]) -> CompositionLayer {
+        CompositionLayer {
+            session: self.session,
+            opacity: self.mix.opacity,
+            canvas,
+            crop,
+        }
+    }
 }
 impl SceneCollection {
     fn new(scenes: Vec<OwnedScene>) -> Self {
@@ -1255,6 +1275,21 @@ impl SceneHost {
                 {
                     video.presented(&proof, current_size.contains(&frame.session))?;
                 }
+            }
+            Ok(())
+        })
+    }
+
+    pub(super) fn report_reassignment_video_presented(
+        &mut self,
+        key: OutputKey,
+        outgoing: CompositionLayer,
+    ) -> Result<()> {
+        self.host.access_resources(key, |proof, collection| {
+            if let Some(WallpaperSlot::Video(video)) =
+                collection.and_then(|collection| collection.slots.get_mut(&outgoing.session))
+            {
+                video.presented(&proof, video.current_size(outgoing.canvas))?;
             }
             Ok(())
         })
@@ -1546,6 +1581,7 @@ impl SceneHost {
             Ok(report)
         })
     }
+    #[cfg(test)]
     pub(super) fn composite(
         &mut self,
         key: OutputKey,
@@ -1554,23 +1590,38 @@ impl SceneHost {
         crop: [f32; 4],
         read_pixel: bool,
     ) -> Result<Option<[u8; 4]>> {
+        self.composite_layers(
+            key,
+            frames
+                .iter()
+                .map(|frame| frame.composition_layer(canvas, crop)),
+            read_pixel,
+        )
+    }
+
+    pub(super) fn composite_layers(
+        &mut self,
+        key: OutputKey,
+        layers: impl IntoIterator<Item = CompositionLayer>,
+        read_pixel: bool,
+    ) -> Result<Option<[u8; 4]>> {
         use glow::HasContext;
         self.host.render(key, |proof, collection, size| {
             let collection = collection.ok_or("wallpaper collection absent")?;
-            let layers: Vec<_> = frames
-                .iter()
-                .filter_map(|frame| {
+            let layers: Vec<_> = layers
+                .into_iter()
+                .filter_map(|layer| {
                     collection
                         .slots
-                        .get(&frame.session)
-                        .and_then(|slot| slot.layer(frame.mix.opacity, canvas))
+                        .get(&layer.session)
+                        .and_then(|slot| slot.layer(layer))
                 })
                 .collect();
             collection
                 .compositor
                 .as_mut()
                 .ok_or("compositor not ready")?
-                .draw(&proof, size, &layers, crop, None)?;
+                .draw(&proof, size, &layers, None)?;
             if read_pixel {
                 let mut pixel = [0; 4];
                 unsafe {
@@ -1610,20 +1661,21 @@ impl SceneHost {
                 && let Some(size) = video.target_size()
                 && video.uv_scale(size) != [1., 1.]
             {
-                let layer = slot.layer(1., size).ok_or("capture texture missing")?;
+                let layer = slot
+                    .layer(CompositionLayer {
+                        session: id,
+                        opacity: 1.,
+                        canvas: size,
+                        crop: [0., 0., 1., 1.],
+                    })
+                    .ok_or("capture texture missing")?;
                 let compositor = collection
                     .compositor
                     .as_mut()
                     .ok_or("compositor not ready")?;
                 let target = super::compositor::Target::new(&proof, size, gpu)?;
                 let result = compositor
-                    .draw(
-                        &proof,
-                        size,
-                        &[layer],
-                        [0., 0., 1., 1.],
-                        Some(target.name()),
-                    )
+                    .draw(&proof, size, &[layer], Some(target.name()))
                     .and_then(|()| target.texture().view().read_rgba(&proof, cpu));
                 if result.as_ref().is_err_and(|error| {
                     error.is::<wallpaperengine_platform::wayland::ContextLost>()
@@ -1658,7 +1710,9 @@ impl SceneHost {
                     collection
                         .slots
                         .get(&frame.session)
-                        .and_then(|slot| slot.layer(frame.mix.opacity, size))
+                        .and_then(|slot| {
+                            slot.layer(frame.composition_layer(size, [0., 0., 1., 1.]))
+                        })
                         .ok_or("window texture missing")
                 })
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -1678,7 +1732,7 @@ impl SceneHost {
                 .compositor
                 .as_mut()
                 .ok_or("compositor not ready")?
-                .draw(&proof, size, &layers, [0., 0., 1., 1.], Some(target))?;
+                .draw(&proof, size, &layers, Some(target))?;
             writer.publish(&proof)
         })
     }

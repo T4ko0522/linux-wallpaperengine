@@ -24,19 +24,21 @@ uniform sampler2D first_layer;
 uniform sampler2D second_layer;
 uniform vec2 weights;
 uniform vec2 top_left;
-uniform vec4 crop;
+uniform vec4 first_crop;
+uniform vec4 second_crop;
 uniform vec4 layer_scale;
 layout(location = 0) out vec4 color;
 void main() {
-    vec2 canvas_uv = crop.xy + uv * crop.zw;
     vec3 rgb = vec3(0.0);
     // CEF already premultiplies RGB. Each weighted layer is over black.
     if (weights.x > 0.0) {
+        vec2 canvas_uv = first_crop.xy + uv * first_crop.zw;
         vec2 coord = canvas_uv * layer_scale.xy + 0.5 * (1.0 - layer_scale.xy);
         coord.y = mix(coord.y, 1.0 - coord.y, top_left.x);
         rgb += texture(first_layer, coord).rgb * weights.x;
     }
     if (weights.y > 0.0) {
+        vec2 canvas_uv = second_crop.xy + uv * second_crop.zw;
         vec2 coord = canvas_uv * layer_scale.zw + 0.5 * (1.0 - layer_scale.zw);
         coord.y = mix(coord.y, 1.0 - coord.y, top_left.y);
         rgb += texture(second_layer, coord).rgb * weights.y;
@@ -688,7 +690,7 @@ pub(super) struct Compositor {
     samplers: [NativeUniformLocation; 2],
     weights: NativeUniformLocation,
     top_left: NativeUniformLocation,
-    crop: NativeUniformLocation,
+    crops: [NativeUniformLocation; 2],
     layer_scale: NativeUniformLocation,
 }
 
@@ -696,6 +698,7 @@ pub(super) struct Layer<'a> {
     pub texture: TextureView<'a>,
     pub opacity: f32,
     pub scale: [f32; 2],
+    pub crop: [f32; 4],
 }
 
 impl Compositor {
@@ -716,7 +719,10 @@ impl Compositor {
         ];
         let weights = uniform(reflection, "weights", glow::FLOAT_VEC2)?;
         let top_left = uniform(reflection, "top_left", glow::FLOAT_VEC2)?;
-        let crop = uniform(reflection, "crop", glow::FLOAT_VEC4)?;
+        let crops = [
+            uniform(reflection, "first_crop", glow::FLOAT_VEC4)?,
+            uniform(reflection, "second_crop", glow::FLOAT_VEC4)?,
+        ];
         let layer_scale = uniform(reflection, "layer_scale", glow::FLOAT_VEC4)?;
         if !reflection
             .fragment_outputs()
@@ -769,7 +775,7 @@ impl Compositor {
             samplers,
             weights,
             top_left,
-            crop,
+            crops,
             layer_scale,
         })
     }
@@ -781,7 +787,6 @@ impl Compositor {
         proof: &RenderContext<'_>,
         size: BufferSize,
         layers: &[Layer<'_>],
-        crop: [f32; 4],
         framebuffer: Option<NativeFramebuffer>,
     ) -> Result<()> {
         let completed = self.binding.completed_program(proof, &self.lease)?;
@@ -795,12 +800,14 @@ impl Compositor {
         let mut textures = [None; 2];
         let mut top_left = [0.0; 2];
         let mut scale = [[1., 1.]; 2];
+        let mut crops = [[0., 0., 1., 1.]; 2];
         for (
             index,
             &Layer {
                 texture,
                 opacity,
                 scale: image_scale,
+                crop,
             },
         ) in layers.iter().enumerate()
         {
@@ -812,6 +819,7 @@ impl Compositor {
             top_left[index] = if texture.top_left { 1.0 } else { 0.0 };
             textures[index] = Some(*texture.name);
             scale[index] = image_scale;
+            crops[index] = crop;
         }
         let gl = proof.gl();
         check_gl(gl, "before wallpaper compositing")?;
@@ -830,10 +838,10 @@ impl Compositor {
                     gl.bind_sampler(unit as u32, None);
                     gl.bind_texture(glow::TEXTURE_2D, textures[unit].or(textures[0]));
                     gl.uniform_1_i32(Some(sampler), unit as i32);
+                    gl.uniform_4_f32_slice(Some(&self.crops[unit]), &crops[unit]);
                 }
                 gl.uniform_2_f32(Some(&self.weights), weights[0], weights[1]);
                 gl.uniform_2_f32(Some(&self.top_left), top_left[0], top_left[1]);
-                gl.uniform_4_f32(Some(&self.crop), crop[0], crop[1], crop[2], crop[3]);
                 gl.uniform_4_f32_slice(Some(&self.layer_scale), scale.as_flattened());
                 gl.draw_arrays(glow::TRIANGLES, 0, 3);
                 for unit in [1, 0] {

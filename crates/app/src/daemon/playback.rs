@@ -12,7 +12,7 @@ use crate::render::scene_backend::{
     av_trace::{self, AvTrace},
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     io,
     os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd},
     path::{Path, PathBuf},
@@ -154,29 +154,42 @@ fn supports_with_audio(operation: &Operation, has_audio: bool) -> bool {
 }
 
 fn group_target(snapshot: &settings::Snapshot, output: &OutputId) -> SelectionTarget {
-    match snapshot
+    let outputs = match snapshot
         .assignments
         .get(output)
         .map(|assignment| &assignment.ownership)
     {
-        Some(ownership @ settings::Ownership::Span { .. }) => SelectionTarget::Span {
-            outputs: snapshot
-                .assignments
-                .iter()
-                .filter(|(_, assignment)| &assignment.ownership == ownership)
-                .map(|(output, _)| output.clone())
-                .collect(),
-        },
-        _ => SelectionTarget::Independent {
-            outputs: vec![output.clone()],
-        },
+        Some(ownership @ settings::Ownership::Span { .. }) => snapshot
+            .assignments
+            .iter()
+            .filter(|(_, assignment)| &assignment.ownership == ownership)
+            .map(|(output, _)| output.clone())
+            .collect(),
+        _ => vec![output.clone()],
+    };
+    target_for_outputs(outputs)
+}
+
+fn target_for_outputs(outputs: Vec<OutputId>) -> SelectionTarget {
+    if outputs.len() == 1 {
+        SelectionTarget::Independent { outputs }
+    } else {
+        SelectionTarget::Span { outputs }
     }
 }
 
-type Groups = BTreeMap<Vec<OutputId>, Group>;
 struct Group {
     execution: SettingsExecution<Owner>,
     state: StateHub,
+    /// Outputs claimed by this group's current assignment. A reassignment
+    /// candidate owns none until the renderer presents its fade endpoint.
+    claimed: Vec<OutputId>,
+    reassignment: Option<Reassignment>,
+}
+
+struct Reassignment {
+    request: RequestKey,
+    locked_outputs: BTreeSet<OutputId>,
 }
 
 /// Configuration-directory selection does not inspect playback or display devices.
@@ -200,7 +213,7 @@ pub struct Playback {
     audio: Option<AudioClient>,
     store: SettingsStore,
     snapshot: settings::Snapshot,
-    groups: Groups,
+    groups: Vec<Group>,
     retired: Vec<Group>,
     renderer: Option<RenderOwner>,
     capture_key: Option<RequestKey>,
@@ -258,7 +271,7 @@ impl Playback {
             audio: None,
             store,
             snapshot,
-            groups: BTreeMap::new(),
+            groups: Vec::new(),
             retired: Vec::new(),
             renderer: None,
             capture_key: None,
@@ -286,17 +299,11 @@ impl Playback {
             return Some(target.clone());
         }
         let outputs = outputs(operation)?;
-        if matches!(
-            operation,
-            Operation::Stop { .. }
-                | Operation::SetProperty { .. }
-                | Operation::SetProperties { .. }
-        ) {
-            let mut key = outputs.to_vec();
-            key.sort_unstable();
-            if let Some(group) = self.groups.get(&key) {
-                return Some(group.execution.backend().target.clone());
-            }
+        if let Some(group) = self.groups.iter().find(|group| {
+            group.claimed.len() == outputs.len()
+                && group.claimed.iter().all(|output| outputs.contains(output))
+        }) {
+            return Some(target_for_outputs(group.claimed.clone()));
         }
         let first = outputs.first()?;
         let target = group_target(&self.snapshot, first);
@@ -318,23 +325,40 @@ impl Playback {
         outputs
     }
 
-    fn route(&self, operation: &Operation) -> Option<Vec<OutputId>> {
+    fn route(&self, operation: &Operation) -> Option<usize> {
         if let Operation::Cancel { target } | Operation::RetrySave { target, .. } = operation {
             return self
                 .groups
                 .iter()
-                .find(|(_, group)| group.execution.handles(target))
-                .map(|(key, _)| key.clone());
+                .position(|group| group.execution.handles(target));
         }
-        self.target(operation)
-            .map(|target| Self::group_key(&target))
+        let key = Self::group_key(&self.target(operation)?);
+        self.groups.iter().position(|group| {
+            group.claimed == key
+                && (!matches!(operation, Operation::Select { .. })
+                    || Self::group_key(&group.execution.backend().target) == key)
+        })
     }
 
     fn activate(&mut self, target: SelectionTarget, restore: bool) -> io::Result<()> {
         let key = Self::group_key(&target);
-        if self.groups.contains_key(&key) {
-            return Ok(());
+        if !self.groups.iter().any(|group| group.claimed == key) {
+            self.add_group(target, restore, None)?;
         }
+        Ok(())
+    }
+
+    fn add_group(
+        &mut self,
+        target: SelectionTarget,
+        restore: bool,
+        reassignment: Option<Reassignment>,
+    ) -> io::Result<usize> {
+        let claimed = if reassignment.is_some() {
+            Vec::new()
+        } else {
+            Self::group_key(&target)
+        };
         let owner = Owner {
             trace: av_trace::optional("control").map(ControlAvTrace::new),
             audio: self.audio.clone(),
@@ -346,6 +370,11 @@ impl Playback {
             failed: VecDeque::new(),
             observed: false,
             shutdown_failed: false,
+            surface_transfer: if reassignment.is_some() {
+                SurfaceTransfer::Pending
+            } else {
+                SurfaceTransfer::None
+            },
         };
         let execution = SettingsExecution::group(
             target,
@@ -358,8 +387,14 @@ impl Playback {
             BootId::new("playback-group").unwrap(),
             wallpaperengine_runtime::Limits::default(),
         );
-        self.groups.insert(key, Group { execution, state });
-        Ok(())
+        let index = self.groups.len();
+        self.groups.push(Group {
+            execution,
+            state,
+            claimed,
+            reassignment,
+        });
+        Ok(index)
     }
 
     fn ensure_renderer(&mut self) -> io::Result<()> {
@@ -620,10 +655,111 @@ impl Playback {
         completions.extend(ledger.complete(&work.token, outcome));
     }
 
-    fn retire_group(&mut self, key: &[OutputId]) {
-        let mut group = self.groups.remove(key).expect("existing group");
+    fn retire_group(&mut self, index: usize) {
+        let mut group = self.groups.remove(index);
         group.execution.begin_retirement();
         self.retired.push(group);
+        self.published = None;
+    }
+
+    fn reassignment_scope(&self, target: &SelectionTarget) -> BTreeSet<OutputId> {
+        let outputs = target.outputs();
+        let mut scope: BTreeSet<_> = outputs.iter().cloned().collect();
+        for output in outputs {
+            scope.extend(
+                group_target(&self.snapshot, output)
+                    .outputs()
+                    .iter()
+                    .cloned(),
+            );
+        }
+        for group in &self.groups {
+            if group.claimed.iter().any(|output| outputs.contains(output)) {
+                scope.extend(group.claimed.iter().cloned());
+            }
+        }
+        scope
+    }
+
+    fn overlaps_reassignment<'a>(&self, outputs: impl IntoIterator<Item = &'a OutputId>) -> bool {
+        outputs.into_iter().any(|output| {
+            self.groups.iter().any(|group| {
+                group
+                    .reassignment
+                    .as_ref()
+                    .is_some_and(|reassignment| reassignment.locked_outputs.contains(output))
+            })
+        })
+    }
+
+    fn update_reassignment_locks(&mut self) {
+        let locked: BTreeSet<_> = self
+            .groups
+            .iter()
+            .filter_map(|group| group.reassignment.as_ref())
+            .flat_map(|reassignment| reassignment.locked_outputs.iter().cloned())
+            .collect();
+        for group in &mut self.groups {
+            group.execution.set_reassignment_pending(
+                group.reassignment.is_some()
+                    || group.claimed.iter().any(|output| locked.contains(output)),
+            );
+        }
+    }
+
+    fn settle_reassignments(&mut self, ledger: &Ledger<Clock>) {
+        let applied: Vec<_> = self
+            .groups
+            .iter()
+            .enumerate()
+            .filter(|(_, group)| {
+                group.reassignment.is_some()
+                    && group.claimed.is_empty()
+                    && group.execution.backend().surface_transfer == SurfaceTransfer::Presented
+            })
+            .map(|(index, group)| (index, Self::group_key(&group.execution.backend().target)))
+            .collect();
+        for (incoming, outputs) in applied {
+            for (index, group) in self.groups.iter_mut().enumerate() {
+                if index == incoming {
+                    group.claimed = outputs.clone();
+                    continue;
+                }
+                let previous = group.claimed.len();
+                group.claimed.retain(|output| !outputs.contains(output));
+                if group.claimed.len() < previous && !group.claimed.is_empty() {
+                    if group.execution.idle() {
+                        // A stopped group can reopen from its remaining saved
+                        // members instead of keeping the original render footprint.
+                        group.claimed.clear();
+                    } else {
+                        group
+                            .execution
+                            .retain_outputs(group.claimed.clone(), &self.snapshot);
+                    }
+                }
+            }
+            self.published = None;
+        }
+        let mut locks_changed = false;
+        for index in (0..self.groups.len()).rev() {
+            let group = &mut self.groups[index];
+            if group.reassignment.as_ref().is_some_and(|reassignment| {
+                !matches!(
+                    ledger.result(&reassignment.request),
+                    ResultState::Pending {}
+                )
+            }) {
+                group.reassignment = None;
+                locks_changed = true;
+            }
+            if group.reassignment.is_none() && group.claimed.is_empty() {
+                self.retire_group(index);
+            }
+        }
+        if locks_changed {
+            self.update_reassignment_locks();
+        }
     }
 
     fn metadata_outputs(&self) -> Result<BTreeMap<OutputId, OutputState>, ErrorCode> {
@@ -702,7 +838,7 @@ impl Playback {
             && self.groups.len() == previous.groups.len()
             && self
                 .groups
-                .values()
+                .iter()
                 .zip(&previous.groups)
                 .all(|(group, snapshot)| Arc::ptr_eq(&group.state.snapshot(), snapshot))
             && self.local_sessions().eq(previous
@@ -716,12 +852,20 @@ impl Playback {
         let mut sessions = Vec::new();
         let groups: Vec<_> = self
             .groups
-            .values()
+            .iter()
             .map(|group| group.state.snapshot())
             .collect();
-        for snapshot in &groups {
+        for (snapshot, group) in groups.iter().zip(&self.groups) {
             for output in &snapshot.outputs {
+                if !group.claimed.contains(&output.output_id) {
+                    continue;
+                }
                 let mut output = output.clone();
+                if let Some(displayed) = &mut output.displayed
+                    && displayed.target.outputs().len() != group.claimed.len()
+                {
+                    displayed.target = target_for_outputs(group.claimed.clone());
+                }
                 if let Some(metadata) = outputs.get(&output.output_id) {
                     output.saved = metadata.saved.clone();
                     output.saved_intent = metadata.saved_intent;
@@ -730,7 +874,14 @@ impl Playback {
                 }
                 outputs.insert(output.output_id.clone(), output);
             }
-            sessions.extend(snapshot.sessions.iter().cloned());
+            sessions.extend(snapshot.sessions.iter().cloned().map(|mut session| {
+                if !group.claimed.is_empty() {
+                    session
+                        .outputs
+                        .retain(|output| group.claimed.contains(output));
+                }
+                session
+            }));
         }
         let local_sessions: Vec<_> = self
             .local_sessions()
@@ -812,7 +963,7 @@ impl Execution for Playback {
             }
             capture.release.store(true, Ordering::Relaxed);
         }
-        for group in self.groups.values_mut().chain(&mut self.retired) {
+        for group in self.groups.iter_mut().chain(&mut self.retired) {
             result = group.execution.shutdown().and(result);
         }
         self.groups.clear();
@@ -827,7 +978,7 @@ impl Execution for Playback {
         self.renderer.as_ref().is_some_and(RenderOwner::lost)
             || self
                 .groups
-                .values()
+                .iter()
                 .chain(&self.retired)
                 .any(|group| group.execution.restart_required())
     }
@@ -907,10 +1058,21 @@ impl Execution for Playback {
         if matches!(operation, Operation::RetrySave { .. }) && self.route(operation).is_none() {
             return Err(ErrorCode::StaleGeneration);
         }
-        if let Some(key) = self.route(operation) {
-            if let Some(group) = self.groups.get(&key) {
-                return group.execution.admission(operation);
-            }
+        let route = self.route(operation);
+        let target = self.target(operation);
+        if !matches!(operation, Operation::Cancel { .. })
+            && target
+                .as_ref()
+                .map(SelectionTarget::outputs)
+                .or_else(|| route.map(|index| self.groups[index].claimed.as_slice()))
+                .is_some_and(|outputs| self.overlaps_reassignment(outputs))
+        {
+            return Err(ErrorCode::RequestConflict);
+        }
+        if let Some(index) = route {
+            return self.groups[index].execution.admission(operation);
+        }
+        if let Some(target) = &target {
             if matches!(
                 operation,
                 Operation::SetProperty { .. } | Operation::SetProperties { .. }
@@ -920,25 +1082,30 @@ impl Execution for Playback {
             if self.groups.len() + self.retired.len() >= 2 * MAX_GROUPS {
                 return Err(ErrorCode::CapacityExceeded);
             }
+            let scope = self.reassignment_scope(target);
             if self.groups.len() >= MAX_GROUPS
-                && self
-                    .groups
-                    .values()
-                    .all(|group| !group.execution.evictable())
+                && !self.groups.iter().any(|group| {
+                    group.execution.evictable()
+                        && group.claimed.iter().all(|output| !scope.contains(output))
+                })
             {
                 return Err(ErrorCode::CapacityExceeded);
             }
-            if self.groups.iter().any(|(other, group)| {
-                !group.execution.idle() && key.iter().any(|output| other.contains(output))
-            }) {
-                return Err(ErrorCode::UnsupportedOperation);
+            if self.overlaps_reassignment(&scope) {
+                return Err(ErrorCode::RequestConflict);
             }
-            if key.iter().any(|output| {
-                !group_target(&self.snapshot, output)
-                    .outputs()
-                    .iter()
-                    .all(|member| key.contains(member))
-            }) {
+            if matches!(operation, Operation::Select { .. }) {
+                if self.groups.iter().any(|group| {
+                    group.claimed.iter().any(|output| scope.contains(output))
+                        && !group.execution.reassignable()
+                }) {
+                    return Err(ErrorCode::RequestConflict);
+                }
+            } else if self
+                .groups
+                .iter()
+                .any(|group| group.claimed.iter().any(|output| scope.contains(output)))
+            {
                 return Err(ErrorCode::UnsupportedOperation);
             }
         }
@@ -961,7 +1128,7 @@ impl Execution for Playback {
             .or_else(|| self.metadata_error.clone())
             .or_else(|| {
                 self.groups
-                    .values()
+                    .iter()
                     .find_map(|group| group.execution.state_error())
             })
     }
@@ -984,12 +1151,14 @@ impl Execution for Playback {
             self.capture_key = Some(key);
             return;
         }
-        let Some(route) = self.route(&operation) else {
+        let route = self.route(&operation);
+        let target = self.target(&operation);
+        if route.is_none() && target.is_none() {
             if !matches!(operation, Operation::Cancel { .. }) {
                 self.failed_keys.push(key);
             }
             return;
-        };
+        }
         if matches!(
             operation,
             Operation::Select { .. } | Operation::Resume { .. } | Operation::Retry { .. }
@@ -999,40 +1168,56 @@ impl Execution for Playback {
             self.failed_keys.push(key);
             return;
         }
-        if !self.groups.contains_key(&route) {
-            let target = self.target(&operation).expect("new playback target");
-            let overlapping: Vec<_> = self
-                .groups
-                .iter()
-                .filter(|(outputs, group)| {
-                    group.execution.idle() && outputs.iter().any(|output| route.contains(output))
+        let index = if let Some(index) = route {
+            index
+        } else {
+            let target = target.expect("new playback target");
+            let scope = self.reassignment_scope(&target);
+            let reassigning = matches!(operation, Operation::Select { .. })
+                && (scope.len() != target.outputs().len()
+                    || self
+                        .groups
+                        .iter()
+                        .any(|group| group.claimed.iter().any(|output| scope.contains(output))));
+            if self.groups.len() == MAX_GROUPS
+                && let Some(idle) = self.groups.iter().position(|group| {
+                    group.execution.evictable()
+                        && group.claimed.iter().all(|output| !scope.contains(output))
                 })
-                .map(|(outputs, _)| outputs.clone())
-                .collect();
-            for outputs in overlapping {
-                self.retire_group(&outputs);
+            {
+                self.retire_group(idle);
             }
-            if self.groups.len() == MAX_GROUPS {
-                if let Some(idle) = self
-                    .groups
-                    .iter()
-                    .find(|(_, group)| group.execution.evictable())
-                    .map(|(key, _)| key.clone())
-                {
-                    self.retire_group(&idle);
+            let reassignment = reassigning.then(|| Reassignment {
+                request: key.clone(),
+                locked_outputs: scope,
+            });
+            match self.add_group(target, false, reassignment) {
+                Ok(index) => {
+                    if reassigning {
+                        self.update_reassignment_locks();
+                    }
+                    index
+                }
+                Err(error) => {
+                    self.activation_error = Some(error.to_string());
+                    self.failed_keys.push(key);
+                    return;
                 }
             }
-            if let Err(error) = self.activate(target, false) {
-                self.activation_error = Some(error.to_string());
-                self.failed_keys.push(key);
-                return;
-            }
-        }
-        let group = self.groups.get_mut(&route).expect("active playback group");
+        };
+        let group = &mut self.groups[index];
         if let Some(renderer) = &self.renderer {
             group.execution.backend_mut().renderer = Some(renderer.registration());
         }
-        group.execution.admitted(key, operation);
+        if let Some(reassignment) = &group.reassignment
+            && reassignment.request == key
+        {
+            group
+                .execution
+                .admit_reassignment(key, operation, reassignment.locked_outputs.clone());
+        } else {
+            group.execution.admitted(key, operation);
+        }
     }
 
     fn start(&mut self, dispatch: Dispatch) {
@@ -1069,7 +1254,7 @@ impl Execution for Playback {
             self.failed_keys.swap_remove(index);
         } else if let Some(group) = self
             .groups
-            .values_mut()
+            .iter_mut()
             .find(|group| group.execution.handles(&dispatch.key))
         {
             group.execution.start(dispatch);
@@ -1106,7 +1291,7 @@ impl Execution for Playback {
                         })
                     }
                 }
-                for group in self.groups.values_mut() {
+                for group in &mut self.groups {
                     group.execution.queue_settings_read(read.clone());
                 }
             }
@@ -1151,7 +1336,7 @@ impl Execution for Playback {
             renderer.configure(&self.snapshot.general);
         }
         let mut result = Vec::new();
-        for group in self.groups.values_mut() {
+        for group in &mut self.groups {
             match group.execution.tick(ledger, &mut group.state) {
                 Ok(completions) => result.extend(completions),
                 Err(code) if result.is_empty() => {
@@ -1170,6 +1355,7 @@ impl Execution for Playback {
                 self.snapshot = visible.clone();
             }
         }
+        self.settle_reassignments(ledger);
         result.extend(self.failed.drain(..).filter_map(|dispatch| {
             ledger.complete(
                 &dispatch.token,
@@ -1351,6 +1537,7 @@ struct RenderGroup {
     target: SelectionTarget,
     audio: Option<AudioClient>,
     worker: RenderWorker,
+    reassigning: bool,
 }
 
 struct RenderSignal(OwnedFd);
@@ -1475,6 +1662,7 @@ impl RenderOwner {
                                     configuration: &configuration,
                                     backend: None,
                                     target: group.target,
+                                    reassigning: group.reassigning,
                                     settings: render_settings.clone(),
                                     wake: wake.clone(),
                                     events: VecDeque::new(),
@@ -1746,6 +1934,13 @@ impl RenderOwner {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SurfaceTransfer {
+    None,
+    Pending,
+    Presented,
+}
+
 /// Each control group keeps its bounded transition transport. Native resources
 /// for all groups live on the desktop's common Wayland render thread.
 struct Owner {
@@ -1759,6 +1954,7 @@ struct Owner {
     failed: VecDeque<BackendEvent>,
     observed: bool,
     shutdown_failed: bool,
+    surface_transfer: SurfaceTransfer,
 }
 impl Owner {
     fn spawn(&mut self) -> io::Result<()> {
@@ -1774,6 +1970,7 @@ impl Owner {
                 target: self.target.clone(),
                 audio: self.audio.clone(),
                 worker,
+                reassigning: self.surface_transfer == SurfaceTransfer::Pending,
             })
             .map_err(|_| io::Error::other("render registration queue unavailable"))?;
         (renderer.wake)();
@@ -1889,6 +2086,13 @@ impl Backend for Owner {
             Some(BackendEvent::Ready { .. } | BackendEvent::OutputsReconnected) => {
                 self.observed = true
             }
+            Some(BackendEvent::Presented { .. })
+                if self.surface_transfer == SurfaceTransfer::Pending =>
+            {
+                // Keep the handoff even if an output-loss event is received
+                // later in the same batch.
+                self.surface_transfer = SurfaceTransfer::Presented;
+            }
             Some(BackendEvent::OutputsLost | BackendEvent::OwnerLost) => self.observed = false,
             _ => {}
         }
@@ -1911,6 +2115,7 @@ struct LazyScene<'a> {
     configuration: &'a std::cell::OnceCell<RenderConfiguration>,
     backend: Option<SceneBackend<'a>>,
     target: SelectionTarget,
+    reassigning: bool,
     settings: Arc<Mutex<settings::GeneralSettings>>,
     wake: RenderWake,
     events: VecDeque<BackendEvent>,
@@ -1970,7 +2175,12 @@ impl<'a> LazyScene<'a> {
             .clone();
         let (service, cpu, gpu, host) =
             render_configuration(self.configuration, &settings, &self.wake)?;
-        let (mut backend, _) = SceneBackend::connect_shared(
+        let connect = if self.reassigning {
+            SceneBackend::connect_reassigning
+        } else {
+            SceneBackend::connect_shared
+        };
+        let (mut backend, _) = connect(
             service,
             SceneCatalog::product(),
             self.target.outputs().to_vec(),
@@ -2108,7 +2318,7 @@ mod tests {
             playback.tick(&mut ledger, &mut hub).unwrap();
             if playback
                 .groups
-                .values()
+                .iter()
                 .all(|group| group.state.snapshot().config_generation == update.generation)
             {
                 break;
@@ -2319,30 +2529,30 @@ mod tests {
                     },
                 )?;
                 let output = OutputId::new("failure").unwrap();
-                playback.groups.insert(
-                    vec![output.clone()],
-                    Group {
-                        state: StateHub::new(BootId::new("test").unwrap(), Default::default()),
-                        execution: SettingsExecution::new(
-                            output.clone(),
-                            playback.store.clone(),
-                            Owner {
-                                trace: None,
-                                audio: None,
-                                target: SelectionTarget::Independent {
-                                    outputs: vec![output],
-                                },
-                                renderer: None,
-                                settings: settings::GeneralSettings::default(),
-                                backend: Some(backend),
-                                retirement: None,
-                                failed: VecDeque::new(),
-                                observed: false,
-                                shutdown_failed: false,
+                playback.groups.push(Group {
+                    claimed: vec![output.clone()],
+                    reassignment: None,
+                    state: StateHub::new(BootId::new("test").unwrap(), Default::default()),
+                    execution: SettingsExecution::new(
+                        output.clone(),
+                        playback.store.clone(),
+                        Owner {
+                            trace: None,
+                            audio: None,
+                            target: SelectionTarget::Independent {
+                                outputs: vec![output],
                             },
-                        )?,
-                    },
-                );
+                            renderer: None,
+                            settings: settings::GeneralSettings::default(),
+                            backend: Some(backend),
+                            retirement: None,
+                            failed: VecDeque::new(),
+                            observed: false,
+                            shutdown_failed: false,
+                            surface_transfer: SurfaceTransfer::None,
+                        },
+                    )?,
+                });
                 super::super::PropertyQueries::new(playback, None)
             })
             .unwrap();
@@ -2412,6 +2622,7 @@ mod tests {
                 failed: VecDeque::new(),
                 observed: false,
                 shutdown_failed: false,
+                surface_transfer: SurfaceTransfer::None,
             };
             drop(owner);
             done.send(()).unwrap();
