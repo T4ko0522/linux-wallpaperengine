@@ -10,8 +10,9 @@
 - **Scene とメディア**。更新した Scene ライブラリと CLI で、タイムライン、Puppet、カメラ、Effect の通常 CLI 試験10件が通過した。CEF の現行プロトコルに合わせた13件の試験が通過した。有音ページでは、一時停止中に JavaScript と Web Audio の時計が進むことを CEF 158 で再現した。600秒の録音キュー比較では p95 が40から10 msになった。[Scene の試験](../../tests/rewrite/test_scene_shader_timeline.py) · [Web の残作業](../plan/web/TODO.md) · [録音キュー](../plan/audio/perf/capture-backlog.md)
 - **GUI**。隔離 Sway の3出力で本番再生を維持しながら別の Scene をプレビューした。ペインを拡幅すると画像の表示幅が304から457画素に変わった。GUI を閉じるとプレビューだけが消え、本番3セッションと保存済み割当を維持した。並行して開始した撮影は GUI 終了後に保存された。[プレビューの検証範囲](../plan/gui-preview/TODO.md)
 - **試験構成**。Scene のみの CMake 構成では、サーフェスを作らない framebuffer 試験を定義する側で GLM と GLEW のリンクターゲットを解決した。隔離 Mesa で framebuffer の限定試験が通過した。[CMake の試験定義](../../native/scene-native/tests.cmake)
+- **最終 Nix 配布物**。x86_64 の `nix build .#default` は Cargo 試験298件とインストール後チェックを通過した。試験用の `HOME` を作成し、有効になった `-b` の代わりに未対応の17出力 span で拒否を検証した。切断通知とロック解放は期限付きで待つ。インストール後の CLI ではローダー用の環境変数を解除して Scene の SONAME、libmpv と CEF ホストの解決、起動ランチャーを確認した。隔離 Sway で再割当12件、Scene・Video・Web の撮影、報告動画の4K PNG／JPEG 撮影が通過した。隔離 niri／Xwayland の独立ウィンドウは1分指定で60.332秒後に切り替わり、閉じるとセッションを回収した。配布 GUI のプレビューは拡幅に追従し、GUI 終了後も本番3セッションと撮影は継続した。[ビルド](../../.cache/rewrite/plan-completion/nix-canonical-final.log) · [依存関係](../../.cache/rewrite/plan-completion/nix-final-elf-check.log) · [隔離環境での動作試験](../../.cache/rewrite/plan-completion/nix-final-package-e2e.log)
 
-物理画面と音響機器を使う試験は今回の作業範囲から外した。Windows 原版との厳密な照合、報告作品が未入手の項目、配布ビルドの最終検証は、機能別計画に残した。[機能別計画](../plan/README.md)
+物理画面と音響機器を使う試験、Windows 原版との照合、未入手の報告作品や配布物を使う試験は今回スキップした。[機能別計画](../plan/README.md)
 
 ## P2 — リリース前の追加検証（2026-11-28）
 
