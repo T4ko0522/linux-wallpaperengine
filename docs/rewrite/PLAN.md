@@ -1,6 +1,6 @@
 # Rust rewrite 実装計画
 
-各機能の実装状況、次に着手する作業、性能調査は[機能別の移行計画](plan/README.md)から確認できる。
+各機能の実装状況、次に着手する作業、性能調査は[機能別の移行計画](../plan/README.md)から確認できる。
 
 ## 1. 目標と対象
 
@@ -32,7 +32,7 @@ linux-wallpaperengine の upstream は当面メンテナンスされない前提
 
 P0 は比較基準を確定した。2026-11-18 の判断で P1・P2 は移行計画上の完了とした。過去の記録で A は Rust 本体と C++ Scene の組合せ、C は当時目標とした Scene 全面移行を指す。現在の P3・P4 は機能ごとの入力・評価と描画・スクリプトを扱い、採用した経路で受け入れを判定する。
 
-各機能の責務と処理経路は[機能別の移行計画](plan/README.md)、合否条件は[ACCEPTANCE](ACCEPTANCE.md)、実施時点の結果は[VALIDATION](VALIDATION.md)に記録する。原版と照合する条件は[COMPATIBILITY](COMPATIBILITY.md)、採用 Issue の判定と待ち条件は[ISSUES](ISSUES.json)で管理する。
+各機能の責務と処理経路は[機能別の移行計画](../plan/README.md)、合否条件は[ACCEPTANCE](ACCEPTANCE.md)、実施時点の結果は[VALIDATION](VALIDATION.md)に記録する。原版と照合する条件は[COMPATIBILITY](COMPATIBILITY.md)、採用 Issue の判定と待ち条件は[ISSUES](ISSUES.json)で管理する。
 
 ## 3. 段階と完了条件
 
@@ -46,30 +46,30 @@ P0 は比較基準を確定した。2026-11-18 の判断で P1・P2 は移行計
 
 ### P2 — Rust 本体による A の成立
 
-A は Rust CLI、共有設定、実行プロセスから既存 C++ Scene・Video・Web を操作する節目。リリースには通常 CLI から必須環境で入力・音声、独立／span・再割当、切替・撮影を確認し、非同期準備・保存・予算・耐久の条件を満たす必要がある。[実行基盤](plan/session/TODO.md)・[出力](plan/output/TODO.md)・[音声](plan/audio/TODO.md)・[Video](plan/video/TODO.md)・[Web](plan/web/TODO.md)
+A は Rust CLI、共有設定、実行プロセスから既存 C++ Scene・Video・Web を操作する節目。リリースには通常 CLI から必須環境で入力・音声、独立／span・再割当、切替・撮影を確認し、非同期準備・保存・予算・耐久の条件を満たす必要がある。[実行基盤](../plan/session/TODO.md)・[出力](../plan/output/TODO.md)・[音声](../plan/audio/TODO.md)・[Video](../plan/video/TODO.md)・[Web](../plan/web/TODO.md)
 
 ### P3 — Rust のデータモデルとアニメーション
 
-MDLV0017／0019 などの入力と、親子変換・イベントなどの評価を扱う。Rust の検証済みデータを渡すことで二重解析や不整合を減らせる範囲を特定する。完了は採用した入力・評価の組合せで、対象形式、5パッチの挙動、property・timeline・SceneScript の反映順を fixture と実素材で確認して判定する。[入力・準備](plan/scene-input/TODO.md)・[タイムライン](plan/timeline/TODO.md)・[Particle](plan/particle/TODO.md)・[Puppet](plan/puppet/TODO.md)
+MDLV0017／0019 などの入力と、親子変換・イベントなどの評価を扱う。Rust の検証済みデータを渡すことで二重解析や不整合を減らせる範囲を特定する。完了は採用した入力・評価の組合せで、対象形式、5パッチの挙動、property・timeline・SceneScript の反映順を fixture と実素材で確認して判定する。[入力・準備](../plan/scene-input/TODO.md)・[タイムライン](../plan/timeline/TODO.md)・[Particle](../plan/particle/TODO.md)・[Puppet](../plan/puppet/TODO.md)
 
 ### P4 — 描画と SceneScript の経路選定
 
-通常 CLI で検証した範囲では、Scene 全体の構成に応じて RustScene で直接描くか、Rust の入力・評価と C++ 描画を組み合わせるかを選定済み。固定 Image＋Text の撮影時間には明確な差がなく、定常再生時の負荷は別途測定する。[機能ごとの選定結果](plan/README.md#p3p4-の経路選定)・[比較条件と検証結果](VALIDATION.md#p3p4--scene-経路の選定2026-11-26)
+通常 CLI で検証した範囲では、Scene 全体の構成に応じて RustScene で直接描くか、Rust の入力・評価と C++ 描画を組み合わせるかを選定済み。固定 Image＋Text の撮影時間には明確な差がなく、定常再生時の負荷は別途測定する。[機能ごとの選定結果](../plan/README.md#p3p4-の経路選定)・[比較条件と検証結果](VALIDATION.md#p3p4--scene-経路の選定2026-11-26)
 
-機能を広げる場合は、同じ作品について C++ 描画を継続した場合の互換性・負荷・修正範囲と比較する。完了条件は、選んだ経路で通常再生、対象 fixture、5パッチと P3 の回帰、必須実機の該当条件が通ること。C++ 描画を選ぶ機能では、使う ABI と `scene-ffi` の所有権・寿命も検証対象に含む。[Image・Effect・Bloom](plan/image-effects/TODO.md)・[Text](plan/text/TODO.md)・[SceneScript](plan/scene-script/TODO.md)
+機能を広げる場合は、同じ作品について C++ 描画を継続した場合の互換性・負荷・修正範囲と比較する。完了条件は、選んだ経路で通常再生、対象 fixture、5パッチと P3 の回帰、必須実機の該当条件が通ること。C++ 描画を選ぶ機能では、使う ABI と `scene-ffi` の所有権・寿命も検証対象に含む。[Image・Effect・Bloom](../plan/image-effects/TODO.md)・[Text](../plan/text/TODO.md)・[SceneScript](../plan/scene-script/TODO.md)
 
 ### P5 — 対象Issueの残件と製品化
 
-GUI の独立動作・自動起動、3画面＋プレビュー、切断時の寿命・操作契約、採用 Issue 全体の証拠、リリース前の性能・資源・耐久条件を満たして製品化を判定する。[GUI・プレビュー](plan/gui-preview/TODO.md)・[Issue 台帳](ISSUES.json)
+GUI の独立動作・自動起動、3画面＋プレビュー、切断時の寿命・操作契約、採用 Issue 全体の証拠、リリース前の性能・資源・耐久条件を満たして製品化を判定する。[GUI・プレビュー](../plan/gui-preview/TODO.md)・[Issue 台帳](ISSUES.json)
 
 ### P6 — 互換性を維持した性能最適化
 
 通常再生が動く経路から P6 の測定を始め、その結果を P3・P4 の経路選定にも使う。同じ作品・画質・実提示 FPS で、実時間1秒あたりの CPU・GPU 時間と提示間隔の p95／p99 を基準にする。起動・切替中の時間は定常再生と分けて記録する。
 
-最優先の性能調査は、通常再生で提示にも撮影にも使われない Scene 描画が消費する時間を測ることとする。15・30・60 FPS で現行経路を比較し、[描画削減の実装に進む条件](plan/output/perf/frame-cadence.md)を満たす経路から試す。
+最優先の性能調査は、通常再生で提示にも撮影にも使われない Scene 描画が消費する時間を測ることとする。15・30・60 FPS で現行経路を比較し、[描画削減の実装に進む条件](../plan/output/perf/frame-cadence.md)を満たす経路から試す。
 
 1. Scene・Puppet・多数 Particle・多段 Effect・Video・Web を1画面・3画面・切替中で測る。評価・JS・デコード・描画命令の CPU 時間、パスと転送の GPU 時間、プロセスツリー PSS、実測 GPU メモリを分ける。
-2. [機能別の性能調査](plan/README.md)から実測したボトルネックに対応する候補を選ぶ。変化のない評価・描画、不要なパス・転送・重複保持を順に調べ、不可視時のタイマー・音声、合成順と変形範囲を維持する。
+2. [機能別の性能調査](../plan/README.md)から実測したボトルネックに対応する候補を選ぶ。変化のない評価・描画、不要なパス・転送・重複保持を順に調べ、不可視時のタイマー・音声、合成順と変形範囲を維持する。
 3. 残る負荷の GPU 移管は CPU 時間、GPU 時間、転送、メモリ、取得可能なら消費電力で判断する。各変更前に削減目標と退行許容幅を定め、同じ画質・解像度・FPS・操作契約でばらつきを超える改善を示す。比較に使った現行経路・P0 比較版とその条件、効果がなかった条件と未検証環境を併記する。
 
 ## 4. Issue の段階別担当

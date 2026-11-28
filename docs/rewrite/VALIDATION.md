@@ -4,14 +4,14 @@
 
 ## 機能別計画の追加検証（2026-11-29）
 
-- **セッション**。隔離 Sway の独立3出力で CPU 準備予算を下げ、切替の拒否、3出力の画素と保存済み割当の維持、予算を戻した後の切替を確認した。ダミー Wayland を使った停止時の測定では、保存割当3件の制御スレッドが毎秒6 msだった。[準備予算](plan/session/perf/preparation-budget.md) · [制御スレッド](plan/session/perf/playback-state.md)
+- **セッション**。隔離 Sway の独立3出力で CPU 準備予算を下げ、切替の拒否、3出力の画素と保存済み割当の維持、予算を戻した後の切替を確認した。ダミー Wayland を使った停止時の測定では、保存割当3件の制御スレッドが毎秒6 msだった。[準備予算](../plan/session/perf/preparation-budget.md) · [制御スレッド](../plan/session/perf/playback-state.md)
 - **出力の復帰と競合**。隔離 Sway の3出力で、停止した独立出力と部分切断した span は同名復帰後も停止を維持し、稼働中だった独立出力は再生を再開した。独立出力の結合中に1出力を停止し、切替候補を回収して残り2出力を維持した。span の分割中に span を停止すると全出力が止まった。設定予約の待機中にも停止でき、3条件とも旧割当を保持したまま対象に停止を保存した。描画を新しい span へ引き渡した後は、保存待ちに1出力への停止を受け付け、span 全体を停止した。設定ファイルの置換を一度失敗させると `save_failed` を返し、停止を維持したまま `RetrySave` で保存できた。[回帰試験](../../tests/rewrite/test_daemon_reassignment.py) · [試験結果](../../.cache/rewrite/plan-completion/reassignment-stop-green.log) · [保存再試行の結果](../../.cache/rewrite/plan-completion/reassignment-stop-retry.log)
-- **独立ウィンドウと提示頻度**。無音のウィンドウでは、受領したフレームと現在の実効ゲインを同じ基準で比較するよう修正した。隔離 niri／Xwayland で初回表示と分指定での切替・回収が通過した。RTX 4070 の仮想1080p出力3つでは、1・15・30・60 FPS 設定の提示頻度を独立と span で測定した。[ウィンドウの測定](plan/output/perf/window-playlist-timing.md) · [提示頻度](plan/output/perf/frame-cadence.md#153060-fps-の測定)
-- **Scene とメディア**。更新した Scene ライブラリと CLI で、タイムライン、Puppet、カメラ、Effect の通常 CLI 試験10件が通過した。CEF の現行プロトコルに合わせた13件の試験が通過した。有音ページでは、一時停止中に JavaScript と Web Audio の時計が進むことを CEF 158 で再現した。600秒の録音キュー比較では p95 が40から10 msになった。[Scene の試験](../../tests/rewrite/test_scene_shader_timeline.py) · [Web の残作業](plan/web/TODO.md) · [録音キュー](plan/audio/perf/capture-backlog.md)
-- **GUI**。隔離 Sway の3出力で本番再生を維持しながら別の Scene をプレビューした。ペインを拡幅すると画像の表示幅が304から457画素に変わった。GUI を閉じるとプレビューだけが消え、本番3セッションと保存済み割当を維持した。並行して開始した撮影は GUI 終了後に保存された。[プレビューの検証範囲](plan/gui-preview/TODO.md)
+- **独立ウィンドウと提示頻度**。無音のウィンドウでは、受領したフレームと現在の実効ゲインを同じ基準で比較するよう修正した。隔離 niri／Xwayland で初回表示と分指定での切替・回収が通過した。RTX 4070 の仮想1080p出力3つでは、1・15・30・60 FPS 設定の提示頻度を独立と span で測定した。[ウィンドウの測定](../plan/output/perf/window-playlist-timing.md) · [提示頻度](../plan/output/perf/frame-cadence.md#153060-fps-の測定)
+- **Scene とメディア**。更新した Scene ライブラリと CLI で、タイムライン、Puppet、カメラ、Effect の通常 CLI 試験10件が通過した。CEF の現行プロトコルに合わせた13件の試験が通過した。有音ページでは、一時停止中に JavaScript と Web Audio の時計が進むことを CEF 158 で再現した。600秒の録音キュー比較では p95 が40から10 msになった。[Scene の試験](../../tests/rewrite/test_scene_shader_timeline.py) · [Web の残作業](../plan/web/TODO.md) · [録音キュー](../plan/audio/perf/capture-backlog.md)
+- **GUI**。隔離 Sway の3出力で本番再生を維持しながら別の Scene をプレビューした。ペインを拡幅すると画像の表示幅が304から457画素に変わった。GUI を閉じるとプレビューだけが消え、本番3セッションと保存済み割当を維持した。並行して開始した撮影は GUI 終了後に保存された。[プレビューの検証範囲](../plan/gui-preview/TODO.md)
 - **試験構成**。Scene のみの CMake 構成では、サーフェスを作らない framebuffer 試験を定義する側で GLM と GLEW のリンクターゲットを解決した。隔離 Mesa で framebuffer の限定試験が通過した。[CMake の試験定義](../../native/scene-native/tests.cmake)
 
-物理画面と音響機器を使う試験は今回の作業範囲から外した。Windows 原版との厳密な照合、報告作品が未入手の項目、配布ビルドの最終検証は、機能別計画に残した。[機能別計画](plan/README.md)
+物理画面と音響機器を使う試験は今回の作業範囲から外した。Windows 原版との厳密な照合、報告作品が未入手の項目、配布ビルドの最終検証は、機能別計画に残した。[機能別計画](../plan/README.md)
 
 ## P2 — リリース前の追加検証（2026-11-28）
 
@@ -34,13 +34,13 @@ Workshop 3299228616（#731）の元のパッケージと既定プロパティを
 | 初回のスクリプト反映（時計・日付） | 2 回 | 13,966 B | 0.554 ms | 0.007 ms |
 | 起動後 70 秒（04:48 → 04:49 → 04:50） | 2 回 | 3,740 B | 0.358 ms | 0.009 ms |
 
-転送量は単一チャネル 8 bit の `glTexImage2D` に渡した幅×高さ。頂点更新・物理バスの転送量は含まない。CPU は字形生成から頂点更新までの計装付き処理、GPU はテクスチャ更新を挟むクエリを後続の描画で非同期回収した値。いずれも起動時間やフレーム時間全体の短縮量ではない。単一環境・既定表示で各区間を 1 回測定し、再測定後に作品の project.json と scene.pkg の SHA-256 が予備計測前の記録（`source.sha`）と一致することを確認した。測定ホストの `.cache/rewrite/dynamic-clock-text/` に計装ソース、実作品のログ（`actual-gpu.log`）、集計手順（`analyze_headless.py`）、合成試験の記録（`synthetic/`）を保存した。[実装](../../src/WallpaperEngine/Render/Objects/CText.cpp) · [次の比較条件](plan/text/perf/defer-first-mask.md)
+転送量は単一チャネル 8 bit の `glTexImage2D` に渡した幅×高さ。頂点更新・物理バスの転送量は含まない。CPU は字形生成から頂点更新までの計装付き処理、GPU はテクスチャ更新を挟むクエリを後続の描画で非同期回収した値。いずれも起動時間やフレーム時間全体の短縮量ではない。単一環境・既定表示で各区間を 1 回測定し、再測定後に作品の project.json と scene.pkg の SHA-256 が予備計測前の記録（`source.sha`）と一致することを確認した。測定ホストの `.cache/rewrite/dynamic-clock-text/` に計装ソース、実作品のログ（`actual-gpu.log`）、集計手順（`analyze_headless.py`）、合成試験の記録（`synthetic/`）を保存した。[実装](../../src/WallpaperEngine/Render/Objects/CText.cpp) · [次の比較条件](../plan/text/perf/defer-first-mask.md)
 
 同じ GPU の headless Sway 上の niri で、親付き Text の fixture を使い、通常 CLI を 30 FPS 指定で再生した。各条件の起動後約 7 秒間を 1 回ずつ観測した。固定文字列、同じ文字列を返すスクリプト、親の位置だけを動かす場合、色だけを変更した場合のマスク再生成は、いずれも 0 回・0 B。後二者は描画時の変換行列と色が実際に変わったことも確認した。秒ごとに `F` と `FF` を交互に返す場合は 7 回・計 2,560 B、再生成 1 回の中央値はスレッド CPU 46.704 µs、転送前後の GPU タイムスタンプ差 3.072 µs。各条件で Text の描画呼び出しは 2,787〜2,974 回だった。提示数・フレーム時間は計測していない。[元の fixture](../../tests/rewrite/fixtures/parented-text)
 
 ## P3・P4 — Scene 経路の選定（2026-11-26）
 
-リビジョン `a21bf68` の debug ビルドを使った。[機能別の採用範囲](plan/README.md#p3p4-の経路選定)を判断するため、CPU 評価、描画経路間の画素、通常 CLI での表示を確認した。
+リビジョン `a21bf68` の debug ビルドを使った。[機能別の採用範囲](../plan/README.md#p3p4-の経路選定)を判断するため、CPU 評価、描画経路間の画素、通常 CLI での表示を確認した。
 
 - **入力・評価**　Rust のタイムライン15件、TEX フレーム選択4件、Particle・初期化23件、Puppet 6件が通過した。Bloom の生成定義と C++ 描画計画の比較2件も通過した。古いローカルの native ライブラリでは v23 パケットの試験が失敗し、同リビジョンから再ビルドしたライブラリで再確認した。[評価試験](../../crates/scene/tests)・[Bloom のパケット試験](../../crates/scene/tests/evaluation_mesh_packet.rs)
 - **描画**　隔離した niri と RTX 4070（NVIDIA EGL）で、親付き Text と Image 上の半透明 Text、Effect のシーン FBO 出力、Image と一回発生 Particle の混在、Effect 後の Puppet 変形、レイヤー未指定時の既定クリップの5試験が通過した。各試験は RustScene と C++ 描画の 160×96 RGBA8 を比較した。Text と Effect の2試験は headless Sway／llvmpipe でも通過した。[経路間の比較試験](../../crates/app/src/render/scene_backend.rs)
@@ -400,7 +400,7 @@ RTX 4070／NVIDIA 620.73.04 の隔離 Wayland でも8ケースのウォームア
 
 ### P1 完了判定（2026-11-28）
 
-隔離 Wayland の寿命試験と実 GPU での反復結果を根拠に、C ABI の停止・破棄後の callback と自前資源の回収を確認し、P1 を完了と判定した。装飾ありの Fontconfig の明示回収はフォローアップに移す。実デスクトップでの長時間稼働時の PSS と GPU メモリは、製品の耐久試験で引き続き確認する。[フォローアップと耐久試験](plan/session/TODO.md)
+隔離 Wayland の寿命試験と実 GPU での反復結果を根拠に、C ABI の停止・破棄後の callback と自前資源の回収を確認し、P1 を完了と判定した。装飾ありの Fontconfig の明示回収はフォローアップに移す。実デスクトップでの長時間稼働時の PSS と GPU メモリは、製品の耐久試験で引き続き確認する。[フォローアップと耐久試験](../plan/session/TODO.md)
 
 ## P2 — 基盤の実装（2026-11-13）
 

@@ -2,7 +2,7 @@
 
 `include/wallpaperengine/scene.h` を C または Rust FFI から利用する。シンボルは `libscene-native.so`（CMake target `scene-native`）が提供する。Rust の `scene-ffi` クレートがこの共有ライブラリをリンクする。対象は Scene。
 
-`cmake --preset dev` で Scene ライブラリと試験を構成し、`cmake --build build/dev --target scene-native` でビルドする。Scene内のMP4／動画TEXは `GLPlayer`／`MemoryStreamProtocol` を使うためlibmpv に依存する。現行の復号を継続する場合と Rust media からフレームを供給する場合の比較条件は [Scene 内動画の計画](rewrite/plan/video/TODO.md)にまとめる。
+`cmake --preset dev` で Scene ライブラリと試験を構成し、`cmake --build build/dev --target scene-native` でビルドする。Scene内のMP4／動画TEXは `GLPlayer`／`MemoryStreamProtocol` を使うためlibmpv に依存する。現行の復号を継続する場合と Rust media からフレームを供給する場合の比較条件は [Scene 内動画の計画](plan/video/TODO.md)にまとめる。
 
 ## 所有権と呼出順
 

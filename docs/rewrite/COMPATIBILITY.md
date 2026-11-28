@@ -1,6 +1,6 @@
 # Wallpaper Engine との互換性調査
 
-通常 Rust CLI のコードと保存済みの検証結果に基づく差分と残件。機能別の実装状況は[移行計画の一覧](plan/README.md)を参照する。原版の実行・命令・実素材との限定比較は実施済みで、各結果の範囲は[検証記録](VALIDATION.md)に記す。報告症状の解消と、作品全体の画素互換・段階全体の受け入れは分ける。採用Issueごとの現在判定は[Issue 台帳](ISSUES.json)を参照する。
+通常 Rust CLI のコードと保存済みの検証結果に基づく差分と残件。機能別の実装状況は[移行計画の一覧](../plan/README.md)を参照する。原版の実行・命令・実素材との限定比較は実施済みで、各結果の範囲は[検証記録](VALIDATION.md)に記す。報告症状の解消と、作品全体の画素互換・段階全体の受け入れは分ける。採用Issueごとの現在判定は[Issue 台帳](ISSUES.json)を参照する。
 
 ## コードで確認した差と未接続の機能
 
@@ -13,7 +13,7 @@
 | 光源とボリュームライト | 現行パーサーは `Light` と `VolumeLight` を未対応として扱う。照明、反射、ボリューム効果を使う素材で表示を確認する。[現行パーサー](../../src/WallpaperEngine/Data/Parsers/ObjectParser.cpp) · [公式の照明仕様](https://docs.wallpaperengine.io/en/scene/lighting/introduction.html) · [公式のボリューム照明](https://docs.wallpaperengine.io/en/scene/models/lighting.html) |
 | Web のプロパティ・入力・音声 | Web のプロパティ初期値・型付き上書き・差分、一般設定の FPS、MPRIS の曲情報・再生状態・時間、左右64帯域を接続した。通常 Wayland 再生のポインター移動・ボタン・離脱を接続した。アルバム画像の PNG data URI・画像から抽出した3色・文字色・白黒色の通知を実装した。実プレーヤーの画像切替と実機での座標確認は残る。初期値と差分通知、一般設定、メディアリスナー、左右の周波数データを公式仕様と照合する。CEF の PCM 再生は Web が出す音の経路で、システム音の周波数データは別の入力経路。[Web ホスト](../../native/web-host/main.cpp) · [プロジェクト準備](../../crates/app/src/render/project.rs) · [公式設定イベント](https://docs.wallpaperengine.io/en/web/api/propertylistener.html) · [公式音声可視化](https://docs.wallpaperengine.io/en/web/audio/visualizer.html) · [公式メディア連携](https://docs.wallpaperengine.io/en/web/audio/media.html) |
 | Video・複数画面・プレイリスト | 新 CLI は Scene／Video／Web の3画面独立再生と span 再生を実機 niri で限定検証済み。画面別timerプレイリストは単一出力で秒・分の実切替、独立ウィンドウでも秒指定の周回・失敗回復・closeを確認し、次項目の先行準備と4秒期限を限定再測定した。非表示のswap待ち中も時計・音声を更新し、表示/回収はfenceを待つ。Webページ内の時計は準備中も進み、Videoは個別音量の名目カーブを維持した線形PCM gainをprivate float Pulseで限定確認した。Pulse要求キュー20msで音源間の遅れを低減した。修正前の長時間試験では Web の短無音と Video ループ境界の無音を検出した。[修正後の録音](VALIDATION.md#p2--音切れ対策後の録音)でも正式 AV と他の音声出力は未判定。稼働中の独立・span 間の切替、プレイリストの3画面・実音声・正式時刻の受け入れは残る。[Video の受付判定](../../crates/app/src/render/scene_backend.rs) · [出力とプレイリストの制約](../../crates/app/src/cli.rs) · [検証記録](VALIDATION.md#p2--av再測定と20msキューの通常高負荷10分試験2026-11-17) |
-| Video の上下方向・低FPS | Video のテクスチャ原点を修正し、上下が異なる動画の撮影と Xwayland 表示で期待色を確認した。通常 CLI は1〜60 FPSを受理する。実 GPU の描画頻度・負荷は未判定。RustScene では同時刻の再評価と変化のないターゲットの再描画を省く。[描画結果の再利用](plan/image-effects/perf/scene-target-reuse.md)[検証記録](VALIDATION.md#p2--動画の上下方向撮影併用低fps2026-11-16) |
+| Video の上下方向・低FPS | Video のテクスチャ原点を修正し、上下が異なる動画の撮影と Xwayland 表示で期待色を確認した。通常 CLI は1〜60 FPSを受理する。実 GPU の描画頻度・負荷は未判定。RustScene では同時刻の再評価と変化のないターゲットの再描画を省く。[描画結果の再利用](../plan/image-effects/perf/scene-target-reuse.md)[検証記録](VALIDATION.md#p2--動画の上下方向撮影併用低fps2026-11-16) |
 
 ## 本体との照合が必要な描画・評価
 
