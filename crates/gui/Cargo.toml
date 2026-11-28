@@ -2,14 +2,18 @@
 name = "wallpaperengine-gui"
 version = "0.1.0"
 edition.workspace = true
-rust-version.workspace = true
+rust-version = "1.92"
 license-file.workspace = true
 
 [dependencies]
-gpui = { version = "=0.2.2", default-features = false, features = ["wayland", "x11"] }
+gpui-kit = "0.11.0"
+html5ever = "0.27"
 image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
-smallvec = "1"
+markup5ever_rcdom = "0.3"
+material-colors = "0.4.2"
+serde.workspace = true
 serde_json.workspace = true
+tempfile = "3"
 wallpaperengine-app = { path = "../app" }
 wallpaperengine-platform = { path = "../platform" }
 wallpaperengine-protocol = { path = "../protocol" }

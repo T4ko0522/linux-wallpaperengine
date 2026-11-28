@@ -1,28 +1,37 @@
 mod controller;
+mod icons;
+mod material_theme;
+mod property_label;
+mod property_presentation;
+mod settings_dialog;
+mod theme_preferences;
 
-use controller::{Catalog, Preview, Project};
-use gpui::{
-    App, Application, Bounds, Context, FontWeight, ObjectFit, PathPromptOptions, Render,
-    RenderImage, SharedString, Task, Window, WindowBounds, WindowOptions, div, img, prelude::*, px,
-    rgb, size, uniform_list,
+use controller::{Catalog, Preview, Project, THUMBNAIL_CORNER_RATIO};
+use gpui_kit::{
+    Bounds, Context, Div, ElementId, FontWeight, Hsla, ObjectFit, PathPromptOptions, Render,
+    RenderImage, SharedString, Stateful, Task, Window, WindowBounds, WindowOptions,
+    component::{
+        Disableable, IconName, Sizable,
+        button::{Button, ButtonVariants},
+        switch::Switch,
+    },
+    div, img,
+    prelude::*,
+    px, size, uniform_list,
 };
+use material_theme::MaterialTheme;
+use property_label::PropertyLabel;
 use std::{num::NonZeroU32, sync::Arc, time::Duration};
+use theme_preferences::ThemePreferences;
+use wallpaperengine_app::daemon::playback::settings_directory;
 use wallpaperengine_protocol::{
     Dimensions, OutputId, PropertyConstraints, PropertyDefinition, PropertyName, PropertyValue,
     RawProperty,
 };
 
-const CANVAS: u32 = 0x171e2a;
-const SURFACE: u32 = 0x202a39;
-const PREVIEW: u32 = 0x101722;
-const BORDER: u32 = 0x354254;
-const INK: u32 = 0xf2f5fa;
-const MUTED: u32 = 0xaab8ca;
-const SELECTED: u32 = 0x293d4e;
-const ACTION: u32 = 0x99e4dc;
-const ACTION_INK: u32 = 0x15312e;
 const GALLERY_PADDING: f32 = 24.;
 const GALLERY_GAP: f32 = 16.;
+const GALLERY_MIN_CARD_WIDTH: f32 = 216.;
 const INSPECTOR_PADDING: f32 = 20.;
 
 struct Gallery {
@@ -38,7 +47,8 @@ impl Gallery {
             0.
         };
         let width = (width - reserved - 2. * GALLERY_PADDING).max(1.);
-        let columns = (((width + GALLERY_GAP) / (166. + GALLERY_GAP)) as usize).max(1);
+        let columns =
+            (((width + GALLERY_GAP) / (GALLERY_MIN_CARD_WIDTH + GALLERY_GAP)) as usize).max(1);
         let card_width = ((width - (columns - 1) as f32 * GALLERY_GAP) / columns as f32).floor();
         Self {
             columns,
@@ -51,16 +61,57 @@ fn inspector_width(width: f32) -> f32 {
     (width * 0.34).clamp(264., 344.)
 }
 
+fn preview_width(inspector_width: f32) -> f32 {
+    inspector_width - 2. * INSPECTOR_PADDING
+}
+
+#[derive(Default)]
+struct LoginSetting {
+    value: Option<bool>,
+    pending: bool,
+    error: Option<String>,
+}
+
+struct InspectorProperty {
+    definition: PropertyDefinition,
+    label: PropertyLabel,
+}
+
+impl From<PropertyDefinition> for InspectorProperty {
+    fn from(mut definition: PropertyDefinition) -> Self {
+        let mut label = PropertyLabel::parse(&definition.label);
+        if definition.label.is_empty()
+            || (!matches!(
+                definition.constraints,
+                PropertyConstraints::Label {} | PropertyConstraints::Text {}
+            ) && label.plain_text().trim().is_empty())
+        {
+            label = PropertyLabel::parse(definition.name.as_str());
+        }
+        if let PropertyConstraints::Combo { options } = &mut definition.constraints {
+            for option in options {
+                let text = PropertyLabel::parse(&option.label).plain_text();
+                option.label = if text.trim().is_empty() {
+                    option.key.clone()
+                } else {
+                    text
+                };
+            }
+        }
+        Self { definition, label }
+    }
+}
+
 #[derive(Default)]
 struct Library {
     projects: Vec<Project>,
     selected: Option<Project>,
     outputs: Vec<OutputId>,
     output: Option<OutputId>,
-    autostart: bool,
+    login: LoginSetting,
     busy: bool,
     error: Option<String>,
-    properties: Vec<PropertyDefinition>,
+    properties: Vec<InspectorProperty>,
     edits: Vec<RawProperty>,
     preview: Option<Task<()>>,
     image: Option<Arc<RenderImage>>,
@@ -71,7 +122,6 @@ impl Library {
         let Catalog {
             mut projects,
             outputs,
-            autostart,
         } = match result {
             Ok(catalog) => catalog,
             Err(error) => {
@@ -95,7 +145,6 @@ impl Library {
             .filter(|id| outputs.contains(id))
             .or_else(|| outputs.first().cloned());
         self.outputs = outputs;
-        self.autostart = autostart;
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -183,11 +232,21 @@ impl Library {
         self.error = None;
         let raw = self.edits.clone();
         let wallpaper = project.wallpaper(raw.clone());
-        let size = preview_size(window);
+        let size = preview_size(f32::from(window.viewport_size().width));
         let executor = cx.background_executor().clone();
         self.preview = Some(cx.spawn_in(window, async move |this, cx| {
             let properties = executor
-                .spawn(async move { project.properties(raw).map_err(|error| error.to_string()) })
+                .spawn(async move {
+                    project
+                        .properties(raw)
+                        .map(|properties| {
+                            properties
+                                .into_iter()
+                                .map(InspectorProperty::from)
+                                .collect()
+                        })
+                        .map_err(|error| error.to_string())
+                })
                 .await;
             if this
                 .update_in(cx, |this, _, cx| {
@@ -220,7 +279,9 @@ impl Library {
 
             loop {
                 executor.timer(Duration::from_millis(65)).await;
-                let Ok(size) = this.update_in(cx, |_, window, _| preview_size(window)) else {
+                let Ok(size) = this.update_in(cx, |_, window, _| {
+                    preview_size(f32::from(window.viewport_size().width))
+                }) else {
                     break;
                 };
                 let (next, frame) = executor
@@ -254,15 +315,36 @@ impl Library {
         cx.notify();
     }
 
-    fn set_autostart(&mut self, cx: &mut Context<Self>) {
-        let desired = !self.autostart;
-        self.action(cx, move || controller::set_autostart(desired).map(Some));
+    fn update_login(
+        &mut self,
+        cx: &mut Context<Self>,
+        operation: impl FnOnce() -> Result<bool, String> + Send + 'static,
+    ) {
+        if self.login.pending {
+            return;
+        }
+        self.login.pending = true;
+        self.login.error = None;
+        let work = cx.background_spawn(async { operation() });
+        cx.spawn(async move |this, cx| {
+            let result = work.await;
+            let _ = this.update(cx, |this, cx| {
+                this.login.pending = false;
+                match result {
+                    Ok(value) => this.login.value = Some(value),
+                    Err(error) => this.login.error = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn action(
         &mut self,
         cx: &mut Context<Self>,
-        execute: impl FnOnce() -> Result<Option<bool>, String> + Send + 'static,
+        execute: impl FnOnce() -> Result<(), String> + Send + 'static,
     ) {
         if self.busy {
             return;
@@ -274,10 +356,8 @@ impl Library {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                match result {
-                    Ok(Some(value)) => this.autostart = value,
-                    Ok(None) => {}
-                    Err(error) => this.error = Some(error),
+                if let Err(error) = result {
+                    this.error = Some(error);
                 }
                 cx.notify();
             });
@@ -287,39 +367,32 @@ impl Library {
     }
 
     fn properties(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let outline = cx.global::<MaterialTheme>().outline_variant;
         div()
             .flex()
             .flex_col()
             .gap_2()
-            .children(self.properties.iter().enumerate().map(|(index, property)| {
+            .children(self.properties.iter().enumerate().map(|(index, item)| {
+                let property = &item.definition;
                 let name = &property.name;
-                let label = if property.label.is_empty() {
-                    name.as_str()
-                } else {
-                    &property.label
-                };
                 let mut row = div()
                     .flex()
                     .justify_between()
                     .items_center()
                     .flex_wrap()
                     .gap_3()
-                    .child(div().min_w(px(0.)).line_clamp(2).child(label.to_owned()));
+                    .child(item.label.element(outline).flex_1());
                 match (&property.constraints, &property.current) {
                     (_, Some(PropertyValue::Bool { value })) => {
-                        let next = (!value).to_string();
                         let name = name.clone();
                         row = row.child(
-                            button(
-                                ("property-bool", index),
-                                if *value { "On" } else { "Off" },
-                                *value,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, window, cx| {
-                                    this.edit(name.clone(), next.clone(), window, cx)
-                                },
-                            )),
+                            Switch::new(("property-bool", index))
+                                .small()
+                                .checked(*value)
+                                .accessibility_label(item.label.plain_text())
+                                .on_change(cx.listener(move |this, checked: &bool, window, cx| {
+                                    this.edit(name.clone(), checked.to_string(), window, cx)
+                                })),
                         );
                     }
                     (
@@ -333,13 +406,11 @@ impl Library {
                             let label =
                                 selected.map_or(value.clone(), |i| options[i].label.clone());
                             let name = name.clone();
-                            row = row.child(
-                                button(("property-combo", index), label, false).on_click(
-                                    cx.listener(move |this, _, window, cx| {
-                                        this.edit(name.clone(), next.clone(), window, cx)
-                                    }),
-                                ),
-                            );
+                            row = row.child(button(("property-combo", index), label).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.edit(name.clone(), next.clone(), window, cx)
+                                }),
+                            ));
                         }
                     }
                     (
@@ -355,13 +426,13 @@ impl Library {
                                 .flex()
                                 .items_center()
                                 .gap_2()
-                                .child(button(("property-minus", index), "−", false).on_click(
+                                .child(button(("property-minus", index), "−").on_click(
                                     cx.listener(move |this, _, window, cx| {
                                         this.edit(down_name.clone(), down.clone(), window, cx)
                                     }),
                                 ))
                                 .child(value.get().to_string())
-                                .child(button(("property-plus", index), "+", false).on_click(
+                                .child(button(("property-plus", index), "+").on_click(
                                     cx.listener(move |this, _, window, cx| {
                                         this.edit(up_name.clone(), up.clone(), window, cx)
                                     }),
@@ -377,17 +448,15 @@ impl Library {
                                 .flex_wrap()
                                 .gap_2()
                                 .child(div().min_w(px(0.)).line_clamp(2).child(value.clone()))
-                                .child(
-                                    button(("property-paste", index), "Paste value", false)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            if let Some(value) = cx
-                                                .read_from_clipboard()
-                                                .and_then(|item| item.text())
-                                            {
-                                                this.edit(name.clone(), value, window, cx);
-                                            }
-                                        })),
-                                ),
+                                .child(button(("property-paste", index), "Paste value").on_click(
+                                    cx.listener(move |this, _, window, cx| {
+                                        if let Some(value) =
+                                            cx.read_from_clipboard().and_then(|item| item.text())
+                                        {
+                                            this.edit(name.clone(), value, window, cx);
+                                        }
+                                    }),
+                                )),
                         );
                     }
                     _ => {}
@@ -397,87 +466,80 @@ impl Library {
     }
 }
 
-fn preview_size(window: &Window) -> Dimensions {
-    let available =
-        inspector_width(f32::from(window.viewport_size().width)) - 2. * INSPECTOR_PADDING;
-    let width = (available.max(320.) / 32.).ceil() as u32 * 32;
+fn preview_size(viewport_width: f32) -> Dimensions {
+    let available = preview_width(inspector_width(viewport_width));
+    let width = (available / 32.).ceil() as u32 * 32;
     Dimensions {
         width: NonZeroU32::new(width).expect("positive preview width"),
         height: NonZeroU32::new(width * 9 / 16).expect("positive preview height"),
     }
 }
 
-fn button(
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<SharedString>,
-    accent: bool,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .bg(rgb(if accent { ACTION } else { SURFACE }))
-        .text_color(rgb(if accent { ACTION_INK } else { INK }))
-        .border_1()
-        .border_color(rgb(if accent { ACTION } else { BORDER }))
-        .rounded_md()
-        .px_3()
-        .py_1p5()
-        .text_sm()
-        .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
-        .hover(|button| button.opacity(0.82))
-        .child(label.into())
+fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id).small().rounded(px(16.)).label(label)
 }
 
-fn image_placeholder(label: &'static str) -> gpui::Div {
+fn image_placeholder(label: &'static str, color: Hsla) -> Div {
     div()
         .size_full()
         .flex()
         .justify_center()
         .items_center()
         .text_xs()
-        .text_color(rgb(MUTED))
+        .text_color(color)
         .child(label)
 }
 
 impl Library {
-    fn wallpaper_card(
-        &self,
-        index: usize,
-        width: f32,
-        cx: &mut Context<Self>,
-    ) -> gpui::Stateful<gpui::Div> {
+    fn wallpaper_card(&self, index: usize, width: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let colors = *cx.global::<MaterialTheme>();
         let project = self.projects[index].clone();
         let active = self
             .selected
             .as_ref()
             .is_some_and(|selected| selected.path == project.path);
         let cover = project.thumbnail_source();
+        let thumbnail_height = (width * 9. / 16.).floor();
+        let card_radius = px(1. + (width - 2.) * THUMBNAIL_CORNER_RATIO);
         div()
             .id(("wallpaper", index))
             .w(px(width))
             .flex_none()
-            .rounded_lg()
+            .rounded(card_radius)
             .overflow_hidden()
-            .bg(rgb(if active { SELECTED } else { CANVAS }))
+            .when(active, |card| {
+                card.bg(colors.primary_container)
+                    .text_color(colors.on_primary_container)
+            })
+            .when(!active, |card| {
+                card.hover(move |card| card.bg(colors.surface_container))
+            })
             .cursor_pointer()
-            .hover(|card| card.bg(rgb(SURFACE)))
             .child(
                 div()
                     .w_full()
-                    .h(px(width * 9. / 16.))
-                    .rounded_lg()
+                    .h(px(thumbnail_height))
+                    .rounded(card_radius)
                     .overflow_hidden()
                     .border_1()
-                    .border_color(rgb(if active { ACTION } else { BORDER }))
-                    .bg(rgb(PREVIEW))
+                    .border_color(if active {
+                        colors.primary
+                    } else {
+                        colors.outline_variant
+                    })
+                    .bg(colors.surface_container_lowest)
                     .child(if let Some(source) = cover {
                         img(source)
                             .size_full()
-                            .object_fit(ObjectFit::Cover)
-                            .with_fallback(|| image_placeholder("No thumbnail").into_any_element())
+                            .object_fit(ObjectFit::Fill)
+                            .with_fallback(move || {
+                                image_placeholder("No thumbnail", colors.on_surface_variant)
+                                    .into_any_element()
+                            })
                             .into_any_element()
                     } else {
-                        image_placeholder("No thumbnail").into_any_element()
+                        image_placeholder("No thumbnail", colors.on_surface_variant)
+                            .into_any_element()
                     }),
             )
             .child(
@@ -498,6 +560,7 @@ impl Library {
 
     fn gallery(&self, layout: Gallery, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let count = self.projects.len();
+        let muted = cx.global::<MaterialTheme>().on_surface_variant;
         div()
             .flex()
             .flex_col()
@@ -519,19 +582,14 @@ impl Library {
                             .child("Wallpapers"),
                     )
                     .when(count > 0, |heading| {
-                        heading.child(
-                            div()
-                                .text_sm()
-                                .text_color(rgb(MUTED))
-                                .child(count.to_string()),
-                        )
+                        heading.child(div().text_sm().text_color(muted).child(count.to_string()))
                     }),
             )
             .when(count == 0, |gallery| {
                 gallery.child(
                     div()
                         .py_8()
-                        .text_color(rgb(MUTED))
+                        .text_color(muted)
                         .child("Open a wallpaper folder to add it to your library."),
                 )
             })
@@ -560,7 +618,8 @@ impl Library {
             })
     }
 
-    fn display_settings(&self, cx: &mut Context<Self>) -> gpui::Div {
+    fn display_settings(&self, cx: &mut Context<Self>) -> Div {
+        let muted = cx.global::<MaterialTheme>().on_surface_variant;
         let mut settings = div()
             .flex()
             .flex_wrap()
@@ -568,35 +627,33 @@ impl Library {
             .gap_2()
             .children(self.outputs.iter().enumerate().map(|(index, output)| {
                 let output = output.clone();
-                button(
-                    ("output", index),
-                    output.as_str().to_owned(),
-                    self.output.as_ref() == Some(&output),
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.output = Some(output.clone());
-                    cx.notify();
-                }))
+                let selected = self.output.as_ref() == Some(&output);
+                button(("output", index), output.as_str().to_owned())
+                    .when(selected, |button| button.secondary())
+                    .toggled(selected)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.output = Some(output.clone());
+                        cx.notify();
+                    }))
             }))
             .when(self.outputs.is_empty(), |list| {
-                list.child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(MUTED))
-                        .child("No displays found"),
-                )
+                list.child(div().text_sm().text_color(muted).child("No displays found"))
             })
             .child(
-                button("refresh", "Refresh displays", false)
+                button("refresh", "Refresh displays")
                     .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
             );
         if let Some(output) = self.output.clone() {
-            settings = settings.child(button("stop", "Stop", false).on_click(cx.listener(
-                move |this, _, _, cx| {
-                    let output = output.clone();
-                    this.action(cx, move || controller::stop(output).map(|()| None));
-                },
-            )));
+            settings = settings.child(
+                button("stop", "Stop")
+                    .danger()
+                    .icon(gpui_kit::assets::IconName::Power)
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let output = output.clone();
+                        this.action(cx, move || controller::stop(output));
+                    })),
+            );
         }
         settings
     }
@@ -605,9 +662,10 @@ impl Library {
         &self,
         project: &Project,
         width: f32,
-        displays: gpui::Div,
+        displays: Div,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let colors = *cx.global::<MaterialTheme>();
         let preview = if let Some(image) = self.image.clone() {
             img(image)
                 .size_full()
@@ -617,10 +675,13 @@ impl Library {
             img(source)
                 .size_full()
                 .object_fit(ObjectFit::Cover)
-                .with_fallback(|| image_placeholder("Waiting for preview").into_any_element())
+                .with_fallback(move || {
+                    image_placeholder("Waiting for preview", colors.on_surface_variant)
+                        .into_any_element()
+                })
                 .into_any_element()
         } else {
-            image_placeholder("Waiting for preview").into_any_element()
+            image_placeholder("Waiting for preview", colors.on_surface_variant).into_any_element()
         };
         let mut content = div()
             .id("wallpaper-inspector")
@@ -628,8 +689,8 @@ impl Library {
             .flex_none()
             .min_h(px(0.))
             .border_l_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(SURFACE))
+            .border_color(colors.outline_variant)
+            .bg(colors.surface_container)
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -647,18 +708,32 @@ impl Library {
                             .font_weight(FontWeight::MEDIUM)
                             .child("Preview"),
                     )
-                    .child(button("close-preview", "Close", false).on_click(
-                        cx.listener(|this, _, window, cx| this.close_inspector(window, cx)),
-                    )),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when_some(project.workshop_url(), |actions, url| {
+                                actions.child(
+                                    button("open-workshop", "Workshop")
+                                        .tooltip("Open Steam Workshop page")
+                                        .accessibility_label("Open Steam Workshop page")
+                                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                                )
+                            })
+                            .child(button("close-preview", "Close").on_click(
+                                cx.listener(|this, _, window, cx| this.close_inspector(window, cx)),
+                            )),
+                    ),
             )
             .child(
                 div()
                     .w_full()
-                    .h(px((width - 2. * INSPECTOR_PADDING) * 9. / 16.))
+                    .h(px(preview_width(width) * 9. / 16.))
                     .flex_none()
                     .rounded_lg()
                     .overflow_hidden()
-                    .bg(rgb(PREVIEW))
+                    .bg(colors.surface_container_lowest)
                     .child(preview),
             )
             .child(
@@ -671,15 +746,16 @@ impl Library {
 
         if let Some(output) = self.output.clone() {
             let wallpaper = project.wallpaper(self.edits.clone());
-            content = content.child(button("apply", "Apply wallpaper", true).on_click(
-                cx.listener(move |this, _, _, cx| {
-                    let output = output.clone();
-                    let wallpaper = wallpaper.clone();
-                    this.action(cx, move || {
-                        controller::apply(output, wallpaper).map(|()| None)
-                    });
-                }),
-            ));
+            content = content.child(
+                button("apply", "Apply wallpaper")
+                    .primary()
+                    .disabled(self.busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let output = output.clone();
+                        let wallpaper = wallpaper.clone();
+                        this.action(cx, move || controller::apply(output, wallpaper));
+                    })),
+            );
         }
 
         content.when(!self.properties.is_empty(), |content| {
@@ -688,7 +764,7 @@ impl Library {
                     div()
                         .pt_3()
                         .border_t_1()
-                        .border_color(rgb(BORDER))
+                        .border_color(colors.outline_variant)
                         .text_sm()
                         .font_weight(FontWeight::SEMIBOLD)
                         .child("Properties"),
@@ -700,6 +776,7 @@ impl Library {
 
 impl Render for Library {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = *cx.global::<MaterialTheme>();
         let width = f32::from(window.viewport_size().width);
         let layout = Gallery::new(width, self.selected.is_some());
         let displays = self.display_settings(cx);
@@ -708,12 +785,13 @@ impl Render for Library {
             .flex_1()
             .min_h(px(0.))
             .child(self.gallery(layout, cx));
+        let library = cx.entity();
         let mut root = div()
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(CANVAS))
-            .text_color(rgb(INK))
+            .bg(colors.surface)
+            .text_color(colors.on_surface)
             .child(
                 div()
                     .flex_none()
@@ -724,8 +802,8 @@ impl Render for Library {
                     .px(px(GALLERY_PADDING))
                     .py_3()
                     .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(SURFACE))
+                    .border_color(colors.outline_variant)
+                    .bg(colors.surface_container)
                     .child(
                         div()
                             .text_size(px(15.))
@@ -737,20 +815,19 @@ impl Render for Library {
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(button("open", "Open folder", false).on_click(
+                            .child(button("open", "Open folder").on_click(
                                 cx.listener(|this, _, window, cx| this.choose_folder(window, cx)),
                             ))
                             .child(
-                                button(
-                                    "autostart",
-                                    if self.autostart {
-                                        "Start at login: On"
-                                    } else {
-                                        "Start at login: Off"
-                                    },
-                                    false,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.set_autostart(cx))),
+                                Button::new("settings")
+                                    .small()
+                                    .rounded(px(16.))
+                                    .icon(IconName::Settings)
+                                    .accessibility_label("Settings")
+                                    .tooltip("Settings")
+                                    .on_click(move |_, window, cx| {
+                                        settings_dialog::open(window, cx, library.clone());
+                                    }),
                             ),
                     ),
             )
@@ -760,7 +837,7 @@ impl Render for Library {
                         .px(px(GALLERY_PADDING))
                         .py_2()
                         .text_sm()
-                        .text_color(rgb(0xffbdad))
+                        .text_color(colors.error)
                         .child(error),
                 )
             })
@@ -770,7 +847,7 @@ impl Render for Library {
                         .px(px(GALLERY_PADDING))
                         .py_2()
                         .text_sm()
-                        .text_color(rgb(MUTED))
+                        .text_color(colors.on_surface_variant)
                         .child("Applying changes…"),
                 )
             });
@@ -787,33 +864,44 @@ impl Render for Library {
 fn main() {
     let mut library = Library::default();
     library.load_catalog(controller::discover());
-    Application::new().run(move |cx: &mut App| {
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
+    let preferences = settings_directory()
+        .and_then(|path| ThemePreferences::load_from(&path))
+        .unwrap_or_else(|error| {
+            eprintln!("Could not load the theme. {error}");
+            ThemePreferences::default()
+        });
+    gpui_kit::application()
+        .with_assets(icons::AppAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            MaterialTheme::apply(preferences, cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            let bounds = Bounds::centered(None, size(px(1060.), px(760.)), cx);
+            let window = gpui_kit::open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(660.), px(500.))),
+                    app_id: Some("linux-wallpaperengine".to_owned()),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| {
+                    window.set_window_title("Linux Wallpaper Engine");
+                    cx.new(|_| library)
+                },
+            );
+            if let Err(error) = window {
+                eprintln!("{error}");
                 cx.quit();
+            } else {
+                cx.activate(true);
             }
-        })
-        .detach();
-        let bounds = Bounds::centered(None, size(px(1060.), px(760.)), cx);
-        let window = cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                window_min_size: Some(size(px(660.), px(500.))),
-                app_id: Some("linux-wallpaperengine".to_owned()),
-                ..Default::default()
-            },
-            move |window, cx| {
-                window.set_window_title("Linux Wallpaper Engine");
-                cx.new(|_| library)
-            },
-        );
-        if let Err(error) = window {
-            eprintln!("{error}");
-            cx.quit();
-        } else {
-            cx.activate(true);
-        }
-    });
+        });
 }
 
 #[cfg(test)]
@@ -821,11 +909,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gallery_fits_more_columns_with_the_inspector_closed() {
-        let open = Gallery::new(935., true);
-        let closed = Gallery::new(935., false);
-        assert_eq!(closed.columns, 4);
-        assert_eq!(open.columns, 3);
-        assert_eq!(Gallery::new(660., true).columns, 2);
+    fn an_image_only_switch_label_preserves_the_control_name() {
+        let property = InspectorProperty::from(PropertyDefinition {
+            name: PropertyName::new("show_clock".to_owned()).unwrap(),
+            label: "<img src='https://example.com/clock.png'>".into(),
+            default: None,
+            current: Some(PropertyValue::Bool { value: true }),
+            constraints: PropertyConstraints::Bool {},
+        });
+        assert_eq!(property.label.plain_text(), "show_clock");
+    }
+
+    #[test]
+    fn preview_transfer_follows_the_inspector_width() {
+        let narrow = preview_size(264.);
+        assert_eq!((narrow.width.get(), narrow.height.get()), (224, 126));
+
+        let wide = preview_size(520.);
+        assert_eq!((wide.width.get(), wide.height.get()), (480, 270));
+    }
+
+    #[test]
+    fn gallery_sizes_thumbnails_for_the_available_width() {
+        let closed = Gallery::new(1280., false);
+        let open = Gallery::new(1280., true);
+        assert_eq!((closed.columns, closed.card_width), (5, 233.));
+        assert_eq!((open.columns, open.card_width), (3, 285.));
+        assert_eq!(Gallery::new(660., true).columns, 1);
     }
 }
