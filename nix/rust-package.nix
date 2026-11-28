@@ -10,7 +10,7 @@ let
   manifest = builtins.fromTOML (builtins.readFile ../crates/app/Cargo.toml);
 in
 pkgs.rustPlatform.buildRustPackage {
-  pname = manifest.package.name;
+  pname = "linux-wallpaperengine";
   version = manifest.package.version;
 
   # Keep every workspace manifest and the local libmpv2 patch available to Cargo,
@@ -144,9 +144,22 @@ pkgs.rustPlatform.buildRustPackage {
     "--package"
     "wallpaperengine-app"
   ];
+  preCheck = ''
+    HOME="$(mktemp -d "$TMPDIR/test-home.XXXXXXXX")"
+    export HOME
+  '';
+
+  doInstallCheck = true;
+  installCheckPhase = ''
+    runHook preInstallCheck
+    "$out/bin/wallpaperengine-app" --help
+    test -x "$out/bin/wallpaperengine-gui"
+    runHook postInstallCheck
+  '';
 
   meta = {
-    description = "Rust Wallpaper Engine CLI, control daemon and wallpaper library";
+    description = "Wallpaper Engine backgrounds for Linux";
+    homepage = "https://github.com/T4ko0522/linux-wallpaperengine";
     license = lib.licenses.gpl3Only;
     platforms = lib.platforms.linux;
     mainProgram = "wallpaperengine-app";
