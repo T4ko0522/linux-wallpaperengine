@@ -558,9 +558,8 @@ fn endpoint() -> Result<(Endpoint, PathBuf)> {
 fn run(operation: Operation) -> Result<Message> {
     let (endpoint, daemon) = endpoint()?;
     let mut client = endpoint.connect_or_start(&daemon)?;
-    Ok(cli_client::execute(&mut client, operation, || {
-        endpoint.connect()
-    })?)
+    cli_client::execute(&mut client, operation, || endpoint.connect())
+        .map_err(|error| error as Box<dyn std::error::Error>)
 }
 
 pub(crate) fn execute_wallpaper(operation: Operation) -> std::result::Result<(), String> {
@@ -586,7 +585,54 @@ pub(crate) fn execute_wallpaper(operation: Operation) -> std::result::Result<(),
     };
     run(operation)
         .map(|_| ())
-        .map_err(|error| error.to_string())
+        .map_err(|error| wallpaper_application_error(error.as_ref()))
+}
+
+fn wallpaper_application_error(error: &(dyn std::error::Error + 'static)) -> String {
+    use cli_client::FailureReason;
+
+    let Some(failure) = error.downcast_ref::<cli_client::Failure>() else {
+        return format!("Wallpaper request was not sent. {error}");
+    };
+    let message = match &failure.reason {
+        FailureReason::Rejected(_) => "Wallpaper request was rejected.",
+        FailureReason::Terminal(_) => "Wallpaper application did not complete successfully.",
+        _ if failure.key.is_none() => "Wallpaper request was not sent.",
+        FailureReason::Transport(_) => {
+            "The wallpaper application result is unconfirmed because the connection to the wallpaper daemon failed. Check the displays before applying again."
+        }
+        FailureReason::Unknown(UnknownReason::BootChanged) => {
+            "The wallpaper daemon restarted. The wallpaper application result is unknown. Check the displays before applying again."
+        }
+        FailureReason::Unknown(_) | FailureReason::Protocol(_) => {
+            "The wallpaper application result is unconfirmed. Check the displays before applying again."
+        }
+        FailureReason::Pending => "Wallpaper application is still pending.",
+    };
+    let detail = match &failure.reason {
+        FailureReason::Transport(error) => Some(error.to_string()),
+        FailureReason::Protocol(reason) => Some((*reason).to_owned()),
+        FailureReason::Rejected(error) => {
+            Some(serde_json::to_string(error).expect("protocol error serializes"))
+        }
+        FailureReason::Terminal(outcome) => {
+            Some(serde_json::to_string(outcome).expect("outcome serializes"))
+        }
+        FailureReason::Unknown(UnknownReason::BootChanged) | FailureReason::Pending => None,
+        FailureReason::Unknown(reason) => {
+            Some(serde_json::to_string(reason).expect("unknown reason serializes"))
+        }
+    };
+    let mut message = message.to_owned();
+    if let Some(detail) = detail {
+        message.push('\n');
+        message.push_str(&detail);
+    }
+    if let Some(key) = &failure.key {
+        message.push_str("\nrequest_key=");
+        message.push_str(&serde_json::to_string(key).expect("key serializes"));
+    }
+    message
 }
 
 pub(crate) fn stop_targets(targets: Targets) -> std::result::Result<(), String> {
@@ -792,6 +838,93 @@ fn read_image(frame: PreviewFrame, expected: Dimensions) -> Result<Arc<RenderIma
 mod tests {
     use super::*;
     use std::num::NonZeroU32;
+
+    #[test]
+    fn wallpaper_application_distinguishes_unsent_and_unconfirmed_requests() {
+        let connection = io::Error::from(io::ErrorKind::ConnectionRefused);
+        let unsent = wallpaper_application_error(&connection);
+        assert!(
+            unsent.starts_with("Wallpaper request was not sent."),
+            "{unsent}"
+        );
+
+        let key = RequestKey {
+            scope: ClientScope {
+                boot_id: BootId::new("old-daemon").unwrap(),
+                client_id: ClientId::new("client").unwrap(),
+            },
+            request_id: RequestId::new("apply-wallpaper").unwrap(),
+        };
+        let disconnected = cli_client::Failure {
+            key: Some(key.clone()),
+            reason: cli_client::FailureReason::Transport(connection.into()),
+        };
+        let unconfirmed = wallpaper_application_error(&disconnected);
+        assert!(
+            unconfirmed.contains("application result is unconfirmed"),
+            "{unconfirmed}"
+        );
+        assert!(
+            unconfirmed.contains("connection to the wallpaper daemon failed"),
+            "{unconfirmed}"
+        );
+        assert!(unconfirmed.contains("apply-wallpaper"), "{unconfirmed}");
+        assert!(unconfirmed.contains("old-daemon"), "{unconfirmed}");
+        assert_eq!(unconfirmed.matches("unconfirmed").count(), 1);
+        assert!(unconfirmed.contains("connection refused"), "{unconfirmed}");
+
+        let restarted = cli_client::Failure {
+            key: Some(key),
+            reason: cli_client::FailureReason::Unknown(UnknownReason::BootChanged),
+        };
+        let unknown = wallpaper_application_error(&restarted);
+        assert!(unknown.contains("wallpaper daemon restarted"), "{unknown}");
+        assert!(
+            unknown.contains("application result is unknown"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn wallpaper_application_reports_rejection_failure_and_pending_separately() {
+        let error = ProtocolError {
+            code: ErrorCode::ResourceExhausted,
+            message: "GPU budget exceeded".into(),
+        };
+        let key = RequestKey {
+            scope: ClientScope {
+                boot_id: BootId::new("daemon").unwrap(),
+                client_id: ClientId::new("client").unwrap(),
+            },
+            request_id: RequestId::new("apply-wallpaper").unwrap(),
+        };
+        for (reason, expected) in [
+            (
+                cli_client::FailureReason::Rejected(error.clone()),
+                "Wallpaper request was rejected.",
+            ),
+            (
+                cli_client::FailureReason::Terminal(TerminalOutcome::Failed {
+                    error,
+                    effect: FailureEffect::Unchanged,
+                }),
+                "Wallpaper application did not complete successfully.",
+            ),
+            (
+                cli_client::FailureReason::Pending,
+                "Wallpaper application is still pending.",
+            ),
+        ] {
+            let failure = cli_client::Failure {
+                key: Some(key.clone()),
+                reason,
+            };
+            let failure: Box<dyn std::error::Error> = Box::new(failure);
+            let message = wallpaper_application_error(failure.as_ref());
+            assert!(message.starts_with(expected), "{message}");
+            assert!(message.contains("apply-wallpaper"), "{message}");
+        }
+    }
 
     #[test]
     fn live_preview_frames_keep_all_four_corners_transparent() {
