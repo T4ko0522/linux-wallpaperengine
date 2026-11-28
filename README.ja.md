@@ -4,11 +4,18 @@
 
 このプロジェクトは [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) のフォークです。
 
-Wallpaper Engine の Scene・Video・Web 壁紙を Linux で再生します。GUI から Steam Workshop やローカルの壁紙を探してプレビューできるほか、CLI からも再生を操作できます。
+Wallpaper Engine の Scene・Video・Web 壁紙を Linux で再生します。
+
+## フォーク元との違い
+
+- **内蔵 GUI**。`wallpaperengine-gui` でダウンロード済みの Steam Workshop 壁紙とローカルの壁紙を一覧表示します。デスクトップの再生を続けたまま別の壁紙をプレビューし、画面を選んで適用できます。
+- **Rust 製の CLI と再生デーモン**。CLI と GUI は同じ常駐プロセスを操作します。GUI を閉じても壁紙の再生は続き、保存した画面ごとの割り当てはログイン時に復元できます。
+- **Scene の描画**。素材の準備と Scene の評価の一部を Rust で行います。対応する Scene は Rust で直接描画し、それ以外はフォーク元の C++ 描画を使います。
+- **Nix での配布**。CLI と GUI を一つの flake パッケージにまとめています。ビルド済みパッケージは下記のバイナリキャッシュから取得できます。
 
 ## 📦 動作要件
 
-- デスクトップへの適用には layer-shell に対応した Wayland コンポジターが必要です。
+- このフォークでデスクトップに適用するには layer-shell に対応した Wayland コンポジターが必要です。フォーク元は X11 のデスクトップにも対応しています。[フォーク元の動作要件](https://github.com/Almamu/linux-wallpaperengine/blob/main/README.md#-system-requirements)
 - 独立ウィンドウでの再生には Xwayland が必要です。
 
 ## ❄️ Nix binary cache
