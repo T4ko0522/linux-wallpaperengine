@@ -265,7 +265,6 @@ use std::{
     cell::{Cell, RefCell},
     ffi::{CStr, c_char, c_void},
     marker::PhantomData,
-    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     rc::Rc,
 };
@@ -307,17 +306,14 @@ unsafe extern "C" fn resolve(userdata: *mut c_void, name: *const c_char) -> *mut
         callback.failed.set(true);
         return ptr::null_mut();
     }
-    match catch_unwind(AssertUnwindSafe(|| {
+    match callbacks::catch_callback(|| {
         let name = unsafe { CStr::from_ptr(name) };
         (callback.resolver.resolver.borrow_mut())(name)
-    })) {
+    }) {
         Ok(address) => address,
-        Err(payload) => {
+        Err(()) => {
             callback.resolver.panicked.set(true);
             callback.failed.set(true);
-            // An arbitrary panic payload may itself panic in Drop. Leaking this
-            // exceptional payload prevents a second unwind across extern "C".
-            std::mem::forget(payload);
             ptr::null_mut()
         }
     }

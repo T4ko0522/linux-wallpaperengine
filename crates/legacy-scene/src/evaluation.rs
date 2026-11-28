@@ -1,8 +1,7 @@
-use crate::{Error, ErrorKind, raw};
+use crate::{Error, ErrorKind, callbacks::catch_callback, raw};
 use std::{
     cell::{Cell, RefCell},
     ffi::c_void,
-    panic::{AssertUnwindSafe, catch_unwind},
 };
 
 pub type EvaluateParticle = fn(raw::ParticleEvaluationInput) -> raw::ParticleEvaluationOutput;
@@ -39,7 +38,7 @@ pub(crate) unsafe extern "C" fn evaluate_uniform(
         return raw::INVALID_ARGUMENT;
     };
     let evaluate = unsafe { &*userdata.cast::<Box<EvaluateUniform<'_>>>() };
-    match catch_unwind(AssertUnwindSafe(|| evaluate(object, pass, name, time))) {
+    match catch_callback(|| evaluate(object, pass, name, time)) {
         Ok(Ok(values)) => {
             unsafe {
                 *present = u8::from(values.is_some());
@@ -71,13 +70,14 @@ pub(crate) unsafe extern "C" fn evaluate_initializer(
     if userdata.is_null() || input.is_null() || value.is_null() {
         return raw::INVALID_ARGUMENT;
     }
-    match catch_unwind(|| unsafe { ((*userdata.cast::<ParticleEvaluator>()).initialize)(*input) }) {
+    match catch_callback(|| unsafe { ((*userdata.cast::<ParticleEvaluator>()).initialize)(*input) })
+    {
         Ok(Some(result)) => {
             unsafe { *value = result };
             raw::OK
         }
         Ok(None) => raw::INVALID_ARGUMENT,
-        Err(_) => raw::FAILED,
+        Err(()) => raw::FAILED,
     }
 }
 
@@ -90,12 +90,12 @@ pub(crate) unsafe extern "C" fn evaluate_particle(
         return raw::INVALID_ARGUMENT;
     }
     // Native only uses these buffers synchronously while the session owns the Rc.
-    match catch_unwind(|| unsafe { ((*userdata.cast::<ParticleEvaluator>()).evaluate)(*input) }) {
+    match catch_callback(|| unsafe { ((*userdata.cast::<ParticleEvaluator>()).evaluate)(*input) }) {
         Ok(result) => {
             unsafe { output.write(result) };
             raw::OK
         }
-        Err(_) => raw::FAILED,
+        Err(()) => raw::FAILED,
     }
 }
 
@@ -112,13 +112,13 @@ pub(crate) unsafe extern "C" fn advance_particles(
     {
         return raw::INVALID_ARGUMENT;
     }
-    match catch_unwind(|| unsafe {
+    match catch_callback(|| unsafe {
         let rows = std::slice::from_raw_parts_mut(rows, count as usize);
         ((*userdata.cast::<ParticleEvaluator>()).step)(*input, rows)
     }) {
         Ok(true) => raw::OK,
         Ok(false) => raw::INVALID_ARGUMENT,
-        Err(_) => raw::FAILED,
+        Err(()) => raw::FAILED,
     }
 }
 
@@ -135,13 +135,13 @@ pub(crate) unsafe extern "C" fn evaluate_curve(
     {
         return raw::INVALID_ARGUMENT;
     }
-    match catch_unwind(|| unsafe {
+    match catch_callback(|| unsafe {
         let rows = std::slice::from_raw_parts_mut(rows, count as usize);
         ((*userdata.cast::<ParticleEvaluator>()).curve)(*input, rows)
     }) {
         Ok(true) => raw::OK,
         Ok(false) => raw::INVALID_ARGUMENT,
-        Err(_) => raw::FAILED,
+        Err(()) => raw::FAILED,
     }
 }
 
@@ -158,13 +158,13 @@ pub(crate) unsafe extern "C" fn evaluate_oscillation(
     {
         return raw::INVALID_ARGUMENT;
     }
-    match catch_unwind(|| unsafe {
+    match catch_callback(|| unsafe {
         let rows = std::slice::from_raw_parts_mut(rows, count as usize);
         ((*userdata.cast::<ParticleEvaluator>()).oscillate)(*input, rows)
     }) {
         Ok(true) => raw::OK,
         Ok(false) => raw::INVALID_ARGUMENT,
-        Err(_) => raw::FAILED,
+        Err(()) => raw::FAILED,
     }
 }
 
@@ -187,14 +187,14 @@ pub(crate) unsafe extern "C" fn child_events(
     {
         return raw::INVALID_ARGUMENT;
     }
-    match catch_unwind(|| unsafe {
+    match catch_callback(|| unsafe {
         let rows = std::slice::from_raw_parts_mut(rows, count as usize);
         ((*userdata.cast::<ParticleEvaluator>()).events)(death != 0, rows, &mut || {
             draw(random_context)
         });
     }) {
         Ok(()) => raw::OK,
-        Err(_) => raw::FAILED,
+        Err(()) => raw::FAILED,
     }
 }
 
@@ -214,7 +214,7 @@ pub(crate) unsafe extern "C" fn child_follow(
     {
         return raw::INVALID_ARGUMENT;
     }
-    match catch_unwind(|| unsafe {
+    match catch_callback(|| unsafe {
         let sources = if source_count == 0 {
             &[]
         } else {
@@ -224,7 +224,7 @@ pub(crate) unsafe extern "C" fn child_follow(
         ((*userdata.cast::<ParticleEvaluator>()).follow)(sources, rows);
     }) {
         Ok(()) => raw::OK,
-        Err(_) => raw::FAILED,
+        Err(()) => raw::FAILED,
     }
 }
 
@@ -295,7 +295,7 @@ pub(crate) unsafe extern "C" fn evaluate(
     if state.panicked.get() {
         return raw::FAILED;
     }
-    let result = catch_unwind(AssertUnwindSafe(|| {
+    let result = catch_callback(|| {
         let mut evaluator = state
             .evaluator
             .try_borrow_mut()
@@ -307,7 +307,7 @@ pub(crate) unsafe extern "C" fn evaluate(
             return Err(failed(b"scene evaluator exceeded output capacity"));
         }
         Ok(size)
-    }));
+    });
     match result {
         Ok(Ok(size)) => {
             unsafe {
@@ -319,7 +319,7 @@ pub(crate) unsafe extern "C" fn evaluate(
             *state.error.borrow_mut() = Some(error);
             raw::FAILED
         }
-        Err(_) => {
+        Err(()) => {
             state.panicked.set(true);
             *state.error.borrow_mut() = Some(panic_error());
             raw::FAILED

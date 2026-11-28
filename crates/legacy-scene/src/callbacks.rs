@@ -11,6 +11,20 @@ pub(crate) type ParticleAnimationEvaluator =
     fn(raw::ParticleAnimation, &mut [raw::ParticleAnimationRow]) -> bool;
 pub(crate) type TextureAnimationEvaluator = fn(f64, &[f32], &[f32]) -> Option<u32>;
 
+pub(crate) fn catch_callback<T>(callback: impl FnOnce() -> T) -> Result<T, ()> {
+    match catch_unwind(AssertUnwindSafe(callback)) {
+        Ok(value) => Ok(value),
+        Err(payload) => {
+            // Dropping an arbitrary payload can itself unwind. Reclaim the
+            // original payload and contain a destructor panic at this boundary.
+            if let Err(secondary) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(secondary);
+            }
+            Err(())
+        }
+    }
+}
+
 pub(crate) unsafe extern "C" fn evaluate_texture_animation(
     userdata: *mut c_void,
     time: f64,
@@ -38,17 +52,14 @@ pub(crate) unsafe extern "C" fn evaluate_texture_animation(
     } else {
         unsafe { std::slice::from_raw_parts(frames, frame_count as usize) }
     };
-    match catch_unwind(AssertUnwindSafe(|| evaluate(time, cycle, frames))) {
+    match catch_callback(|| evaluate(time, cycle, frames)) {
         Ok(frame) => {
             unsafe {
                 *selected = frame.unwrap_or(u32::MAX);
             }
             raw::OK
         }
-        Err(payload) => {
-            std::mem::forget(payload);
-            raw::FAILED
-        }
+        Err(()) => raw::FAILED,
     }
 }
 
@@ -69,13 +80,9 @@ pub(crate) unsafe extern "C" fn evaluate_particle_animation(
     } else {
         unsafe { std::slice::from_raw_parts_mut(rows, count as usize) }
     };
-    match catch_unwind(AssertUnwindSafe(|| evaluate(input, rows))) {
+    match catch_callback(|| evaluate(input, rows)) {
         Ok(true) => raw::OK,
-        Ok(false) => raw::FAILED,
-        Err(payload) => {
-            std::mem::forget(payload);
-            raw::FAILED
-        }
+        Ok(false) | Err(()) => raw::FAILED,
     }
 }
 
@@ -96,9 +103,7 @@ pub(crate) unsafe extern "C" fn evaluate_effect_visibility(
     let Ok(mut evaluate) = evaluator.try_borrow_mut() else {
         return raw::FAILED;
     };
-    match catch_unwind(AssertUnwindSafe(|| {
-        evaluate(image_id, effect_index, time, current == 1)
-    })) {
+    match catch_callback(|| evaluate(image_id, effect_index, time, current == 1)) {
         Ok(Ok(visibility)) => {
             unsafe {
                 present.write(u32::from(visibility.is_some()));
@@ -108,18 +113,20 @@ pub(crate) unsafe extern "C" fn evaluate_effect_visibility(
             }
             raw::OK
         }
-        Ok(Err(_)) => raw::FAILED,
-        Err(payload) => {
-            // A panic payload may panic in Drop.
-            std::mem::forget(payload);
-            raw::FAILED
-        }
+        Ok(Err(_)) | Err(()) => raw::FAILED,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        panic::panic_any,
+        sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        },
+    };
 
     #[test]
     fn texture_animation_borrows_both_duration_tables_and_returns_the_selected_frame() {
@@ -225,5 +232,47 @@ mod tests {
         let evaluator: EffectVisibilityEvaluator =
             RefCell::new(Box::new(|_, _, _, _| panic!("fixture panic")));
         assert_eq!(invoke(&evaluator, 1), (raw::FAILED, 1, u32::MAX));
+    }
+
+    struct CountedPayload(Arc<AtomicUsize>);
+
+    impl Drop for CountedPayload {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn failed_callback_releases_its_panic_payload() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let payload_drops = drops.clone();
+        let evaluator: EffectVisibilityEvaluator = RefCell::new(Box::new(move |_, _, _, _| {
+            panic_any(CountedPayload(payload_drops.clone()));
+        }));
+
+        assert_eq!(invoke(&evaluator, 1), (raw::FAILED, 1, u32::MAX));
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn failed_callback_contains_a_panic_from_payload_drop() {
+        struct PanickingPayload {
+            _payload: CountedPayload,
+        }
+        impl Drop for PanickingPayload {
+            fn drop(&mut self) {
+                panic!("panic in payload destructor");
+            }
+        }
+        let drops = Arc::new(AtomicUsize::new(0));
+        let payload_drops = drops.clone();
+        let evaluator: EffectVisibilityEvaluator = RefCell::new(Box::new(move |_, _, _, _| {
+            panic_any(PanickingPayload {
+                _payload: CountedPayload(payload_drops.clone()),
+            });
+        }));
+
+        assert_eq!(invoke(&evaluator, 1), (raw::FAILED, 1, u32::MAX));
+        assert_eq!(drops.load(Ordering::Relaxed), 1);
     }
 }

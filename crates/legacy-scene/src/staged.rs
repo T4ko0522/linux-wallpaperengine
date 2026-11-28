@@ -1,11 +1,12 @@
 //! CPU preparation and completed-program borrowing. No synchronous compile fallback.
 //! Attached sessions start at zero playback gain, even with audio enabled.
 //! Call set_audio_gain from the host fade timeline to make them audible.
-use crate::{Error, ErrorKind, NativeScene, OwnedScene, ResolverState, Text, raw};
+use crate::{
+    Error, ErrorKind, NativeScene, OwnedScene, ResolverState, Text, callbacks::catch_callback, raw,
+};
 use std::{
     ffi::{CStr, c_char, c_void},
     os::fd::{AsRawFd, BorrowedFd},
-    panic::{AssertUnwindSafe, catch_unwind},
     ptr,
     rc::Rc,
     slice::from_raw_parts,
@@ -55,7 +56,7 @@ unsafe extern "C" fn package_lookup<P: PackageSource>(
     // Native copies the pointer while the Rust plan or Scene retains the Arc.
     let source = unsafe { &*userdata.cast::<P>() };
     let name = unsafe { from_raw_parts(name.data.cast::<u8>(), name.size) };
-    match catch_unwind(AssertUnwindSafe(|| source.lookup(mount, name))) {
+    match catch_callback(|| source.lookup(mount, name)) {
         Ok(None) => raw::PACKAGE_MISSING,
         Ok(Some(entry)) => {
             if entry
@@ -75,11 +76,7 @@ unsafe extern "C" fn package_lookup<P: PackageSource>(
             }
             raw::PACKAGE_FOUND
         }
-        Err(payload) => {
-            // Keep a panic in the payload's destructor from unwinding across C.
-            std::mem::forget(payload);
-            raw::PACKAGE_LOOKUP_FAILED
-        }
+        Err(()) => raw::PACKAGE_LOOKUP_FAILED,
     }
 }
 
