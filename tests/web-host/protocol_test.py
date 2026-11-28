@@ -1,3 +1,4 @@
+import array
 import fcntl
 import json
 import os
@@ -31,8 +32,9 @@ def packet(body):
 
 def init(**changes):
     config = {
-        "op": "init", "version": 2, "generation": 1, "width": 4, "height": 4,
+        "op": "init", "version": 3, "generation": 1, "width": 4, "height": 4,
         "fps": 30, "properties": {}, "root": str(FIXTURE), "entry": "index.html",
+        "pcm_session": 42,
     }
     return packet(json.dumps(config | changes).encode())
 
@@ -61,13 +63,20 @@ class ProtocolTest(unittest.TestCase):
 
     def reject(self, request, diagnostic):
         memory = os.memfd_create("web-protocol-test", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        pcm = os.memfd_create("web-protocol-pcm", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        wake = os.eventfd(0, os.EFD_NONBLOCK | os.EFD_CLOEXEC)
+        self.addCleanup(os.close, pcm)
+        self.addCleanup(os.close, wake)
         worker, worker_peer = socket.socketpair()
         supervisor, supervisor_peer = socket.socketpair()
         with worker, worker_peer, supervisor, supervisor_peer:
             try:
                 os.ftruncate(memory, 448)
-                os.pwrite(memory, struct.pack("<IIQQ", 0x5745494D, 1, 64, 448), 0)
+                os.pwrite(memory, struct.pack("<IIQQI", 0x5745494D, 3, 64, 448, 3), 0)
                 fcntl.fcntl(memory, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
+                os.ftruncate(pcm, 65600)
+                os.pwrite(pcm, struct.pack("<IIIIQ", 0x57455043, 1, 16, 4096, 42), 0)
+                fcntl.fcntl(pcm, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
                 process = Process(self.spawn, os.path.abspath(HOST), memory, worker_peer, supervisor_peer)
             finally:
                 os.close(memory)
@@ -82,7 +91,10 @@ class ProtocolTest(unittest.TestCase):
             worker_pid = by_inner_pid(process.pid, inner_pid)
             profile = self.wait_for_profile(worker_pid)
 
-            worker.sendall(request)
+            worker.sendmsg([request[:1]], [
+                (socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [pcm, wake]))
+            ])
+            worker.sendall(request[1:])
             magic, reason, status = struct.unpack("<IIi", read_exact(supervisor, 12))
             self.assertEqual((magic, reason, os.waitstatus_to_exitcode(status)), (0x444F4E45, 3, 1))
             self.assertFalse(Path(f"/proc/{worker_pid}").exists(), "worker remained after Done")
