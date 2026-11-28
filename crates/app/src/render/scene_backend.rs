@@ -1170,7 +1170,7 @@ impl<'a> SceneBackend<'a> {
             slot.displayed = true;
             if !gains_accepted
                 || slot.stopping
-                || !frame.confirms_endpoint(slot.present.is_some(), slot.mix)
+                || !frame.confirms_endpoint(slot.present.is_some(), slot.playback_mix())
                 || !current_size.contains(id)
             {
                 continue;
