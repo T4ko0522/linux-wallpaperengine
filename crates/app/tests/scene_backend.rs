@@ -3660,6 +3660,7 @@ fn static_rust_scene_presents_after_property_changes_and_resize() {
         &monitor,
         |event| matches!(event, BackendEvent::Ready { session: ready } if *ready == session),
     );
+    let prepared_gpu = gpu.used();
     backend.command(BackendCommand::Mix {
         session,
         mix: Mix {
@@ -3673,6 +3674,7 @@ fn static_rust_scene_presents_after_property_changes_and_resize() {
         &monitor,
         |event| matches!(event, BackendEvent::Presented { session: presented } if *presented == session),
     );
+    assert_eq!(gpu.used(), prepared_gpu);
     let observe = |backend: &mut SceneBackend<'_>| {
         monitor.take_frames();
         let until = Instant::now() + Duration::from_millis(300);
@@ -3722,9 +3724,20 @@ fn static_rust_scene_presents_after_property_changes_and_resize() {
     assert_eq!(observe(&mut backend), 1);
     hide(&mut backend, "already-hidden");
     assert_eq!(observe(&mut backend), 0);
+    let limit = gpu.limit();
+    gpu.set_limit(prepared_gpu).unwrap();
     monitor.resize_smoke((192, 108));
+    observe(&mut backend);
+    assert!(monitor.take_errors().is_empty());
+    assert_eq!(gpu.used(), prepared_gpu);
+    gpu.set_limit(limit).unwrap();
     assert_eq!(observe(&mut backend), 1);
     assert_eq!(observe(&mut backend), 0);
+    assert_eq!(gpu.used() - prepared_gpu, (192 * 108 - 160 * 96) * 4);
+    monitor.resize_smoke((160, 96));
+    assert_eq!(observe(&mut backend), 1);
+    assert_eq!(observe(&mut backend), 0);
+    assert_eq!(gpu.used(), prepared_gpu);
     assert!(monitor.take_errors().is_empty());
     drop(backend);
     drop(service);
