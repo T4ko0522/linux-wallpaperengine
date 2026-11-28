@@ -185,36 +185,64 @@ impl SceneHierarchy {
             });
         }
         let mut resolved = reserved(count)?;
-        for (slot, (node, local)) in self.nodes.iter().zip(locals).enumerate() {
+        for (slot, &local) in locals.iter().enumerate() {
             checkpoint(cancel)?;
-            if !local.origin.is_finite() || !local.scale.is_finite() || !local.angles.is_finite() {
-                return Err(HierarchyError::NonFiniteLocal { slot, id: node.id });
-            }
-            resolved.push(ResolvedObjectSnapshot {
-                origin: local.origin,
-                scale: local.scale,
-                angle: if node.kind == ObjectKind::Text {
-                    0.0
-                } else {
-                    local.angles.z
-                },
-                visible: local.visible,
-            });
+            resolved.push(self.local_transform(slot, local)?);
         }
         for &slot in &self.parent_first {
             checkpoint(cancel)?;
-            let node = &self.nodes[slot];
-            if let Some(parent) = node.parent {
-                let state = compose(resolved[parent], resolved[slot]);
-                if !state.origin.is_finite() || !state.scale.is_finite() || !state.angle.is_finite()
-                {
-                    return Err(HierarchyError::NonFiniteResolved { slot, id: node.id });
-                }
-                resolved[slot] = state;
+            if let Some(parent) = self.parent(slot) {
+                resolved[slot] =
+                    self.compose_with_parent(slot, resolved[parent], resolved[slot])?;
             }
         }
         checkpoint(cancel)?;
         Ok(resolved)
+    }
+
+    pub(super) fn parent_first(&self) -> &[usize] {
+        &self.parent_first
+    }
+
+    pub(super) fn parent(&self, slot: usize) -> Option<usize> {
+        self.nodes[slot].parent
+    }
+
+    pub(super) fn local_transform(
+        &self,
+        slot: usize,
+        local: LocalObjectSnapshot,
+    ) -> Result<ResolvedObjectSnapshot, HierarchyError> {
+        let node = &self.nodes[slot];
+        if !local.origin.is_finite() || !local.scale.is_finite() || !local.angles.is_finite() {
+            return Err(HierarchyError::NonFiniteLocal { slot, id: node.id });
+        }
+        Ok(ResolvedObjectSnapshot {
+            origin: local.origin,
+            scale: local.scale,
+            angle: if node.kind == ObjectKind::Text {
+                0.0
+            } else {
+                local.angles.z
+            },
+            visible: local.visible,
+        })
+    }
+
+    pub(super) fn compose_with_parent(
+        &self,
+        slot: usize,
+        parent: ResolvedObjectSnapshot,
+        local: ResolvedObjectSnapshot,
+    ) -> Result<ResolvedObjectSnapshot, HierarchyError> {
+        let state = compose(parent, local);
+        if !state.origin.is_finite() || !state.scale.is_finite() || !state.angle.is_finite() {
+            return Err(HierarchyError::NonFiniteResolved {
+                slot,
+                id: self.nodes[slot].id,
+            });
+        }
+        Ok(state)
     }
 
     /// Compose the world translation and the camera's up and back columns.

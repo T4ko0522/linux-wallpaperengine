@@ -31,7 +31,8 @@ use wallpaperengine_scene::{
     Budget, Reservation,
     evaluation::{
         AnimationLayerSnapshot, FrameKey, FrameObjectInput, FrameSnapshot, LocalObjectSnapshot,
-        ObjectTrackInput, ResolvedObjectSnapshot, SceneFrameEvaluator,
+        ObjectTrackInput, ObjectUpdatePlan, ObjectUpdateSources, ResolvedObjectSnapshot,
+        SceneFrameEvaluator,
     },
     image_plan::plan_image_passes,
     input::{
@@ -168,6 +169,7 @@ fn parse_bool(raw: &str) -> io::Result<bool> {
 }
 
 struct EffectVisibility {
+    layer: usize,
     image_id: i32,
     effect_index: u32,
     authored: bool,
@@ -188,6 +190,8 @@ fn effect_enabled(
 struct ImageFrameInputs {
     objects: Vec<ObjectFrameInput>,
     visibility_properties: Vec<(usize, usize)>,
+    updates: ObjectUpdatePlan,
+    layer_by_slot: Vec<Option<usize>>,
 }
 
 struct ObjectFrameInput {
@@ -365,6 +369,7 @@ impl PreparedRustScene {
         }
         let mut inputs = Vec::with_capacity(graph.input().objects.len());
         let mut layer_inputs = Vec::with_capacity(graph.input().objects.len());
+        let mut update_sources = Vec::with_capacity(graph.input().objects.len());
         let mut animated = false;
         let mut visibility_properties = Vec::new();
         for (object, links) in graph.input().objects.iter().zip(graph.objects()) {
@@ -421,6 +426,7 @@ impl PreparedRustScene {
                 *visible
             };
             let mut animation_layers = Vec::new();
+            let mut external_clock = false;
             let mut object_tracks = ObjectTrackInput::default();
             let layer = match links {
                 ObjectAssetLinks::Image { model, .. } => {
@@ -483,10 +489,10 @@ impl PreparedRustScene {
                                 .any(|clip| clip.id == layer.animation_id)
                             {
                                 matched_clip = true;
-                                animated |= layer.visible && layer.rate != 0.0;
+                                external_clock |= layer.visible && layer.rate != 0.0;
                             }
                         }
-                        animated |= !matched_clip && !puppet.input.clips.is_empty();
+                        external_clock |= !matched_clip && !puppet.input.clips.is_empty();
                         animation_layers = parsed_layers;
                     } else if !image.animation_layers.is_empty() || metadata.puppet.is_some() {
                         return Ok(None);
@@ -530,11 +536,16 @@ impl PreparedRustScene {
                     LayerInput::Text
                 }
                 ObjectAssetLinks::ParticleInline { .. } => {
-                    animated = true;
+                    external_clock = true;
                     LayerInput::Particle
                 }
                 _ => return Ok(None),
             };
+            animated |= external_clock;
+            update_sources.push(ObjectUpdateSources {
+                external_clock,
+                property_visibility: common.visible.reference.is_some(),
+            });
             layer_inputs.push(layer);
             inputs.push(ObjectFrameInput {
                 input: FrameObjectInput {
@@ -567,8 +578,8 @@ impl PreparedRustScene {
             .iter()
             .map(ObjectFrameInput::with_animation_layers)
             .collect();
-        let frame = evaluator
-            .evaluate(
+        let (frame, updates) = evaluator
+            .prepare_object_updates(
                 FrameSnapshot {
                     key: FrameKey {
                         scene: evaluator.assets().identity(),
@@ -578,6 +589,7 @@ impl PreparedRustScene {
                     time: 0.0,
                     objects: &snapshots,
                 },
+                &update_sources,
                 cancel,
             )
             .map_err(io::Error::other)?;
@@ -723,6 +735,7 @@ impl PreparedRustScene {
                             .unwrap_or(value);
                         let index = effect_timelines.len();
                         effect_timelines.push(EffectVisibility {
+                            layer: images.len(),
                             image_id,
                             effect_index,
                             authored: value,
@@ -871,11 +884,18 @@ impl PreparedRustScene {
             })
             .collect::<io::Result<Vec<_>>>()?;
         let time_dependent = animated || !effect_timelines.is_empty();
-        let frame_inputs =
-            (time_dependent || !visibility_properties.is_empty()).then_some(ImageFrameInputs {
+        let frame_inputs = (time_dependent || !visibility_properties.is_empty()).then(|| {
+            let mut layer_by_slot = vec![None; inputs.len()];
+            for (index, layer) in images.iter().enumerate() {
+                layer_by_slot[layer.slot] = Some(index);
+            }
+            ImageFrameInputs {
                 objects: inputs,
                 visibility_properties,
-            });
+                updates,
+                layer_by_slot,
+            }
+        });
         Ok(Some(Self {
             artifacts,
             time_dependent,
@@ -1029,7 +1049,6 @@ impl DrawPass {
 }
 
 struct DrawLayer {
-    slot: usize,
     size: [f32; 2],
     transform: ResolvedObjectSnapshot,
     passes: Vec<DrawPass>,
@@ -1164,7 +1183,6 @@ impl RustScene {
             };
             puppets.push(image.puppet);
             images.push(DrawLayer {
-                slot: image.slot,
                 size: image.size,
                 transform: image.transform,
                 passes,
@@ -1330,27 +1348,17 @@ impl RustScene {
         }
         self.binding.validate(proof)?;
         let cancel = AtomicBool::new(false);
-        let snapshots: Vec<_> = evaluation
-            .inputs
-            .objects
-            .iter()
-            .map(ObjectFrameInput::with_animation_layers)
-            .collect();
-        let frame = evaluation.evaluator.evaluate(
-            FrameSnapshot {
-                key: FrameKey {
-                    scene: evaluation.evaluator.assets().identity(),
-                    frame_id: 0,
-                    revision: 0,
-                },
-                time,
-                objects: &snapshots,
-            },
+        let inputs = &mut evaluation.inputs;
+        let objects = inputs.updates.evaluate(
+            &evaluation.evaluator,
+            time,
+            evaluation.last_time.is_none(),
+            |slot| inputs.objects[slot].with_animation_layers(),
             &cancel,
         )?;
         let (w, h) = self.canvas.as_ref().unwrap().size().pixels;
         let gl = proof.gl();
-        let mut changed = false;
+        let mut changed_routes = Vec::new();
         for effect in &mut self.effect_timelines {
             let visible = evaluation
                 .evaluator
@@ -1361,20 +1369,24 @@ impl RustScene {
                     effect.authored,
                 )?
                 .unwrap_or(effect.authored);
-            changed |= effect.current != visible;
+            if effect.current != visible && changed_routes.last() != Some(&effect.layer) {
+                changed_routes.push(effect.layer);
+            }
             effect.current = visible;
         }
-        if changed {
-            for image in &self.images {
-                image_passes::route_passes(
-                    image.passes.iter().map(|pass| &pass.route),
-                    |binding| effect_enabled(binding, &self.properties, &self.effect_timelines),
-                )
-                .try_for_each(|pass| pass.map(|_| ()))?;
-            }
+        let mut changed = !changed_routes.is_empty();
+        for layer in changed_routes {
+            image_passes::route_passes(
+                self.images[layer].passes.iter().map(|pass| &pass.route),
+                |binding| effect_enabled(binding, &self.properties, &self.effect_timelines),
+            )
+            .try_for_each(|pass| pass.map(|_| ()))?;
         }
-        for image in &mut self.images {
-            let object = &frame.objects()[image.slot];
+        for object in objects {
+            let Some(layer) = inputs.layer_by_slot[object.slot()] else {
+                continue;
+            };
+            let image = &mut self.images[layer];
             let transform = *object.transform();
             if transform.visible {
                 if let Some(particle) = &mut image.particle {
@@ -1392,10 +1404,8 @@ impl RustScene {
                 }
                 changed = true;
             }
-            if let Some(puppet) = &mut image.puppet {
-                let positions = object
-                    .puppet_positions()
-                    .ok_or("missing evaluated Puppet vertices")?;
+            if let Some(positions) = object.puppet_positions() {
+                let puppet = image.puppet.as_mut().ok_or("missing drawn Puppet")?;
                 changed |= puppet.update(proof, positions)?;
             }
             if image.transform == transform {

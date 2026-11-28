@@ -197,6 +197,128 @@ impl FrameObjectOutput {
         self.alpha
     }
 }
+
+/// Changes supplied by the direct renderer in addition to authored tracks.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ObjectUpdateSources {
+    /// An object with a time-dependent renderer clock or Puppet pose.
+    pub external_clock: bool,
+    pub property_visibility: bool,
+}
+
+enum UpdateParent {
+    Fixed(ResolvedObjectSnapshot),
+    Evaluated(usize),
+}
+
+struct ObjectUpdate {
+    slot: usize,
+    parent: Option<UpdateParent>,
+    time_index: Option<usize>,
+    property_transform: ResolvedObjectSnapshot,
+    sample_pose: bool,
+}
+
+/// Parent-first object updates for a scene whose inputs are fixed apart from
+/// the declared visibility properties. Camera and effect outputs are separate.
+pub struct ObjectUpdatePlan {
+    scene: SceneIdentity,
+    layout_digest: [u8; 32],
+    objects: Vec<ObjectUpdate>,
+    time_updates: Vec<usize>,
+}
+
+impl ObjectUpdatePlan {
+    /// Read only the inputs needed at this time. Set `visibility_changed` when
+    /// a property changes, including when the elapsed time remains the same.
+    /// A Puppet with a fixed pose keeps its initial vertices.
+    pub fn evaluate<'input>(
+        &mut self,
+        evaluator: &SceneFrameEvaluator<'_>,
+        time: f32,
+        visibility_changed: bool,
+        mut input_for_slot: impl FnMut(usize) -> FrameObjectInput<'input>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<FrameObjectOutput>, FrameEvaluationError> {
+        checkpoint(cancel)?;
+        let assets = evaluator.assets();
+        if self.scene != assets.identity() {
+            return Err(FrameEvaluationError::WrongScene {
+                expected: self.scene,
+                actual: assets.identity(),
+            });
+        }
+        if self.layout_digest != assets.digest() {
+            return Err(FrameEvaluationError::Transport(TransportError::WrongLayout));
+        }
+        if !time.is_finite() || time < 0.0 {
+            return Err(FrameEvaluationError::InvalidTime);
+        }
+
+        let count = if visibility_changed {
+            self.objects.len()
+        } else {
+            self.time_updates.len()
+        };
+        let mut outputs: Vec<FrameObjectOutput> = reserved(count)?;
+        for index in 0..count {
+            checkpoint(cancel)?;
+            let update = &self.objects[if visibility_changed {
+                index
+            } else {
+                self.time_updates[index]
+            }];
+            let slot = update.slot;
+            let input = input_for_slot(slot);
+            let local = evaluator.sample_local(slot, &input, time)?;
+            let hierarchy = &evaluator.hierarchy;
+            let mut transform = hierarchy
+                .local_transform(slot, local)
+                .map_err(FrameEvaluationError::Hierarchy)?;
+            if let Some(parent) = &update.parent {
+                let parent = match *parent {
+                    UpdateParent::Fixed(transform) => transform,
+                    UpdateParent::Evaluated(index) => {
+                        let parent = &self.objects[index];
+                        if visibility_changed {
+                            outputs[index].transform
+                        } else if let Some(index) = parent.time_index {
+                            outputs[index].transform
+                        } else {
+                            parent.property_transform
+                        }
+                    }
+                };
+                transform = hierarchy
+                    .compose_with_parent(slot, parent, transform)
+                    .map_err(FrameEvaluationError::Hierarchy)?;
+            }
+            let alpha = evaluator.sample_alpha(slot, input.object_tracks, time)?;
+            let layout = &assets.objects()[slot];
+            let puppet_positions = if update.sample_pose {
+                SceneFrameEvaluator::validate_object_layers(slot, &input, layout, cancel)?;
+                evaluator.sample_puppet(slot, &input, time, cancel)?
+            } else {
+                None
+            };
+            outputs.push(FrameObjectOutput::from_parts(
+                slot,
+                layout.id,
+                transform,
+                puppet_positions,
+                alpha,
+            ));
+        }
+        checkpoint(cancel)?;
+        if visibility_changed {
+            for (object, output) in self.objects.iter_mut().zip(&outputs) {
+                object.property_transform = output.transform;
+            }
+        }
+        Ok(outputs)
+    }
+}
+
 #[derive(Debug)]
 pub struct EvaluatedFrame {
     key: FrameKey,
@@ -628,6 +750,78 @@ impl<'a> SceneFrameEvaluator<'a> {
             .flatten()
             .map(|index| self.puppets[index].source_model())
     }
+
+    /// Evaluate the initial frame and index the slots that can change after it.
+    pub fn prepare_object_updates(
+        &self,
+        snapshot: FrameSnapshot<'_>,
+        sources: &[ObjectUpdateSources],
+        cancel: &AtomicBool,
+    ) -> Result<(EvaluatedFrame, ObjectUpdatePlan), FrameEvaluationError> {
+        let initial = self.evaluate(snapshot, cancel)?;
+        let count = initial.objects().len();
+        if sources.len() != count {
+            return Err(FrameEvaluationError::ObjectCount {
+                expected: count,
+                actual: sources.len(),
+            });
+        }
+        let mut plan = ObjectUpdatePlan {
+            scene: snapshot.key.scene,
+            layout_digest: self.assets.digest(),
+            objects: Vec::new(),
+            time_updates: Vec::new(),
+        };
+        let mut transform_updates = reserved(count)?;
+        transform_updates.resize(count, None::<(usize, bool, bool)>);
+        for &slot in self.hierarchy.parent_first() {
+            checkpoint(cancel)?;
+            let source = sources[slot];
+            let tracks = &self.object_timelines[slot];
+            let parent = self.hierarchy.parent(slot);
+            let parent_update = parent.and_then(|slot| transform_updates[slot]);
+            let time_transform = tracks.transforms.iter().any(Option::is_some)
+                || tracks.visibility.is_some()
+                || parent_update.is_some_and(|(_, time, _)| time);
+            let property_transform = source.property_visibility
+                || parent_update.is_some_and(|(_, _, property)| property);
+            let time_dependent = time_transform || tracks.alpha.is_some() || source.external_clock;
+            if !time_dependent && !property_transform {
+                continue;
+            }
+
+            let index = plan.objects.len();
+            if time_transform || property_transform {
+                transform_updates[slot] = Some((index, time_transform, property_transform));
+            }
+            let parent = parent.map(|slot| match parent_update {
+                Some((index, _, _)) => UpdateParent::Evaluated(index),
+                None => UpdateParent::Fixed(initial.objects()[slot].transform),
+            });
+            let time_index = if time_dependent {
+                let time_index = plan.time_updates.len();
+                plan.time_updates
+                    .try_reserve(1)
+                    .map_err(|_| FrameEvaluationError::Allocation)?;
+                plan.time_updates.push(index);
+                Some(time_index)
+            } else {
+                None
+            };
+            plan.objects
+                .try_reserve(1)
+                .map_err(|_| FrameEvaluationError::Allocation)?;
+            plan.objects.push(ObjectUpdate {
+                slot,
+                parent,
+                time_index,
+                property_transform: initial.objects()[slot].transform,
+                sample_pose: source.external_clock && self.puppet_slots[slot].is_some(),
+            });
+        }
+        Ok((initial, plan))
+    }
+
     pub fn evaluate(
         &self,
         snapshot: FrameSnapshot<'_>,
@@ -654,58 +848,8 @@ impl<'a> SceneFrameEvaluator<'a> {
         let mut locals = reserved(layout.len())?;
         for (slot, (object, layout)) in snapshot.objects.iter().zip(layout).enumerate() {
             checkpoint(cancel)?;
-            if object.layers.len() != layout.layer_additive().len() {
-                return Err(FrameEvaluationError::LayerCount {
-                    slot,
-                    expected: layout.layer_additive().len(),
-                    actual: object.layers.len(),
-                });
-            }
-            for (layer, value) in object.layers.iter().enumerate() {
-                checkpoint(cancel)?;
-                if !value.rate.is_finite() || !value.blend.is_finite() {
-                    return Err(FrameEvaluationError::NonFiniteLayer { slot, layer });
-                }
-            }
-            let mut local = object.local;
-            let input = object.object_tracks;
-            let tracks = &self.object_timelines[slot];
-            for ((track, value), (clock, written)) in tracks
-                .transforms
-                .iter()
-                .zip([&mut local.origin, &mut local.scale, &mut local.angles])
-                .zip([
-                    (object.origin_timeline_time, object.script_wrote_origin),
-                    (input.scale_time, input.script_wrote_scale),
-                    (input.angles_time, input.script_wrote_angles),
-                ])
-            {
-                let Some(timeline) = track.as_ref().filter(|_| !written) else {
-                    continue;
-                };
-                let Some(channels) = sample_track(&timeline.timeline, clock, snapshot.time)
-                    .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
-                else {
-                    continue;
-                };
-                for (index, channel) in channels.into_iter().take(3).enumerate() {
-                    // Native may have applied a write from another script in this frame.
-                    if let Some(sample) =
-                        channel.filter(|_| value[index] == timeline.authored[index])
-                    {
-                        value[index] = sample as f32;
-                    }
-                }
-            }
-            if let Some(track) = &tracks.visibility
-                && !input.script_wrote_visible
-                && local.visible == track.0
-                && let Some(channels) = sample_track(&track.1, input.visibility_time, snapshot.time)
-                    .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
-                && let Some(visible) = channels[0]
-            {
-                local.visible = visible >= 0.5;
-            }
+            Self::validate_object_layers(slot, object, layout, cancel)?;
+            let local = self.sample_local(slot, object, snapshot.time)?;
             locals.push(local);
         }
         let transforms = self
@@ -715,9 +859,8 @@ impl<'a> SceneFrameEvaluator<'a> {
         let mut objects = reserved(layout.len())?;
         let mut camera_zoom = 1.0;
         let mut camera_slot = None;
-        for (slot, (((layout, puppet), input), transform)) in layout
+        for (slot, ((layout, input), transform)) in layout
             .iter()
-            .zip(&self.puppet_slots)
             .zip(snapshot.objects)
             .zip(transforms)
             .enumerate()
@@ -745,42 +888,8 @@ impl<'a> SceneFrameEvaluator<'a> {
                     1.0
                 };
             }
-            let mut alpha = track_input.alpha;
-            if let Some(track) = &self.object_timelines[slot].alpha
-                && !track_input.script_wrote_alpha
-                && alpha == track.0
-                && let Some(channels) =
-                    sample_track(&track.1, track_input.alpha_time, snapshot.time)
-                        .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
-                && let Some(value) = channels[0]
-            {
-                alpha = value as f32;
-            }
-            let puppet_positions = if let Some(index) = *puppet {
-                let mut layers = reserved(input.layers.len())?;
-                for (value, &additive) in input.layers.iter().zip(layout.layer_additive()) {
-                    checkpoint(cancel)?;
-                    layers.push(PuppetLayer {
-                        animation_id: value.animation_id,
-                        rate: value.rate,
-                        blend: value.blend,
-                        visible: value.visible,
-                        additive,
-                    });
-                }
-                Some(
-                    self.puppets[index]
-                        .evaluate_with_clip_times(
-                            &layers,
-                            input.layers.iter().map(|layer| layer.clip_time),
-                            snapshot.time,
-                            cancel,
-                        )
-                        .map_err(|cause| FrameEvaluationError::Puppet { slot, cause })?,
-                )
-            } else {
-                None
-            };
+            let alpha = self.sample_alpha(slot, track_input, snapshot.time)?;
+            let puppet_positions = self.sample_puppet(slot, input, snapshot.time, cancel)?;
             objects.push(FrameObjectOutput {
                 slot,
                 id: layout.id,
@@ -815,6 +924,132 @@ impl<'a> SceneFrameEvaluator<'a> {
             camera.orientation(),
             camera_slot.is_some(),
         ))
+    }
+
+    fn validate_object_layers(
+        slot: usize,
+        object: &FrameObjectInput<'_>,
+        layout: &ObjectLayout,
+        cancel: &AtomicBool,
+    ) -> Result<(), FrameEvaluationError> {
+        if object.layers.len() != layout.layer_additive().len() {
+            return Err(FrameEvaluationError::LayerCount {
+                slot,
+                expected: layout.layer_additive().len(),
+                actual: object.layers.len(),
+            });
+        }
+        for (layer, value) in object.layers.iter().enumerate() {
+            checkpoint(cancel)?;
+            if !value.rate.is_finite() || !value.blend.is_finite() {
+                return Err(FrameEvaluationError::NonFiniteLayer { slot, layer });
+            }
+        }
+        Ok(())
+    }
+
+    fn sample_local(
+        &self,
+        slot: usize,
+        object: &FrameObjectInput<'_>,
+        time: f32,
+    ) -> Result<LocalObjectSnapshot, FrameEvaluationError> {
+        let mut local = object.local;
+        let input = object.object_tracks;
+        let tracks = &self.object_timelines[slot];
+        for ((track, value), (clock, written)) in tracks
+            .transforms
+            .iter()
+            .zip([&mut local.origin, &mut local.scale, &mut local.angles])
+            .zip([
+                (object.origin_timeline_time, object.script_wrote_origin),
+                (input.scale_time, input.script_wrote_scale),
+                (input.angles_time, input.script_wrote_angles),
+            ])
+        {
+            let Some(timeline) = track.as_ref().filter(|_| !written) else {
+                continue;
+            };
+            let Some(channels) = sample_track(&timeline.timeline, clock, time)
+                .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
+            else {
+                continue;
+            };
+            for (index, channel) in channels.into_iter().take(3).enumerate() {
+                // Native may have applied a write from another script in this frame.
+                if let Some(sample) = channel.filter(|_| value[index] == timeline.authored[index]) {
+                    value[index] = sample as f32;
+                }
+            }
+        }
+        if let Some(track) = &tracks.visibility
+            && !input.script_wrote_visible
+            && local.visible == track.0
+            && let Some(channels) = sample_track(&track.1, input.visibility_time, time)
+                .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
+            && let Some(visible) = channels[0]
+        {
+            local.visible = visible >= 0.5;
+        }
+        Ok(local)
+    }
+
+    fn sample_alpha(
+        &self,
+        slot: usize,
+        input: ObjectTrackInput,
+        time: f32,
+    ) -> Result<f32, FrameEvaluationError> {
+        let mut alpha = input.alpha;
+        if let Some(track) = &self.object_timelines[slot].alpha
+            && !input.script_wrote_alpha
+            && alpha == track.0
+            && let Some(channels) = sample_track(&track.1, input.alpha_time, time)
+                .map_err(|cause| FrameEvaluationError::Timeline { slot, cause })?
+            && let Some(value) = channels[0]
+        {
+            alpha = value as f32;
+        }
+        Ok(alpha)
+    }
+
+    fn sample_puppet(
+        &self,
+        slot: usize,
+        input: &FrameObjectInput<'_>,
+        time: f32,
+        cancel: &AtomicBool,
+    ) -> Result<Option<PuppetPositions>, FrameEvaluationError> {
+        let puppet_positions = if let Some(index) = self.puppet_slots[slot] {
+            let mut layers = reserved(input.layers.len())?;
+            for (value, &additive) in input
+                .layers
+                .iter()
+                .zip(self.assets.objects()[slot].layer_additive())
+            {
+                checkpoint(cancel)?;
+                layers.push(PuppetLayer {
+                    animation_id: value.animation_id,
+                    rate: value.rate,
+                    blend: value.blend,
+                    visible: value.visible,
+                    additive,
+                });
+            }
+            Some(
+                self.puppets[index]
+                    .evaluate_with_clip_times(
+                        &layers,
+                        input.layers.iter().map(|layer| layer.clip_time),
+                        time,
+                        cancel,
+                    )
+                    .map_err(|cause| FrameEvaluationError::Puppet { slot, cause })?,
+            )
+        } else {
+            None
+        };
+        Ok(puppet_positions)
     }
 }
 

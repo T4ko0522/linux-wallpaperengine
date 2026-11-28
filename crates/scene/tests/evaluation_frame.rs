@@ -8,7 +8,8 @@ use std::{
 use wallpaperengine_scene::{
     evaluation::{
         FrameEvaluationLimits, FrameKey, FrameObjectInput, FrameSnapshot, HierarchyLimits,
-        LocalObjectSnapshot, ObjectTrackInput, PuppetLimits, SceneFrameEvaluator, SceneIdentity,
+        LocalObjectSnapshot, ObjectTrackInput, ObjectUpdateSources, PuppetLimits,
+        SceneFrameEvaluator, SceneIdentity,
     },
     input::{
         AssetName, InputLimits, MdlLimits, ReadBudget, ResolveLimits, SceneAssetGraph,
@@ -1303,6 +1304,141 @@ fn loop_pose_restarts_at_the_same_rounded_time_as_the_event_clock() {
         assert!(x_at(f32::from_bits(cue.to_bits() - 1)) > 89.0);
         assert_eq!(x_at(cue), 10.0);
         assert!(x_at(f32::from_bits(cue.to_bits() + 1)) < 11.0);
+    }
+}
+
+#[test]
+fn object_updates_follow_animated_ancestors_and_visibility_properties() {
+    let fixture = Fixture::new(json!([
+        {"id": 1, "parent": 2},
+        {"id": 2, "parent": 3, "origin": {
+            "value": "10 0 0",
+            "animation": {
+                "c0": [{"frame": 0, "value": 10}, {"frame": 30, "value": 30}],
+                "options": {"fps": 30, "length": 30, "mode": "single"}
+            }
+        }},
+        {"id": 3, "parent": 7},
+        {"id": 4, "parent": 3},
+        {"id": 5, "parent": 6},
+        {"id": 6},
+        {"id": 7}
+    ]));
+    let graph = fixture.graph();
+    let cancel = AtomicBool::new(false);
+    let evaluator = SceneFrameEvaluator::compile(&graph, identity(), limits(), &cancel).unwrap();
+    let mut objects = [1.0, 10.0, 100.0, 4.0, 5.0, 6.0, 7.0].map(|x| FrameObjectInput {
+        origin_timeline_time: None,
+        script_wrote_origin: false,
+        object_tracks: Default::default(),
+        local: local(x, true),
+        layers: &[],
+    });
+    let key = FrameKey {
+        scene: identity(),
+        frame_id: 0,
+        revision: 0,
+    };
+    let mut sources = [ObjectUpdateSources::default(); 7];
+    sources[2].property_visibility = true;
+    let (_, mut updates) = evaluator
+        .prepare_object_updates(
+            FrameSnapshot {
+                key,
+                time: 0.0,
+                objects: &objects,
+            },
+            &sources,
+            &cancel,
+        )
+        .unwrap();
+
+    for (time, visibility_changed, expected_slots) in [
+        (0.5, false, &[0, 1][..]),
+        (0.5, true, &[0, 1, 2, 3]),
+        (2.0, false, &[0, 1]),
+        (0.0, false, &[0, 1]),
+        (0.0, true, &[0, 1, 2, 3]),
+    ] {
+        if visibility_changed {
+            objects[2].local.visible = !objects[2].local.visible;
+        }
+        let expected = evaluator
+            .evaluate(
+                FrameSnapshot {
+                    key,
+                    time,
+                    objects: &objects,
+                },
+                &cancel,
+            )
+            .unwrap();
+        let actual = updates
+            .evaluate(
+                &evaluator,
+                time,
+                visibility_changed,
+                |slot| objects[slot],
+                &cancel,
+            )
+            .unwrap();
+        let mut slots: Vec<_> = actual.iter().map(|object| object.slot()).collect();
+        slots.sort_unstable();
+        assert_eq!(slots, expected_slots);
+        for object in actual {
+            let reference = &expected.objects()[object.slot()];
+            assert_eq!(object.transform(), reference.transform());
+            assert_eq!(object.alpha(), reference.alpha());
+        }
+    }
+}
+
+#[test]
+fn alpha_updates_do_not_extend_to_children() {
+    let fixture = Fixture::new(json!([
+        {"id": 1, "text": "Parent", "alpha": {
+            "value": 1.0,
+            "animation": {
+                "c0": [{"frame": 0, "value": 1}, {"frame": 30, "value": 0}],
+                "options": {"fps": 30, "length": 30, "mode": "single"}
+            }
+        }},
+        {"id": 2, "parent": 1}
+    ]));
+    let graph = fixture.graph();
+    let cancel = AtomicBool::new(false);
+    let evaluator = SceneFrameEvaluator::compile(&graph, identity(), limits(), &cancel).unwrap();
+    let objects = [FrameObjectInput {
+        origin_timeline_time: None,
+        script_wrote_origin: false,
+        object_tracks: Default::default(),
+        local: local(0.0, true),
+        layers: &[],
+    }; 2];
+    let (_, mut updates) = evaluator
+        .prepare_object_updates(
+            FrameSnapshot {
+                key: FrameKey {
+                    scene: identity(),
+                    frame_id: 0,
+                    revision: 0,
+                },
+                time: 0.0,
+                objects: &objects,
+            },
+            &[ObjectUpdateSources::default(); 2],
+            &cancel,
+        )
+        .unwrap();
+    for (time, alpha) in [(0.5, 0.5), (2.0, 0.0), (0.0, 1.0)] {
+        let actual = updates
+            .evaluate(&evaluator, time, false, |slot| objects[slot], &cancel)
+            .unwrap();
+        let [object] = actual.as_slice() else {
+            panic!("only the Text object's alpha should change");
+        };
+        assert_eq!(object.slot(), 0);
+        assert_eq!(object.alpha(), alpha);
     }
 }
 

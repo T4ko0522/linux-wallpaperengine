@@ -29,8 +29,8 @@ mod camera_path;
 mod scene_frame;
 pub use scene_frame::{
     AnimationLayerSnapshot, EvaluatedFrame, FrameEvaluationError, FrameEvaluationLimits, FrameKey,
-    FrameObjectInput, FrameObjectOutput, FrameSnapshot, ObjectTrackInput, SceneFrameEvaluator,
-    SceneIdentity,
+    FrameObjectInput, FrameObjectOutput, FrameSnapshot, ObjectTrackInput, ObjectUpdatePlan,
+    ObjectUpdateSources, SceneFrameEvaluator, SceneIdentity,
 };
 
 mod texture;
