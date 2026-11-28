@@ -64,6 +64,10 @@ impl Budget {
         self.usage().used
     }
 
+    pub fn shares_ledger(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     pub fn reserve(&self, bytes: usize) -> Result<Reservation, BudgetError> {
         let mut usage = self.usage();
         usage.used = usage
@@ -123,7 +127,7 @@ impl Reservation {
 
     /// Whether this reservation charges the same ledger as `budget`.
     pub fn belongs_to(&self, budget: &Budget) -> bool {
-        Arc::ptr_eq(&self.budget.0, &budget.0)
+        self.budget.shares_ledger(budget)
     }
 }
 

@@ -291,7 +291,39 @@ impl PreparedPasses {
                 blending: BlendingMode::Normal,
             });
         }
+        if prepared.layers.len() >= 2 && (plan.passes.len() > 1 || geometry.skinned) {
+            compact_scratch_targets(&mut prepared.passes, &mut prepared.layers);
+        }
         Ok(Some(prepared))
+    }
+}
+
+fn compact_scratch_targets(passes: &mut [Pass], layers: &mut Vec<BufferSize>) {
+    // Enabling every pass gives the largest possible number of intermediate
+    // unnamed writes. A disabled pass cannot introduce another scratch write.
+    let mut scratch_count = 0;
+    for route in route_passes(passes.iter(), |_| true) {
+        let Ok(route) = route else {
+            return;
+        };
+        if let Some(PassTarget::Layer(index @ 0..=1)) = route.target {
+            scratch_count = scratch_count.max(index + 1);
+        }
+    }
+    let removed = 2 - scratch_count;
+    if removed == 0 {
+        return;
+    }
+    layers.drain(scratch_count..2);
+    for pass in passes {
+        if let Some(PassTarget::Layer(index)) = &mut pass.target {
+            *index -= removed;
+        }
+        for input in pass.inputs.iter_mut().flatten() {
+            if let TextureInput::Layer(index) = input {
+                *index -= removed;
+            }
+        }
     }
 }
 
@@ -638,6 +670,136 @@ void main() { gl_FragColor = texture(g_Texture0, v_TexCoord); }";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn two_pass_image_needs_one_scratch_target() {
+        let mut inputs = [None; TEXTURE_UNITS];
+        inputs[0] = Some(TextureInput::Current);
+        let mut passes = vec![
+            Pass {
+                target: None,
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            },
+            Pass {
+                target: None,
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            },
+        ];
+        let extent = BufferSize::new((1920, 1080), 1).unwrap();
+        let mut layers = vec![extent, extent];
+        compact_scratch_targets(&mut passes, &mut layers);
+        assert_eq!(layers.len(), 1);
+        let routes = route_passes(passes.iter(), |_| true)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(matches!(routes[0].target, Some(PassTarget::Layer(0))));
+        assert!(matches!(routes[1].inputs[0], Some(TextureInput::Layer(0))));
+    }
+
+    #[test]
+    fn scratch_compaction_preserves_named_targets_and_visibility_changes() {
+        let mut current = [None; TEXTURE_UNITS];
+        current[0] = Some(TextureInput::Current);
+        let mut named = [None; TEXTURE_UNITS];
+        named[0] = Some(TextureInput::Layer(2));
+        let mut passes = vec![
+            Pass {
+                target: Some(PassTarget::Layer(2)),
+                enabled_by: Some(VisibilityBinding::Property(0)),
+                inputs: current,
+                blending: BlendingMode::Normal,
+            },
+            Pass {
+                target: None,
+                enabled_by: None,
+                inputs: named,
+                blending: BlendingMode::Normal,
+            },
+        ];
+        let extent = BufferSize::new((100, 100), 1).unwrap();
+        let mut layers = vec![extent, extent, extent];
+        compact_scratch_targets(&mut passes, &mut layers);
+        assert_eq!(layers.len(), 1);
+        assert!(matches!(passes[0].target, Some(PassTarget::Layer(0))));
+        assert!(matches!(passes[1].inputs[0], Some(TextureInput::Layer(0))));
+        for visible in [false, true] {
+            assert!(route_passes(passes.iter(), |_| visible).all(|route| route.is_ok()));
+        }
+    }
+
+    #[test]
+    fn conditional_third_pass_retains_both_scratch_targets() {
+        let mut inputs = [None; TEXTURE_UNITS];
+        inputs[0] = Some(TextureInput::Current);
+        let mut passes = vec![
+            Pass {
+                target: None,
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            },
+            Pass {
+                target: None,
+                enabled_by: Some(VisibilityBinding::Property(0)),
+                inputs,
+                blending: BlendingMode::Normal,
+            },
+            Pass {
+                target: None,
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            },
+        ];
+        let extent = BufferSize::new((100, 100), 1).unwrap();
+        let mut layers = vec![extent, extent];
+        compact_scratch_targets(&mut passes, &mut layers);
+        assert_eq!(layers.len(), 2);
+        for visible in [false, true] {
+            assert!(route_passes(passes.iter(), |_| visible).all(|route| route.is_ok()));
+        }
+    }
+
+    #[test]
+    fn scratch_and_named_target_keep_distinct_indices_after_compaction() {
+        let mut inputs = [None; TEXTURE_UNITS];
+        inputs[0] = Some(TextureInput::Current);
+        let mut passes = vec![
+            Pass {
+                target: None,
+                enabled_by: Some(VisibilityBinding::Property(0)),
+                inputs,
+                blending: BlendingMode::Normal,
+            },
+            Pass {
+                target: Some(PassTarget::Layer(2)),
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            },
+            Pass {
+                target: None,
+                enabled_by: None,
+                inputs,
+                blending: BlendingMode::Normal,
+            },
+        ];
+        let extent = BufferSize::new((100, 100), 1).unwrap();
+        let mut layers = vec![extent, extent, extent];
+        compact_scratch_targets(&mut passes, &mut layers);
+        assert_eq!(layers.len(), 2);
+        let routes = route_passes(passes.iter(), |_| true)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert!(matches!(routes[0].target, Some(PassTarget::Layer(0))));
+        assert!(matches!(routes[1].target, Some(PassTarget::Layer(1))));
+        assert!(matches!(routes[2].inputs[0], Some(TextureInput::Layer(1))));
+        assert!(route_passes(passes.iter(), |_| false).all(|route| route.is_ok()));
+    }
 
     #[test]
     fn scene_output_can_be_copied_through_a_local_framebuffer() {

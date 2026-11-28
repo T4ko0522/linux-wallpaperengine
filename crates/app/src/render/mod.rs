@@ -16,6 +16,7 @@ mod rust_scene;
 mod scene_audio;
 mod scene_evaluation;
 mod scene_geometry;
+mod scene_tex_cache;
 mod text_raster;
 
 mod presentation_trace;

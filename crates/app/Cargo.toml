@@ -12,6 +12,7 @@ glow = "=0.16.0"
 image-webp = "=0.2.4"
 serde.workspace = true
 serde_json.workspace = true
+sha2 = "0.10"
 wallpaperengine-protocol = { path = "../protocol" }
 wallpaperengine-runtime = { path = "../runtime" }
 libc.workspace = true

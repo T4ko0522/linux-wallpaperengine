@@ -11,6 +11,7 @@ use super::{
         IDENTITY, LayerGeometry, OUTPUT_QUAD, copy_projection, image_alignment, layer_geometry,
         puppet_projection, quad,
     },
+    scene_tex_cache::{SceneTextureCache, SceneTextureKey, SceneTextureLease},
     text_raster::{self, GlyphBitmap},
 };
 use glam::Vec3;
@@ -123,7 +124,7 @@ pub(super) struct PreparedRustScene {
     properties: Vec<(String, bool)>,
     effect_timelines: Vec<EffectVisibility>,
     layers: Vec<BufferSize>,
-    mipmaps: Vec<TexMipmap>,
+    mipmaps: Vec<(TexMipmap, SceneTextureKey)>,
     glyphs: Vec<GlyphBitmap>,
     color: [f32; 4],
     canvas: BufferSize,
@@ -852,7 +853,7 @@ impl PreparedRustScene {
         let mipmaps = assets
             .into_iter()
             .map(|name| {
-                textures
+                let mipmap = textures
                     .textures
                     .remove(&name)
                     .unwrap()
@@ -860,9 +861,15 @@ impl PreparedRustScene {
                     .pop()
                     .unwrap()
                     .pop()
-                    .unwrap()
+                    .unwrap();
+                let pixels = (
+                    i32::try_from(mipmap.width).map_err(io::Error::other)?,
+                    i32::try_from(mipmap.height).map_err(io::Error::other)?,
+                );
+                let key = SceneTextureKey::new(pixels, &mipmap.data);
+                Ok((mipmap, key))
             })
-            .collect();
+            .collect::<io::Result<Vec<_>>>()?;
         let time_dependent = animated || !effect_timelines.is_empty();
         let frame_inputs =
             (time_dependent || !visibility_properties.is_empty()).then_some(ImageFrameInputs {
@@ -1045,6 +1052,34 @@ struct LocalPassCache {
     valid: bool,
 }
 
+enum SceneTexture {
+    Shared(SceneTextureLease),
+    Glyph(compositor::Texture),
+}
+
+impl SceneTexture {
+    fn texture(&self) -> &compositor::Texture {
+        match self {
+            Self::Shared(lease) => lease.texture(),
+            Self::Glyph(texture) => texture,
+        }
+    }
+
+    fn release(self, proof: &RenderContext<'_>) {
+        match self {
+            Self::Shared(lease) => lease.release(proof),
+            Self::Glyph(texture) => texture.release(proof),
+        }
+    }
+
+    fn abandon(self) {
+        match self {
+            Self::Shared(lease) => lease.abandon(),
+            Self::Glyph(texture) => texture.abandon(),
+        }
+    }
+}
+
 pub(super) struct RustScene {
     binding: RenderBinding,
     _leases: Vec<ProgramLease>,
@@ -1056,7 +1091,7 @@ pub(super) struct RustScene {
     output_sampler: NativeUniformLocation,
     color: [f32; 4],
     vertices: Option<(NativeVertexArray, NativeBuffer)>,
-    textures: Vec<compositor::Texture>,
+    textures: Vec<SceneTexture>,
     layers: Vec<compositor::Target>,
     canvas: Option<compositor::Target>,
     _geometry: Reservation,
@@ -1068,6 +1103,7 @@ impl RustScene {
         proof: &RenderContext<'_>,
         prepared: PreparedRustScene,
         leases: Vec<ProgramLease>,
+        texture_cache: &mut SceneTextureCache,
         gpu: &Budget,
     ) -> Result<Self> {
         let binding = proof.binding();
@@ -1215,22 +1251,20 @@ impl RustScene {
                     layer.puppet = Some(DrawPuppet::new(proof, puppet, gpu)?);
                 }
             }
-            let tex_count = prepared.mipmaps.len();
-            for mip in prepared.mipmaps {
-                image.textures.push(compositor::Texture::image_rgba(
-                    proof,
-                    (i32::try_from(mip.width)?, i32::try_from(mip.height)?),
-                    &mip.data,
-                    gpu,
-                )?);
+            for (mip, key) in prepared.mipmaps {
+                image.textures.push(SceneTexture::Shared(
+                    texture_cache.acquire(proof, key, &mip.data, gpu)?,
+                ));
             }
             for glyph in prepared.glyphs {
-                image.textures.push(compositor::Texture::glyph_mask(
-                    proof,
-                    (glyph.width, glyph.height),
-                    &glyph.pixels,
-                    gpu,
-                )?);
+                image
+                    .textures
+                    .push(SceneTexture::Glyph(compositor::Texture::glyph_mask(
+                        proof,
+                        (glyph.width, glyph.height),
+                        &glyph.pixels,
+                        gpu,
+                    )?));
             }
             for size in prepared.layers {
                 image
@@ -1246,18 +1280,6 @@ impl RustScene {
             .any(|extension| gl.supported_extensions().contains(*extension));
             unsafe {
                 gl.active_texture(glow::TEXTURE0);
-                for texture in &image.textures[..tex_count] {
-                    gl.bind_texture(glow::TEXTURE_2D, texture.name());
-                    if anisotropy {
-                        gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY, 8.0);
-                    }
-                    gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, 0);
-                    gl.tex_parameter_i32(
-                        glow::TEXTURE_2D,
-                        glow::TEXTURE_MIN_FILTER,
-                        glow::LINEAR_MIPMAP_LINEAR as i32,
-                    );
-                }
                 for target in image.layers.iter().chain(image.canvas.iter()) {
                     gl.bind_texture(glow::TEXTURE_2D, target.texture().name());
                     if anisotropy {
@@ -1541,7 +1563,9 @@ impl RustScene {
                         }
                     }
                     let texture_for = |input| match input {
-                        TextureInput::Asset(index) => &self.textures[image.assets[index]],
+                        TextureInput::Asset(index) => {
+                            self.textures[image.assets[index]].texture()
+                        }
                         TextureInput::Layer(index) => {
                             self.layers[image.layer_start + index].texture()
                         }

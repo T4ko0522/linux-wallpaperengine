@@ -747,6 +747,7 @@ pub struct SceneHost {
 }
 struct SceneCollection {
     scenes: Vec<OwnedScene>,
+    scene_textures: super::scene_tex_cache::SceneTextureCache,
     slots: std::collections::BTreeMap<wallpaperengine_runtime::session::SessionId, WallpaperSlot>,
     compositor: Option<super::compositor::Compositor>,
     window_buffers: std::collections::BTreeMap<SessionId, (Extent, FrameWriter)>,
@@ -1002,6 +1003,7 @@ impl SceneCollection {
     fn new(scenes: Vec<OwnedScene>) -> Self {
         Self {
             scenes,
+            scene_textures: Default::default(),
             slots: Default::default(),
             compositor: None,
             window_buffers: Default::default(),
@@ -1777,7 +1779,13 @@ impl SceneHost {
             let context_lost = |error: &(dyn std::error::Error + Send + Sync + 'static)| {
                 error.is::<wallpaperengine_platform::wayland::ContextLost>()
             };
-            let mut image = match super::rust_scene::RustScene::new(&proof, prepared, leases, gpu) {
+            let mut image = match super::rust_scene::RustScene::new(
+                &proof,
+                prepared,
+                leases,
+                &mut collection.scene_textures,
+                gpu,
+            ) {
                 Ok(image) => image,
                 Err(error) => {
                     if context_lost(error.as_ref()) {

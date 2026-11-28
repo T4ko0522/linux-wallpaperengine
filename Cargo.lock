@@ -6006,6 +6006,7 @@ dependencies = [
  "pkg-config",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "wallpaperengine-legacy-scene",
  "wallpaperengine-media",
  "wallpaperengine-platform",
