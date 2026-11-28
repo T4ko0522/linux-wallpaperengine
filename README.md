@@ -1,0 +1,70 @@
+# Linux Wallpaper Engine
+
+[日本語](README.ja.md)
+
+This project is a fork of [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine).
+
+Play Wallpaper Engine Scene, Video, and Web wallpapers on Linux. Browse and preview Steam Workshop or local wallpapers in the GUI, or control playback from the CLI.
+
+## 📦 System requirements
+
+- Desktop playback requires a Wayland compositor with layer-shell support.
+- Playback in a standalone window requires Xwayland.
+
+## ❄️ Nix binary cache
+
+The flake exposes `rust-app` for `x86_64-linux` and `aarch64-linux`. It requires Nix 2.27 or later.
+
+Prebuilt binaries are available from `https://nix.t4ko.pet`. Add the cache and its public key to `nix.conf`.
+
+```ini
+extra-substituters = https://nix.t4ko.pet
+extra-trusted-public-keys = nix.t4ko.pet-1:0eRO18L1/5diWYWboKKPTejQGhGCHNITwELiUaX7Kps=
+```
+
+## 🚀 Getting started
+
+### Get wallpapers
+
+Download wallpapers from the Steam Workshop or use a local wallpaper folder containing `project.json`. Some Scene wallpapers also need the `assets` directory from the Steam installation of Wallpaper Engine.
+
+### Use the GUI
+
+1. Launch `wallpaperengine-gui` and select a wallpaper from the library. For a local wallpaper, choose **Open folder**.
+2. Check the preview, select a display, and click **Apply wallpaper**.
+
+To restore your wallpapers when you sign in, enable **Start at login** in the GUI. If your desktop does not load the package's XDG Autostart entry, configure your session to run `wallpaperengine-app --autostart` at login.
+
+## 🧰 CLI usage
+
+### Examples
+
+Apply a downloaded Workshop wallpaper to one display. Replace `DP-1` and `1234567890` with your display name and Workshop ID.
+
+```sh
+wallpaperengine-app --screen-root DP-1 --bg 1234567890
+```
+
+Span two displays with a wallpaper from a local folder.
+
+```sh
+wallpaperengine-app --screen-span DP-1,HDMI-A-1 --bg /path/to/wallpaper
+```
+
+### Common options
+
+| Option | Description |
+| --- | --- |
+| `--screen-root OUTPUT` | Play a wallpaper on one display. |
+| `--screen-span OUTPUT,OUTPUT,...` | Span one wallpaper across multiple displays. |
+| `--bg ID_OR_PATH` | Select a downloaded Workshop item or a local wallpaper folder. |
+| `--window XxYxWIDTHxHEIGHT` | Play in a standalone Xwayland window. |
+| `--fps FPS` | Limit the frame rate to 1–60 FPS. The default is 30. |
+| `--silent` | Mute wallpaper audio. |
+| `--status` | Show the current playback status. |
+
+Run `wallpaperengine-app --help` to see more options.
+
+## 🛠️ Development
+
+See the [development guide](docs/DEVELOPMENT.md) (in Japanese) for build and test instructions. The project is licensed under [GPL-3.0-only](LICENSE).
