@@ -3,6 +3,7 @@
 #include "dma_paint.h"
 #include "environment.h"
 #include "image_pool.h"
+#include "include/base/cef_compiler_specific.h"
 #include "include/cef_app.h"
 #include "include/cef_audio_handler.h"
 #include "include/cef_browser.h"
@@ -773,7 +774,9 @@ int worker (int argc, char** argv) {
     return 0;
 }
 }
-int main (int argc, char** argv) {
+// CefExecuteProcess returns after Chromium replaces the zygote's stack guard.
+// Its callers must not compare that new guard with a pre-fork stack canary.
+NO_STACK_PROTECTOR int main (int argc, char** argv) {
     try {
 	for (int i = 1; i < argc; ++i) {
 	    if (std::string_view (argv[i]).starts_with ("--type=")) {
