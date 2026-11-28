@@ -82,6 +82,9 @@ impl State {
     fn release_last(&mut self, key: Key, bytes: usize) {
         if bytes > self.unused_limit || self.unused_limit == 0 {
             self.entries.remove(&key);
+            if self.unused_limit == 0 && self.entries.is_empty() {
+                self.entries.shrink_to_fit();
+            }
             return;
         }
         self.evict_until(self.unused_limit - bytes);
@@ -160,8 +163,15 @@ impl Cache {
 
     pub(crate) fn set_limit(&self, limit: usize) {
         let mut state = self.inner.state();
-        state.unused_limit = limit;
-        state.evict_until(limit);
+        let previous = std::mem::replace(&mut state.unused_limit, limit);
+        if limit < previous {
+            state.evict_until(limit);
+            // Removing entries does not return the map's backing allocation.
+            state.entries.shrink_to_fit();
+            if state.unused.is_empty() {
+                state.unused.clear();
+            }
+        }
     }
 
     pub(crate) fn unused_bytes(&self) -> usize {
@@ -285,6 +295,25 @@ mod tests {
         drop(live);
         assert_eq!(budget.used(), 0);
         assert!(cache.get("a").unwrap().is_none());
+    }
+
+    #[test]
+    fn disabling_cache_returns_the_storage_for_evicted_entries() {
+        let budget = Budget::default();
+        let cache = Cache::new(budget.clone(), 1024 * 1024);
+        let live = add(&cache, &budget, "live");
+        for i in 0..4096 {
+            drop(add(&cache, &budget, &format!("entry-{i}")));
+        }
+
+        cache.set_limit(0);
+        assert_eq!(cache.unused_bytes(), 0);
+        assert_eq!(&*live, "body");
+        assert!(cache.inner.state().entries.capacity() <= 8);
+
+        drop(live);
+        assert_eq!(budget.used(), 0);
+        assert_eq!(cache.inner.state().entries.capacity(), 0);
     }
 
     #[test]
