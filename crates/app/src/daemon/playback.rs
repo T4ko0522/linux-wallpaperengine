@@ -1,5 +1,5 @@
 //! Product desktop playback activation. Settings metadata precedes any render owner.
-use super::execution::SettingsRead;
+use super::execution::{SettingsRead, store_code};
 use super::playback_capture::{self, Capture, CaptureEvent, CaptureJob};
 use super::playback_preview::{self, ActivePreview, PreviewEvent, PreviewJob, Previews};
 use super::playback_window::{ActiveWindow, WindowEvent, WindowJob};
@@ -8,7 +8,7 @@ use super::threaded_backend::{
 };
 use super::{Backend, BackendCommand, BackendEvent, Clock, Execution, SettingsExecution};
 use crate::render::scene_backend::{
-    ActivityWait, SceneBackend, SceneCatalog, SharedSceneHost,
+    ActivityWait, SceneBackend, SceneCatalog, SharedSceneHost, SurfaceHandoff,
     av_trace::{self, AvTrace},
 };
 use std::{
@@ -190,6 +190,43 @@ struct Group {
 struct Reassignment {
     request: RequestKey,
     locked_outputs: BTreeSet<OutputId>,
+    handoff: Arc<SurfaceHandoff>,
+    stopped: bool,
+}
+
+struct ReassignmentStop {
+    key: RequestKey,
+    requested: BTreeSet<OutputId>,
+    locked: BTreeSet<OutputId>,
+    token: Option<CompletionToken>,
+    retry: Option<ReassignmentStopSave>,
+    stage: StopStage,
+}
+
+#[derive(Clone)]
+struct ReassignmentStopSave {
+    key: RequestKey,
+    accepted: Arc<settings::AcceptedChange>,
+}
+
+type StopReservation = Result<settings::AcceptedChange, ErrorCode>;
+type StopSave = Result<settings::Snapshot, settings::PersistFailure>;
+
+enum StopStage {
+    Waiting,
+    Reserving(std::thread::JoinHandle<StopReservation>),
+    Releasing(Box<StopReservation>),
+    Saving(ReassignmentStopSave, std::thread::JoinHandle<StopSave>),
+}
+
+fn reassignment_stop_error(code: ErrorCode, effect: FailureEffect) -> TerminalOutcome {
+    TerminalOutcome::Failed {
+        error: ProtocolError {
+            code,
+            message: "could not complete stop during output reassignment".into(),
+        },
+        effect,
+    }
 }
 
 /// Configuration-directory selection does not inspect playback or display devices.
@@ -215,6 +252,8 @@ pub struct Playback {
     snapshot: settings::Snapshot,
     groups: Vec<Group>,
     retired: Vec<Group>,
+    reassignment_stops: VecDeque<ReassignmentStop>,
+    reassignment_stop_saves: VecDeque<ReassignmentStopSave>,
     renderer: Option<RenderOwner>,
     capture_key: Option<RequestKey>,
     capture: Option<CaptureWork>,
@@ -273,6 +312,8 @@ impl Playback {
             snapshot,
             groups: Vec::new(),
             retired: Vec::new(),
+            reassignment_stops: VecDeque::new(),
+            reassignment_stop_saves: VecDeque::new(),
             renderer: None,
             capture_key: None,
             capture: None,
@@ -375,6 +416,7 @@ impl Playback {
             } else {
                 SurfaceTransfer::None
             },
+            handoff: reassignment.as_ref().map(|pending| pending.handoff.clone()),
         };
         let execution = SettingsExecution::group(
             target,
@@ -688,8 +730,16 @@ impl Playback {
                     .reassignment
                     .as_ref()
                     .is_some_and(|reassignment| reassignment.locked_outputs.contains(output))
-            })
+            }) || self
+                .reassignment_stops
+                .iter()
+                .any(|stop| stop.locked.contains(output))
         })
+    }
+
+    fn needs_reassignment_stop(&self, operation: &Operation) -> bool {
+        matches!(operation, Operation::Stop { .. })
+            && outputs(operation).is_some_and(|outputs| self.overlaps_reassignment(outputs))
     }
 
     fn update_reassignment_locks(&mut self) {
@@ -698,12 +748,357 @@ impl Playback {
             .iter()
             .filter_map(|group| group.reassignment.as_ref())
             .flat_map(|reassignment| reassignment.locked_outputs.iter().cloned())
+            .chain(
+                self.reassignment_stops
+                    .iter()
+                    .flat_map(|stop| stop.locked.iter().cloned()),
+            )
             .collect();
         for group in &mut self.groups {
             group.execution.set_reassignment_pending(
                 group.reassignment.is_some()
                     || group.claimed.iter().any(|output| locked.contains(output)),
             );
+        }
+    }
+
+    fn queue_reassignment_stop(&mut self, key: RequestKey, requested: &[OutputId]) {
+        let requested: BTreeSet<_> = requested.iter().cloned().collect();
+        let mut locked = self.stop_scope(&requested);
+        for group in &self.groups {
+            if let Some(pending) = &group.reassignment
+                && !pending.locked_outputs.is_disjoint(&requested)
+            {
+                locked.extend(pending.locked_outputs.iter().cloned());
+            }
+        }
+        for pending in &self.reassignment_stops {
+            if !pending.locked.is_disjoint(&requested) {
+                locked.extend(pending.locked.iter().cloned());
+            }
+        }
+        self.reassignment_stops.push_back(ReassignmentStop {
+            key,
+            requested,
+            locked,
+            token: None,
+            retry: None,
+            stage: StopStage::Waiting,
+        });
+        self.update_reassignment_locks();
+    }
+
+    fn reassignment_stop_save(&self, key: &RequestKey) -> Option<&ReassignmentStopSave> {
+        self.reassignment_stop_saves
+            .iter()
+            .find(|save| &save.key == key)
+    }
+
+    fn save_reassignment_stop(
+        &mut self,
+        stop: &mut ReassignmentStop,
+        save: ReassignmentStopSave,
+    ) -> Option<TerminalOutcome> {
+        let store = self.store.clone();
+        let accepted = save.accepted.clone();
+        match std::thread::Builder::new()
+            .name("reassignment-stop-save".into())
+            .spawn(move || store.persist_with_receipt(&accepted))
+        {
+            Ok(worker) => {
+                stop.stage = StopStage::Saving(save, worker);
+                None
+            }
+            Err(_) => {
+                self.remember_reassignment_stop_save(save);
+                Some(reassignment_stop_error(
+                    ErrorCode::SaveFailed,
+                    FailureEffect::AppliedNotSaved,
+                ))
+            }
+        }
+    }
+
+    fn remember_reassignment_stop_save(&mut self, save: ReassignmentStopSave) {
+        self.reassignment_stop_saves
+            .retain(|old| old.accepted.outputs().is_disjoint(save.accepted.outputs()));
+        if self.reassignment_stop_saves.len() == MAX_GROUPS {
+            self.reassignment_stop_saves.pop_front();
+        }
+        self.reassignment_stop_saves.push_back(save);
+    }
+
+    fn stop_scope(&self, requested: &BTreeSet<OutputId>) -> BTreeSet<OutputId> {
+        let mut scope = requested.clone();
+        loop {
+            let previous = scope.len();
+            for output in scope.clone() {
+                scope.extend(
+                    group_target(&self.snapshot, &output)
+                        .outputs()
+                        .iter()
+                        .cloned(),
+                );
+            }
+            for group in &self.groups {
+                if group.claimed.iter().any(|output| scope.contains(output)) {
+                    scope.extend(group.claimed.iter().cloned());
+                }
+            }
+            if scope.len() == previous {
+                return scope;
+            }
+        }
+    }
+
+    fn tick_reassignment_stop(
+        &mut self,
+        ledger: &mut Ledger<Clock>,
+        completions: &mut Vec<ValidatedMessage>,
+    ) -> Result<(), ErrorCode> {
+        let Some(mut stop) = self.reassignment_stops.pop_front() else {
+            return Ok(());
+        };
+        let outcome = self.advance_reassignment_stop(&mut stop, ledger);
+        match outcome {
+            Ok(Some(outcome)) => {
+                if let Some(token) = stop.token {
+                    completions.extend(ledger.complete(&token, outcome));
+                }
+                self.update_reassignment_locks();
+            }
+            result => {
+                self.reassignment_stops.push_front(stop);
+                result?;
+            }
+        }
+        Ok(())
+    }
+
+    fn advance_reassignment_stop(
+        &mut self,
+        stop: &mut ReassignmentStop,
+        ledger: &mut Ledger<Clock>,
+    ) -> Result<Option<TerminalOutcome>, ErrorCode> {
+        let Some(token) = &stop.token else {
+            return Ok(
+                (!matches!(ledger.result(&stop.key), ResultState::Pending {})).then_some(
+                    TerminalOutcome::Cancelled {
+                        reason: CancellationReason::Requested,
+                    },
+                ),
+            );
+        };
+        match &stop.stage {
+            StopStage::Waiting => {
+                if ledger.phase(token) == Some(Phase::Cancelling) {
+                    return Ok(Some(TerminalOutcome::Cancelled {
+                        reason: CancellationReason::Requested,
+                    }));
+                }
+                if ledger.phase(token) == Some(Phase::Preparing) && !ledger.begin_apply(token) {
+                    return Err(ErrorCode::Io);
+                }
+                if let Some(save) = stop.retry.take() {
+                    return Ok(self.save_reassignment_stop(stop, save));
+                }
+                let mut pending = false;
+                for group in &mut self.groups {
+                    if let Some(reassignment) = &mut group.reassignment
+                        && !reassignment.locked_outputs.is_disjoint(&stop.requested)
+                    {
+                        if !reassignment.stopped && group.claimed.is_empty() {
+                            reassignment.stopped = reassignment.handoff.claim();
+                        }
+                        // An older reservation must reach the store before Stop. If
+                        // the renderer won, wait for its ownership notification.
+                        pending |= group.execution.reservation_pending(&reassignment.request)
+                            || (!reassignment.stopped && group.claimed.is_empty());
+                    }
+                }
+                if !pending {
+                    let scope = self.stop_scope(&stop.requested);
+                    let store = self.store.clone();
+                    let allowed = stop.locked.clone();
+                    let worker = std::thread::Builder::new()
+                        .name("reassignment-stop".into())
+                        .spawn(move || {
+                            let accepted = store
+                                .accept_within(
+                                    settings::Change::Stop {
+                                        outputs: scope.into_iter().collect(),
+                                    },
+                                    &allowed,
+                                )
+                                .map_err(|error| store_code(&error))?;
+                            if store
+                                .is_current(&accepted)
+                                .map_err(|error| store_code(&error))?
+                            {
+                                Ok(accepted)
+                            } else {
+                                Err(ErrorCode::StaleGeneration)
+                            }
+                        });
+                    stop.stage = match worker {
+                        Ok(worker) => StopStage::Reserving(worker),
+                        Err(_) => {
+                            self.apply_reassignment_stop(stop, None, ledger)?;
+                            StopStage::Releasing(Box::new(Err(ErrorCode::Io)))
+                        }
+                    };
+                }
+            }
+            StopStage::Reserving(worker) if worker.is_finished() => {
+                let StopStage::Reserving(worker) =
+                    std::mem::replace(&mut stop.stage, StopStage::Waiting)
+                else {
+                    unreachable!()
+                };
+                let result = worker.join().unwrap_or(Err(ErrorCode::Io));
+                self.apply_reassignment_stop(stop, result.as_ref().ok(), ledger)?;
+                stop.stage = StopStage::Releasing(Box::new(result));
+            }
+            StopStage::Releasing(result) => {
+                let accepted = result.as_ref().as_ref().ok();
+                if self.groups.iter().any(|group| {
+                    Self::stopped_group(group, stop, accepted) && !group.execution.idle()
+                }) || self.retired.iter().any(|group| {
+                    group
+                        .execution
+                        .backend()
+                        .target
+                        .outputs()
+                        .iter()
+                        .any(|output| stop.locked.contains(output))
+                }) {
+                    return Ok(None);
+                }
+                let StopStage::Releasing(result) =
+                    std::mem::replace(&mut stop.stage, StopStage::Waiting)
+                else {
+                    unreachable!()
+                };
+                match *result {
+                    Ok(accepted) => {
+                        return Ok(self.save_reassignment_stop(
+                            stop,
+                            ReassignmentStopSave {
+                                key: stop.key.clone(),
+                                accepted: Arc::new(accepted),
+                            },
+                        ));
+                    }
+                    Err(ErrorCode::StaleGeneration) => {
+                        return Ok(Some(TerminalOutcome::Cancelled {
+                            reason: CancellationReason::Superseded,
+                        }));
+                    }
+                    Err(code) => {
+                        return Ok(Some(reassignment_stop_error(
+                            code,
+                            FailureEffect::Unchanged,
+                        )));
+                    }
+                }
+            }
+            StopStage::Saving(_, worker) if worker.is_finished() => {
+                let StopStage::Saving(save, worker) =
+                    std::mem::replace(&mut stop.stage, StopStage::Waiting)
+                else {
+                    unreachable!()
+                };
+                self.reassignment_stop_saves
+                    .retain(|old| old.key != save.key);
+                let outcome = match worker.join() {
+                    Ok(Ok(snapshot)) => {
+                        let generation = snapshot.generation;
+                        self.observe_stop_snapshot(snapshot);
+                        TerminalOutcome::Success {
+                            result: SuccessResult::Applied { generation },
+                        }
+                    }
+                    Ok(Err(failure)) => {
+                        if let Some(snapshot) = failure.committed {
+                            self.observe_stop_snapshot(*snapshot);
+                            self.remember_reassignment_stop_save(save);
+                            reassignment_stop_error(
+                                ErrorCode::DurabilityUnknown,
+                                FailureEffect::AppliedDurabilityUnknown,
+                            )
+                        } else if matches!(failure.error, settings::StoreError::Stale) {
+                            if save.key == stop.key {
+                                TerminalOutcome::Cancelled {
+                                    reason: CancellationReason::Superseded,
+                                }
+                            } else {
+                                reassignment_stop_error(
+                                    ErrorCode::StaleGeneration,
+                                    FailureEffect::Unchanged,
+                                )
+                            }
+                        } else {
+                            self.remember_reassignment_stop_save(save);
+                            reassignment_stop_error(
+                                ErrorCode::SaveFailed,
+                                FailureEffect::AppliedNotSaved,
+                            )
+                        }
+                    }
+                    Err(_) => {
+                        self.remember_reassignment_stop_save(save);
+                        reassignment_stop_error(
+                            ErrorCode::SaveFailed,
+                            FailureEffect::AppliedNotSaved,
+                        )
+                    }
+                };
+                return Ok(Some(outcome));
+            }
+            _ => (),
+        }
+        Ok(None)
+    }
+
+    fn stopped_group(
+        group: &Group,
+        stop: &ReassignmentStop,
+        accepted: Option<&settings::AcceptedChange>,
+    ) -> bool {
+        group.reassignment.as_ref().is_some_and(|reassignment| {
+            reassignment.stopped && !reassignment.locked_outputs.is_disjoint(&stop.requested)
+        }) || accepted.is_some_and(|accepted| {
+            group
+                .claimed
+                .iter()
+                .any(|output| accepted.outputs().contains(output))
+        })
+    }
+
+    fn apply_reassignment_stop(
+        &mut self,
+        stop: &ReassignmentStop,
+        accepted: Option<&settings::AcceptedChange>,
+        ledger: &mut Ledger<Clock>,
+    ) -> Result<(), ErrorCode> {
+        for group in &mut self.groups {
+            if Self::stopped_group(group, stop, accepted) {
+                group.execution.stop_for_reassignment(
+                    accepted.map(settings::AcceptedChange::generation),
+                    ledger,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn observe_stop_snapshot(&mut self, snapshot: settings::Snapshot) {
+        if snapshot.generation > self.snapshot.generation {
+            self.snapshot = snapshot.clone();
+        }
+        let snapshot = Arc::new(snapshot);
+        for group in &mut self.groups {
+            group.execution.queue_settings_read(Ok(snapshot.clone()));
         }
     }
 
@@ -963,6 +1358,16 @@ impl Execution for Playback {
             }
             capture.release.store(true, Ordering::Relaxed);
         }
+        for stop in self.reassignment_stops.drain(..) {
+            let joined = match stop.stage {
+                StopStage::Reserving(worker) => worker.join().map(|_| ()),
+                StopStage::Saving(_, worker) => worker.join().map(|_| ()),
+                _ => Ok(()),
+            };
+            if joined.is_err() {
+                result = Err(io::Error::other("reassignment stop worker failed"));
+            }
+        }
         for group in self.groups.iter_mut().chain(&mut self.retired) {
             result = group.execution.shutdown().and(result);
         }
@@ -988,6 +1393,18 @@ impl Execution for Playback {
             return false;
         }
         match operation {
+            Operation::Stop { .. } if self.needs_reassignment_stop(operation) => {
+                let outputs = outputs(operation).unwrap();
+                self.target(operation).is_some()
+                    || self.groups.iter().any(|group| {
+                        if group.reassignment.is_none() {
+                            return false;
+                        }
+                        let candidate = group.execution.backend().target.outputs();
+                        candidate.len() == outputs.len()
+                            && candidate.iter().all(|output| outputs.contains(output))
+                    })
+            }
             Operation::Cancel { .. }
             | Operation::RetrySave { .. }
             | Operation::Window { .. }
@@ -1055,8 +1472,22 @@ impl Execution for Playback {
         {
             return Err(ErrorCode::Io);
         }
-        if matches!(operation, Operation::RetrySave { .. }) && self.route(operation).is_none() {
-            return Err(ErrorCode::StaleGeneration);
+        if let Operation::RetrySave { target, generation } = operation {
+            if let Some(save) = self.reassignment_stop_save(target) {
+                return if save.accepted.generation() != *generation {
+                    Err(ErrorCode::StaleGeneration)
+                } else if self.overlaps_reassignment(save.accepted.outputs()) {
+                    Err(ErrorCode::RequestConflict)
+                } else {
+                    Ok(())
+                };
+            }
+            if self.route(operation).is_none() {
+                return Err(ErrorCode::StaleGeneration);
+            }
+        }
+        if self.needs_reassignment_stop(operation) {
+            return Ok(());
         }
         let route = self.route(operation);
         let target = self.target(operation);
@@ -1151,6 +1582,24 @@ impl Execution for Playback {
             self.capture_key = Some(key);
             return;
         }
+        if self.needs_reassignment_stop(&operation) {
+            self.queue_reassignment_stop(key, outputs(&operation).unwrap());
+            return;
+        }
+        if let Operation::RetrySave { target, .. } = &operation
+            && let Some(save) = self.reassignment_stop_save(target).cloned()
+        {
+            self.reassignment_stops.push_back(ReassignmentStop {
+                key,
+                requested: BTreeSet::new(),
+                locked: save.accepted.outputs().clone(),
+                token: None,
+                retry: Some(save),
+                stage: StopStage::Waiting,
+            });
+            self.update_reassignment_locks();
+            return;
+        }
         let route = self.route(&operation);
         let target = self.target(&operation);
         if route.is_none() && target.is_none() {
@@ -1190,6 +1639,8 @@ impl Execution for Playback {
             let reassignment = reassigning.then(|| Reassignment {
                 request: key.clone(),
                 locked_outputs: scope,
+                handoff: Arc::new(SurfaceHandoff::default()),
+                stopped: false,
             });
             match self.add_group(target, false, reassignment) {
                 Ok(index) => {
@@ -1248,6 +1699,14 @@ impl Execution for Playback {
         }
         if let Operation::Screenshot { .. } = dispatch.operation {
             self.start_capture(dispatch);
+            return;
+        }
+        if let Some(stop) = self
+            .reassignment_stops
+            .iter_mut()
+            .find(|stop| stop.key == dispatch.key)
+        {
+            stop.token = Some(dispatch.token);
             return;
         }
         if let Some(index) = self.failed_keys.iter().position(|key| *key == dispatch.key) {
@@ -1336,6 +1795,7 @@ impl Execution for Playback {
             renderer.configure(&self.snapshot.general);
         }
         let mut result = Vec::new();
+        self.tick_reassignment_stop(ledger, &mut result)?;
         for group in &mut self.groups {
             match group.execution.tick(ledger, &mut group.state) {
                 Ok(completions) => result.extend(completions),
@@ -1537,7 +1997,7 @@ struct RenderGroup {
     target: SelectionTarget,
     audio: Option<AudioClient>,
     worker: RenderWorker,
-    reassigning: bool,
+    handoff: Option<Arc<SurfaceHandoff>>,
 }
 
 struct RenderSignal(OwnedFd);
@@ -1662,7 +2122,7 @@ impl RenderOwner {
                                     configuration: &configuration,
                                     backend: None,
                                     target: group.target,
-                                    reassigning: group.reassigning,
+                                    handoff: group.handoff,
                                     settings: render_settings.clone(),
                                     wake: wake.clone(),
                                     events: VecDeque::new(),
@@ -1955,6 +2415,7 @@ struct Owner {
     observed: bool,
     shutdown_failed: bool,
     surface_transfer: SurfaceTransfer,
+    handoff: Option<Arc<SurfaceHandoff>>,
 }
 impl Owner {
     fn spawn(&mut self) -> io::Result<()> {
@@ -1970,7 +2431,7 @@ impl Owner {
                 target: self.target.clone(),
                 audio: self.audio.clone(),
                 worker,
-                reassigning: self.surface_transfer == SurfaceTransfer::Pending,
+                handoff: self.handoff.take(),
             })
             .map_err(|_| io::Error::other("render registration queue unavailable"))?;
         (renderer.wake)();
@@ -2115,7 +2576,7 @@ struct LazyScene<'a> {
     configuration: &'a std::cell::OnceCell<RenderConfiguration>,
     backend: Option<SceneBackend<'a>>,
     target: SelectionTarget,
-    reassigning: bool,
+    handoff: Option<Arc<SurfaceHandoff>>,
     settings: Arc<Mutex<settings::GeneralSettings>>,
     wake: RenderWake,
     events: VecDeque<BackendEvent>,
@@ -2175,19 +2636,28 @@ impl<'a> LazyScene<'a> {
             .clone();
         let (service, cpu, gpu, host) =
             render_configuration(self.configuration, &settings, &self.wake)?;
-        let connect = if self.reassigning {
-            SceneBackend::connect_reassigning
+        let catalog = SceneCatalog::product();
+        let outputs = self.target.outputs().to_vec();
+        let (mut backend, _) = if let Some(handoff) = &self.handoff {
+            SceneBackend::connect_reassigning(
+                service,
+                catalog,
+                outputs,
+                cpu.clone(),
+                gpu.clone(),
+                host.clone(),
+                handoff.clone(),
+            )
         } else {
-            SceneBackend::connect_shared
-        };
-        let (mut backend, _) = connect(
-            service,
-            SceneCatalog::product(),
-            self.target.outputs().to_vec(),
-            cpu.clone(),
-            gpu.clone(),
-            host.clone(),
-        )?;
+            SceneBackend::connect_shared(
+                service,
+                catalog,
+                outputs,
+                cpu.clone(),
+                gpu.clone(),
+                host.clone(),
+            )
+        }?;
         if let Some(audio) = &self.audio {
             backend.set_audio_client(audio.clone());
         }
@@ -2550,6 +3020,7 @@ mod tests {
                             observed: false,
                             shutdown_failed: false,
                             surface_transfer: SurfaceTransfer::None,
+                            handoff: None,
                         },
                     )?,
                 });
@@ -2623,6 +3094,7 @@ mod tests {
                 observed: false,
                 shutdown_failed: false,
                 surface_transfer: SurfaceTransfer::None,
+                handoff: None,
             };
             drop(owner);
             done.send(()).unwrap();

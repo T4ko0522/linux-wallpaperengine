@@ -106,7 +106,7 @@ pub enum BackendEvent {
     /// Old cleanup and new surface configure have both completed.
     OutputsReconnected,
     /// Some members of a live span lost or regained their output surfaces.
-    SpanOutputsChanged {
+    OutputsChanged {
         missing: Vec<OutputId>,
     },
     /// Owner cannot prove cleanup. Stop this execution and restart with a new boot ID.
@@ -132,6 +132,7 @@ pub enum BackendEvent {
 enum Ticket {
     Local(RequestKey),
     Follow(AttemptGeneration),
+    GroupStop,
 }
 enum Job {
     Playlist(NativeId, Box<Wallpaper>),
@@ -379,7 +380,7 @@ pub struct SettingsExecution<B, C = Clock> {
     saving: bool,
     reassignment_pending: bool,
     connected: bool,
-    missing_span_outputs: Vec<OutputId>,
+    missing_outputs: Vec<OutputId>,
     retry_save: Option<RetrySave>,
     observed: Option<SavedPlayback>,
     read_error: Option<ProtocolError>,
@@ -505,7 +506,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             saving: false,
             reassignment_pending: false,
             connected: true,
-            missing_span_outputs: Vec::new(),
+            missing_outputs: Vec::new(),
             retry_save: None,
             observed: None,
             read_error: None,
@@ -559,6 +560,57 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
     pub(crate) fn set_reassignment_pending(&mut self, pending: bool) {
         self.reassignment_pending = pending;
     }
+
+    pub(crate) fn reservation_pending(&self, key: &RequestKey) -> bool {
+        self.index(key)
+            .is_some_and(|i| self.work[i].accepted.is_none() && self.work[i].error.is_none())
+    }
+
+    /// A desktop Stop owns the single settings transaction. This group only
+    /// stops its transition and reclaims the corresponding render resources.
+    pub(crate) fn stop_for_reassignment(
+        &mut self,
+        request_generation: Option<RequestGeneration>,
+        ledger: &mut Ledger<Clock>,
+    ) -> Result<(), ErrorCode> {
+        let generation = self
+            .transition
+            .next_attempt()
+            .map_err(|_| ErrorCode::ResourceExhausted)?;
+        let actions = self
+            .transition
+            .stop(Request {
+                ticket: Ticket::GroupStop,
+                generation,
+                persistence: Persistence::Volatile,
+            })
+            .map_err(|_| ErrorCode::CapacityExceeded)?;
+        self.latest = None;
+        self.retry_save = None;
+        self.current_intent = PlaybackIntent::Stopped;
+        if let Some(generation) = request_generation {
+            self.request_generation = self.request_generation.max(generation);
+        }
+        let preparing: Vec<_> = self
+            .work
+            .iter()
+            .filter(|work| {
+                matches!(work.operation, Operation::Select { .. }) && work.attempt.is_none()
+            })
+            .map(|work| work.key.clone())
+            .collect();
+        for key in preparing {
+            self.finish(
+                &key,
+                TerminalOutcome::Cancelled {
+                    reason: CancellationReason::Stopped,
+                },
+                ledger,
+            );
+        }
+        self.actions(actions, ledger);
+        Ok(())
+    }
     pub(crate) fn has_displayed(&self) -> bool {
         self.displayed_lease().is_some()
     }
@@ -571,7 +623,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         self.span = outputs.len() > 1;
         self.outputs = outputs;
         self.retry_save = None;
-        self.missing_span_outputs
+        self.missing_outputs
             .retain(|output| self.outputs.contains(output));
         let target = self.target();
         for lease in self.leases.values_mut() {
@@ -738,7 +790,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         let displayed_id = displayed_lease.map(|lease| lease.lease.id());
         let group_connected = self.connected && self.backend.output_observed();
         let is_connected =
-            |output: &OutputId| group_connected && !self.missing_span_outputs.contains(output);
+            |output: &OutputId| group_connected && !self.missing_outputs.contains(output);
         let current = hub.snapshot();
         let sessions = || {
             self.leases.values().filter_map(|lease| {
@@ -955,6 +1007,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 Action::Terminal { ticket, outcome } => {
                     let ticket = match ticket {
                         Ticket::Local(key) => key,
+                        Ticket::GroupStop => continue,
                         Ticket::Follow(g) => {
                             let playlist = self
                                 .following
@@ -1846,7 +1899,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 self.notify_outputs_lost();
                 self.loss_pending = false;
                 self.connected = false;
-                self.missing_span_outputs.clear();
+                self.missing_outputs.clear();
                 let actions = self.transition.outputs_lost();
                 self.actions(actions, ledger);
                 return;
@@ -1855,8 +1908,8 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 self.notify_outputs_reconnected();
                 return;
             }
-            BackendEvent::SpanOutputsChanged { missing } => {
-                self.missing_span_outputs.clone_from(missing);
+            BackendEvent::OutputsChanged { missing } => {
+                self.missing_outputs.clone_from(missing);
                 return;
             }
             BackendEvent::OwnerLost => {
@@ -1879,7 +1932,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         let actions = match event {
             BackendEvent::OutputsLost
             | BackendEvent::OutputsReconnected
-            | BackendEvent::SpanOutputsChanged { .. }
+            | BackendEvent::OutputsChanged { .. }
             | BackendEvent::OwnerLost
             | BackendEvent::PropertyUpdated { .. }
             | BackendEvent::PauseChanged { .. } => unreachable!(),
@@ -2259,7 +2312,7 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
         Ok(std::mem::take(&mut self.completions))
     }
 }
-fn store_code(error: &StoreError) -> ErrorCode {
+pub(super) fn store_code(error: &StoreError) -> ErrorCode {
     match error {
         StoreError::Stale => ErrorCode::StaleGeneration,
         StoreError::CapacityExceeded => ErrorCode::CapacityExceeded,

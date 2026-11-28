@@ -1,10 +1,14 @@
 """Exercise live independent/span reassignment in a fresh headless Sway."""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import fcntl
 import json
 import os
 from pathlib import Path
 import shutil
+import socket
+import struct
 import subprocess
 import tempfile
 import time
@@ -165,6 +169,60 @@ void main() {
     def saved(self):
         return json.loads(self.settings_path.read_text())["saved"]
 
+    def set_cpu_budget(self, size):
+        self.update_general(cpu_active_bytes=size)
+
+    def update_general(self, **patch):
+        document = json.loads(self.settings_path.read_text())
+        saved = document["saved"]
+        saved["generation"] += 1
+        saved["general"].update(patch)
+        updated = self.settings_path.with_suffix(".new")
+        updated.write_text(json.dumps(document))
+        updated.chmod(0o600)
+        updated.replace(self.settings_path)
+        self.wait_for(lambda: self.status()["config_generation"] == saved["generation"],
+                      "the new general configuration")
+
+    @contextmanager
+    def control_peer(self):
+        with socket.socket(socket.AF_UNIX) as peer:
+            peer.settimeout(10)
+            peer.connect(str(next(self.root.glob("we-*/control.sock"))))
+            with peer.makefile("rb") as replies:
+                def receive():
+                    count, = struct.unpack("!I", replies.read(4))
+                    return json.loads(replies.read(count))["message"]
+
+                def request(identity, operation, scope=None):
+                    body = json.dumps({"version": 1, "message": {
+                        "type": "request", "id": identity, "scope": scope, "operation": operation,
+                    }}).encode()
+                    peer.sendall(struct.pack("!I", len(body)) + body)
+                    return receive()
+
+                scope = request("lease", {"op": "acquire_client"})["result"]["lease"]["scope"]
+                yield lambda identity, operation: request(identity, operation, scope), receive
+
+    def stop_outputs(self, *outputs):
+        with self.control_peer() as (request, receive):
+            reply = request("stop", {
+                "op": "stop", "targets": {"kind": "outputs", "outputs": outputs},
+            })
+            self.assertEqual(reply["type"], "accepted", reply)
+            completed = receive()
+            self.assertEqual(completed["type"], "completed", completed)
+            self.assertEqual(completed["key"], reply["key"])
+            self.assertEqual(completed["outcome"]["status"], "success", completed)
+
+    def set_output_enabled(self, output, enabled):
+        action = (f"enable mode --custom {WIDTH}x{HEIGHT}@60Hz pos {OUTPUTS.index(output) * WIDTH} 0"
+                  if enabled else "disable")
+        reply = subprocess.check_output([SWAYMSG, "-r", f"output {output} {action}"],
+                                        env=self.env, timeout=5)
+        results = json.loads(reply)
+        self.assertTrue(all(result["success"] for result in results), results)
+
     def pixels(self):
         region = f"0,0 {len(OUTPUTS) * WIDTH}x{HEIGHT}"
         raw = subprocess.check_output([GRIM, "-t", "ppm", "-g", region, "-"], env=self.env, timeout=5)
@@ -291,6 +349,82 @@ void main() {
     def test_independent_to_span_keeps_old_playback_on_preparation_error(self):
         self.check_preparation_failure(initially_span=False)
 
+    def test_scene_preparation_budget_refusal_keeps_live_wallpapers_and_saved_assignments(self):
+        colors, _, before = self.start_layout(span=False)
+        self.set_cpu_budget(256 << 20)
+        saved = self.saved()
+        project = self.make_scene("budget-candidate", SPAN_COLOR)
+        selection = ("--screen-root", OUTPUTS[0], "--bg", project)
+
+        result = self.run_cli(*self.flags, *selection)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('"code":"load_failed"', result.stderr)
+        self.assertIn('"effect":"unchanged"', result.stderr)
+        self.assertEqual(self.saved(), saved)
+        self.assertEqual(self.status()["sessions"], before["sessions"])
+        self.assertEqual(self.pixels(), colors)
+
+        self.set_cpu_budget(2 << 30)
+        result = self.run_cli(*self.flags, *selection)
+        self.successful_lines(result.returncode, result.stdout, result.stderr, 1)
+        self.wait_for(lambda: self.pixels() == (SPAN_COLOR, *colors[1:]), "wallpaper after budget restoration")
+
+    def test_output_reconnect_preserves_stopped_assignment_and_restores_running_assignment(self):
+        colors, _, _ = self.start_layout(span=False)
+        stopped, running, sibling = OUTPUTS
+        self.stop_outputs(stopped)
+        saved = self.saved()
+        self.assertEqual(saved["intents"][stopped], "stopped")
+        self.set_output_enabled(stopped, False)
+        self.set_output_enabled(running, False)
+
+        def disconnected():
+            rows = {row["output_id"]: row for row in self.status()["outputs"]}
+            return (not rows[stopped]["connected"] and not rows[running]["connected"]
+                    and self.sway_layouts().keys() == {sibling})
+
+        self.wait_for(disconnected, "both outputs disconnected")
+        self.set_output_enabled(stopped, True)
+        self.set_output_enabled(running, True)
+
+        def restored():
+            snapshot = self.status()
+            rows = {row["output_id"]: row for row in snapshot["outputs"]}
+            paired = [rows[output] for output in (stopped, running)]
+            return snapshot if all(row["connected"] for row in paired) and rows[running]["displayed"] else None
+
+        snapshot = self.wait_for(restored, "running assignment restored on the reconnected output")
+        rows = {row["output_id"]: row for row in snapshot["outputs"]}
+        self.assertIsNone(rows[stopped]["displayed"])
+        self.assertEqual(rows[stopped]["current_intent"], "stopped")
+        self.assertEqual({tuple(session["outputs"]) for session in snapshot["sessions"]}, {(running,), (sibling,)})
+        self.assertEqual(self.saved(), saved)
+        self.wait_for(lambda: self.pixels() == ((0, 0, 0), *colors[1:]), "stopped and running output pixels")
+
+    def test_a_partially_disconnected_span_stays_stopped_when_its_output_returns(self):
+        self.start_layout(span=True)
+        disconnected = OUTPUTS[0]
+        self.set_output_enabled(disconnected, False)
+
+        def rows():
+            return {row["output_id"]: row for row in self.status()["outputs"]}
+
+        self.wait_for(lambda: not rows()[disconnected]["connected"], "partial span disconnection")
+        self.stop_outputs(*OUTPUTS)
+        saved = self.saved()
+        self.assertEqual(saved["intents"], dict.fromkeys(OUTPUTS, "stopped"))
+        self.set_output_enabled(disconnected, True)
+
+        def reconnected():
+            state = rows()
+            return state if all(row["connected"] for row in state.values()) else None
+
+        restored = self.wait_for(reconnected, "all outputs connected again after stopping the span")
+        self.assertTrue(all(row["displayed"] is None and row["current_intent"] == "stopped"
+                            for row in restored.values()), restored)
+        self.assertEqual(self.status()["sessions"], [])
+        self.assertEqual(self.saved(), saved)
+
     def test_span_to_independent_keeps_old_playback_on_preparation_error(self):
         self.paint_span_crops()
         self.check_preparation_failure(initially_span=True)
@@ -298,6 +432,104 @@ void main() {
     def test_independent_to_span_fades_all_outputs_before_save(self):
         self.paint_span_crops()
         self.check_fade_then_save(initially_span=False)
+
+    def test_stop_during_join_cleans_the_candidate_and_keeps_other_independent_outputs(self):
+        self.paint_span_crops()
+        colors, _, _ = self.start_layout(span=False)
+        old_assignments = self.saved()["assignments"]
+        self.update_general(fade_ms=3000)
+        output = OUTPUTS[0]
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            join = worker.submit(self.run_cli, *self.flags, *self.selection(True, (self.span,)))
+            self.wait_for(lambda: self.pixels()[0] not in (colors[0], self.span_colors[0]),
+                          "an intermediate reassignment frame")
+            self.stop_outputs(output)
+            result = join.result()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('"status":"cancelled"', result.stderr)
+        self.assertIn('"reason":"stopped"', result.stderr)
+        self.assertEqual(self.saved()["assignments"], old_assignments)
+        self.assertEqual(self.saved()["intents"][output], "stopped")
+        self.assertEqual({tuple(session["outputs"]) for session in self.status()["sessions"]},
+                         {(remaining,) for remaining in OUTPUTS[1:]})
+        self.wait_for(lambda: self.pixels() == ((0, 0, 0), *colors[1:]),
+                      "stopped first output and the two original wallpapers")
+
+    def test_stop_during_split_stops_the_whole_original_span(self):
+        colors, _, _ = self.start_layout(span=True)
+        old_assignments = self.saved()["assignments"]
+        self.update_general(fade_ms=3000)
+        output = OUTPUTS[0]
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            split = worker.submit(self.run_cli, *self.flags, "--screen-root", output,
+                                  "--bg", self.independent[0])
+            self.wait_for(lambda: self.pixels()[0] not in (colors[0], INDEPENDENT_COLORS[0]),
+                          "an intermediate split frame")
+            self.stop_outputs(*OUTPUTS)
+            result = split.result()
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('"status":"cancelled"', result.stderr)
+        self.assertIn('"reason":"stopped"', result.stderr)
+        self.assertEqual(self.saved()["assignments"], old_assignments)
+        self.assertEqual(self.saved()["intents"], dict.fromkeys(OUTPUTS, "stopped"))
+        self.assertEqual(self.status()["sessions"], [])
+        self.wait_for(lambda: self.pixels() == ((0, 0, 0),) * len(OUTPUTS),
+                      "all original span outputs stopped")
+
+    def test_stop_waits_for_an_earlier_reassignment_settings_reservation(self):
+        colors, _, _ = self.start_layout(span=False)
+        output = OUTPUTS[0]
+        old_assignments = self.saved()["assignments"]
+        with self.control_peer() as (request, receive):
+            with self.settings_path.with_name("settings.lock").open("rb") as settings_lock:
+                fcntl.flock(settings_lock, fcntl.LOCK_EX)
+                select = request("select", {
+                    "op": "select", "target": {"kind": "span", "outputs": OUTPUTS},
+                    "wallpaper": old_assignments[output]["wallpaper"],
+                })
+                self.assertEqual(select["type"], "accepted", select)
+                stop = request("stop", {
+                    "op": "stop", "targets": {"kind": "outputs", "outputs": [output]},
+                })
+                self.assertEqual(stop["type"], "accepted", stop)
+            completed = [receive(), receive()]
+        self.assertTrue(all(message["type"] == "completed" for message in completed), completed)
+        outcomes = {message["key"]["request_id"]: message["outcome"] for message in completed}
+        self.assertEqual(outcomes[select["key"]["request_id"]], {"status": "cancelled", "reason": "stopped"})
+        self.assertEqual(outcomes[stop["key"]["request_id"]]["status"], "success")
+        self.assertEqual(self.saved()["assignments"], old_assignments)
+        self.assertEqual(self.saved()["intents"][output], "stopped")
+        self.wait_for(lambda: self.pixels() == ((0, 0, 0), *colors[1:]),
+                      "stop fenced late reassignment preparation")
+
+    def test_stop_after_handoff_stops_the_new_span_while_the_select_waits_to_save(self):
+        self.paint_span_crops()
+        colors, _, _ = self.start_layout(span=False)
+        self.update_general(fade_ms=3000)
+        output = OUTPUTS[0]
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            join = worker.submit(self.run_cli, *self.flags, *self.selection(True, (self.span,)))
+            self.wait_for(lambda: self.pixels()[0] not in (colors[0], self.span_colors[0]),
+                          "an intermediate reassignment frame")
+            with self.control_peer() as (request, receive):
+                with self.settings_path.with_name("settings.lock").open("rb") as settings_lock:
+                    fcntl.flock(settings_lock, fcntl.LOCK_EX)
+                    self.wait_for(lambda: all(
+                        row["displayed"] and tuple(row["displayed"]["target"]["outputs"]) == OUTPUTS
+                        for row in self.status()["outputs"]), "the live span handoff")
+                    self.assertFalse(join.done())
+                    stop = request("stop", {
+                        "op": "stop", "targets": {"kind": "outputs", "outputs": [output]},
+                    })
+                    self.assertEqual(stop["type"], "accepted", stop)
+                completed = receive()
+                self.assertEqual(completed["key"], stop["key"], completed)
+                self.assertEqual(completed["outcome"]["status"], "success", completed)
+            join.result()
+        self.assertEqual(self.saved()["intents"], dict.fromkeys(OUTPUTS, "stopped"))
+        self.assertEqual(self.status()["sessions"], [])
+        self.wait_for(lambda: self.pixels() == ((0, 0, 0),) * len(OUTPUTS),
+                      "all outputs in the newly presented span stopped")
 
     def test_span_to_independent_fades_all_outputs_before_save(self):
         self.check_fade_then_save(initially_span=True)

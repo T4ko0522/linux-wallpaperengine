@@ -28,6 +28,10 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
     path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use wallpaperengine_media::{
     AudioOutput, VideoDecoder, VideoPreparation, VideoPreparer, VideoWake,
@@ -284,6 +288,7 @@ pub struct SceneBackend<'a> {
     host: SharedSceneHost,
     group: SurfaceGroup,
     reassigning: bool,
+    handoff: Option<Arc<SurfaceHandoff>>,
     key: Option<OutputKey>,
     outputs: Vec<OutputId>,
     surfaces: BTreeMap<OutputId, OutputKey>,
@@ -308,12 +313,24 @@ pub struct SceneBackend<'a> {
     lost_group_released: bool,
     retry_open: bool,
     reopen_missing: bool,
+    idle_missing_outputs: Option<Vec<OutputId>>,
     last_frame_start: BTreeMap<OutputKey, Instant>,
     last_unblended_presentations: BTreeMap<OutputKey, UnblendedPresentation>,
     pointer: CanvasPointer,
     pointer_origin: Option<(OutputId, (f64, f64))>,
     av_trace: Option<av_trace::AvTrace>,
     wall_clock: Box<dyn Fn() -> Result<WallClockSnapshot> + 'a>,
+}
+
+/// The render owner and a concurrently admitted Stop compete for the handoff.
+/// Only the winner may complete it or withdraw the candidate, respectively.
+#[derive(Default)]
+pub(crate) struct SurfaceHandoff(AtomicBool);
+
+impl SurfaceHandoff {
+    pub(crate) fn claim(&self) -> bool {
+        !self.0.swap(true, Ordering::AcqRel)
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct OutputGeometry {
@@ -859,8 +876,11 @@ impl<'a> SceneBackend<'a> {
         cpu: Budget,
         gpu: Budget,
         host: SharedSceneHost,
+        handoff: Arc<SurfaceHandoff>,
     ) -> Result<(Self, SceneMonitor)> {
-        Self::new(service, catalog, cpu, gpu, host).connect_outputs(outputs, None, true)
+        let mut backend = Self::new(service, catalog, cpu, gpu, host);
+        backend.handoff = Some(handoff);
+        backend.connect_outputs(outputs, None, true)
     }
 
     fn connect_outputs(
@@ -945,6 +965,7 @@ impl<'a> SceneBackend<'a> {
             host,
             group,
             reassigning: false,
+            handoff: None,
             key: None,
             outputs: Vec::new(),
             surfaces: BTreeMap::new(),
@@ -969,6 +990,7 @@ impl<'a> SceneBackend<'a> {
             lost_group_released: true,
             retry_open: false,
             reopen_missing: false,
+            idle_missing_outputs: None,
             last_frame_start: BTreeMap::new(),
             last_unblended_presentations: BTreeMap::new(),
             pointer: CanvasPointer::default(),
@@ -2443,6 +2465,15 @@ impl<'a> SceneBackend<'a> {
         }
     }
 
+    fn watching_idle_outputs(&self) -> bool {
+        self.catalog.dynamic
+            && !self.offscreen
+            && self.slots.is_empty()
+            && self.surfaces.is_empty()
+            && !self.want_reopen
+            && !self.reconnect_configuring
+    }
+
     fn update_outputs(&mut self, reopen: bool) -> Result<()> {
         let host = self.host.clone();
         let mut shared = host.0.borrow_mut();
@@ -2536,7 +2567,25 @@ impl<'a> SceneBackend<'a> {
             self.reopen_missing =
                 self.surfaces.len() + self.transferred.len() != self.outputs.len();
         }
-        if span_outputs_changed {
+        if self.watching_idle_outputs() {
+            // A stopped group releases its surfaces, but the Wayland registry
+            // still tracks its outputs. Do not reopen a surface just to report it.
+            let names = shared.host.output_names();
+            let missing: Vec<_> = self
+                .outputs
+                .iter()
+                .filter(|output| !names.iter().any(|name| name == output.as_str()))
+                .cloned()
+                .collect();
+            if self.idle_missing_outputs.as_ref() != Some(&missing) {
+                self.idle_missing_outputs = Some(missing.clone());
+                self.events
+                    .push_back(BackendEvent::OutputsChanged { missing });
+            }
+        } else if span_outputs_changed
+            || (self.idle_missing_outputs.is_some() && !self.surfaces.is_empty())
+        {
+            self.idle_missing_outputs = None;
             let missing = self
                 .outputs
                 .iter()
@@ -2544,7 +2593,7 @@ impl<'a> SceneBackend<'a> {
                 .cloned()
                 .collect();
             self.events
-                .push_back(BackendEvent::SpanOutputsChanged { missing });
+                .push_back(BackendEvent::OutputsChanged { missing });
         }
         self.key = self
             .surfaces
@@ -2859,12 +2908,21 @@ impl<'a> SceneBackend<'a> {
     }
 
     pub(crate) fn activity_wait(&self) -> Option<ActivityWait<'_>> {
-        if !self.compositing
-            || self.reassigning
+        let monitor = self.monitor.0.borrow();
+        if self.reassigning
             || self.transport_failed
             || !self.events.is_empty()
-            || self.monitor.0.borrow().read_pixels
+            || monitor.read_pixels
+            || monitor.close
+            || monitor.reopen
+            || monitor.resize.is_some()
         {
+            return None;
+        }
+        if self.watching_idle_outputs() {
+            return Some(ActivityWait::default());
+        }
+        if !self.compositing {
             return None;
         }
         let surface = self.key?;
@@ -3395,6 +3453,11 @@ impl<'a> SceneBackend<'a> {
                             configured.is_subset(submissions)
                         };
                         if presented_everywhere {
+                            if self.reassigning
+                                && !self.handoff.as_ref().expect("reassignment handoff").claim()
+                            {
+                                continue;
+                            }
                             slot.present = None;
                             slot.displayed = true;
                             if self.reassigning {
