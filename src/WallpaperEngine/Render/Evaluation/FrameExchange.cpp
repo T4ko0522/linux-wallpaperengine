@@ -1172,7 +1172,7 @@ ImportedSceneAssets decodePuppetMeshes (
     constexpr uint16_t effectFboFit = 1 << 14;
     constexpr uint16_t effectFboExtent = 1 << 15;
     constexpr uint16_t effectFboFlags = effectFboFit | effectFboExtent;
-    if (!std::ranges::equal (name, puppetMeshMagic) || packetVersion < 1 || packetVersion > 23
+    if (!std::ranges::equal (name, puppetMeshMagic) || packetVersion < 1 || packetVersion > 24
 	|| (flags & ~(separateRenderOrderFlag | effectVisibilityClocks | effectFboFlags))
 	    > (packetVersion == 1       ? 0
 		   : packetVersion < 18 ? 0x7ff
@@ -1600,6 +1600,15 @@ ImportedSceneAssets decodePuppetMeshes (
 		}
 		if (hasZoom) {
 		    common.cameraZoom = setting ();
+		}
+	    }
+	    if (packetVersion >= 24) {
+		const auto hasDepth = reader.unsignedValue<uint32_t> ();
+		if (hasDepth > 1) {
+		    throw std::runtime_error ("invalid imported group parallax depth presence");
+		}
+		if (hasDepth) {
+		    common.groupParallaxDepth = setting ();
 		}
 	    }
 	    std::optional<std::vector<Data::Parsers::ImportedImageEffect>> effects;

@@ -2523,7 +2523,7 @@ void CParticle::setupParticleUniforms () {
 
 void CParticle::updateMatrices () {
     m_modelMatrix = m_simulationTransform;
-    this->applyParallaxToModelMatrix ();
+    m_modelMatrix[3] += glm::vec4 (this->parallaxOffset (), 0.0f);
     m_modelMatrixInverse = glm::inverse (m_modelMatrix);
 
     this->updateParticleViewProjection ();
@@ -2537,31 +2537,6 @@ void CParticle::updateMatrices () {
     m_viewRight = glm::vec3 (1.0f, 0.0f, 0.0f);
 
     this->updateParticleRenderVars ();
-}
-
-void CParticle::applyParallaxToModelMatrix () {
-    if (!getScene ().getScene ().camera.parallax.enabled || getScene ().getContext ().getSettings ().disableParallax) {
-	return;
-    }
-
-    const float parallaxAmount = getScene ().getScene ().camera.parallax.amount->value->getFloat ();
-    glm::vec2 depth = m_particle.parallaxDepth->value->getVec2 ();
-    constexpr float minimumParticleDepth = 0.65f;
-    if (std::abs (depth.x) < minimumParticleDepth) {
-	depth.x = depth.x < 0.0f ? -minimumParticleDepth : minimumParticleDepth;
-    }
-    if (std::abs (depth.y) < minimumParticleDepth) {
-	depth.y = depth.y < 0.0f ? -minimumParticleDepth : minimumParticleDepth;
-    }
-
-    const glm::vec2* displacement = getScene ().getParallaxDisplacement ();
-    const float referenceSize = static_cast<float> (getScene ().getWidth ());
-    const glm::vec3 parallaxOffset {
-	(depth.x + parallaxAmount) * displacement->x * referenceSize,
-	(depth.y + parallaxAmount) * displacement->y * referenceSize,
-	0.0f,
-    };
-    m_modelMatrix[3] += glm::vec4 (parallaxOffset, 0.0f);
 }
 
 void CParticle::updateParticleViewProjection () {

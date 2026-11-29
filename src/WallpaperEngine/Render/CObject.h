@@ -41,6 +41,9 @@ public:
      */
     [[nodiscard]] static ResolvedTransform localTransform (const Object& object);
 
+protected:
+    [[nodiscard]] glm::vec3 parallaxOffset () const;
+
 private:
     Wallpapers::CScene& m_scene;
     const Object& m_object;

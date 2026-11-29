@@ -532,6 +532,7 @@ pub struct Frame<'a> {
     pub delta_time: f32,
     pub daytime: f32,
     pub unix_time_ms: i64,
+    /// Output pixel coordinates. Set both coordinates negative when the pointer is absent for parallax.
     pub mouse_x: f32,
     pub mouse_y: f32,
     pub mouse_buttons: u32,

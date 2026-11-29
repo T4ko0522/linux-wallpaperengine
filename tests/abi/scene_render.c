@@ -44,8 +44,68 @@ static void* wrong_thread (void* handle) {
     assert (lwe_scene_stop (handle) == LWE_WRONG_THREAD);
     return NULL;
 }
+
+static void expect_parallax_pixel (const lwe_scene_target* target, GLint x, GLint y, const unsigned char expected[4]) {
+    unsigned char pixel[4];
+    glBindFramebuffer (GL_FRAMEBUFFER, target->framebuffer);
+    glReadPixels (x, y, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    if (memcmp (pixel, expected, sizeof (pixel)) != 0) {
+	fprintf (stderr, "parallax pixel at (%d, %d): %u, %u, %u, %u\n", x, y, pixel[0], pixel[1], pixel[2], pixel[3]);
+    }
+    assert (memcmp (pixel, expected, sizeof (pixel)) == 0);
+}
+
+static void render_parallax_frame (lwe_scene* scene, const lwe_scene_target* target, const lwe_scene_update* update) {
+    ok (lwe_scene_update_frame (scene, update));
+    ok (lwe_scene_render (scene, target));
+}
+
+static void parallax (const lwe_scene_options* options, const lwe_scene_target* target) {
+    lwe_scene* scene = NULL;
+    ok (lwe_scene_create (options, &scene));
+    lwe_scene_update update = { 0 };
+    update.struct_size = sizeof (update);
+    update.generation = options->generation;
+    update.delta_time = 0.5f;
+    const unsigned char rectangle[] = { 224, 80, 32, 255 };
+    const unsigned char background[] = { 51, 102, 204, 255 };
+
+    update.mouse_x = -1.0f;
+    update.mouse_y = -1.0f;
+    render_parallax_frame (scene, target, &update);
+    expect_parallax_pixel (target, 55, 48, rectangle);
+    expect_parallax_pixel (target, 39, 19, rectangle);
+    expect_parallax_pixel (target, 40, 19, rectangle);
+
+    update.mouse_x = 160.0f;
+    update.mouse_y = 24.0f;
+    render_parallax_frame (scene, target, &update);
+    expect_parallax_pixel (target, 55, 48, background);
+    expect_parallax_pixel (target, 69, 24, rectangle);
+    expect_parallax_pixel (target, 70, 19, rectangle);
+    expect_parallax_pixel (target, 85, 19, rectangle);
+    expect_parallax_pixel (target, 39, 19, background);
+
+    update.mouse_x = -1.0f;
+    update.mouse_y = -1.0f;
+    render_parallax_frame (scene, target, &update);
+    expect_parallax_pixel (target, 55, 48, rectangle);
+    expect_parallax_pixel (target, 39, 19, rectangle);
+    expect_parallax_pixel (target, 40, 19, rectangle);
+
+    update.mouse_x = 160.0f;
+    update.mouse_y = 48.0f;
+    render_parallax_frame (scene, target, &update);
+    expect_parallax_pixel (target, 55, 48, background);
+
+    ok (lwe_scene_set_property (scene, string ("parallax"), string ("false")));
+    render_parallax_frame (scene, target, &update);
+    expect_parallax_pixel (target, 55, 48, rectangle);
+    ok (lwe_scene_destroy (&scene));
+}
+
 int main (int argc, char** argv) {
-    assert (argc == 7);
+    assert (argc == 8);
     const char* platform = getenv ("LWE_TEST_GL_PLATFORM");
     if (platform) {
 	assert (strcmp (platform, "x11") == 0 || strcmp (platform, "wayland") == 0);
@@ -199,6 +259,9 @@ int main (int argc, char** argv) {
 	ok (lwe_scene_create (&options, &failed));
 	ok (lwe_scene_destroy (&failed));
     }
+    options.project_directory = string (argv[7]);
+    options.assets_directory = string (argv[4]);
+    parallax (&options, &target);
     options.project_directory = string (argv[5]);
     options.assets_directory = string (argv[6]);
     options.initial_time = 10;

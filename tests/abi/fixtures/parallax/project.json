@@ -1,0 +1,6 @@
+{
+  "title": "Scene parallax toggle",
+  "type": "scene",
+  "file": "scene.json",
+  "general": { "properties": { "parallax": { "type": "bool", "value": true } } }
+}

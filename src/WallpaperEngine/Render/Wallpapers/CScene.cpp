@@ -611,9 +611,13 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
 	    this->getScene ().camera.parallax.delay->value->getFloat () * this->getDeltaTime (), 0.0f, 1.0f
 	);
 
-	const glm::vec2 centeredMouse = this->m_mousePosition - glm::vec2 (0.5f, 0.5f);
+	const auto pointer = this->getContext ().getFrame ().mouse.position;
+	const glm::vec2 centeredMouse
+	    = pointer.x < 0.0f && pointer.y < 0.0f ? glm::vec2 (0.0f) : this->m_mousePosition - glm::vec2 (0.5f);
 	this->m_parallaxDisplacement
 	    = glm::mix (this->m_parallaxDisplacement, (centeredMouse * amount) * influence, delay);
+    } else {
+	this->m_parallaxDisplacement = glm::vec2 (0.0f);
     }
 
     // run a tick in the javascript logic

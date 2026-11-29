@@ -11,6 +11,8 @@ using namespace WallpaperEngine::Render;
 using namespace WallpaperEngine::Render::Wallpapers;
 
 namespace {
+constexpr int kMaxParentDepth = 32;
+
 // angles are already in radians in scene.json — see CParticle.cpp
 glm::vec2 rotateVec2 (const glm::vec2& value, const float angle) {
     const float cosAngle = std::cos (angle);
@@ -46,8 +48,6 @@ CObject::ResolvedTransform CObject::resolveTransform (const Object& object) cons
     if (const auto* state = this->getScene ().evaluatedObject (object)) {
 	return { state->origin, state->scale, state->angle };
     }
-    constexpr int kMaxParentDepth = 32;
-
     // Walk up the parent chain leaf-first, bounded by kMaxParentDepth to guard
     // against cycles. chain[0] is the requested object; the last entry is the root.
     const Object* chain[kMaxParentDepth + 1];
@@ -82,6 +82,36 @@ CObject::ResolvedTransform CObject::resolveTransform (const Object& object) cons
     }
 
     return resolved;
+}
+
+glm::vec3 CObject::parallaxOffset () const {
+    const auto& scene = getScene ();
+    const auto& parallax = scene.getScene ().camera.parallax;
+    if (!parallax.enabled->value->getBool () || scene.getContext ().getSettings ().disableParallax) {
+	return glm::vec3 (0.0f);
+    }
+
+    // Parallax moves the whole hierarchy according to its root layer's depth.
+    const Object* root = &getObject ();
+    for (int level = 0; root->parent && level < kMaxParentDepth; ++level) {
+	const auto* parent = scene.getObject (*root->parent);
+	if (!parent) {
+	    break;
+	}
+	root = &parent->getObject ();
+    }
+    const auto* depth = root->groupParallaxDepth.get ();
+    if (root->is<Image> ()) {
+	depth = root->as<Image> ()->parallaxDepth.get ();
+    } else if (root->is<Particle> ()) {
+	depth = root->as<Particle> ()->parallaxDepth.get ();
+    }
+    if (!depth) {
+	return glm::vec3 (0.0f);
+    }
+    const auto offset
+	= depth->value->getVec2 () * *scene.getParallaxDisplacement () * static_cast<float> (scene.getWidth ());
+    return { offset, 0.0f };
 }
 
 void CObject::setup () { }

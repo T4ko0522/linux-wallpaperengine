@@ -106,6 +106,9 @@ ObjectUniquePtr ObjectParser::parse (
     if (importedEffects && !importedEffects->empty ()) {
 	throw std::runtime_error ("imported Image effects reference a non-Image");
     }
+    if ((!hasParticle || (soundIt != it.end () && soundIt->is_array ())) && it.optional ("parallaxDepth")) {
+	basedata.groupParallaxDepth = it.user ("parallaxDepth", project.properties, glm::vec2 (0.0f));
+    }
     if (soundIt != it.end () && soundIt->is_array ()) {
 	return parseSound (it, std::move (basedata));
     } else if (hasParticle) {

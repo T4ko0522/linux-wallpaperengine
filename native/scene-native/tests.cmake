@@ -28,7 +28,8 @@ add_test(NAME scene-abi-render COMMAND scene-abi-render
     ${PROJECT_SOURCE_DIR}/tests/abi/fixtures/broken-shader
     ${PROJECT_SOURCE_DIR}/tests/rewrite/fixtures/authored-size
     ${PROJECT_SOURCE_DIR}/tests/abi/fixtures/clock
-    ${PROJECT_SOURCE_DIR}/tests/rewrite/fixtures/parented-text)
+    ${PROJECT_SOURCE_DIR}/tests/rewrite/fixtures/parented-text
+    ${PROJECT_SOURCE_DIR}/tests/abi/fixtures/parallax)
 set_tests_properties(scene-abi-render PROPERTIES TIMEOUT 60)
 add_executable(scene-abi-media ${PROJECT_SOURCE_DIR}/tests/abi/scene_media.c)
 set_target_properties(scene-abi-media PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)

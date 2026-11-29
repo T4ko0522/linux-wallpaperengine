@@ -1,0 +1,48 @@
+{
+  "camera": { "center": "0 0 0", "eye": "0 0 1", "up": "0 1 0" },
+  "general": {
+    "orthogonalprojection": { "width": 160, "height": 96 },
+    "clearcolor": "0.2 0.4 0.8",
+    "cameraparallax": { "value": true, "user": "parallax" },
+    "cameraparallaxamount": 0.5,
+    "cameraparallaxdelay": 2
+  },
+  "objects": [
+    {
+      "id": 1,
+      "name": "Rectangle with parallax",
+      "image": "models/rectangle.json",
+      "origin": "80 48 0",
+      "size": "64 36",
+      "parallaxDepth": "0.5 0"
+    },
+    {
+      "id": 2,
+      "name": "Parallax group",
+      "parallaxDepth": "0.75 0"
+    },
+    {
+      "id": 3,
+      "name": "Left half",
+      "parent": 2,
+      "image": "models/rectangle.json",
+      "origin": "30 77 0",
+      "size": "20 14"
+    },
+    {
+      "id": 4,
+      "name": "Nested group",
+      "parent": 2,
+      "parallaxDepth": "-1 1"
+    },
+    {
+      "id": 5,
+      "name": "Right half",
+      "parent": 4,
+      "image": "models/rectangle.json",
+      "origin": "50 77 0",
+      "size": "20 14",
+      "parallaxDepth": "0 0"
+    }
+  ]
+}

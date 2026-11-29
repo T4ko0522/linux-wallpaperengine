@@ -95,6 +95,7 @@ typedef struct lwe_scene_update {
     float delta_time;
     float daytime;
     int64_t unix_time_ms;
+    /* Output pixel coordinates. Two negative values indicate no pointer for parallax. */
     float mouse_x;
     float mouse_y;
     uint32_t mouse_buttons; /* bit 0: left, bit 1: right */

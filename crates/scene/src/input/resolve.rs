@@ -254,6 +254,7 @@ impl SceneAssetGraph {
             scale: setting(SettingValue::Vec3(Vec3::ONE)),
             angles: setting(SettingValue::Vec3(Vec3::ZERO)),
             visible: setting(SettingValue::Bool(true)),
+            group_parallax_depth: None,
         };
         let image = ImagePayload {
             model_reference: BLOOM_MODEL.into(),

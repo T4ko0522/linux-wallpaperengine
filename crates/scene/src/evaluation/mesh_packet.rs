@@ -22,6 +22,7 @@ const DEFERRED_IMAGE_VERSION: u16 = 19;
 const GENERATED_BLOOM_IMAGE_VERSION: u16 = 23;
 const CAMERA_ZOOM_VERSION: u16 = 21;
 const GENERAL_ZOOM_VERSION: u16 = 22;
+const GROUP_PARALLAX_VERSION: u16 = 24;
 const PARTICLE_SHEETS: u16 = 1;
 const PUPPET_EVENTS: u16 = 2;
 const CHILD_PARTICLE_SHEETS: u16 = 4;
@@ -102,6 +103,7 @@ pub struct MeshPacketPlan<'a> {
     scene_objects: Vec<u8>,
     camera_zoom: bool,
     general_zoom: bool,
+    group_parallax: bool,
     effect_visibility_clocks: bool,
     particle_definitions: Vec<u8>,
     image_textures: Option<&'a BTreeMap<String, Tex>>,
@@ -166,7 +168,9 @@ impl MeshPacketPlan<'_> {
         packet.extend_from_slice(b"LWMP");
         let deferred_images = self.image_textures.is_some_and(has_deferred_images);
         let sheet_formats = self.has_sheet_formats() || deferred_images;
-        let version = if !self.generated_bloom.is_empty() {
+        let version = if self.group_parallax {
+            GROUP_PARALLAX_VERSION
+        } else if !self.generated_bloom.is_empty() {
             GENERATED_BLOOM_IMAGE_VERSION
         } else if self.general_zoom {
             GENERAL_ZOOM_VERSION
@@ -641,7 +645,7 @@ fn encode_project(
 
 fn encode_scene_settings(
     scene: &SceneSettings,
-    generated_bloom: bool,
+    write_default_zoom: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, MeshPacketError> {
     let mut packet = Vec::new();
@@ -680,8 +684,7 @@ fn encode_scene_settings(
     }
     if let Some(zoom) = &general.zoom {
         encode_scene_setting(&mut packet, zoom, cancel)?;
-    } else if generated_bloom {
-        // v23 includes the v22 general zoom field, whose absent value is 1.
+    } else if write_default_zoom {
         write_word(&mut packet, 3)?;
         append_document_bytes(&mut packet, &1.0f32.to_le_bytes())?;
     }
@@ -809,6 +812,7 @@ fn encode_scene_objects(
     graph: &SceneAssetGraph,
     evaluator: &SceneFrameEvaluator<'_>,
     camera_zoom: bool,
+    group_parallax: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, MeshPacketError> {
     let input = graph.input();
@@ -842,6 +846,13 @@ fn encode_scene_objects(
             write_word(&mut packet, usize::from(zoom.is_some()))?;
             if let Some(zoom) = zoom {
                 encode_scene_setting(&mut packet, zoom, cancel)?;
+            }
+        }
+        if group_parallax {
+            let depth = common.group_parallax_depth.as_ref();
+            write_word(&mut packet, usize::from(depth.is_some()))?;
+            if let Some(depth) = depth {
+                encode_scene_setting(&mut packet, depth, cancel)?;
             }
         }
         let effects = object
@@ -1815,6 +1826,7 @@ fn prepare_asset_packet<'a>(
         scene_objects: Vec::new(),
         camera_zoom: false,
         general_zoom: false,
+        group_parallax: false,
         effect_visibility_clocks: false,
         particle_definitions: Vec::new(),
         image_textures: None,
@@ -1987,8 +1999,14 @@ pub fn prepare_project_asset_packet<'a>(
     }
     let mut plan = prepare_asset_packet(graph, evaluator, cancel)?;
     plan.general_zoom = graph.input().settings.general.zoom.is_some();
+    plan.group_parallax = graph
+        .input()
+        .objects
+        .iter()
+        .any(|object| object.common.group_parallax_depth.is_some());
     plan.camera_zoom = !plan.generated_bloom.is_empty()
         || plan.general_zoom
+        || plan.group_parallax
         || graph
             .input()
             .objects
@@ -1998,11 +2016,17 @@ pub fn prepare_project_asset_packet<'a>(
     plan.project = encode_project(project, cancel)?;
     plan.scene_settings = encode_scene_settings(
         &graph.input().settings,
-        !plan.generated_bloom.is_empty(),
+        !plan.generated_bloom.is_empty() || plan.group_parallax,
         cancel,
     )?;
     plan.effect_visibility_clocks = evaluator.has_effect_visibility_timelines();
-    plan.scene_objects = encode_scene_objects(graph, evaluator, plan.camera_zoom, cancel)?;
+    plan.scene_objects = encode_scene_objects(
+        graph,
+        evaluator,
+        plan.camera_zoom,
+        plan.group_parallax,
+        cancel,
+    )?;
     plan.particle_definitions = encode_particle_definitions(graph, cancel)?;
     let added = checked_size(
         plan.project.len(),

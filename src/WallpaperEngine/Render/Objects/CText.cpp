@@ -409,7 +409,8 @@ void CText::render () {
     const auto model = textModelMatrix (
 	transform.origin, transform.scale, transform.angle, { camera.getWidth (), camera.getHeight () }
     );
-    const glm::mat4 mvp = camera.getProjection () * camera.getLookAt () * model;
+    const glm::mat4 viewProjection = camera.getProjection () * camera.getLookAt ();
+    const glm::mat4 mvp = glm::translate (viewProjection, this->parallaxOffset ()) * model;
 
     glEnable (GL_BLEND);
     glBlendFunc (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);

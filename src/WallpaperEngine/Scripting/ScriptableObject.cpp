@@ -33,6 +33,9 @@ ScriptableObject::ScriptableObject (Wallpapers::CScene& scene, const Object& obj
     if (object.cameraZoom) {
 	this->registerProperty ("zoom", *object.cameraZoom);
     }
+    if (object.groupParallaxDepth) {
+	this->registerProperty ("parallaxDepth", *object.groupParallaxDepth);
+    }
 }
 
 DynamicValue& ScriptableObject::getProperty (const std::string& name) {

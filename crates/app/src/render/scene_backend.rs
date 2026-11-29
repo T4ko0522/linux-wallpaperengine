@@ -372,12 +372,8 @@ impl Default for CanvasPointer {
     }
 }
 impl CanvasPointer {
-    fn scene(self, enabled: bool) -> (f32, f32, u32) {
-        if enabled {
-            (self.position.0, self.position.1, self.buttons & 3)
-        } else {
-            (0.0, 1.0, 0)
-        }
+    fn scene(self, enabled: bool, inside: bool) -> Option<(f32, f32, u32)> {
+        (enabled && inside).then_some((self.position.0, self.position.1, self.buttons & 3))
     }
 }
 
@@ -1094,7 +1090,10 @@ impl<'a> SceneBackend<'a> {
                 paused: slot.paused && !self.offscreen,
                 audio_suppressed: slot.audio_suppressed(),
                 wall,
-                mouse: self.pointer.scene(slot.wallpaper.playback.mouse_enabled),
+                mouse: self.pointer.scene(
+                    slot.wallpaper.playback.mouse_enabled,
+                    self.pointer_origin.is_some(),
+                ),
                 media: matches!(slot.phase, Phase::Live { .. }).then(|| self.host.media_snapshot()),
                 bands: slot
                     .audio_monitor
@@ -1328,7 +1327,10 @@ impl<'a> SceneBackend<'a> {
             paused: slot.paused && !self.offscreen,
             audio_suppressed: slot.audio_suppressed(),
             wall: (self.wall_clock)()?,
-            mouse: self.pointer.scene(slot.wallpaper.playback.mouse_enabled),
+            mouse: self.pointer.scene(
+                slot.wallpaper.playback.mouse_enabled,
+                self.pointer_origin.is_some(),
+            ),
             media: matches!(slot.phase, Phase::Live { .. }).then(|| self.host.media_snapshot()),
             bands: slot
                 .audio_monitor
@@ -3247,7 +3249,10 @@ impl<'a> SceneBackend<'a> {
                         paused: slot.paused,
                         audio_suppressed: slot.audio_suppressed(),
                         wall,
-                        mouse: self.pointer.scene(slot.wallpaper.playback.mouse_enabled),
+                        mouse: self.pointer.scene(
+                            slot.wallpaper.playback.mouse_enabled,
+                            self.pointer_origin.is_some(),
+                        ),
                         media: matches!(slot.phase, Phase::Live { .. })
                             .then(|| self.host.media_snapshot()),
                         bands: slot
@@ -5784,16 +5789,16 @@ void main() {
                 position: (0.25, 0.75),
                 buttons: 7
             }
-            .scene(false),
-            (0.0, 1.0, 0)
+            .scene(false, true),
+            None
         );
         assert_eq!(
             CanvasPointer {
                 position: (0.25, 0.75),
                 buttons: 7
             }
-            .scene(true),
-            (0.25, 0.75, 3)
+            .scene(true, true),
+            Some((0.25, 0.75, 3))
         );
     }
     #[test]
@@ -5809,5 +5814,15 @@ void main() {
         assert!(SceneCatalog::product().supports(&wallpaper));
         wallpaper.playback.mouse_enabled = false;
         assert!(SceneCatalog::product().supports(&wallpaper));
+    }
+
+    #[test]
+    fn scene_does_not_receive_a_pointer_from_outside_its_output() {
+        assert_eq!(CanvasPointer::default().scene(true, false), None);
+        let last_pointer = CanvasPointer {
+            position: (0.25, 0.75),
+            buttons: 1,
+        };
+        assert_eq!(last_pointer.scene(true, false), None);
     }
 }

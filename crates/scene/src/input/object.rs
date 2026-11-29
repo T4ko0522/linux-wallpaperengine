@@ -2,7 +2,7 @@
 use super::project::{invalid, object, optional, parse_json, string, unsupported};
 use super::scene_settings::{integer, setting};
 use super::{InputLimits, ParseError, ReadBudget, SettingValue, UserSetting};
-use glam::Vec3;
+use glam::{Vec2, Vec3};
 use serde_json::Value;
 
 /// Classification follows native dispatch priority, not payload validity.
@@ -26,6 +26,7 @@ pub struct ObjectMetadata {
     pub scale: UserSetting,
     pub angles: UserSetting,
     pub visible: UserSetting,
+    pub group_parallax_depth: Option<UserSetting>,
 }
 #[derive(Debug, PartialEq)]
 pub struct SoundPayload {
@@ -155,6 +156,18 @@ impl RawObject {
                 .collect::<Result<_, _>>()?,
             _ => Vec::new(),
         };
+        let group_parallax_depth = if !matches!(kind, ObjectKind::Image | ObjectKind::Particle)
+            && m.get("parallaxDepth").is_some_and(|value| !value.is_null())
+        {
+            Some(setting(
+                budget,
+                &mut m,
+                "parallaxDepth",
+                SettingValue::Vec2(Vec2::ZERO),
+            )?)
+        } else {
+            None
+        };
         let common = ObjectMetadata {
             id,
             name,
@@ -164,6 +177,7 @@ impl RawObject {
             scale: setting(budget, &mut m, "scale", SettingValue::Vec3(Vec3::ONE))?,
             angles: setting(budget, &mut m, "angles", SettingValue::Vec3(Vec3::ZERO))?,
             visible: setting(budget, &mut m, "visible", SettingValue::Bool(true))?,
+            group_parallax_depth,
         };
         let image = if kind == ObjectKind::Image {
             Some(super::image::parse(&mut m, &common, budget)?)

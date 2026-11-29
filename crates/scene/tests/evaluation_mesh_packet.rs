@@ -225,6 +225,53 @@ fn camera_zoom_timeline_is_available_without_reopening_scene_json() {
 }
 
 #[test]
+fn transports_group_parallax_without_reopening_the_scene_file() {
+    use scene_ffi::{Plan, PlanOptions, Text};
+    use wallpaperengine_scene::{
+        evaluation::prepare_project_asset_packet,
+        input::{ProjectKind, ProjectMetadata},
+    };
+
+    let fixture = Fixture::new();
+    let script = "export function update(depth) { return depth; }";
+    let graph = fixture.graph(json!([
+        {"id": 1, "parallaxDepth": {"value": "0.75 0", "script": script}},
+        {"id": 2, "parent": 1}
+    ]));
+    let cancel = AtomicBool::new(false);
+    let evaluator = SceneFrameEvaluator::compile(&graph, IDENTITY, limits(), &cancel).unwrap();
+    let project = ProjectMetadata {
+        kind: ProjectKind::Scene,
+        title: "Group parallax".into(),
+        file: "scene.json".into(),
+        workshop_id: None,
+        supports_audio_processing: false,
+        properties: Vec::new(),
+    };
+    let packet = prepare_project_asset_packet(&graph, &evaluator, &[], &project, &cancel)
+        .unwrap()
+        .encode(&cancel)
+        .unwrap();
+    assert_eq!(&packet[4..6], &24_u16.to_le_bytes());
+    assert!(
+        packet
+            .windows(script.len())
+            .any(|bytes| bytes == script.as_bytes())
+    );
+    fs::remove_file(fixture.0.join("scene.json")).unwrap();
+
+    let directory = Text::new(fixture.0.to_str().unwrap()).unwrap();
+    let options = PlanOptions {
+        generation: GENERATION,
+        project_directory: directory,
+        assets_directory: directory,
+        properties: &[],
+        debug: &Default::default(),
+    };
+    assert!(Plan::create_with_meshes(&options, &packet).is_ok());
+}
+
+#[test]
 fn common_zoom_is_available_without_a_camera_object_or_scene_json() {
     use scene_ffi::{Plan, PlanOptions, Text};
     use wallpaperengine_scene::{
