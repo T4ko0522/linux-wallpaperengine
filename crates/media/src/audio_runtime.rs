@@ -3,7 +3,7 @@ use std::{
     any::Any,
     cell::{RefCell, UnsafeCell},
     collections::VecDeque,
-    ffi::{c_int, c_void},
+    ffi::{CStr, c_char, c_int, c_void},
     io,
     marker::PhantomData,
     ptr::NonNull,
@@ -116,6 +116,7 @@ struct ManagedStatus {
     opened: bool,
     started: bool,
     terminal: Option<Option<AudioFailure>>,
+    failure_reason: Option<String>,
 }
 
 #[derive(Default, Debug)]
@@ -156,10 +157,13 @@ fn require_worker() -> io::Result<()> {
     }
 }
 
-fn managed_failure(failure: Option<AudioFailure>) -> io::Error {
+fn managed_failure(failure: Option<AudioFailure>, reason: Option<&str>) -> io::Error {
     io::Error::new(
         io::ErrorKind::BrokenPipe,
-        format!("audio device terminated: {failure:?}"),
+        reason.map_or_else(
+            || format!("audio device terminated: {failure:?}"),
+            str::to_owned,
+        ),
     )
 }
 
@@ -195,7 +199,7 @@ impl AudioClient {
         self.enqueue(Box::new(request))?;
         let status = control.wait(|s| s.opened || s.terminal.is_some());
         if let Some(failure) = status.terminal {
-            return Err(managed_failure(failure));
+            return Err(managed_failure(failure, status.failure_reason.as_deref()));
         }
         drop(status);
         Ok(ManagedAudioDevice { control })
@@ -225,7 +229,7 @@ impl ManagedAudioDevice {
         }
         let status = self.control.wait(|s| s.started || s.terminal.is_some());
         if let Some(failure) = status.terminal {
-            Err(managed_failure(failure))
+            Err(managed_failure(failure, status.failure_reason.as_deref()))
         } else {
             Ok(())
         }
@@ -522,9 +526,9 @@ unsafe trait Device {
 /// that device's lifetime. It does not retain userdata on open failure.
 unsafe trait Driver {
     type Device: Device;
-    fn init(&mut self) -> bool;
+    fn init(&mut self) -> io::Result<()>;
     fn quit(&mut self);
-    fn open(&mut self, callback: *mut c_void) -> Option<Self::Device>;
+    fn open(&mut self, callback: *mut c_void) -> io::Result<Self::Device>;
 }
 
 enum Stage {
@@ -655,11 +659,22 @@ impl<D: Device> Entry<D> {
     }
 
     fn open(&mut self, driver: &mut impl Driver<Device = D>, initialized: &mut bool) {
-        if !*initialized {
-            *initialized = driver.init();
-        }
-        if *initialized {
-            self.device = driver.open(self.callback.user_data());
+        let opened = (|| {
+            if !*initialized {
+                driver.init()?;
+                *initialized = true;
+            }
+            driver.open(self.callback.user_data())
+        })();
+        match opened {
+            Ok(device) => self.device = Some(device),
+            Err(error) => {
+                let reason = format!("audio device initialization failed: {error}");
+                crate::log_diagnostic(format_args!("{reason}"));
+                if let Some(control) = &self.callback.get().managed {
+                    control.update(|status| status.failure_reason = Some(reason));
+                }
+            }
         }
         if let Some(device) = &self.device {
             // SDL opens the device paused. Only start callbacks after the
@@ -792,6 +807,7 @@ struct NativeStats {
 
 unsafe extern "C" {
     fn lwe_audio_runtime_init(stats: *mut NativeStats) -> c_int;
+    fn lwe_audio_runtime_error() -> *const c_char;
     fn lwe_audio_runtime_quit(stats: *mut NativeStats);
     fn lwe_audio_runtime_open(
         stats: *mut NativeStats,
@@ -819,23 +835,34 @@ struct NativeDevice {
 unsafe impl Driver for Native {
     type Device = NativeDevice;
 
-    fn init(&mut self) -> bool {
-        unsafe { lwe_audio_runtime_init(&mut *self.stats.borrow_mut()) == 0 }
+    fn init(&mut self) -> io::Result<()> {
+        if unsafe { lwe_audio_runtime_init(&mut *self.stats.borrow_mut()) } == 0 {
+            Ok(())
+        } else {
+            Err(native_audio_error("SDL audio initialization"))
+        }
     }
 
     fn quit(&mut self) {
         unsafe { lwe_audio_runtime_quit(&mut *self.stats.borrow_mut()) };
     }
 
-    fn open(&mut self, callback: *mut c_void) -> Option<Self::Device> {
+    fn open(&mut self, callback: *mut c_void) -> io::Result<Self::Device> {
         let handle = unsafe {
             lwe_audio_runtime_open(&mut *self.stats.borrow_mut(), audio_callback, callback)
         };
-        Some(NativeDevice {
+        Ok(NativeDevice {
             stats: self.stats.clone(),
-            handle: NonNull::new(handle)?,
+            handle: NonNull::new(handle)
+                .ok_or_else(|| native_audio_error("SDL audio device open"))?,
         })
     }
+}
+
+fn native_audio_error(operation: &str) -> io::Error {
+    // SDL's error buffer belongs to this thread. Copy before another SDL call.
+    let message = unsafe { CStr::from_ptr(lwe_audio_runtime_error()) }.to_string_lossy();
+    io::Error::other(format!("{operation}: {message}"))
 }
 
 // SAFETY: SDL's lock serializes main-thread edits with the callback. Drop
@@ -924,6 +951,7 @@ mod tests {
 
     #[derive(Default)]
     struct FakeDriver {
+        fail_init: bool,
         close_gate: Option<(Sender<()>, Receiver<()>)>,
         open_gate: Option<(Sender<()>, Receiver<()>)>,
         callback_in_close: bool,
@@ -943,18 +971,25 @@ mod tests {
     unsafe impl Driver for FakeDriver {
         type Device = FakeDevice;
 
-        fn init(&mut self) -> bool {
-            true
+        fn init(&mut self) -> io::Result<()> {
+            if self.fail_init {
+                Err(io::Error::other("injected SDL audio backend unavailable"))
+            } else {
+                Ok(())
+            }
         }
 
         fn quit(&mut self) {}
 
-        fn open(&mut self, callback: *mut c_void) -> Option<Self::Device> {
+        fn open(&mut self, callback: *mut c_void) -> io::Result<Self::Device> {
             if let Some((entered, release)) = self.open_gate.take() {
                 entered.send(()).unwrap();
                 release.recv_timeout(Duration::from_secs(3)).unwrap();
             }
-            (!self.fail_open).then(|| FakeDevice {
+            if self.fail_open {
+                return Err(io::Error::other("injected audio device denied"));
+            }
+            Ok(FakeDevice {
                 close_gate: self.close_gate.take(),
                 final_callback: self.callback_in_close.then_some(callback),
                 start_callback: self.callback_on_start.then_some(callback),
@@ -1178,6 +1213,41 @@ mod tests {
         drive(&mut service, &worker);
         finish(worker);
         finish(observer);
+    }
+
+    #[test]
+    fn managed_open_failure_preserves_the_device_error() {
+        for (fail_init, reason) in [
+            (false, "injected audio device denied"),
+            (true, "injected SDL audio backend unavailable"),
+        ] {
+            let mut service = Service::new(
+                1,
+                FakeDriver {
+                    fail_init,
+                    fail_open: !fail_init,
+                    ..FakeDriver::default()
+                },
+            );
+            let client = service.client();
+            let worker = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                let error = loop {
+                    match unsafe { client.open_paused(noop, std::ptr::null_mut()) } {
+                        Ok(_) => panic!("device unexpectedly opened"),
+                        Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                            assert!(std::time::Instant::now() < deadline);
+                            std::thread::yield_now();
+                        }
+                        Err(error) => break error,
+                    }
+                };
+                assert!(error.to_string().contains(reason), "{error}");
+            });
+            drive(&mut service, &worker);
+            finish(worker);
+            assert_eq!(service.queue.outstanding.load(Ordering::Acquire), 0);
+        }
     }
 
     #[test]

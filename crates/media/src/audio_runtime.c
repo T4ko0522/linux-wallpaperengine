@@ -26,6 +26,8 @@ int lwe_audio_runtime_init (struct lwe_audio_runtime_stats* stats) {
     return SDL_InitSubSystem (SDL_INIT_AUDIO);
 }
 
+const char* lwe_audio_runtime_error (void) { return SDL_GetError (); }
+
 void lwe_audio_runtime_quit (struct lwe_audio_runtime_stats* stats) {
     record_call (stats);
     SDL_QuitSubSystem (SDL_INIT_AUDIO);
@@ -35,6 +37,7 @@ struct lwe_audio_runtime_device*
 lwe_audio_runtime_open (struct lwe_audio_runtime_stats* stats, lwe_audio_runtime_callback callback, void* user) {
     struct lwe_audio_runtime_device* device = malloc (sizeof (*device));
     if (!device) {
+	SDL_SetError ("could not allocate audio device state");
 	return NULL;
     }
 
@@ -53,6 +56,11 @@ lwe_audio_runtime_open (struct lwe_audio_runtime_stats* stats, lwe_audio_runtime
 	if (device->id) {
 	    record_call (stats);
 	    SDL_CloseAudioDevice (device->id);
+	    SDL_SetError (
+		"audio device format rejected: obtained %d Hz, format %u, %u channels, %u samples, %u bytes",
+		obtained.freq, (unsigned)obtained.format, (unsigned)obtained.channels, (unsigned)obtained.samples,
+		(unsigned)obtained.size
+	    );
 	}
 	free (device);
 	return NULL;
