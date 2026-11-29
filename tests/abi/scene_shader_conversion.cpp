@@ -126,6 +126,204 @@ void main () {
     }
 }
 
+void simpleAudioBarsLegacyCoordinates () {
+    using namespace WallpaperEngine::Render::Shaders;
+    const WallpaperEngine::Assets::AssetLocator assets (std::make_unique<WallpaperEngine::FileSystem::Container> ());
+    const ShaderUnit vertexUnit (
+	GLSLContext::UnitType_Vertex, "workshop/3082978660/effects/Simple_Audio_Bars", R"glsl(
+attribute vec2 aPosition;
+varying vec2 v_TexCoord;
+uniform float yFactor;
+void main () {
+    v_TexCoord = aPosition;
+#if DEFORMITY == 2
+    v_TexCoord.y += 0.5 - (0.5 * yFactor);
+#endif
+
+#endif
+
+#if TRANSFORM
+    v_TexCoord.x = 1.0 - v_TexCoord.x;
+#endif
+    gl_Position = vec4(aPosition, 0.0, 1.0);
+}
+)glsl",
+	assets, {}, {}, {}, {}, {}
+    );
+    const ShaderUnit fragmentUnit (
+	GLSLContext::UnitType_Fragment, "workshop/3082978660/effects/Simple_Audio_Bars",
+	R"glsl(
+varying vec2 v_TexCoord;
+void main () {
+    v_TexCoord.y = 1.0 - v_TexCoord.y;
+    gl_FragColor = vec4(v_TexCoord, 0.0, 1.0);
+}
+)glsl",
+	assets, {}, {}, {}, {}, {}
+    );
+    const ComboMap combos { { "DEFORMITY", 2 }, { "TRANSFORM", 1 } };
+    const auto converted = convertShader (
+	vertexUnit.prepareSource (fragmentUnit, combos, {}), fragmentUnit.prepareSource (vertexUnit, combos, {}), true
+    );
+    require (connection (converted, "uniform", "yFactor").at ("gl_type") == 0x1406, "bar scale became inactive");
+    require (
+	connection (converted, "fragment_input", "v_TexCoord").at ("gl_type") == 0x8B50,
+	"bar coordinates lost the linked input"
+    );
+}
+
+ConvertedShader convertWorkshopEffect (const char* name, const char* vertexSource, const char* fragmentSource) {
+    using namespace WallpaperEngine::Render::Shaders;
+    const WallpaperEngine::Assets::AssetLocator assets (std::make_unique<WallpaperEngine::FileSystem::Container> ());
+    const ShaderUnit vertexUnit (GLSLContext::UnitType_Vertex, name, vertexSource, assets, {}, {}, {}, {}, {});
+    const ShaderUnit fragmentUnit (GLSLContext::UnitType_Fragment, name, fragmentSource, assets, {}, {}, {}, {}, {});
+    return convertShader (
+	vertexUnit.prepareSource (fragmentUnit, {}, {}), fragmentUnit.prepareSource (vertexUnit, {}, {}), true
+    );
+}
+
+void workshopEffectsUseTheAuthoredCoordinateComponents () {
+    const auto constellation = convertWorkshopEffect (
+	"workshop/2440553694/effects/constellation", R"glsl(
+attribute vec2 position;
+varying vec4 v_TexCoord;
+void main () { v_TexCoord = position.xyxy; gl_Position = vec4(position, 0.0, 1.0); }
+)glsl",
+	R"glsl(
+varying vec4 v_TexCoord;
+uniform vec4 g_Texture0Resolution;
+void main () {
+    vec2 uv = (v_TexCoord *g_Texture0Resolution.xy) / g_Texture0Resolution.y;
+    gl_FragColor = vec4(uv, 0.0, 1.0);
+}
+)glsl"
+    );
+    require (
+	connection (constellation, "fragment_input", "v_TexCoord").at ("gl_type") == 0x8B52,
+	"constellation lost the vec4 stage interface"
+    );
+    const auto iris = convertWorkshopEffect (
+	"workshop/2973943998/effects/iris_follow_cursor", R"glsl(
+attribute vec2 position;
+uniform vec2 g_Scale;
+uniform float g_Scale_FollowCursor_Multiplier;
+varying vec4 v_PointerUV;
+varying vec2 computedUV;
+void main () {
+    v_PointerUV = position.xyxy;
+    vec2 da = v_PointerUV * (g_Scale * g_Scale_FollowCursor_Multiplier) * 0.001;
+    computedUV = da;
+    gl_Position = vec4(position, 0.0, 1.0);
+}
+)glsl",
+	"varying vec2 computedUV;\nvoid main () { gl_FragColor = vec4(computedUV, 0.0, 1.0); }\n"
+    );
+    require (connection (iris, "uniform", "g_Scale").at ("gl_type") == 0x8B50, "iris lost its 2D scale");
+}
+
+void workshopLensPreservesItsRatio () {
+    const auto lens = convertWorkshopEffect (
+	"workshop/2811235087/effects/lens_distorsion", "void main () { gl_Position = vec4(0.0); }\n",
+	R"glsl(
+uniform vec4 g_Texture0Resolution;
+uniform float g_ratio;
+#if g_Texture0Resolution.x < g_Texture0Resolution.y
+#define ratioDiff (vec2(g_ratio, 1.0))
+#else
+#define ratioDiff (vec2(g_ratio, 1.0))
+#endif
+void main () { gl_FragColor = vec4(ratioDiff, 0.0, 1.0); }
+)glsl"
+    );
+    require (connection (lens, "uniform", "g_ratio").at ("gl_type") == 0x1406, "lens lost its ratio setting");
+}
+
+void workshopAudioEffectUsesScalarSpectrum () {
+    const auto audio = convertWorkshopEffect (
+	"workshop/3605510527/effects/video", "void main () { gl_Position = vec4(0.0); }\n",
+	R"glsl(
+uniform float g_AudioSpectrum64Left[64];
+uniform vec3 u_userNewColor;
+float volumNum(float barID) {
+    return clamp(0. , 1., g_AudioSpectrum64Left[barID / 4][barID % 4]);
+}
+vec3 drawSence(vec2 uv) {
+    vec4 col = vec4(0.0);
+    for (float i = 0.0; i < 64.0; ++i) {
+        float sence = volumNum(i) * uv.x;
+        col = vec4(mix(u_userNewColor, col, step(0., sence)), 1.);
+    }
+    return col;
+}
+void main () { gl_FragColor = vec4(drawSence(vec2(1.0)), 1.0); }
+)glsl"
+    );
+    const auto& spectrum = connection (audio, "uniform", "g_AudioSpectrum64Left[0]");
+    require (
+	spectrum.at ("gl_type") == 0x1406 && spectrum.at ("array_dimensions") == nlohmann::json::array ({ 64 }),
+	"audio effect lost its 64 scalar spectrum samples"
+    );
+}
+
+void workshopEffectsPreserveScalarMath () {
+    constexpr auto vertexSource = "void main () { gl_Position = vec4(0.0); }\n";
+    const auto sway = convertWorkshopEffect (
+	"workshop/3212726160/effects/auto_sway", R"glsl(
+attribute vec2 position;
+varying vec4 v_TexCoord;
+void main () { v_TexCoord = position.xyxy; gl_Position = vec4(position, 0.0, 1.0); }
+)glsl",
+	R"glsl(
+#define M_PI_D2 1.5707963267948966
+varying vec4 v_TexCoord;
+uniform float wind;
+float sineStep(float x) { return sin((saturate(x) * M_PI) / 2); }
+#define M_PI 3.14159265359
+void sway(inout vec4 coord) { coord.x += sineStep(wind); }
+#if 0
+void main () { gl_FragColor = v_TexCoord; }
+#else
+void main () { sway(v_TexCoord); gl_FragColor = v_TexCoord; }
+#endif
+)glsl"
+    );
+    require (connection (sway, "uniform", "wind").at ("gl_type") == 0x1406, "sway lost its wind input");
+    const auto hue = convertWorkshopEffect ("workshop/2795521260/effects/color_grading", vertexSource, R"glsl(
+uniform float u_hueShift;
+void main () {
+    const float cosAngle = cos(radians(u_hueShift));
+    gl_FragColor = vec4(cosAngle);
+}
+)glsl");
+    require (connection (hue, "uniform", "u_hueShift").at ("gl_type") == 0x1406, "grading lost its hue input");
+    const auto frame
+	= convertWorkshopEffect ("workshop/3573886911/effects/frame_builder_by_gariam", vertexSource, R"glsl(
+uniform float side;
+void main () {
+    float outside = step(0.5, side);
+    vec4 inSmooth = vec4(1.0), outSmooth = vec4(0.0);
+    vec4 final = outside ? inSmooth : outSmooth;
+    gl_FragColor = final;
+}
+)glsl");
+    require (connection (frame, "uniform", "side").at ("gl_type") == 0x1406, "frame lost its side selector");
+}
+
+void workshopUserTextureHasAValidLocalIdentifier () {
+    const auto texture = convertWorkshopEffect (
+	"workshop/3573886911/effects/custom_user_texture", "void main () { gl_Position = vec4(0.0); }\n",
+	R"glsl(
+uniform vec4 tint;
+vec4 performBlend(vec4 albedo) {
+    vec4 input = albedo;
+    return vec4(input.rgb * 0.5, input.a);
+}
+void main () { gl_FragColor = performBlend(tint); }
+)glsl"
+    );
+    require (connection (texture, "uniform", "tint").at ("gl_type") == 0x8B52, "texture blend lost its color");
+}
+
 void requireLinkError (const char* vertexSource, const char* fragmentSource) {
     try {
 	(void)convertShader (vertexSource, fragmentSource, false);
@@ -170,6 +368,20 @@ void rejectInvalidSyntax () {
 	return;
     }
     throw std::runtime_error ("invalid fragment passed CPU validation");
+}
+
+void reportInvalidRoundtripSyntax () {
+    try {
+	(void)convertShader (vertex, "#version 330 core\nvoid main () { bad syntax; }\n", true);
+    } catch (const std::runtime_error& error) {
+	const std::string_view message (error.what ());
+	require (
+	    message.starts_with ("GLSL fragment conversion failed") && message.find ("ERROR: 0:2:") != message.npos,
+	    "roundtrip discarded the shader stage and compiler's line diagnostic"
+	);
+	return;
+    }
+    throw std::runtime_error ("invalid fragment passed GLSL roundtrip");
 }
 
 void codeChangePreservesConnectionIdentity () {
@@ -230,8 +442,15 @@ int main (int argc, char** argv) try {
     fixedSource ();
     parallelRoundtrip ();
     simpleAudioBarsChannelMasks ();
+    simpleAudioBarsLegacyCoordinates ();
+    workshopEffectsUseTheAuthoredCoordinateComponents ();
+    workshopLensPreservesItsRatio ();
+    workshopAudioEffectUsesScalarSpectrum ();
+    workshopEffectsPreserveScalarMath ();
+    workshopUserTextureHasAValidLocalIdentifier ();
     rejectMismatchedVarying ();
     rejectInvalidSyntax ();
+    reportInvalidRoundtripSyntax ();
     codeChangePreservesConnectionIdentity ();
     require ((argc - 1) % 2 == 0, "expected project and assets directory pairs");
     for (int i = 1; i < argc; i += 2) {

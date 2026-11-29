@@ -184,6 +184,116 @@ bool unconditionalDeclaration (const std::string& source, const std::smatch& dec
     }
     return depth == 0;
 }
+
+void repairSimpleAudioBarsVertex (std::string& source) {
+    // This published vertex shader has one extra, standalone #endif. Only
+    // repair simple directive lines where the conditional nesting is unambiguous.
+    if (source.find ("/*") != std::string::npos || source.find ("\\\n") != std::string::npos
+	|| source.find ("\\\r\n") != std::string::npos) {
+	return;
+    }
+    static const std::regex directive (R"((^|\n)[ \t]*(#[ \t]*(ifdef|ifndef|if|endif)\b([^\r\n]*)))");
+    size_t depth = 0;
+    std::smatch extra;
+    for (auto it = std::sregex_iterator (source.begin (), source.end (), directive); it != std::sregex_iterator ();
+	 ++it) {
+	if ((*it)[3] != "endif") {
+	    ++depth;
+	} else if (depth != 0) {
+	    --depth;
+	} else if (extra.empty () && (*it)[4].str ().find_first_not_of (" \t") == std::string::npos) {
+	    extra = *it;
+	} else {
+	    return;
+	}
+    }
+    if (depth == 0 && !extra.empty ()) {
+	// Preserve the following lines' locations in compiler diagnostics.
+	source.replace (extra.position (2), extra.length (2), extra.length (2), ' ');
+    }
+}
+
+// Keep the linked varying. Each COMBO branch that defines main gets a local
+// copy because these effects modify the varying or pass it to an inout parameter.
+void makeFragmentTexCoordWritable (std::string& source) {
+    static const std::regex entry (R"((^|\n)([ \t]*void[ \t]+main[ \t]*\([ \t]*\)[ \t\r\n]*\{))");
+    static const std::regex input (R"((^|\n)[ \t]*varying[ \t]+(vec[24])[ \t]+v_TexCoord[ \t]*;)");
+    static const std::regex local (R"((^|\n)[ \t]*vec[24][ \t]+v_TexCoord\b)");
+    std::smatch declaration;
+    if (!std::regex_search (source, declaration, input)
+	|| std::regex_search (declaration.suffix ().first, source.cend (), input) || std::regex_search (source, local)
+	|| source.find ("lweFragmentTexCoord") != std::string::npos) {
+	return;
+    }
+    const auto type = declaration[2].str ();
+    source = std::regex_replace (
+	source, entry,
+	"$1$2 " + type + " lweFragmentTexCoord = v_TexCoord; " + type + " v_TexCoord = lweFragmentTexCoord;"
+    );
+}
+
+void repairWorkshopEffect (std::string& source, GLSLContext::UnitType stage, const std::string& filename) {
+    constexpr auto first = std::regex_constants::format_first_only;
+    if (stage == GLSLContext::UnitType_Fragment && filename == "workshop/3082978660/effects/Simple_Audio_Bars") {
+	makeFragmentTexCoordWritable (source);
+    } else if (stage == GLSLContext::UnitType_Fragment && filename == "workshop/2440553694/effects/constellation") {
+	// The arithmetic uses the same XY texture coordinates as the sample above it.
+	static const std::regex operand (R"(\bv_TexCoord([ \t]*\*[ \t]*g_Texture0Resolution\.xy\b))");
+	source = std::regex_replace (source, operand, "v_TexCoord.xy$1", first);
+    } else if (stage == GLSLContext::UnitType_Vertex && filename == "workshop/2973943998/effects/iris_follow_cursor") {
+	// The projected pointer keeps Z for perspective division. Its XY coordinates
+	// alone are scaled before passing the resulting vec2 to the fragment stage.
+	static const std::regex operand (
+	    R"(\bv_PointerUV([ \t]*\*[ \t]*\(g_Scale[ \t]*\*[ \t]*g_Scale_FollowCursor_Multiplier\)))"
+	);
+	source = std::regex_replace (source, operand, "v_PointerUV.xy$1", first);
+    } else if (stage == GLSLContext::UnitType_Fragment && filename == "workshop/2811235087/effects/lens_distorsion") {
+	// Both branches define the same expression. A preprocessor condition cannot use a uniform.
+	static const std::regex duplicateBranches (
+	    R"((^|\n)#if g_Texture0Resolution\.x < g_Texture0Resolution\.y(\r?\n))"
+	    R"((#define ratioDiff \(vec2\(g_ratio, 1\.0\)\))\r?\n#else\r?\n\3\r?\n#endif(?=\r?\n|$))"
+	);
+	source = std::regex_replace (source, duplicateBranches, "$1$2$3$2$2$2", first);
+    } else if (stage == GLSLContext::UnitType_Fragment && filename == "workshop/3605510527/effects/video") {
+	// GLSL receives 64 scalar samples. The source accesses them as sixteen groups of four.
+	static const std::regex scalarSpectrum (R"(\buniform[ \t]+float[ \t]+g_AudioSpectrum64Left\[64\][ \t]*;)");
+	static const std::regex packedIndex (
+	    R"(\bg_AudioSpectrum64Left\[barID[ \t]*/[ \t]*4\]\[barID[ \t]*%[ \t]*4\])"
+	);
+	if (std::regex_search (source, scalarSpectrum) && std::regex_search (source, packedIndex)) {
+	    source = std::regex_replace (source, packedIndex, "g_AudioSpectrum64Left[int(barID)]", first);
+	    // The accumulator contains alpha, but the color mix and drawSence result use RGB.
+	    static const std::regex mixColor (R"(\bmix\(u_userNewColor,[ \t]*col,)");
+	    static const std::regex returnColor (R"(\breturn[ \t]+col;)");
+	    source = std::regex_replace (source, mixColor, "mix(u_userNewColor, col.rgb,", first);
+	    source = std::regex_replace (source, returnColor, "return col.rgb;", first);
+	}
+    } else if (stage == GLSLContext::UnitType_Fragment && filename == "workshop/3212726160/effects/auto_sway") {
+	// The fragment already defines pi divided by two before sineStep.
+	if (source.find ("#define M_PI_D2 ") != std::string::npos) {
+	    static const std::regex halfTurn (R"(\*[ \t]*M_PI\)[ \t]*/[ \t]*2(?=\);))");
+	    source = std::regex_replace (source, halfTurn, "* M_PI_D2)", first);
+	}
+	makeFragmentTexCoordWritable (source);
+    } else if (stage == GLSLContext::UnitType_Fragment && filename == "workshop/2795521260/effects/color_grading") {
+	// The angle is recalculated from a uniform for every invocation.
+	static const std::regex angle (R"(\bconst[ \t]+(float cosAngle = cos\(radians\(u_hueShift\)\);))");
+	source = std::regex_replace (source, angle, "$1", first);
+    } else if (stage == GLSLContext::UnitType_Fragment
+	       && filename == "workshop/3573886911/effects/frame_builder_by_gariam") {
+	// The outside mask is a float. GLSL requires a bool for the ternary condition.
+	static const std::regex selector (R"(\boutside([ \t]*\?[ \t]*inSmooth[ \t]*:[ \t]*outSmooth\b))");
+	source = std::regex_replace (source, selector, "(outside != 0.0)$1", first);
+    } else if (stage == GLSLContext::UnitType_Fragment
+	       && filename == "workshop/3573886911/effects/custom_user_texture") {
+	// input is reserved in GLSL.
+	static const std::regex blendInput (R"(\bvec4[ \t]+input[ \t]*=[ \t]*albedo;)");
+	if (std::regex_search (source, blendInput) && source.find ("sourceAlbedo") == std::string::npos) {
+	    static const std::regex reserved (R"(\binput\b)");
+	    source = std::regex_replace (source, reserved, "sourceAlbedo");
+	}
+    }
+}
 }
 
 struct ShaderUnit::PreprocessInputs {
@@ -205,6 +315,11 @@ ShaderUnit::ShaderUnit (
 
 void ShaderUnit::preprocess (const PreprocessInputs& inputs) {
     checkShaderSourceSize (this->m_preprocessed.size (), this->m_file);
+    if (this->m_type == GLSLContext::UnitType_Vertex
+	&& this->m_file == "workshop/3082978660/effects/Simple_Audio_Bars") {
+	checkShaderSourceShape (this->m_preprocessed, this->m_file);
+	repairSimpleAudioBarsVertex (this->m_preprocessed);
+    }
     this->preprocessIncludes (inputs.assetLocator);
     this->preprocessRequires ();
     this->preprocessVariables (inputs);
@@ -233,6 +348,8 @@ void ShaderUnit::preprocess (const PreprocessInputs& inputs) {
     }
     checkShaderSourceSize (this->m_preprocessed.size (), this->m_file);
     checkShaderSourceShape (this->m_preprocessed, this->m_file);
+    repairWorkshopEffect (this->m_preprocessed, this->m_type, this->m_file);
+    checkShaderSourceSize (this->m_preprocessed.size (), this->m_file);
 }
 
 void ShaderUnit::preprocessVariables (const PreprocessInputs& inputs) {

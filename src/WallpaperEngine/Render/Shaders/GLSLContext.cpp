@@ -1,5 +1,4 @@
 #include "GLSLContext.h"
-#include "WallpaperEngine/Logging/Log.h"
 
 #include <algorithm>
 #include <map>
@@ -144,8 +143,7 @@ std::pair<std::string, std::string> GLSLContext::toGlsl (const std::string& vert
     vertexShader.setAutoMapBindings (true);
 
     if (!vertexShader.parse (&BuiltInResource, 100, false, EShMsgDefault)) {
-	sLog.error ("GLSL vertex unit parsing Failed: ", vertexShader.getInfoLog ());
-	return { "", "" };
+	throw std::runtime_error (std::string ("GLSL vertex conversion failed: ") + vertexShader.getInfoLog ());
     }
     glslang::TShader fragmentShader (EShLangFragment);
 
@@ -159,16 +157,14 @@ std::pair<std::string, std::string> GLSLContext::toGlsl (const std::string& vert
     fragmentShader.setAutoMapBindings (true);
 
     if (!fragmentShader.parse (&BuiltInResource, 100, false, EShMsgDefault)) {
-	sLog.error ("GLSL fragment unit parsing Failed: ", fragmentShader.getInfoLog ());
-	return { "", "" };
+	throw std::runtime_error (std::string ("GLSL fragment conversion failed: ") + fragmentShader.getInfoLog ());
     }
     glslang::TProgram program;
     program.addShader (&vertexShader);
     program.addShader (&fragmentShader);
 
     if (!program.link (EShMsgDefault)) {
-	sLog.error ("Program Linking Failed: ", program.getInfoLog ());
-	return { "", "" };
+	throw std::runtime_error (std::string ("GLSL conversion link failed: ") + program.getInfoLog ());
     }
 
     std::vector<uint32_t> spirv;
