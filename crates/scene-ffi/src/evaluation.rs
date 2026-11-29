@@ -15,6 +15,19 @@ pub type EvaluateInitializer = fn(raw::ParticleInitializerInput) -> Option<[f32;
 pub(crate) type EvaluateUniform<'a> =
     dyn Fn(i32, &str, &str, f32) -> Result<Option<[f32; 4]>, Error> + 'a;
 
+pub(crate) struct UniformEvaluator<'a> {
+    evaluate: Box<EvaluateUniform<'a>>,
+    pub(crate) failure: crate::callbacks::CallbackFailure,
+}
+impl<'a> UniformEvaluator<'a> {
+    pub(crate) fn new(evaluate: Box<EvaluateUniform<'a>>) -> Self {
+        Self {
+            evaluate,
+            failure: crate::callbacks::CallbackFailure::default(),
+        }
+    }
+}
+
 pub(crate) unsafe extern "C" fn evaluate_uniform(
     userdata: *mut c_void,
     object: i32,
@@ -37,9 +50,12 @@ pub(crate) unsafe extern "C" fn evaluate_uniform(
     let (Ok(pass), Ok(name)) = (std::str::from_utf8(pass), std::str::from_utf8(name)) else {
         return raw::INVALID_ARGUMENT;
     };
-    let evaluate = unsafe { &*userdata.cast::<Box<EvaluateUniform<'_>>>() };
-    match catch_callback(|| evaluate(object, pass, name, time)) {
-        Ok(Ok(values)) => {
+    let evaluator = unsafe { &*userdata.cast::<UniformEvaluator<'_>>() };
+    match evaluator
+        .failure
+        .capture("uniform", || (evaluator.evaluate)(object, pass, name, time))
+    {
+        Ok(values) => {
             unsafe {
                 *present = u8::from(values.is_some());
                 if let Some(values) = values {
@@ -330,6 +346,45 @@ pub(crate) unsafe extern "C" fn evaluate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn uniform_callback_keeps_the_original_error_and_catches_panics() {
+        for panic in [false, true] {
+            let expected = failed(b"uniform timeline has an invalid curve");
+            let failure = expected.clone();
+            let evaluator = UniformEvaluator::new(Box::new(move |_, _, _, _| {
+                assert!(!panic, "injected uniform panic");
+                Err(failure.clone())
+            }));
+            let text = raw::StringSlice {
+                data: b"color".as_ptr().cast(),
+                size: 5,
+            };
+            let mut output = [42.; 4];
+            let mut present = 9;
+            let status = unsafe {
+                evaluate_uniform(
+                    std::ptr::from_ref(&evaluator).cast_mut().cast(),
+                    7,
+                    text,
+                    text,
+                    0.,
+                    output.as_mut_ptr(),
+                    &mut present,
+                )
+            };
+            assert_eq!(status, raw::FAILED);
+            assert_eq!(output, [42.; 4]);
+            assert_eq!(present, 9);
+            let actual = evaluator.failure.take_error().unwrap();
+            if panic {
+                assert_eq!(actual.kind, ErrorKind::CallbackPanicked);
+                assert_eq!(actual.message, b"uniform evaluator panicked");
+            } else {
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
     #[test]
     fn copies_bounded_output_and_returns_owned_failure_without_unwinding() {
         let state = EvaluationCallback::new(|input, output| {

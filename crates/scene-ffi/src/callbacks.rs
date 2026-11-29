@@ -5,8 +5,43 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
 };
 
-pub(crate) type EffectVisibilityEvaluator =
-    RefCell<Box<dyn FnMut(i32, u32, f32, bool) -> Result<Option<bool>, Error>>>;
+type EvaluateVisibility = dyn FnMut(i32, u32, f32, bool) -> Result<Option<bool>, Error>;
+pub(crate) struct EffectVisibilityEvaluator {
+    evaluate: RefCell<Box<EvaluateVisibility>>,
+    pub(crate) failure: CallbackFailure,
+}
+impl EffectVisibilityEvaluator {
+    pub(crate) fn new(evaluate: Box<EvaluateVisibility>) -> Self {
+        Self {
+            evaluate: RefCell::new(evaluate),
+            failure: CallbackFailure::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct CallbackFailure(RefCell<Option<Error>>);
+impl CallbackFailure {
+    pub(crate) fn capture<T>(
+        &self,
+        operation: &str,
+        evaluate: impl FnOnce() -> Result<T, Error>,
+    ) -> Result<T, ()> {
+        let error = match catch_callback(evaluate) {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error)) => error,
+            Err(()) => Error {
+                kind: crate::ErrorKind::CallbackPanicked,
+                message: format!("{operation} evaluator panicked").into_bytes(),
+            },
+        };
+        self.0.borrow_mut().get_or_insert(error);
+        Err(())
+    }
+    pub(crate) fn take_error(&self) -> Option<Error> {
+        self.0.borrow_mut().take()
+    }
+}
 pub(crate) type ParticleAnimationEvaluator =
     fn(raw::ParticleAnimation, &mut [raw::ParticleAnimationRow]) -> bool;
 pub(crate) type TextureAnimationEvaluator = fn(f64, &[f32], &[f32]) -> Option<u32>;
@@ -100,11 +135,14 @@ pub(crate) unsafe extern "C" fn evaluate_effect_visibility(
     }
     // The renderer invokes the callback synchronously with a retained Rc.
     let evaluator = unsafe { &*userdata.cast::<EffectVisibilityEvaluator>() };
-    let Ok(mut evaluate) = evaluator.try_borrow_mut() else {
-        return raw::FAILED;
-    };
-    match catch_callback(|| evaluate(image_id, effect_index, time, current == 1)) {
-        Ok(Ok(visibility)) => {
+    match evaluator.failure.capture("effect visibility", || {
+        let mut evaluate = evaluator.evaluate.try_borrow_mut().map_err(|_| Error {
+            kind: crate::ErrorKind::Native(raw::FAILED),
+            message: b"effect visibility evaluator is already borrowed".to_vec(),
+        })?;
+        evaluate(image_id, effect_index, time, current == 1)
+    }) {
+        Ok(visibility) => {
             unsafe {
                 present.write(u32::from(visibility.is_some()));
                 if let Some(visibility) = visibility {
@@ -113,7 +151,7 @@ pub(crate) unsafe extern "C" fn evaluate_effect_visibility(
             }
             raw::OK
         }
-        Ok(Err(_)) | Err(()) => raw::FAILED,
+        Err(()) => raw::FAILED,
     }
 }
 
@@ -204,7 +242,7 @@ mod tests {
     #[test]
     fn returns_the_sampled_visibility_and_passes_the_current_value() {
         let evaluator: EffectVisibilityEvaluator =
-            RefCell::new(Box::new(|image, index, time, current| {
+            EffectVisibilityEvaluator::new(Box::new(|image, index, time, current| {
                 assert_eq!((image, index, time, current), (17, 2, 0.5, true));
                 Ok(Some(false))
             }));
@@ -213,25 +251,61 @@ mod tests {
 
     #[test]
     fn leaves_the_visibility_value_untouched_when_no_sample_is_present() {
-        let evaluator: EffectVisibilityEvaluator = RefCell::new(Box::new(|_, _, _, current| {
-            assert!(!current);
-            Ok(None)
-        }));
+        let evaluator: EffectVisibilityEvaluator =
+            EffectVisibilityEvaluator::new(Box::new(|_, _, _, current| {
+                assert!(!current);
+                Ok(None)
+            }));
         assert_eq!(invoke(&evaluator, 0), (raw::OK, 1, 0));
     }
 
     #[test]
     fn rejects_an_invalid_current_value_without_calling_the_evaluator() {
         let evaluator: EffectVisibilityEvaluator =
-            RefCell::new(Box::new(|_, _, _, _| panic!("unexpected callback")));
+            EffectVisibilityEvaluator::new(Box::new(|_, _, _, _| panic!("unexpected callback")));
         assert_eq!(invoke(&evaluator, 2), (raw::INVALID_ARGUMENT, 1, u32::MAX));
     }
 
     #[test]
     fn maps_a_panic_to_callback_failure() {
         let evaluator: EffectVisibilityEvaluator =
-            RefCell::new(Box::new(|_, _, _, _| panic!("fixture panic")));
+            EffectVisibilityEvaluator::new(Box::new(|_, _, _, _| panic!("fixture panic")));
         assert_eq!(invoke(&evaluator, 1), (raw::FAILED, 1, u32::MAX));
+    }
+
+    #[test]
+    fn effect_visibility_retains_the_original_evaluation_error() {
+        let expected = Error {
+            kind: crate::ErrorKind::Native(raw::FAILED),
+            message: b"effect timeline sampler rejected the keyframe".to_vec(),
+        };
+        let failure = expected.clone();
+        let evaluator =
+            EffectVisibilityEvaluator::new(Box::new(move |_, _, _, _| Err(failure.clone())));
+        assert_eq!(invoke(&evaluator, 1).0, raw::FAILED);
+        assert_eq!(evaluator.failure.take_error(), Some(expected));
+    }
+
+    #[test]
+    fn effect_visibility_reports_a_reentrant_evaluator_without_panicking() {
+        let evaluator = EffectVisibilityEvaluator::new(Box::new(|_, _, _, _| Ok(None)));
+        let _borrow = evaluator.evaluate.borrow_mut();
+        assert_eq!(invoke(&evaluator, 1).0, raw::FAILED);
+        let error = evaluator.failure.take_error().unwrap();
+        assert_eq!(
+            error.message,
+            b"effect visibility evaluator is already borrowed"
+        );
+    }
+
+    #[test]
+    fn effect_visibility_retains_callback_panic_diagnostics() {
+        let evaluator =
+            EffectVisibilityEvaluator::new(Box::new(|_, _, _, _| panic!("fixture panic")));
+        assert_eq!(invoke(&evaluator, 1).0, raw::FAILED);
+        let failure = evaluator.failure.take_error().unwrap();
+        assert_eq!(failure.kind, crate::ErrorKind::CallbackPanicked);
+        assert_eq!(failure.message, b"effect visibility evaluator panicked");
     }
 
     struct CountedPayload(Arc<AtomicUsize>);
@@ -246,9 +320,10 @@ mod tests {
     fn failed_callback_releases_its_panic_payload() {
         let drops = Arc::new(AtomicUsize::new(0));
         let payload_drops = drops.clone();
-        let evaluator: EffectVisibilityEvaluator = RefCell::new(Box::new(move |_, _, _, _| {
-            panic_any(CountedPayload(payload_drops.clone()));
-        }));
+        let evaluator: EffectVisibilityEvaluator =
+            EffectVisibilityEvaluator::new(Box::new(move |_, _, _, _| {
+                panic_any(CountedPayload(payload_drops.clone()));
+            }));
 
         assert_eq!(invoke(&evaluator, 1), (raw::FAILED, 1, u32::MAX));
         assert_eq!(drops.load(Ordering::Relaxed), 1);
@@ -266,11 +341,12 @@ mod tests {
         }
         let drops = Arc::new(AtomicUsize::new(0));
         let payload_drops = drops.clone();
-        let evaluator: EffectVisibilityEvaluator = RefCell::new(Box::new(move |_, _, _, _| {
-            panic_any(PanickingPayload {
-                _payload: CountedPayload(payload_drops.clone()),
-            });
-        }));
+        let evaluator: EffectVisibilityEvaluator =
+            EffectVisibilityEvaluator::new(Box::new(move |_, _, _, _| {
+                panic_any(PanickingPayload {
+                    _payload: CountedPayload(payload_drops.clone()),
+                });
+            }));
 
         assert_eq!(invoke(&evaluator, 1), (raw::FAILED, 1, u32::MAX));
         assert_eq!(drops.load(Ordering::Relaxed), 1);

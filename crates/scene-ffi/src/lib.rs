@@ -99,6 +99,61 @@ mod tests {
     use std::{cell::Cell, ffi::CStr, rc::Rc};
 
     #[test]
+    fn scene_result_recovers_uniform_and_effect_callback_errors() {
+        for uniform in [false, true] {
+            let resolver = Rc::new(ResolverState::new(Box::new(|_: &CStr| ptr::null_mut())));
+            let mut scene = NativeScene::new(resolver);
+            let expected = Error {
+                kind: ErrorKind::Native(raw::FAILED),
+                message: b"timeline evaluation rejected fixture data".to_vec(),
+            };
+            let error = expected.clone();
+            let status = if uniform {
+                let evaluator = Rc::new(evaluation::UniformEvaluator::new(Box::new(
+                    move |_, _, _, _| Err(error.clone()),
+                )));
+                let name = Text("color").raw();
+                let mut output = [0.; 4];
+                let mut present = 0;
+                let status = unsafe {
+                    evaluation::evaluate_uniform(
+                        Rc::as_ptr(&evaluator).cast_mut().cast(),
+                        1,
+                        name,
+                        name,
+                        0.,
+                        output.as_mut_ptr(),
+                        &mut present,
+                    )
+                };
+                scene.uniform_evaluator = Some(evaluator);
+                status
+            } else {
+                let evaluator = Rc::new(callbacks::EffectVisibilityEvaluator::new(Box::new(
+                    move |_, _, _, _| Err(error.clone()),
+                )));
+                let mut value = 0;
+                let mut present = 0;
+                let status = unsafe {
+                    callbacks::evaluate_effect_visibility(
+                        Rc::as_ptr(&evaluator).cast_mut().cast(),
+                        1,
+                        0,
+                        0.,
+                        1,
+                        &mut value,
+                        &mut present,
+                    )
+                };
+                scene.effect_visibility_evaluator = Some(evaluator);
+                status
+            };
+            assert_eq!(status, raw::FAILED);
+            assert_eq!(scene.result(status), Err(expected));
+        }
+    }
+
+    #[test]
     fn creation_options_forward_disabled_render_features() {
         let resolver = Rc::new(ResolverState::new(Box::new(|_: &CStr| ptr::null_mut())));
         let scene = NativeScene::new(resolver);
@@ -721,7 +776,7 @@ impl OwnedScene {
         generation: u64,
         evaluate: impl Fn(i32, &str, &str, f32) -> Result<Option<[f32; 4]>, Error> + 'static,
     ) -> Result<(), Error> {
-        let callback = Rc::new(Box::new(evaluate) as Box<evaluation::EvaluateUniform<'static>>);
+        let callback = Rc::new(evaluation::UniformEvaluator::new(Box::new(evaluate)));
         let status = unsafe {
             raw::lwe_scene_set_uniform_evaluator_v1(
                 self.0.active()?,
@@ -746,8 +801,9 @@ impl OwnedScene {
         generation: u64,
         evaluate: impl FnMut(i32, u32, f32, bool) -> Result<Option<bool>, Error> + 'static,
     ) -> Result<(), Error> {
-        let callback: Rc<callbacks::EffectVisibilityEvaluator> =
-            Rc::new(std::cell::RefCell::new(Box::new(evaluate)));
+        let callback: Rc<callbacks::EffectVisibilityEvaluator> = Rc::new(
+            callbacks::EffectVisibilityEvaluator::new(Box::new(evaluate)),
+        );
         let status = unsafe {
             raw::lwe_scene_set_effect_visibility_evaluator_v1(
                 self.0.active()?,
@@ -925,7 +981,7 @@ struct NativeScene<'host> {
     particle_evaluator: Option<Rc<evaluation::ParticleEvaluator>>,
     particle_animation_evaluator: Option<Rc<callbacks::ParticleAnimationEvaluator>>,
     texture_animation_evaluator: Option<Rc<callbacks::TextureAnimationEvaluator>>,
-    uniform_evaluator: Option<Rc<Box<evaluation::EvaluateUniform<'host>>>>,
+    uniform_evaluator: Option<Rc<evaluation::UniformEvaluator<'host>>>,
     effect_visibility_evaluator: Option<Rc<callbacks::EffectVisibilityEvaluator>>,
     mesh_storage: Option<Box<dyn Send + Sync>>,
     package_source: Option<std::sync::Arc<dyn PackageSource>>,
@@ -1024,6 +1080,18 @@ impl<'host> NativeScene<'host> {
             .evaluator
             .as_ref()
             .and_then(|evaluator| evaluator.take_error())
+        {
+            return Err(error);
+        }
+        if let Some(error) = self
+            .uniform_evaluator
+            .as_ref()
+            .and_then(|evaluator| evaluator.failure.take_error())
+            .or_else(|| {
+                self.effect_visibility_evaluator
+                    .as_ref()
+                    .and_then(|evaluator| evaluator.failure.take_error())
+            })
         {
             return Err(error);
         }
