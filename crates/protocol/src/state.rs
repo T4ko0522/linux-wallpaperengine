@@ -126,6 +126,8 @@ pub enum FailureEffect {
     /// Playback changed and the settings file was replaced, but the directory
     /// could not be synced to confirm the replacement is durable.
     AppliedDurabilityUnknown,
+    /// The screenshot file was written before renderer cleanup failed.
+    ScreenshotWritten,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

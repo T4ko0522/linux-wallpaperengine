@@ -617,6 +617,7 @@ impl Playback {
         if cancelled {
             work.release.store(true, Ordering::Relaxed);
         }
+        let mut effect = FailureEffect::Unchanged;
         let result = match work.stage {
             CaptureStage::Rendering => match work.replies.try_recv() {
                 Ok(CaptureEvent::Frame(pixels)) => {
@@ -662,18 +663,37 @@ impl Playback {
                 self.capture = Some(work);
                 return;
             }
-            CaptureStage::Releasing(saved) => match work.replies.try_recv() {
-                Ok(CaptureEvent::Released(released)) => saved.and(released),
-                Ok(CaptureEvent::Frame(_)) => unreachable!("one readback per screenshot"),
-                Err(mpsc::TryRecvError::Empty) => {
-                    work.stage = CaptureStage::Releasing(saved);
-                    self.capture = Some(work);
-                    return;
+            CaptureStage::Releasing(saved) => {
+                let released = match work.replies.try_recv() {
+                    Ok(CaptureEvent::Released(released)) => released,
+                    Ok(CaptureEvent::Frame(_)) => {
+                        Err("screenshot renderer sent a second frame".into())
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        work.stage = CaptureStage::Releasing(saved);
+                        self.capture = Some(work);
+                        return;
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        Err("screenshot render worker stopped".into())
+                    }
+                };
+                match (saved, released) {
+                    (Ok(()), Err(error)) => {
+                        effect = FailureEffect::ScreenshotWritten;
+                        Err(format!(
+                            "screenshot written to {:?}, but renderer cleanup failed: {error}",
+                            work.path.as_str()
+                        )
+                        .into())
+                    }
+                    (Err(save), Err(cleanup)) => Err(format!(
+                        "screenshot save failed: {save}; renderer cleanup failed: {cleanup}"
+                    )
+                    .into()),
+                    (saved, _) => saved,
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    Err("screenshot render worker stopped".into())
-                }
-            },
+            }
         };
         let outcome = if cancelled {
             TerminalOutcome::Cancelled {
@@ -689,7 +709,7 @@ impl Playback {
                         code: ErrorCode::Io,
                         message: error.to_string(),
                     },
-                    effect: FailureEffect::Unchanged,
+                    effect,
                 },
             }
         };
@@ -2755,6 +2775,63 @@ impl Drop for Metadata {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn screenshot_release_failure_reports_that_the_file_was_saved() {
+        let directory =
+            std::env::temp_dir().join(format!("lwe-capture-release-{}", std::process::id()));
+        let mut playback = Playback::open(&directory, false).unwrap();
+        let destination = directory.join("capture.png");
+        std::fs::write(&destination, b"saved screenshot").unwrap();
+        let path = FilePath::new(destination.to_str().unwrap()).unwrap();
+        let mut ledger = Ledger::new(BootId::new("capture-test").unwrap(), Clock(Instant::now()));
+        let scope = ledger.acquire_client().unwrap().scope;
+        let key = ledger
+            .submit(
+                validate(Message::Request {
+                    id: RequestId::new("capture").unwrap(),
+                    scope: Some(scope),
+                    operation: Operation::Screenshot {
+                        wallpaper: Wallpaper::new(WallpaperSource::Path {
+                            path: FilePath::new("/fixture").unwrap(),
+                        }),
+                        at_ms: Milliseconds(0),
+                        output_path: path.clone(),
+                        size: Dimensions {
+                            width: 1.try_into().unwrap(),
+                            height: 1.try_into().unwrap(),
+                        },
+                    },
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        let token = ledger.next_dispatch().unwrap().token;
+        assert!(ledger.begin_apply(&token));
+        let (reply, replies) = mpsc::channel();
+        reply
+            .send(CaptureEvent::Released(Err("GPU cleanup failed".into())))
+            .unwrap();
+        playback.capture = Some(CaptureWork {
+            token,
+            path,
+            release: Arc::new(AtomicBool::new(true)),
+            replies,
+            stage: CaptureStage::Releasing(Ok(())),
+        });
+        playback.tick_capture(&mut ledger, &mut Vec::new());
+        let result = ledger.result(&key);
+        let bytes = std::fs::read(&destination).unwrap();
+        drop(playback);
+        std::fs::remove_dir_all(directory).unwrap();
+        assert_eq!(bytes, b"saved screenshot");
+        assert!(
+            matches!(result, ResultState::Terminal {
+            outcome: TerminalOutcome::Failed { ref error, effect }
+        } if effect == FailureEffect::ScreenshotWritten && error.message.contains("GPU cleanup failed")),
+            "{result:?}"
+        );
+    }
 
     #[test]
     fn settings_reload_reaches_every_group_without_republishing_an_idle_revision() {
