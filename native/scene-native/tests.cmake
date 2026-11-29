@@ -223,6 +223,7 @@ add_subdirectory(${PROJECT_SOURCE_DIR}/src/External/Catch2 ${PROJECT_BINARY_DIR}
 add_executable(scene-native-unit-test
     ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Testing/Cases/PropertyParser.cpp
     ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Testing/Cases/PuppetWarp.cpp
+    ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Testing/Cases/VirtualFiles.cpp
     ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Testing/Cases/PulseAudioPlayingDetector.cpp)
 target_include_directories(scene-native-unit-test PRIVATE ${PULSEAUDIO_INCLUDE_DIR})
 target_link_libraries(scene-native-unit-test PRIVATE scene-native Catch2::Catch2WithMain)

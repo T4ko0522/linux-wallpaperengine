@@ -1,13 +1,10 @@
 #pragma once
 
-#include <filesystem>
-#include <utility>
-
 #include "Types.h"
-
 #include "WallpaperEngine/Data/JSON.h"
-#include "WallpaperEngine/Data/Utils/MemoryStream.h"
+#include <filesystem>
 #include <map>
+#include <string>
 
 namespace WallpaperEngine::FileSystem::Adapters {
 using JSON = WallpaperEngine::Data::JSON::JSON;
@@ -25,8 +22,8 @@ struct VirtualAdapter final : Adapter {
     void add (const std::filesystem::path& path, const char* data);
     void add (const std::filesystem::path& path, const JSON& data);
     void add (const std::filesystem::path& path, const std::string& data);
-    void add (const std::filesystem::path& path, MemoryStreamSharedPtr stream);
 
-    std::map<std::filesystem::path, MemoryStreamSharedPtr> files;
+private:
+    std::map<std::filesystem::path, std::string> files;
 };
 }
