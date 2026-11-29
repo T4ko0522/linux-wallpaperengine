@@ -3,7 +3,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-/// A process-wide accounting contract for tracked CPU allocations.
+/// A process-wide accounting contract for tracked allocations.
 ///
 /// Clone one budget into all consumers that share a limit. Reserve before
 /// allocating and keep the reservation alive until the allocation is released.
@@ -12,22 +12,52 @@ pub struct Budget(Arc<Mutex<Usage>>);
 
 #[derive(Debug)]
 struct Usage {
+    gpu: bool,
     limit: usize,
     used: usize,
+}
+
+impl Usage {
+    fn capacity_error(&self, requested: usize) -> BudgetError {
+        if self.gpu {
+            BudgetError::GpuCapacity {
+                requested,
+                used: self.used,
+                limit: self.limit,
+            }
+        } else {
+            BudgetError::Capacity
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum BudgetError {
     InvalidLimit,
     Capacity,
+    InvalidGpuLimit,
+    GpuCapacity {
+        requested: usize,
+        used: usize,
+        limit: usize,
+    },
 }
 
 impl fmt::Display for BudgetError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(match self {
-            Self::InvalidLimit => "the active CPU limit must be positive",
-            Self::Capacity => "the active CPU budget is exhausted",
-        })
+        match self {
+            Self::InvalidLimit => formatter.write_str("the active CPU limit must be positive"),
+            Self::Capacity => formatter.write_str("the active CPU budget is exhausted"),
+            Self::InvalidGpuLimit => formatter.write_str("the active GPU limit must be positive"),
+            Self::GpuCapacity {
+                requested,
+                used,
+                limit,
+            } => write!(
+                formatter,
+                "GPU budget exhausted (requested={requested} bytes, used={used} bytes, limit={limit} bytes)"
+            ),
+        }
     }
 }
 
@@ -41,18 +71,39 @@ impl Default for Budget {
 
 impl Budget {
     pub fn new(limit: usize) -> Result<Self, BudgetError> {
+        Self::with_domain(limit, false)
+    }
+
+    pub fn gpu(limit: usize) -> Result<Self, BudgetError> {
+        Self::with_domain(limit, true)
+    }
+
+    fn with_domain(limit: usize, gpu: bool) -> Result<Self, BudgetError> {
         if limit == 0 {
-            return Err(BudgetError::InvalidLimit);
+            return Err(if gpu {
+                BudgetError::InvalidGpuLimit
+            } else {
+                BudgetError::InvalidLimit
+            });
         }
-        Ok(Self(Arc::new(Mutex::new(Usage { limit, used: 0 }))))
+        Ok(Self(Arc::new(Mutex::new(Usage {
+            gpu,
+            limit,
+            used: 0,
+        }))))
     }
 
     /// A lower limit leaves existing reservations intact.
     pub fn set_limit(&self, limit: usize) -> Result<(), BudgetError> {
+        let mut usage = self.usage();
         if limit == 0 {
-            return Err(BudgetError::InvalidLimit);
+            return Err(if usage.gpu {
+                BudgetError::InvalidGpuLimit
+            } else {
+                BudgetError::InvalidLimit
+            });
         }
-        self.usage().limit = limit;
+        usage.limit = limit;
         Ok(())
     }
 
@@ -74,7 +125,7 @@ impl Budget {
             .used
             .checked_add(bytes)
             .filter(|used| *used <= usage.limit)
-            .ok_or(BudgetError::Capacity)?;
+            .ok_or_else(|| usage.capacity_error(bytes))?;
         Ok(Reservation {
             budget: self.clone(),
             bytes,
@@ -86,7 +137,7 @@ impl Budget {
     }
 }
 
-/// One allocation's share of the active CPU budget. Moving the reservation
+/// One allocation's share of the active budget. Moving the reservation
 /// transfers the accounting obligation along with the allocation.
 #[derive(Debug)]
 pub struct Reservation {
@@ -119,7 +170,7 @@ impl Reservation {
                 .used
                 .checked_add(bytes - self.bytes)
                 .filter(|used| *used <= usage.limit)
-                .ok_or(BudgetError::Capacity)?;
+                .ok_or_else(|| usage.capacity_error(bytes - self.bytes))?;
         }
         self.bytes = bytes;
         Ok(())

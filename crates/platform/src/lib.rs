@@ -257,7 +257,7 @@ impl X11Output {
             return Err("XOpenDisplay failed".into());
         }
         let mut output = Self {
-            program_gpu_budget: wallpaperengine_resources::Budget::new(1 << 30)
+            program_gpu_budget: wallpaperengine_resources::Budget::gpu(usize::MAX)
                 .expect("positive GPU limit"),
             cache: None,
             cache_lost: Arc::new(AtomicBool::new(false)),

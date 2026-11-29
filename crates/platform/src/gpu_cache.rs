@@ -281,7 +281,7 @@ pub struct CacheLimits {
 impl Default for CacheLimits {
     fn default() -> Self {
         Self {
-            in_use_bytes: 1024 * 1024 * 1024,
+            in_use_bytes: usize::MAX,
             unused_bytes: 256 * 1024 * 1024,
             unused_programs: 256,
             requests: 64,

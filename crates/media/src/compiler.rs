@@ -34,13 +34,14 @@ pub enum AllocationKind {
 }
 
 /// The host owns compilation, synchronization, cancellation and GL deletion.
-/// Both callbacks run on the owning render thread. They must return promptly,
+/// Callbacks run on the owning render thread. They must return promptly,
 /// must not reenter libmpv and must not panic. A lease ID is unique among the
 /// renderer's live leases. Native code borrows the program until `release`.
 pub trait VideoCompiler {
     fn compile(&mut self, source: ShaderSource<'_>) -> CompileOutcome;
     fn release(&mut self, lease: NonZeroU64);
-    fn reserve(&mut self, kind: AllocationKind, bytes: u64) -> Option<NonZeroU64>;
+    /// Retain the charge until release and return the specific rejection reason.
+    fn reserve(&mut self, kind: AllocationKind, bytes: u64) -> Result<NonZeroU64, String>;
     fn release_allocation(&mut self, token: NonZeroU64);
 }
 
@@ -197,27 +198,33 @@ unsafe extern "C" fn reserve(userdata: *mut c_void, kind: u32, bytes: u64) -> u6
         return 0;
     }
     if bytes == 0 {
-        callbacks.error = Some("zero-byte GPU allocation from libmpv".into());
+        callbacks.error = Some(format!(
+            "zero-byte GPU allocation from libmpv (kind={kind}, bytes={bytes})"
+        ));
         return 0;
     }
     let kind = match kind {
         1 => AllocationKind::Texture,
         2 => AllocationKind::Buffer,
         _ => {
-            callbacks.error = Some(format!("unknown libmpv allocation kind {kind}"));
+            callbacks.error = Some(format!(
+                "unknown libmpv allocation kind {kind} ({bytes} bytes)"
+            ));
             return 0;
         }
     };
     match catch_unwind(AssertUnwindSafe(|| callbacks.compiler.reserve(kind, bytes))) {
-        Ok(Some(token)) => token.get(),
-        Ok(None) => {
+        Ok(Ok(token)) => token.get(),
+        Ok(Err(error)) => {
             callbacks.error = Some(format!(
-                "GPU budget rejected libmpv {kind:?} ({bytes} bytes)"
+                "libmpv {kind:?} reservation failed ({bytes} bytes): {error}"
             ));
             0
         }
         Err(_) => {
-            callbacks.error = Some("video GPU reservation callback panicked".into());
+            callbacks.error = Some(format!(
+                "libmpv {kind:?} reservation failed ({bytes} bytes): video GPU reservation callback panicked"
+            ));
             0
         }
     }
@@ -275,9 +282,11 @@ mod tests {
         fn release(&mut self, lease: NonZeroU64) {
             self.calls.borrow_mut().push(format!("program {lease}"));
         }
-        fn reserve(&mut self, kind: AllocationKind, bytes: u64) -> Option<NonZeroU64> {
+        fn reserve(&mut self, kind: AllocationKind, bytes: u64) -> Result<NonZeroU64, String> {
             self.calls.borrow_mut().push(format!("{kind:?} {bytes}"));
-            (bytes <= 64).then_some(NonZeroU64::MIN)
+            (bytes <= 64)
+                .then_some(NonZeroU64::MIN)
+                .ok_or_else(|| "probe allocation limit reached".into())
         }
         fn release_allocation(&mut self, token: NonZeroU64) {
             self.calls.borrow_mut().push(format!("allocation {token}"));
@@ -351,7 +360,10 @@ mod tests {
         let data = callbacks.0.as_ptr().cast();
         assert_eq!(unsafe { reserve(data, 2, 64) }, 1);
         assert_eq!(unsafe { reserve(data, 2, 65) }, 0);
-        assert!(callbacks.error().unwrap().contains("65 bytes"));
+        assert_eq!(
+            callbacks.error(),
+            Some("libmpv Buffer reservation failed (65 bytes): probe allocation limit reached")
+        );
         let names = [c"position".as_ptr(), c"uv".as_ptr()];
         assert_eq!(compile_raster(&callbacks, &names, None), (-1, 0, 0));
         unsafe { release_allocation(data, 1) };

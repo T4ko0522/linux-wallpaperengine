@@ -8,7 +8,7 @@ use std::{
 use wallpaperengine_media::{AllocationKind, CompileOutcome, ShaderSource, VideoCompiler};
 use wallpaperengine_platform::{
     Result,
-    gpu_cache::{ProgramArtifact, ProgramLease, ProgramRequest, VideoProgramSource},
+    gpu_cache::{ProgramArtifact, ProgramLease, ProgramQueueFull, ProgramRequest, VideoProgramSource},
     wayland::{GpuResources, WaylandHost},
 };
 use wallpaperengine_resources::{Budget, Reservation};
@@ -95,7 +95,8 @@ impl VideoPrograms {
                             result: None,
                         })
                     }
-                    Err(e) => s.fail(e.to_string()),
+                    Err(error) if error.is::<ProgramQueueFull>() => s.queued = Some(artifact),
+                    Err(error) => s.fail(error.to_string()),
                 }
             }
         }
@@ -267,22 +268,34 @@ impl VideoCompiler for VideoPrograms {
             Lease::Allocation(_) => panic!("wrong video program lease kind"),
         }
     }
-    fn reserve(&mut self, _: AllocationKind, bytes: u64) -> Option<NonZeroU64> {
+    fn reserve(
+        &mut self,
+        _: AllocationKind,
+        bytes: u64,
+    ) -> std::result::Result<NonZeroU64, String> {
         let mut s = self.0.borrow_mut();
-        if s.stopping || s.error.is_some() {
-            return None;
+        if s.stopping {
+            return Err("video is stopping".into());
+        }
+        if let Some(error) = &s.error {
+            return Err(error.clone());
         }
         let result = usize::try_from(bytes)
-            .map_err(|e| e.to_string())
-            .and_then(|bytes| s.gpu.reserve(bytes).map_err(|e| e.to_string()))
+            .map_err(|e| format!("video allocation size does not fit usize: {e}"))
+            .and_then(|bytes| {
+                s.gpu.reserve(bytes).map_err(|_| {
+                    format!(
+                        "GPU budget exhausted (used={} bytes, limit={} bytes)",
+                        s.gpu.used(),
+                        s.gpu.limit()
+                    )
+                })
+            })
             .and_then(|r| s.insert(Lease::Allocation(r)));
-        match result {
-            Ok(id) => Some(id),
-            Err(e) => {
-                s.fail(e);
-                None
-            }
+        if let Err(error) = &result {
+            s.fail(error.clone());
         }
+        result
     }
     fn release_allocation(&mut self, id: NonZeroU64) {
         match self.0.borrow_mut().take(id) {
@@ -314,9 +327,67 @@ mod tests {
         let mut programs = owner();
         let id = programs.reserve(AllocationKind::Texture, 64).unwrap();
         programs.cancel();
-        assert!(programs.reserve(AllocationKind::Buffer, 1).is_none());
+        assert_eq!(
+            programs.reserve(AllocationKind::Buffer, 1).unwrap_err(),
+            "video is stopping"
+        );
         assert_eq!(programs.0.borrow().gpu.used(), 64);
         programs.release_allocation(id);
         assert_eq!(programs.0.borrow().gpu.used(), 0);
+    }
+
+    #[test]
+    fn gpu_budget_rejection_keeps_the_original_reason_and_existing_reservations() {
+        let mut programs = owner();
+        let id = programs.reserve(AllocationKind::Texture, 64).unwrap();
+        let error = programs.reserve(AllocationKind::Buffer, 65).unwrap_err();
+        assert_eq!(
+            error,
+            "GPU budget exhausted (used=64 bytes, limit=128 bytes)"
+        );
+        assert_eq!(programs.error().as_deref(), Some(error.as_str()));
+        assert_eq!(
+            programs.reserve(AllocationKind::Buffer, 1).unwrap_err(),
+            error
+        );
+        assert_eq!(programs.gpu_budget().used(), 64);
+        programs.release_allocation(id);
+        assert_eq!(programs.gpu_budget().used(), 0);
+    }
+
+    #[test]
+    fn lease_id_exhaustion_releases_the_unpublished_allocation() {
+        let mut programs = owner();
+        let id = programs.reserve(AllocationKind::Texture, 64).unwrap();
+        programs.0.borrow_mut().next_id = u64::MAX;
+        assert_eq!(
+            programs.reserve(AllocationKind::Buffer, 1).unwrap_err(),
+            "video lease ID exhausted"
+        );
+        assert_eq!(programs.live_leases(), 1);
+        assert_eq!(programs.gpu_budget().used(), 64);
+        programs.release_allocation(id);
+        assert_eq!(programs.gpu_budget().used(), 0);
+    }
+
+    #[test]
+    fn full_lease_table_releases_the_unpublished_allocation() {
+        let mut programs = VideoPrograms::new(
+            Budget::new(1 << 20).unwrap(),
+            Budget::new(MAX_LEASES + 1).unwrap(),
+        )
+        .unwrap();
+        let leases: Vec<_> = (0..MAX_LEASES)
+            .map(|_| programs.reserve(AllocationKind::Texture, 1).unwrap())
+            .collect();
+        assert_eq!(
+            programs.reserve(AllocationKind::Buffer, 1).unwrap_err(),
+            "video native lease table full"
+        );
+        assert_eq!(programs.gpu_budget().used(), MAX_LEASES);
+        for lease in leases {
+            programs.release_allocation(lease);
+        }
+        assert_eq!(programs.gpu_budget().used(), 0);
     }
 }

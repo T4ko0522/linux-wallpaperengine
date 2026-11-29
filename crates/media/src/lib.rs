@@ -1151,7 +1151,7 @@ mod tests {
             fn release(&mut self, _: std::num::NonZeroU64) {
                 panic!("unaccounted asset cannot have a shader lease")
             }
-            fn reserve(&mut self, _: AllocationKind, _: u64) -> Option<std::num::NonZeroU64> {
+            fn reserve(&mut self, _: AllocationKind, _: u64) -> Result<std::num::NonZeroU64> {
                 panic!("unaccounted asset cannot reserve GPU memory")
             }
             fn release_allocation(&mut self, _: std::num::NonZeroU64) {

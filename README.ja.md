@@ -56,6 +56,8 @@ Steam Workshop から壁紙をダウンロードするか、`project.json` を�
 
 ログイン時に壁紙を復元するには、GUI で **Start at login** を有効にします。デスクトップがパッケージの XDG 自動起動エントリを読み込まない場合は、セッションの設定で `wallpaperengine-app --autostart` をログイン時に実行してください。
 
+使用中の GPU メモリに上限を設けるには、設定の **Rendering** で **Limit GPU memory** を有効にし、MiB 単位で指定します。既定では上限は無効です。
+
 ## CLI の使い方
 
 ### 使用例

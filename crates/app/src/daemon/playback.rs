@@ -1948,7 +1948,11 @@ impl RenderLimits {
     ) -> wallpaperengine_platform::Result<Self> {
         Ok(Self {
             cpu_active: usize::try_from(settings.cpu_active_bytes)?,
-            gpu_active: usize::try_from(settings.gpu_active_bytes)?,
+            gpu_active: if settings.gpu_active_bytes == 0 {
+                usize::MAX
+            } else {
+                usize::try_from(settings.gpu_active_bytes)?
+            },
             cpu_cache: usize::try_from(settings.cpu_cache_bytes)?,
             gpu_cache: usize::try_from(settings.gpu_cache_bytes)?,
             gpu_programs: usize::try_from(settings.gpu_cache_programs)?,
@@ -1979,17 +1983,21 @@ impl RenderLimits {
         Ok(())
     }
 
+    fn program_cache(&self) -> wallpaperengine_platform::gpu_cache::CacheLimits {
+        wallpaperengine_platform::gpu_cache::CacheLimits {
+            in_use_bytes: self.gpu_active,
+            unused_bytes: self.gpu_cache,
+            unused_programs: self.gpu_programs,
+            ..Default::default()
+        }
+    }
+
     fn apply(&self, configuration: &RenderConfiguration) -> wallpaperengine_platform::Result<()> {
         let (service, cpu, gpu, host) = configuration;
         self.apply_cpu(service, cpu, gpu)?;
         host.configure_web(self.image_bytes, self.image_slots, self.web_shutdown)?;
         host.configure_span_scale(self.span_scale);
-        host.configure_cache(wallpaperengine_platform::gpu_cache::CacheLimits {
-            in_use_bytes: self.gpu_active,
-            unused_bytes: self.gpu_cache,
-            unused_programs: self.gpu_programs,
-            ..Default::default()
-        })
+        host.configure_cache(self.program_cache())
     }
 }
 
@@ -2587,34 +2595,21 @@ fn render_configuration<'a>(
     wake: &RenderWake,
 ) -> wallpaperengine_platform::Result<&'a RenderConfiguration> {
     if configuration.get().is_none() {
-        let cpu = Budget::new(usize::try_from(settings.cpu_active_bytes)?)?;
-        let gpu = Budget::new(usize::try_from(settings.gpu_active_bytes)?)?;
+        let limits = RenderLimits::from_settings(settings)?;
+        let cpu = Budget::new(limits.cpu_active)?;
+        let gpu = Budget::gpu(limits.gpu_active)?;
         let config = wallpaperengine_scene::Config {
-            queue_capacity: usize::try_from(settings.cpu_queue)?,
-            queue_bytes: usize::try_from(settings.cpu_queue_bytes)?,
-            unused_cache_bytes: usize::try_from(settings.cpu_cache_bytes)?,
-            disk_bytes: settings.disk_cache_bytes,
+            queue_capacity: limits.queue_capacity,
+            queue_bytes: limits.queue_bytes,
+            unused_cache_bytes: limits.cpu_cache,
+            disk_bytes: limits.disk,
             ..Default::default()
         };
         let service = Preparation::new(config, cpu.clone())?;
-        let host = SharedSceneHost::connect(
-            60,
-            gpu.clone(),
-            wallpaperengine_platform::gpu_cache::CacheLimits {
-                in_use_bytes: usize::try_from(settings.gpu_active_bytes)?,
-                unused_bytes: usize::try_from(settings.gpu_cache_bytes)?,
-                unused_programs: usize::try_from(settings.gpu_cache_programs)?,
-                ..Default::default()
-            },
-        )?;
+        let host = SharedSceneHost::connect(60, gpu.clone(), limits.program_cache())?;
         host.set_wakeup(wake.clone());
-        host.configure_span_scale(settings.span_scale);
-        host.configure_web(
-            usize::try_from(settings.image_buffer_bytes)?,
-            std::num::NonZeroUsize::new(usize::try_from(settings.image_buffers_per_path)?)
-                .ok_or_else(|| io::Error::other("image count must be positive"))?,
-            Duration::from_millis(settings.cef_shutdown_ms),
-        )?;
+        host.configure_span_scale(limits.span_scale);
+        host.configure_web(limits.image_bytes, limits.image_slots, limits.web_shutdown)?;
         let _ = configuration.set((service, cpu, gpu, host));
     }
     Ok(configuration.get().unwrap())
@@ -2929,6 +2924,36 @@ mod tests {
         drop((cpu_live, gpu_live));
         assert!(cpu.reserve(128).is_ok());
         assert!(gpu.reserve(256).is_ok());
+    }
+
+    #[test]
+    fn disabling_the_gpu_cap_preserves_existing_charges_and_allows_new_reservations() {
+        let cpu = Budget::default();
+        let gpu = Budget::gpu(256).unwrap();
+        let live = gpu.reserve(256).unwrap();
+        assert!(gpu.reserve(1).is_err());
+        let service = Preparation::new(Default::default(), cpu.clone()).unwrap();
+        let limits = RenderLimits::from_settings(&settings::GeneralSettings::default()).unwrap();
+        assert_eq!(limits.program_cache().in_use_bytes, usize::MAX);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match limits.apply_cpu(&service, &cpu, &gpu) {
+                Ok(()) => break,
+                Err(error)
+                    if error.downcast_ref::<wallpaperengine_scene::Error>()
+                        == Some(&wallpaperengine_scene::Error::Busy) =>
+                {
+                    assert!(Instant::now() < deadline);
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("{error}"),
+            }
+        }
+        assert_eq!(gpu.used(), 256);
+        let additional = gpu.reserve(512).unwrap();
+        assert_eq!(gpu.used(), 768);
+        drop((live, additional));
+        assert_eq!(gpu.used(), 0);
     }
 
     #[test]

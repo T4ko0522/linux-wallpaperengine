@@ -601,10 +601,7 @@ fn settings_default_budgets_match_acceptance_and_wire_cap_cannot_grow() {
     let dir = Temp::new();
     let store = SettingsStore::open(&dir.0).unwrap();
     let g = store.read().unwrap().general;
-    assert_eq!(
-        (g.cpu_active_bytes, g.gpu_active_bytes),
-        (2_147_483_648, 1_073_741_824)
-    );
+    assert_eq!((g.cpu_active_bytes, g.gpu_active_bytes), (2_147_483_648, 0));
     assert_eq!(
         (g.cpu_cache_bytes, g.gpu_cache_bytes, g.disk_cache_bytes),
         (268_435_456, 268_435_456, 1_073_741_824)
@@ -654,6 +651,21 @@ fn settings_default_budgets_match_acceptance_and_wire_cap_cannot_grow() {
             store.update_general(patch),
             Err(StoreError::Invalid(_))
         ));
+    }
+}
+
+#[test]
+fn gpu_budget_can_be_enabled_and_disabled_in_saved_settings() {
+    let dir = Temp::new();
+    let store = SettingsStore::open(&dir.0).unwrap();
+    for limit in [512 * 1024 * 1024, 0] {
+        store
+            .update_general(GeneralPatch {
+                gpu_active_bytes: Some(limit),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(store.read().unwrap().general.gpu_active_bytes, limit);
     }
 }
 #[test]

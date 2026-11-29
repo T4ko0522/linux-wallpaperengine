@@ -108,3 +108,18 @@ fn concurrent_consumers_cannot_overbook_the_shared_limit() {
     drop(reservations);
     assert_eq!(budget.used(), 0);
 }
+#[test]
+fn gpu_denial_identifies_the_budget_and_the_requested_capacity() {
+    let gpu = Budget::gpu(100).unwrap();
+    let existing = gpu.reserve(80).unwrap();
+    let error = gpu.reserve(21).unwrap_err().to_string();
+    assert!(
+        error.contains("GPU")
+            && error.contains("21")
+            && error.contains("80")
+            && error.contains("100"),
+        "{error}"
+    );
+    drop(existing);
+    assert!(gpu.reserve(21).is_ok());
+}

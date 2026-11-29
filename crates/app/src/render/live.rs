@@ -45,7 +45,7 @@ fn owned_video_wayland() -> Result<()> {
     let cleanup = VideoCleanup::default();
     let mut host = WaylandHost::<OwnedVideo>::connect(30)?;
     let cpu = Budget::default();
-    let gpu = Budget::new(1 << 30)?;
+    let gpu = Budget::gpu(usize::MAX)?;
     host.set_program_gpu_budget(gpu.clone())?;
     let wake_pending = Arc::new(AtomicBool::new(true));
     let wake: wallpaperengine_media::VideoWake = {

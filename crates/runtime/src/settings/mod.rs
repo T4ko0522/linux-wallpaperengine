@@ -92,7 +92,8 @@ settings! {
     fade_ms: u64 = DEFAULT_FADE_MS,
     cpu_active_bytes: u64 = 2 * 1024 * 1024 * 1024,
     cpu_cache_bytes: u64 = 256 * 1024 * 1024,
-    gpu_active_bytes: u64 = 1024 * 1024 * 1024,
+    /// A value of zero disables the active GPU memory cap.
+    gpu_active_bytes: u64 = 0,
     gpu_cache_bytes: u64 = 256 * 1024 * 1024,
     gpu_cache_programs: u64 = 256,
     disk_cache_bytes: u64 = 1024 * 1024 * 1024,
@@ -112,7 +113,6 @@ impl GeneralSettings {
     fn validate(&self) -> Result<()> {
         if [
             self.cpu_active_bytes,
-            self.gpu_active_bytes,
             self.image_buffers_per_path,
             self.image_buffer_bytes,
             self.operation_queue,
@@ -132,6 +132,11 @@ impl GeneralSettings {
         if self.control_message_bytes > wallpaperengine_protocol::MAX_BODY_BYTES as u64 {
             return Err(StoreError::Invalid(
                 "control message exceeds protocol limit".into(),
+            ));
+        }
+        if usize::try_from(self.gpu_active_bytes).is_err() {
+            return Err(StoreError::Invalid(
+                "active GPU memory limit exceeds the platform size range".into(),
             ));
         }
         if u32::try_from(self.cef_shutdown_ms).is_err() {

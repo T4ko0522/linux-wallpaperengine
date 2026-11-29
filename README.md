@@ -56,6 +56,8 @@ Download wallpapers from the Steam Workshop or use a local wallpaper folder cont
 
 To restore your wallpapers when you sign in, enable **Start at login** in the GUI. If your desktop does not load the package's XDG Autostart entry, configure your session to run `wallpaperengine-app --autostart` at login.
 
+To cap active GPU memory, enable **Limit GPU memory** under **Rendering** in Settings and enter a limit in MiB. The cap is disabled by default.
+
 ## 🧰 CLI usage
 
 ### Examples

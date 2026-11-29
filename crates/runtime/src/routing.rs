@@ -182,8 +182,8 @@ impl Router {
             retained,
         }
     }
-    /// Reserve before allocating backend resources. Budget admission (CPU 2 GiB,
-    /// GPU 1 GiB by default, including other purposes) is additionally required
+    /// Reserve before allocating backend resources. Budget admission (CPU 2 GiB
+    /// by default, GPU cap optional, including other purposes) is additionally required
     /// in the process-wide allocator. This API only enforces session occupancy.
     /// Preparation must be silent/invisible; failure requires fail + release ack.
     pub fn prepare(&mut self, outputs: &[OutputConnection]) -> Result<RoutedSession, RouteError> {
