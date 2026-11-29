@@ -98,11 +98,27 @@ fn dropped_revision_requires_explicit_resync_and_never_replays() {
 #[test]
 fn startup_timeout_reaps_only_its_owned_child() {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    let directory = std::env::temp_dir().join(format!("we-timeout-{}", std::process::id()));
-    std::fs::DirBuilder::new()
-        .mode(0o700)
-        .create(&directory)
-        .unwrap();
+    let Some(directory) = std::env::var_os("LWE_TEST_TIMEOUT_ROOT") else {
+        let directory = std::env::temp_dir().join(format!("we-timeout-{}", std::process::id()));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&directory)
+            .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "startup_timeout_reaps_only_its_owned_child",
+                "--nocapture",
+            ])
+            .env("LWE_TEST_TIMEOUT_ROOT", &directory)
+            .env("XDG_STATE_HOME", directory.join("state"))
+            .status()
+            .unwrap();
+        std::fs::remove_dir_all(directory).unwrap();
+        assert!(status.success());
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
     let endpoint = client::Endpoint::new(&directory, "isolated-timeout").unwrap();
     let executable = directory.join("stall");
     std::fs::write(
@@ -117,7 +133,6 @@ fn startup_timeout_reaps_only_its_owned_child() {
     let pid = std::fs::read_to_string(directory.join("child.pid")).unwrap();
     // Observation only: termination used the still-owned Child, never this PID.
     assert!(!std::path::Path::new("/proc").join(pid).exists());
-    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]
@@ -257,4 +272,108 @@ fn publication_failure_requires_successful_explicit_resync_after_status_and_reje
         }
     ));
     assert!(!client.needs_resync());
+}
+
+#[test]
+fn daemon_startup_failure_reports_status_and_persists_stderr() {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    if let Some(root) = std::env::var_os("LWE_TEST_STARTUP_ROOT") {
+        let root = std::path::PathBuf::from(root);
+        let endpoint = client::Endpoint::new(&root, "startup-failure").unwrap();
+        let executable = root.join("fail");
+        std::fs::write(
+            &executable,
+            "#!/bin/sh\necho 'fixture startup failure' >&2\nexit 23\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let error = match endpoint.connect_or_start(&executable) {
+            Ok(_) => panic!("failed daemon unexpectedly connected"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("23"), "{error}");
+        let log = root.join("state/linux-wallpaperengine/daemon.log");
+        assert!(error.contains(log.to_str().unwrap()), "{error}");
+        assert_eq!(
+            std::fs::metadata(log.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&log).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(endpoint.connect_or_start(&executable).is_err());
+        assert_eq!(
+            std::fs::read_to_string(log)
+                .unwrap()
+                .matches("fixture startup failure")
+                .count(),
+            2
+        );
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("we-startup-failure-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "daemon_startup_failure_reports_status_and_persists_stderr",
+            "--nocapture",
+        ])
+        .env("LWE_TEST_STARTUP_ROOT", &root)
+        .env("XDG_STATE_HOME", root.join("state"))
+        .status()
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn daemon_startup_rejects_an_unsafe_log_file() {
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+    if let Some(root) = std::env::var_os("LWE_TEST_UNSAFE_LOG_ROOT") {
+        let root = std::path::PathBuf::from(root);
+        let endpoint = client::Endpoint::new(&root, "unsafe-log").unwrap();
+        let log_dir = root.join("state/linux-wallpaperengine");
+        std::fs::create_dir_all(&log_dir).unwrap();
+        std::fs::set_permissions(
+            &log_dir,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
+        let target = root.join("target");
+        std::fs::write(&target, "untouched").unwrap();
+        symlink(&target, log_dir.join("daemon.log")).unwrap();
+        let error = match endpoint.connect_or_start(std::path::Path::new("/unused")) {
+            Ok(_) => panic!("unsafe log unexpectedly accepted"),
+            Err(error) => error.to_string(),
+        };
+        assert!(error.contains("could not open daemon log"), "{error}");
+        assert_eq!(std::fs::read_to_string(target).unwrap(), "untouched");
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("we-unsafe-log-{}", std::process::id()));
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&root)
+        .unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "daemon_startup_rejects_an_unsafe_log_file",
+            "--nocapture",
+        ])
+        .env("LWE_TEST_UNSAFE_LOG_ROOT", &root)
+        .env("XDG_STATE_HOME", root.join("state"))
+        .status()
+        .unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+    assert!(status.success());
 }

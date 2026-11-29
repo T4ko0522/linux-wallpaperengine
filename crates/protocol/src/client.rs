@@ -151,6 +151,53 @@ fn private_dir(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+
+fn daemon_log() -> io::Result<(std::fs::File, PathBuf)> {
+    let state = match std::env::var_os("XDG_STATE_HOME") {
+        Some(path) if Path::new(&path).is_absolute() => PathBuf::from(path),
+        _ => PathBuf::from(
+            std::env::var_os("HOME")
+                .ok_or_else(|| invalid("HOME or absolute XDG_STATE_HOME is required"))?,
+        )
+        .join(".local/state"),
+    };
+    if !state.is_absolute() {
+        return Err(invalid("state directory must be absolute"));
+    }
+    fs::create_dir_all(&state)?;
+    let directory = state.join("linux-wallpaperengine");
+    match fs::DirBuilder::new().mode(0o700).create(&directory) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(error),
+    }
+    let metadata = fs::symlink_metadata(&directory)?;
+    if !metadata.is_dir() || metadata.uid() != uid() || metadata.mode() & 0o077 != 0 {
+        return Err(invalid(
+            "daemon log directory must be private and owned by this UID",
+        ));
+    }
+    let path = directory.join("daemon.log");
+    let fd = rustix::fs::open(
+        &path,
+        rustix::fs::OFlags::WRONLY
+            | rustix::fs::OFlags::CREATE
+            | rustix::fs::OFlags::APPEND
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NONBLOCK
+            | rustix::fs::OFlags::NOFOLLOW,
+        rustix::fs::Mode::from_bits_truncate(0o600),
+    )
+    .map_err(io::Error::from)?;
+    let file = std::fs::File::from(fd);
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.uid() != uid() || metadata.mode() & 0o077 != 0 {
+        return Err(invalid(
+            "daemon log must be a private file owned by this UID",
+        ));
+    }
+    Ok((file, path))
+}
 impl Endpoint {
     pub fn new(runtime_dir: &Path, desktop_identity: &str) -> io::Result<Self> {
         if desktop_identity.is_empty() {
@@ -255,6 +302,9 @@ impl Endpoint {
                 ) => {}
             Err(e) => return Err(e.into()),
         }
+        let (log, log_path) = daemon_log().map_err(|error| {
+            io::Error::new(error.kind(), format!("could not open daemon log: {error}"))
+        })?;
         let mut command = Command::new(executable);
         command
             .arg("--daemon")
@@ -262,7 +312,7 @@ impl Endpoint {
             .arg(&self.socket)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::from(log));
         // The child inherits desktop environment, but not the caller's terminal session.
         use std::os::unix::process::CommandExt;
         command.process_group(0);
@@ -275,13 +325,16 @@ impl Endpoint {
                 }
                 if let Some(status) = child.try_wait()? {
                     if !status.success() {
-                        return Err(io::Error::other("daemon startup failed"));
+                        return Err(io::Error::other(format!(
+                            "daemon startup failed ({status}); see {}",
+                            log_path.display()
+                        )));
                     }
                 }
                 if Instant::now() >= deadline {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
-                        "daemon startup timed out",
+                        format!("daemon startup timed out; see {}", log_path.display()),
                     ));
                 }
                 std::thread::sleep(Duration::from_millis(10));
