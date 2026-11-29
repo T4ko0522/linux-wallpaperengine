@@ -9,7 +9,8 @@ use std::{
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::SystemTime,
+    thread,
+    time::{Duration, Instant, SystemTime},
 };
 
 const MAGIC: &[u8] = b"LWESCN01";
@@ -18,6 +19,8 @@ const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
 const SUFFIX: &str = ".lwe-conversion";
 const TEMP_PREFIX: &str = ".lwe-conversion.pending.";
 const LOCK_EX: c_int = 2;
+const LOCK_NB: c_int = 4;
+const LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
 unsafe extern "C" {
     fn flock(fd: c_int, operation: c_int) -> c_int;
@@ -187,14 +190,27 @@ impl DiskCache {
             Err(error) => return Err(error),
         }
         let directory = File::open(&self.directory)?;
+        let deadline = Instant::now() + LOCK_TIMEOUT;
         loop {
             // SAFETY: The File owns this descriptor and releases the lock on drop.
-            if unsafe { flock(directory.as_raw_fd(), LOCK_EX) } == 0 {
+            if unsafe { flock(directory.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
                 return Ok(Some(directory));
             }
             let error = io::Error::last_os_error();
-            if error.kind() != io::ErrorKind::Interrupted {
-                return Err(error);
+            match error.kind() {
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!(
+                                "shader cache directory lock timed out: {}",
+                                self.directory.display()
+                            ),
+                        ));
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+                _ => return Err(error),
             }
         }
     }
@@ -629,6 +645,14 @@ mod tests {
         let json = conversion();
         let limit = (HEADER_LEN + json.len()) as u64;
         fs::write(dir.join(format!("{key}.ready")), "").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while !dir.join("start").exists() {
+            assert!(
+                Instant::now() < deadline,
+                "parent must release the start barrier"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
         DiskCache::new(dir, limit).store(&key, &json).unwrap();
     }
 
@@ -640,7 +664,12 @@ mod tests {
         assert_eq!(unsafe { flock(lock.as_raw_fd(), LOCK_EX) }, 0);
         let mut children = [KEY, OTHER_KEY].map(|key| {
             Command::new(std::env::current_exe().unwrap())
-                .args(["--ignored", "--exact", "disk::tests::disk_cache_child"])
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "disk::tests::disk_cache_child",
+                    "--nocapture",
+                ])
                 .env("LWE_TEST_DISK_CACHE_DIR", dir.path())
                 .env("LWE_TEST_DISK_CACHE_KEY", key)
                 .stdout(Stdio::null())
@@ -657,6 +686,7 @@ mod tests {
             thread::sleep(Duration::from_millis(5));
         }
         let both_ready = ready();
+        fs::write(dir.path().join("start"), "").unwrap();
         let deadline = Instant::now() + Duration::from_millis(250);
         let published = loop {
             if [KEY, OTHER_KEY].iter().any(|key| entry(&dir, key).exists()) {
@@ -669,8 +699,8 @@ mod tests {
         };
         drop(lock);
 
-        let deadline = Instant::now() + Duration::from_secs(5);
         let completed = children.each_mut().map(|child| {
+            let deadline = Instant::now() + Duration::from_secs(15);
             loop {
                 if let Some(status) = child.try_wait().unwrap() {
                     break status.success();
@@ -703,5 +733,23 @@ mod tests {
                 .iter()
                 .any(|key| cache.load(key, COMPILER, ID).unwrap().as_ref() == Some(&json))
         );
+    }
+
+    #[test]
+    fn an_unreleased_lock_times_out_and_does_not_publish() {
+        let dir = TempDir::new();
+        let lock = File::open(dir.path()).unwrap();
+        assert_eq!(unsafe { flock(lock.as_raw_fd(), LOCK_EX) }, 0);
+        let path = dir.path().to_owned();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = DiskCache::new(path, u64::MAX).store(KEY, &conversion());
+            sender.send(result).unwrap();
+        });
+        let result = receiver.recv_timeout(Duration::from_secs(5));
+        drop(lock);
+        worker.join().unwrap();
+        assert_eq!(result.unwrap().unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert!(!entry(&dir, KEY).exists());
     }
 }
