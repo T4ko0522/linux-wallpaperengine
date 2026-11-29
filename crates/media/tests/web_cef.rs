@@ -152,6 +152,82 @@ fn ordinary_web_assets_keep_the_property_prefix_without_mounts() {
     drop(wait_frame(&mut session, [40, 160, 80, 255]));
     assert_eq!(stop(&mut session).reason, StopReason::Graceful);
 }
+
+#[test]
+#[ignore = "requires the dedicated CEF host"]
+fn webgl_startup_alert_reports_the_wallpapers_error_instead_of_a_frame() {
+    let root = std::env::temp_dir().join(format!("web-startup-alert-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    std::fs::write(
+        root.join("index.html"),
+        r#"<body style="margin:0;background:black"><canvas></canvas><script>
+alert('An informational alert.');
+const gl = document.querySelector('canvas').getContext('webgl');
+if (!gl) alert('WebGL is unavailable.');
+</script>"#,
+    )
+    .unwrap();
+    let mut cfg = config();
+    cfg.root = root;
+    cfg.properties = json!({});
+    let mut session = Session::spawn(cfg, SharedBudget::default()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        session.poll().unwrap();
+        assert!(
+            session.latest_frame().unwrap().is_none(),
+            "the browser published a frame despite the startup error"
+        );
+        if let Some(error) = session.failure() {
+            assert!(error.contains("WebGL is unavailable."), "{error}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "startup alert did not report an error"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+#[ignore = "requires the dedicated CEF host"]
+fn webgl_startup_alert_allows_a_working_canvas_fallback() {
+    let root = std::env::temp_dir().join(format!("web-startup-fallback-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(root.clone());
+    std::fs::write(
+        root.join("index.html"),
+        r#"<body style="background:black"><canvas hidden></canvas><script>
+const canvas = document.querySelector('canvas');
+if (!canvas.getContext('webgl') && canvas.getContext('2d')) {
+    alert('Fell back to a working 2D canvas.');
+    document.body.style.background = 'rgb(80,160,40)';
+}
+</script>"#,
+    )
+    .unwrap();
+    let mut cfg = config();
+    cfg.root = root;
+    cfg.properties = json!({});
+    let mut session = Session::spawn(cfg, SharedBudget::default()).unwrap();
+    drop(wait_frame(&mut session, [40, 160, 80, 255]));
+    assert_eq!(stop(&mut session).reason, StopReason::Graceful);
+}
+
 fn wait_frame(session: &mut Session, color: [u8; 4]) -> Frame {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {

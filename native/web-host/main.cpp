@@ -9,6 +9,7 @@
 #include "include/cef_browser.h"
 #include "include/cef_client.h"
 #include "include/cef_devtools_message_observer.h"
+#include "include/cef_jsdialog_handler.h"
 #include "include/cef_parser.h"
 #include "include/cef_origin_whitelist.h"
 #include "include/cef_permission_handler.h"
@@ -341,6 +342,7 @@ class Client final : public CefClient,
 		     public CefRenderHandler,
 		     public CefLifeSpanHandler,
 		     public CefLoadHandler,
+		     public CefJSDialogHandler,
 		     public CefDevToolsMessageObserver,
 		     public CefPermissionHandler {
 public:
@@ -355,7 +357,34 @@ public:
     CefRefPtr<CefRenderHandler> GetRenderHandler () override { return this; }
     CefRefPtr<CefLifeSpanHandler> GetLifeSpanHandler () override { return this; }
     CefRefPtr<CefLoadHandler> GetLoadHandler () override { return this; }
+    CefRefPtr<CefJSDialogHandler> GetJSDialogHandler () override { return this; }
     CefRefPtr<CefPermissionHandler> GetPermissionHandler () override { return this; }
+    bool OnJSDialog (
+	CefRefPtr<CefBrowser>, const CefString&, JSDialogType type, const CefString& message,
+	const CefString&, CefRefPtr<CefJSDialogCallback>, bool& suppress
+    ) override {
+	// The off-screen browser cannot show a modal. Route the diagnostic
+	// tagged by the bridge immediately after a failed WebGL context.
+	suppress = true;
+	constexpr std::u16string_view webgl = u"\x1f" u"lwe-webgl-startup:";
+	if (type != JSDIALOGTYPE_ALERT || loaded_ || closing_ || startup_failed_ || message.length () < webgl.size ()
+	    || !std::u16string_view (message.c_str (), message.length ()).starts_with (webgl)) {
+	    return false;
+	}
+	constexpr size_t max_message = 512;
+	auto detail = message.length () <= webgl.size () + max_message ? message.ToString ().substr (webgl.size ()) : "";
+	if (detail.size () > max_message) {
+	    detail.clear ();
+	}
+	std::replace_if (detail.begin (), detail.end (), [] (unsigned char ch) { return ch < 0x20 || ch == 0x7f; }, ' ');
+	channel_.send ({
+	    { "event", "error" },
+	    { "message", detail.empty () ? "WebGL is unavailable in this Web renderer" : "WebGL startup: " + detail },
+	});
+	wake_->notify ();
+	startup_failed_ = true;
+	return false;
+    }
     bool GetAudioParameters (CefRefPtr<CefBrowser>, CefAudioParameters& params) override {
 	pcm_->traceParameters ();
 	params.channel_layout = CEF_CHANNEL_LAYOUT_STEREO;
@@ -395,7 +424,7 @@ public:
     void OnPaint (
 	CefRefPtr<CefBrowser>, PaintElementType type, const RectList& dirtyRects, const void* buffer, int width, int height
     ) override {
-	if (type != PET_VIEW || closing_ || !loaded_) {
+	if (type != PET_VIEW || closing_ || startup_failed_ || !loaded_) {
 	    return;
 	}
 	if (!images_) {
@@ -421,7 +450,7 @@ public:
     void OnAcceleratedPaint (
 	CefRefPtr<CefBrowser>, PaintElementType type, const RectList&, const CefAcceleratedPaintInfo& info
     ) override {
-	if (type != PET_VIEW || closing_ || !loaded_ || !dma_ || dma_->stopped ()) {
+	if (type != PET_VIEW || closing_ || startup_failed_ || !loaded_ || !dma_ || dma_->stopped ()) {
 	    return;
 	}
 	if (info.extra.coded_size.width != static_cast<int> (width_)
@@ -463,7 +492,7 @@ public:
     }
     void
     OnDevToolsMethodResult (CefRefPtr<CefBrowser>, int id, bool success, const void* result, size_t size) override {
-	if (id != initialization_ || closing_) {
+	if (id != initialization_ || closing_ || startup_failed_) {
 	    return;
 	}
 	initialization_ = 0;
@@ -503,7 +532,7 @@ public:
 	}
     }
     void OnLoadEnd (CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int status) override {
-	if (!frame->IsMain () || frame->GetURL ().ToString () == "about:blank") {
+	if (startup_failed_ || !frame->IsMain () || frame->GetURL ().ToString () == "about:blank") {
 	    return;
 	}
 	if (status < 200 || status >= 300) {
@@ -724,6 +753,7 @@ private:
     CefRefPtr<CefBrowser> browser_;
     CefRefPtr<CefRegistration> devtools_;
     int initialization_ = 0;
+    bool startup_failed_ = false;
     bool loaded_ = false, closing_ = false, closed_ = false, repaint_pending_ = false, stop_requested_ = false;
     IMPLEMENT_REFCOUNTING (Client);
 };

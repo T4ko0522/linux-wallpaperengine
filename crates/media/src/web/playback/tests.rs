@@ -27,6 +27,9 @@ struct Fake {
     graceful_shutdown: Option<mpsc::Receiver<()>>,
     panic_once: bool,
     panic_on_drop: bool,
+    frame_error: Option<&'static str>,
+    host_error_on_frame: bool,
+    stop_error: Option<&'static str>,
     failure: Arc<AtomicBool>,
     pointer: Option<mpsc::Sender<PointerCall>>,
     properties: Option<mpsc::Sender<serde_json::Value>>,
@@ -51,6 +54,9 @@ impl Fake {
             graceful_shutdown: None,
             panic_once: false,
             panic_on_drop: false,
+            frame_error: None,
+            host_error_on_frame: false,
+            stop_error: None,
             failure: Arc::new(AtomicBool::new(false)),
             pointer: None,
             properties: None,
@@ -97,6 +103,9 @@ impl Source for Fake {
     }
     fn stop(&mut self) -> io::Result<()> {
         self.stopping = true;
+        if let Some(reason) = self.stop_error.take() {
+            return Err(io::Error::other(reason));
+        }
         Ok(())
     }
     fn pause(&mut self, paused: bool) -> io::Result<()> {
@@ -138,6 +147,12 @@ impl Source for Fake {
         Ok(())
     }
     fn frame(&mut self, request: FrameRequest) -> io::Result<Option<FrameUpdate>> {
+        if let Some(reason) = self.frame_error.take() {
+            if self.host_error_on_frame {
+                self.failure.store(true, Ordering::Release);
+            }
+            return Err(io::Error::other(reason));
+        }
         if self.stopping
             || self
                 .paints
@@ -195,8 +210,10 @@ impl Source for Fake {
     fn loaded(&self) -> bool {
         true
     }
-    fn failed(&self) -> bool {
-        self.failure.load(Ordering::Acquire)
+    fn failure(&self) -> Option<&str> {
+        self.failure
+            .load(Ordering::Acquire)
+            .then_some("injected Web host failure")
     }
     fn discard_pcm(&mut self) -> io::Result<bool> {
         let available = self.pcm_remaining != 0;
@@ -644,9 +661,34 @@ fn session_failure_is_published_before_external_frame_release() {
     events.recv_timeout(Duration::from_secs(3)).unwrap();
     assert!(playback.is_stopping());
     assert_eq!(receipt.failure(), Some(PlaybackFailure::Session));
+    assert_eq!(receipt.failure_reason(), Some("injected Web host failure"));
     assert_eq!(receipt.poll(), StopProgress::Pending);
     drop(frame);
     wait(|| receipt.poll() == StopProgress::Completed);
+}
+
+#[test]
+fn frame_io_failure_remains_available_after_cleanup() {
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.frame_error = Some("Web paint mapping denied");
+    fake.stop_error = Some("Web stop transport closed");
+    let playback = start(|| Ok(fake));
+    let receipt = playback.stop_receipt();
+    wait(|| receipt.worker_finished());
+    assert_eq!(receipt.failure(), Some(PlaybackFailure::Session));
+    assert_eq!(receipt.failure_reason(), Some("Web paint mapping denied"));
+    assert_eq!(receipt.poll(), StopProgress::Completed);
+}
+
+#[test]
+fn startup_failure_preserves_its_specific_reason() {
+    let playback = start(|| Err(io::Error::other("Web host executable denied")));
+    let receipt = playback.stop_receipt();
+    wait(|| receipt.worker_finished());
+    assert_eq!(receipt.failure(), Some(PlaybackFailure::Startup));
+    assert_eq!(receipt.failure_reason(), Some("Web host executable denied"));
+    // The injected source factory provides no native startup cleanup receipt.
+    assert_eq!(receipt.poll(), StopProgress::Unverified);
 }
 
 #[test]
@@ -1069,5 +1111,20 @@ fn pause_during_startup_and_resume_reach_the_owned_session() {
     assert!(!receiver.recv_timeout(Duration::from_secs(3)).unwrap());
     let receipt = playback.stop();
     wait(|| receipt.poll() != StopProgress::Pending);
+    assert_eq!(receipt.poll(), StopProgress::Completed);
+}
+
+#[test]
+fn host_failure_survives_a_failed_stop_request_during_frame_read() {
+    let mut fake = Fake::new(SharedBudget::default());
+    fake.host_error_on_frame = true;
+    fake.frame_error = Some("Web stop transport closed");
+    let playback = start(|| Ok(fake));
+    let receipt = playback.stop_receipt();
+    wait(|| receipt.worker_finished());
+    assert_eq!(
+        receipt.failure_reason(),
+        Some("injected Web host failure; Web operation failed: Web stop transport closed")
+    );
     assert_eq!(receipt.poll(), StopProgress::Completed);
 }

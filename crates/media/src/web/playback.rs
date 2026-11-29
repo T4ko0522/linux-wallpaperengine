@@ -15,7 +15,7 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     sync::{
         Arc, Mutex, OnceLock, TryLockError,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
     time::Duration,
@@ -170,7 +170,7 @@ struct Shared {
     render_wakeup: OnceLock<Arc<dyn Fn() + Send + Sync>>,
     stop: AtomicBool,
     cleanup: AtomicBool,
-    failure: AtomicU8,
+    failure: OnceLock<(PlaybackFailure, String)>,
     mailbox: Mutex<Mailbox>,
 }
 impl Shared {
@@ -180,7 +180,7 @@ impl Shared {
             render_wakeup: OnceLock::new(),
             stop: AtomicBool::new(false),
             cleanup: AtomicBool::new(false),
-            failure: AtomicU8::new(0),
+            failure: OnceLock::new(),
             mailbox: Mutex::new(Mailbox {
                 desired: (0, extent),
                 gain: AudioGain::default(),
@@ -210,10 +210,16 @@ impl Shared {
         }
     }
     fn fail(&self, failure: PlaybackFailure) {
-        let first_failure = self
-            .failure
-            .compare_exchange(0, failure as u8, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok();
+        let reason = match failure {
+            PlaybackFailure::Startup => "Web session startup failed",
+            PlaybackFailure::Session => "Web session failed",
+            PlaybackFailure::Audio => "Web audio sink failed",
+            PlaybackFailure::OwnerPanic => "Web playback owner panicked",
+        };
+        self.fail_with_reason(failure, reason);
+    }
+    fn fail_with_reason(&self, failure: PlaybackFailure, reason: impl Into<String>) {
+        let first_failure = self.failure.set((failure, reason.into())).is_ok();
         if !self.begin_stop() && first_failure {
             self.notify_render();
         }
@@ -267,13 +273,11 @@ impl PlaybackReceipt {
         self.worker.is_finished()
     }
     pub fn failure(&self) -> Option<PlaybackFailure> {
-        match self.shared.failure.load(Ordering::Acquire) {
-            0 => None,
-            1 => Some(PlaybackFailure::Startup),
-            2 => Some(PlaybackFailure::Session),
-            3 => Some(PlaybackFailure::Audio),
-            _ => Some(PlaybackFailure::OwnerPanic),
-        }
+        self.shared.failure.get().map(|(failure, _)| *failure)
+    }
+    /// The first failure reason, retained through shutdown and cleanup.
+    pub fn failure_reason(&self) -> Option<&str> {
+        self.shared.failure.get().map(|(_, reason)| reason.as_str())
     }
     pub fn poll(&self) -> StopProgress {
         if !self.worker_finished() {
@@ -394,8 +398,7 @@ impl Playback {
                 let mut source = match catch_unwind(AssertUnwindSafe(|| spawn(&mut startup))) {
                     Ok(Ok(source)) => source,
                     Ok(Err(error)) => {
-                        eprintln!("web playback startup: {error}");
-                        owner.fail(PlaybackFailure::Startup);
+                        owner.fail_with_reason(PlaybackFailure::Startup, error.to_string());
                         finish_startup(&owner, &startup);
                         return;
                     }
@@ -772,7 +775,7 @@ trait Source: Send + 'static {
     fn pcm(&mut self) -> io::Result<Option<PcmPacket>>;
     fn pcm_status(&self) -> PcmStatus;
     fn loaded(&self) -> bool;
-    fn failed(&self) -> bool;
+    fn failure(&self) -> Option<&str>;
     fn discard_pcm(&mut self) -> io::Result<bool>;
     fn cleanup_unverified(&self) -> bool;
     fn wait_for_activity(&self, wake: &Wake, retry: Option<Duration>) -> io::Result<()>;
@@ -821,8 +824,8 @@ impl Source for Session {
     fn loaded(&self) -> bool {
         self.loaded()
     }
-    fn failed(&self) -> bool {
-        self.failure().is_some()
+    fn failure(&self) -> Option<&str> {
+        self.failure()
     }
     fn discard_pcm(&mut self) -> io::Result<bool> {
         self.discard_pcm()
@@ -856,15 +859,24 @@ fn run(
             // Drain the shared counter before observing any producer's state.
             // A concurrent publication either appears below or leaves the FD readable.
             wake.clear()?;
-            if let Some(shutdown) = source.poll()? {
+            let shutdown = source.poll()?;
+            if let Some(reason) = source.failure() {
+                shared.fail_with_reason(PlaybackFailure::Session, reason);
+            }
+            if let Some(shutdown) = shutdown {
                 shared.lock().status.shutdown = Some(shutdown);
                 if shutdown.reason != super::StopReason::Graceful {
-                    shared.fail(PlaybackFailure::Session);
+                    shared.fail_with_reason(
+                        PlaybackFailure::Session,
+                        format!(
+                            "Web host stopped: {:?}, worker status {}",
+                            shutdown.reason, shutdown.worker_status
+                        ),
+                    );
                 }
                 return Ok(Work::Stop);
             }
-            if source.failed() {
-                shared.fail(PlaybackFailure::Session);
+            if shared.stop.load(Ordering::Acquire) {
                 return Ok(Work::Stop);
             }
             let paused = shared.lock().paused;
@@ -876,8 +888,8 @@ fn run(
                 }
             }
             let gain = shared.lock().gain;
-            if sink.update(gain).is_err() {
-                shared.fail(PlaybackFailure::Audio);
+            if let Err(error) = sink.update(gain) {
+                shared.fail_with_reason(PlaybackFailure::Audio, error.to_string());
             }
             let mut pcm_drained = false;
             for _ in 0..16 {
@@ -897,8 +909,8 @@ fn run(
                     break;
                 };
                 shared.lock().status.pcm_packets += 1;
-                if sink.packet(packet).is_err() {
-                    shared.fail(PlaybackFailure::Audio);
+                if let Err(error) = sink.packet(packet) {
+                    shared.fail_with_reason(PlaybackFailure::Audio, error.to_string());
                     break;
                 }
             }
@@ -1070,16 +1082,25 @@ fn run(
                     .into_iter()
                     .chain(artwork.retry_after())
                     .min();
-                if source.wait_for_activity(wake, retry).is_err() {
-                    shared.fail(PlaybackFailure::Session);
+                if let Err(error) = source.wait_for_activity(wake, retry) {
+                    shared.fail_with_reason(PlaybackFailure::Session, source_error(source, &error));
                 }
             }
             Ok(Work::Wait | Work::MorePcm) => {}
             Ok(Work::Stop) => {
                 shared.begin_stop();
             }
-            Err(_) => shared.fail(PlaybackFailure::Session),
+            Err(error) => {
+                shared.fail_with_reason(PlaybackFailure::Session, source_error(source, &error))
+            }
         }
+    }
+}
+fn source_error(source: &impl Source, error: &io::Error) -> String {
+    let detail = error.to_string();
+    match source.failure() {
+        Some(reason) if reason != detail => format!("{reason}; Web operation failed: {detail}"),
+        _ => detail,
     }
 }
 fn cleanup(shared: &Shared, source: &mut impl Source, sink: &mut Sink) -> bool {
@@ -1094,22 +1115,35 @@ fn cleanup(shared: &Shared, source: &mut impl Source, sink: &mut Sink) -> bool {
         };
         m.status.audio_stream = None;
     }
-    if source.stop().is_err() {
-        shared.fail(PlaybackFailure::Session);
+    if let Err(error) = source.stop() {
+        shared.fail_with_reason(PlaybackFailure::Session, source_error(source, &error));
     }
     sink.retire();
     let mut session_done = false;
     let mut unverified = false;
     loop {
         if source.cleanup_unverified() {
-            shared.fail(PlaybackFailure::Session);
+            shared.fail_with_reason(
+                PlaybackFailure::Session,
+                "Web host cleanup could not be verified",
+            );
             unverified = true;
         }
         if !session_done && !unverified {
-            match source.poll() {
+            let result = source.poll();
+            if let Some(reason) = source.failure() {
+                shared.fail_with_reason(PlaybackFailure::Session, reason);
+            }
+            match result {
                 Ok(Some(shutdown)) => {
                     if shutdown.reason != super::StopReason::Graceful {
-                        shared.fail(PlaybackFailure::Session);
+                        shared.fail_with_reason(
+                            PlaybackFailure::Session,
+                            format!(
+                                "Web host stopped: {:?}, worker status {}",
+                                shutdown.reason, shutdown.worker_status
+                            ),
+                        );
                     }
                     let mut m = shared.lock();
                     m.status.shutdown = Some(shutdown);
@@ -1117,10 +1151,9 @@ fn cleanup(shared: &Shared, source: &mut impl Source, sink: &mut Sink) -> bool {
                     session_done = true;
                 }
                 Ok(None) => {}
-                Err(_) => shared.fail(PlaybackFailure::Session),
-            }
-            if source.failed() {
-                shared.fail(PlaybackFailure::Session);
+                Err(error) => {
+                    shared.fail_with_reason(PlaybackFailure::Session, source_error(source, &error))
+                }
             }
         }
         let audio_done = sink.reclaimed();

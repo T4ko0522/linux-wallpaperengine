@@ -21,6 +21,7 @@ use wallpaperengine_runtime::session::SessionId;
 use wallpaperengine_scene::Budget;
 
 const ENVIRONMENT_INTERVAL: Duration = Duration::from_millis(33);
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 pub(super) struct WebSession {
     playback: web::Playback,
@@ -29,6 +30,7 @@ pub(super) struct WebSession {
     epoch: u64,
     paint: Paint,
     readiness: Readiness,
+    startup_deadline: Instant,
     gain_accepted: GainAcceptance,
     refused_resize: Option<Extent>,
     properties: WebProperties,
@@ -47,7 +49,6 @@ enum Paint {
     },
     Dma {
         receiver: web::DmaReceiver,
-        first_frame_due: Instant,
     },
 }
 
@@ -66,14 +67,7 @@ impl WebSession {
         let (playback, paint) = if let Some(display) = accelerated_display {
             let (playback, receiver) =
                 web::Playback::start_dmabuf(request, config, budget, mode, display)?;
-            let first_frame_due = Instant::now() + Duration::from_secs(30);
-            (
-                playback,
-                Paint::Dma {
-                    receiver,
-                    first_frame_due,
-                },
-            )
+            (playback, Paint::Dma { receiver })
         } else {
             (
                 web::Playback::start(request, config, budget, mode)?,
@@ -92,6 +86,7 @@ impl WebSession {
             epoch: 0,
             paint,
             readiness: Readiness::default(),
+            startup_deadline: Instant::now() + STARTUP_TIMEOUT,
             gain_accepted: GainAcceptance::default(),
             refused_resize: None,
             properties,
@@ -290,8 +285,8 @@ impl WebSession {
         preserve_resize: bool,
     ) -> Result<()> {
         let receipt = self.playback.stop_receipt();
-        if let Some(failure) = receipt.failure() {
-            return Err(format!("Web session failed: {failure:?}").into());
+        if let Some(reason) = receipt.failure_reason() {
+            return Err(format!("Web session failed: {reason}").into());
         }
         if self.playback.is_stopping() || receipt.poll() != StopProgress::Pending {
             return Err("Web session ended unexpectedly".into());
@@ -311,7 +306,11 @@ impl WebSession {
                     }
                     self.refused_resize = None;
                 }
-                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.readiness
+                        .check_startup(Instant::now(), self.startup_deadline)?;
+                    return Ok(());
+                }
                 // Like a displayed Scene's retained target, an existing Web
                 // image remains visible if its reserved IPC extent is exceeded.
                 Err(e) if preserve_resize && e.kind() == io::ErrorKind::InvalidInput => {
@@ -321,11 +320,7 @@ impl WebSession {
             }
         }
         self.flush_pointer()?;
-        if let Paint::Dma {
-            receiver,
-            first_frame_due,
-        } = &mut self.paint
-        {
+        if let Paint::Dma { receiver } = &mut self.paint {
             if let Some(paint) = receiver.receive(self.epoch + 1, self.extent)? {
                 match host.upload_web_dmabuf(key, id, paint, gpu)? {
                     WebUpload::Uploaded => self.readiness.frame_uploaded()?,
@@ -337,12 +332,6 @@ impl WebSession {
                         return Err("DMA-BUF upload did not contain a complete image".into());
                     }
                 }
-            }
-            if !self.readiness.uploaded
-                && !self.readiness.ready
-                && Instant::now() >= *first_frame_due
-            {
-                return Err("Web GPU did not produce its first frame within 30 seconds".into());
             }
         } else {
             self.update_shared_frame(host, key, id, gpu, preserve_resize)?;
@@ -356,6 +345,8 @@ impl WebSession {
                 Err(e) => return Err(e.into()),
             }
         }
+        self.readiness
+            .check_startup(Instant::now(), self.startup_deadline)?;
         Ok(())
     }
 
@@ -471,6 +462,20 @@ impl Readiness {
                     | web::PlaybackAudioState::NoStream
                     | web::PlaybackAudioState::Ready
             );
+    }
+    fn check_startup(&self, now: Instant, deadline: Instant) -> io::Result<()> {
+        if self.ready || now < deadline {
+            return Ok(());
+        }
+        let step = if self.uploaded {
+            "initial audio readiness"
+        } else {
+            "the first frame"
+        };
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("Web wallpaper timed out waiting for {step}"),
+        ))
     }
 }
 
@@ -781,5 +786,25 @@ mod tests {
             state.ready,
             "displayed playback retains readiness during resize"
         );
+    }
+
+    #[test]
+    fn an_unprepared_web_wallpaper_fails_at_the_startup_deadline() {
+        let start = Instant::now();
+        let deadline = start + STARTUP_TIMEOUT;
+        let mut state = Readiness::default();
+        assert!(state.check_startup(start, deadline).is_ok());
+        let error = state.check_startup(deadline, deadline).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("first frame"));
+
+        state.frame_uploaded().unwrap();
+        let error = state.check_startup(deadline, deadline).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("audio"));
+
+        state.audio(web::PlaybackAudioState::Ready);
+        state.resize();
+        assert!(state.check_startup(deadline, deadline).is_ok());
     }
 }

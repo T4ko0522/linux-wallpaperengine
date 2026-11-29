@@ -7,6 +7,29 @@ inline constexpr auto api = R"webapi(
     if (location.protocol !== 'wp:' || location.host !== 'root') return;
     const nextFrame = window.requestAnimationFrame.bind(window);
     const NativePromise = Promise;
+    const alert = window.alert.bind(window);
+    const enqueueMicrotask = window.queueMicrotask.bind(window);
+    const canvas = HTMLCanvasElement.prototype;
+    const nativeGetContext = canvas.getContext;
+    const invoke = Reflect.apply;
+    let failedCanvas = null;
+    window.addEventListener('webglcontextcreationerror', event => {
+        if (!event.isTrusted) return;
+        failedCanvas = event.target;
+        enqueueMicrotask(() => { failedCanvas = null; });
+    }, true);
+    canvas.getContext = function getContext(type) {
+        const context = invoke(nativeGetContext, this, arguments);
+        if (context && this === failedCanvas) failedCanvas = null;
+        return context;
+    };
+    window.alert = function (...args) {
+        // Keep the author's diagnostic when it follows a WebGL failure in
+        // this task. Informational dialogs and attempts with a fallback can
+        // still be suppressed as usual by the off-screen host.
+        if (failedCanvas) return alert('\x1flwe-webgl-startup:' + String(args[0] ?? ''));
+        return alert(...args);
+    };
     Object.defineProperty(window, '__wallpaperEngineReady', {
         value: () => new NativePromise(resolve => {
             nextFrame(() => nextFrame(() => resolve()));
