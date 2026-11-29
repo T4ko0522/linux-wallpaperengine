@@ -353,7 +353,7 @@ int main (int argc, char** argv) {
     options.audio_enabled = 1;
     options.volume = 64;
     options.get_proc_address = resolve;
-    lwe_scene_plan_options po { sizeof (po), 1, 42, text (project), text (assets), nullptr, 0 };
+    lwe_scene_plan_options po { sizeof (po), LWE_SCENE_PLAN_VERSION, 42, text (project), text (assets), nullptr, 0 };
     lwe_scene_plan* plan = nullptr;
     ok (lwe_scene_plan_create (&po, &plan));
     glewExperimental = GL_TRUE;
