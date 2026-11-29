@@ -310,7 +310,7 @@ impl SteamDiscovery {
             &Path::new("431960").join(id),
         )
     }
-    pub fn workshop_projects(&self) -> impl Iterator<Item = PathBuf> + '_ {
+    pub fn workshop_projects(&self) -> impl Iterator<Item = io::Result<PathBuf>> + '_ {
         let roots = match &self.workshop_directory {
             Some(path) => vec![path.clone()],
             None => self
@@ -320,14 +320,66 @@ impl SteamDiscovery {
                 .collect(),
         };
         let mut seen = HashSet::new();
-        roots
-            .into_iter()
-            .filter_map(|root| std::fs::read_dir(root).ok())
-            .flatten()
-            .filter_map(Result::ok)
-            .map(|entry| entry.path())
-            .filter(|path| path.join("project.json").is_file())
-            .filter(move |path| seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())))
+        let mut projects = Vec::new();
+        for root in roots {
+            let entries = match std::fs::read_dir(&root) {
+                Ok(entries) => entries,
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        && self.workshop_directory.is_none() =>
+                {
+                    continue;
+                }
+                Err(error) => {
+                    projects.push(Err(io::Error::new(
+                        error.kind(),
+                        format!("Could not list {}. {error}", root.display()),
+                    )));
+                    continue;
+                }
+            };
+            for entry in entries {
+                let path = match entry {
+                    Ok(entry) => entry.path(),
+                    Err(error) => {
+                        projects.push(Err(io::Error::new(
+                            error.kind(),
+                            format!("Could not read an entry in {}. {error}", root.display()),
+                        )));
+                        continue;
+                    }
+                };
+                match path.join("project.json").metadata() {
+                    Ok(metadata) if metadata.is_file() => {}
+                    Ok(_) => continue,
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            || error.kind() == io::ErrorKind::NotADirectory =>
+                    {
+                        continue;
+                    }
+                    Err(error) => {
+                        projects.push(Err(io::Error::new(
+                            error.kind(),
+                            format!("Could not inspect {}. {error}", path.display()),
+                        )));
+                        continue;
+                    }
+                }
+                match path.canonicalize() {
+                    Ok(canonical) => {
+                        if seen.insert(canonical) {
+                            projects.push(Ok(path));
+                        }
+                    }
+                    Err(error) => projects.push(Err(io::Error::new(
+                        error.kind(),
+                        format!("Could not resolve {}. {error}", path.display()),
+                    ))),
+                }
+            }
+        }
+        projects.into_iter()
     }
     /// Explicit and executable-adjacent paths follow legacy discovery semantics;
     /// the returned path is a candidate and is not guaranteed to exist.

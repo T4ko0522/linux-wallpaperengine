@@ -72,6 +72,7 @@ pub(super) fn open(window: &mut Window, cx: &mut App, library: Entity<Library>) 
     library.update(cx, |library, cx| {
         library.update_login(cx, || {
             controller::autostart()
+                .map(crate::preferences_file::SavedValue::durable)
                 .map_err(|error| format!("Could not load Start at login. {error}"))
         });
     });
@@ -97,6 +98,9 @@ pub(crate) struct SettingsDialog {
     pub(crate) error: Option<String>,
     controls: PlaybackControls,
     saved_fade_ms: Option<u64>,
+    saved_gpu_active_bytes: Option<u64>,
+    gpu_limit_enabled: bool,
+    gpu_limit_mib: Entity<InputState>,
     picker: Entity<ColorPickerState>,
     appearance: Appearance,
     source: Entity<InputState>,
@@ -180,6 +184,34 @@ fn rgb_seed(color: Hsla) -> u32 {
     u32::from_be_bytes([0, to_byte(r), to_byte(g), to_byte(b)])
 }
 
+const MIB: u64 = 1024 * 1024;
+
+fn gpu_limit_mib(bytes: u64) -> String {
+    if bytes == 0 {
+        "1024".into()
+    } else {
+        bytes.div_ceil(MIB).to_string()
+    }
+}
+
+fn gpu_limit_bytes(enabled: bool, text: &str, original: u64) -> Result<u64, String> {
+    if !enabled {
+        return Ok(0);
+    }
+    if original != 0 && text.trim() == gpu_limit_mib(original) {
+        return Ok(original);
+    }
+    text.trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|mib| *mib != 0)
+        .and_then(|mib| mib.checked_mul(MIB))
+        .filter(|bytes| usize::try_from(*bytes).is_ok())
+        .ok_or_else(|| {
+            "GPU memory limit must be a positive whole number of MiB that fits this system.".into()
+        })
+}
+
 fn raw_property(text: &str) -> Result<RawProperty, String> {
     let (name, value) = text
         .split_once('=')
@@ -200,9 +232,19 @@ impl SettingsDialog {
         let draft = library.read(cx).playback_preferences.clone();
         let fade_ms = controller::crossfade_ms();
         let saved_fade_ms = fade_ms.as_ref().ok().copied();
-        let error = fade_ms
+        let gpu_active_bytes = controller::gpu_active_bytes();
+        let saved_gpu_active_bytes = gpu_active_bytes.as_ref().ok().copied();
+        let errors: Vec<_> = fade_ms
             .err()
-            .map(|error| format!("Could not load crossfade duration. {error}"));
+            .map(|error| format!("Could not load crossfade duration. {error}"))
+            .into_iter()
+            .chain(
+                gpu_active_bytes
+                    .err()
+                    .map(|error| format!("Could not load GPU memory limit. {error}")),
+            )
+            .collect();
+        let error = (!errors.is_empty()).then(|| errors.join("\n"));
         let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(rgb(theme.seed)));
         Self {
             _picker_updates: cx.observe(&picker, |_, _, cx| cx.notify()),
@@ -210,6 +252,14 @@ impl SettingsDialog {
             geometry: GeometryFields::new(draft.window, window, cx),
             controls: PlaybackControls::new(&draft, saved_fade_ms, window, cx),
             saved_fade_ms,
+            saved_gpu_active_bytes,
+            gpu_limit_enabled: saved_gpu_active_bytes.is_some_and(|bytes| bytes != 0),
+            gpu_limit_mib: field(
+                window,
+                cx,
+                "1024",
+                gpu_limit_mib(saved_gpu_active_bytes.unwrap_or(0)),
+            ),
             source: field(window, cx, "Workshop ID or folder path", String::new()),
             raw_property: field(window, cx, "NAME=VALUE", String::new()),
             library,
@@ -232,7 +282,10 @@ impl SettingsDialog {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 match result {
-                    Ok(playlists) => this.playlists = playlists,
+                    Ok((playlists, warnings)) => {
+                        this.playlists = playlists;
+                        this.playlist_error = (!warnings.is_empty()).then(|| warnings.join("\n"));
+                    }
                     Err(error) => this.playlist_error = Some(error),
                 }
                 cx.notify();
@@ -323,6 +376,16 @@ impl SettingsDialog {
             .saved_fade_ms
             .map(|_| self.controls.crossfade_ms(cx))
             .transpose()?;
+        let gpu_active_bytes = self
+            .saved_gpu_active_bytes
+            .map(|original| {
+                gpu_limit_bytes(
+                    self.gpu_limit_enabled,
+                    &self.gpu_limit_mib.read(cx).value(),
+                    original,
+                )
+            })
+            .transpose()?;
         if preferences.mode == DisplayMode::Window {
             preferences.window = self.geometry.read(cx)?;
         }
@@ -336,26 +399,53 @@ impl SettingsDialog {
                 .map_or(current_theme.seed, rgb_seed),
             appearance: self.appearance,
         };
-        preferences
-            .save_to(&directory)
-            .map_err(|error| format!("Could not save playback settings. {error}"))?;
-        if let Some(fade_ms) = fade_ms.filter(|value| Some(*value) != self.saved_fade_ms) {
-            controller::set_crossfade_ms(fade_ms)
-                .map_err(|error| format!("Could not save crossfade duration. {error}"))?;
-            self.saved_fade_ms = Some(fade_ms);
-        }
-        if preferences != self.library.read(cx).playback_preferences {
-            self.library.update(cx, |library, cx| {
-                library.playback_preferences = preferences;
-                library.preview(window, cx);
+        let changed = preferences != self.library.read(cx).playback_preferences;
+        let saved = self
+            .library
+            .update(cx, |library, cx| {
+                let saved = library.save_playback_preferences(preferences, &directory)?;
+                if changed {
+                    library.preview(window, cx);
+                }
                 cx.notify();
-            });
+                Ok::<_, std::io::Error>(saved)
+            })
+            .map_err(|error| format!("Could not save playback settings. {error}"))?;
+        if let Some(warning) = saved.warning {
+            return Err(warning);
+        }
+        if let Some(fade_ms) = fade_ms.filter(|value| Some(*value) != self.saved_fade_ms) {
+            let saved = controller::set_crossfade_ms(fade_ms).map_err(|error| {
+                format!("Playback settings were saved. Could not save crossfade duration. {error}")
+            })?;
+            self.saved_fade_ms = Some(saved.value);
+            if let Some(warning) = saved.warning {
+                return Err(warning);
+            }
+        }
+        if let Some(bytes) =
+            gpu_active_bytes.filter(|value| Some(*value) != self.saved_gpu_active_bytes)
+        {
+            let saved = controller::set_gpu_active_bytes(bytes).map_err(|error| {
+                format!("Playback settings were saved. Could not save GPU memory limit. {error}")
+            })?;
+            self.saved_gpu_active_bytes = Some(saved.value);
+            if let Some(warning) = saved.warning {
+                return Err(warning);
+            }
         }
         if theme != current_theme {
-            theme
-                .save_to(&directory)
-                .map_err(|error| format!("Could not save the theme. {error}"))?;
+            let saved = theme.save_to(&directory).map_err(|error| {
+                format!("Playback settings were saved. Could not save the theme. {error}")
+            })?;
             MaterialTheme::apply(theme, cx);
+            self.library.update(cx, |library, cx| {
+                library.theme_load_error = None;
+                cx.notify();
+            });
+            if let Some(warning) = saved.warning {
+                return Err(warning);
+            }
         }
         if apply {
             self.library
@@ -424,6 +514,37 @@ impl SettingsDialog {
             ))))
             .when_some(error, |panel, error| {
                 panel.child(div().text_sm().text_color(colors.error).child(error))
+            })
+    }
+
+    fn gpu_memory(&self, cx: &mut Context<Self>) -> Div {
+        let available = self.saved_gpu_active_bytes.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                row("Limit GPU memory").child(
+                    Switch::new("gpu-memory-limit")
+                        .accessibility_label("Limit GPU memory")
+                        .checked(self.gpu_limit_enabled)
+                        .disabled(!available)
+                        .on_change(cx.listener(|this, enabled: &bool, _, cx| {
+                            this.gpu_limit_enabled = *enabled;
+                            cx.notify();
+                        })),
+                ),
+            )
+            .when(self.gpu_limit_enabled, |panel| {
+                panel.child(
+                    row("GPU memory limit (MiB)").child(
+                        Input::new(&self.gpu_limit_mib)
+                            .small()
+                            .w(px(177.))
+                            .max_w_full()
+                            .disabled(!available)
+                            .aria_label("GPU memory limit in MiB"),
+                    ),
+                )
             })
     }
 
@@ -858,7 +979,8 @@ impl Render for SettingsDialog {
             }
             Section::Rendering => self
                 .controls
-                .render(PlaybackSection::Rendering, &self.draft, cx),
+                .render(PlaybackSection::Rendering, &self.draft, cx)
+                .child(self.gpu_memory(cx)),
             Section::Fullscreen => {
                 self.controls
                     .render(PlaybackSection::Fullscreen, &self.draft, cx)
@@ -978,7 +1100,24 @@ impl Render for SettingsDialog {
 
 #[cfg(test)]
 mod tests {
-    use super::raw_property;
+    use super::{gpu_limit_bytes, gpu_limit_mib, raw_property};
+
+    #[test]
+    fn gpu_limit_is_optional_and_uses_whole_mib_with_checked_conversion() {
+        assert_eq!(gpu_limit_bytes(false, "invalid", 0).unwrap(), 0);
+        assert_eq!(gpu_limit_bytes(true, "2048", 0).unwrap(), 2 << 30);
+        for value in ["0", "-1", "1.5", "18446744073709551615", ""] {
+            assert!(gpu_limit_bytes(true, value, 0).is_err(), "{value}");
+        }
+    }
+
+    #[test]
+    fn an_unedited_gpu_limit_preserves_its_exact_saved_byte_value() {
+        let original = (100 << 20) + 1;
+        assert_eq!(gpu_limit_mib(original), "101");
+        assert_eq!(gpu_limit_bytes(true, "101", original).unwrap(), original);
+        assert_eq!(gpu_limit_bytes(true, "102", original).unwrap(), 102 << 20);
+    }
 
     #[test]
     fn property_input_preserves_the_entire_value_after_the_first_equals() {

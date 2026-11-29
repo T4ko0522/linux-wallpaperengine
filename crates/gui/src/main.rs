@@ -2,6 +2,7 @@ mod controller;
 mod icons;
 mod material_theme;
 mod playback_preferences;
+mod preferences_file;
 mod property_label;
 mod property_presentation;
 mod settings_dialog;
@@ -143,6 +144,9 @@ struct Library {
     login: LoginSetting,
     busy: bool,
     error: Option<String>,
+    playback_load_error: Option<String>,
+    theme_load_error: Option<String>,
+    catalog_warnings: Vec<String>,
     properties: Vec<InspectorProperty>,
     edits: Vec<RawProperty>,
     slider_edit: Option<SliderEdit>,
@@ -208,10 +212,37 @@ impl Library {
         )
     }
 
+    fn save_playback_preferences(
+        &mut self,
+        preferences: PlaybackPreferences,
+        directory: &std::path::Path,
+    ) -> std::io::Result<preferences_file::SavedValue<()>> {
+        let saved = preferences.save_to(directory)?;
+        self.playback_preferences = preferences;
+        self.playback_load_error = None;
+        Ok(saved)
+    }
+
+    fn load_preferences(&mut self, directory: &std::path::Path) -> ThemePreferences {
+        self.playback_load_error = None;
+        self.theme_load_error = None;
+        self.playback_preferences = PlaybackPreferences::load_from(directory).unwrap_or_else(|error| {
+            self.playback_load_error = Some(format!("Could not load playback preferences. Repair gui-playback.json before saving. {error}"));
+            PlaybackPreferences::default()
+        });
+        ThemePreferences::load_from(directory).unwrap_or_else(|error| {
+            self.theme_load_error = Some(format!(
+                "Could not load the theme. Repair gui-theme.json before saving. {error}"
+            ));
+            ThemePreferences::default()
+        })
+    }
+
     fn load_catalog(&mut self, result: Result<Catalog, String>) {
         let Catalog {
             mut projects,
             outputs,
+            warnings,
         } = match result {
             Ok(catalog) => catalog,
             Err(error) => {
@@ -219,6 +250,7 @@ impl Library {
                 return;
             }
         };
+        self.catalog_warnings = warnings;
         for project in self.projects.drain(..) {
             if !projects
                 .iter()
@@ -425,7 +457,7 @@ impl Library {
     fn update_login(
         &mut self,
         cx: &mut Context<Self>,
-        operation: impl FnOnce() -> Result<bool, String> + Send + 'static,
+        operation: impl FnOnce() -> Result<preferences_file::SavedValue<bool>, String> + Send + 'static,
     ) {
         if self.login.pending {
             return;
@@ -438,8 +470,14 @@ impl Library {
             let _ = this.update(cx, |this, cx| {
                 this.login.pending = false;
                 match result {
-                    Ok(value) => this.login.value = Some(value),
-                    Err(error) => this.login.error = Some(error),
+                    Ok(saved) => {
+                        this.login.value = Some(saved.value);
+                        this.login.error = saved.warning;
+                    }
+                    Err(error) => {
+                        this.login.value = None;
+                        this.login.error = Some(error);
+                    }
                 }
                 cx.notify();
             });
@@ -1124,6 +1162,20 @@ impl Render for Library {
                             ),
                     ),
             )
+            .children(
+                self.playback_load_error
+                    .iter()
+                    .chain(self.theme_load_error.iter())
+                    .chain(&self.catalog_warnings)
+                    .map(|warning| {
+                        div()
+                            .px(px(GALLERY_PADDING))
+                            .py_2()
+                            .text_sm()
+                            .text_color(colors.error)
+                            .child(warning.clone())
+                    }),
+            )
             .when_some(self.error.clone(), |root, error| {
                 root.child(
                     div()
@@ -1157,18 +1209,14 @@ impl Render for Library {
 fn main() {
     let mut library = Library::default();
     library.load_catalog(controller::discover());
-    library.playback_preferences = settings_directory()
-        .and_then(|path| PlaybackPreferences::load_from(&path))
-        .unwrap_or_else(|error| {
-            eprintln!("Could not load playback preferences. {error}");
-            PlaybackPreferences::default()
-        });
-    let preferences = settings_directory()
-        .and_then(|path| ThemePreferences::load_from(&path))
-        .unwrap_or_else(|error| {
-            eprintln!("Could not load the theme. {error}");
+    let preferences = match settings_directory() {
+        Ok(directory) => library.load_preferences(&directory),
+        Err(error) => {
+            library.playback_load_error =
+                Some(format!("Could not open the settings directory. {error}"));
             ThemePreferences::default()
-        });
+        }
+    };
     gpui_kit::application()
         .with_assets(icons::AppAssets)
         .run(move |cx| {
@@ -1208,6 +1256,83 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn playback_state_matches_the_file_when_a_later_general_settings_save_fails() {
+        use wallpaperengine_runtime::settings::{GeneralPatch, SettingsStore};
+        let directory = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut library = Library::default();
+        let mut next = PlaybackPreferences::default();
+        next.playback.volume = wallpaperengine_protocol::Volume::new(42).unwrap();
+        library
+            .save_playback_preferences(next.clone(), directory.path())
+            .unwrap();
+        let store = SettingsStore::open(directory.path()).unwrap();
+        std::fs::write(directory.path().join("settings.json"), b"{broken").unwrap();
+        assert!(
+            store
+                .update_general(GeneralPatch {
+                    fade_ms: Some(700),
+                    ..Default::default()
+                })
+                .is_err()
+        );
+        assert_eq!(library.playback_preferences, next);
+        assert_eq!(
+            PlaybackPreferences::load_from(directory.path()).unwrap(),
+            next
+        );
+    }
+
+    #[test]
+    fn saving_playback_keeps_an_unreadable_theme_and_its_warning() {
+        let directory = tempfile::tempdir().unwrap();
+        let theme = directory.path().join("gui-theme.json");
+        std::fs::write(&theme, b"{broken").unwrap();
+        let mut library = Library::default();
+        library.load_preferences(directory.path());
+        library
+            .save_playback_preferences(PlaybackPreferences::default(), directory.path())
+            .unwrap();
+        assert!(library.playback_load_error.is_none());
+        assert!(library.theme_load_error.is_some());
+        assert_eq!(std::fs::read(theme).unwrap(), b"{broken");
+    }
+
+    #[test]
+    fn failed_preference_loading_remains_visible_and_preserves_the_files() {
+        let directory = tempfile::tempdir().unwrap();
+        for name in ["gui-playback.json", "gui-theme.json"] {
+            std::fs::write(directory.path().join(name), b"{broken").unwrap();
+        }
+        let mut library = Library::default();
+        assert_eq!(
+            library.load_preferences(directory.path()),
+            ThemePreferences::default()
+        );
+        assert!(
+            library
+                .playback_load_error
+                .as_ref()
+                .unwrap()
+                .contains("gui-playback.json")
+        );
+        assert!(
+            library
+                .theme_load_error
+                .as_ref()
+                .unwrap()
+                .contains("gui-theme.json")
+        );
+        for name in ["gui-playback.json", "gui-theme.json"] {
+            assert_eq!(
+                std::fs::read(directory.path().join(name)).unwrap(),
+                b"{broken"
+            );
+        }
+    }
 
     #[test]
     fn an_image_only_switch_label_preserves_the_control_name() {

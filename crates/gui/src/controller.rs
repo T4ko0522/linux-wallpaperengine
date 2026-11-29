@@ -1,3 +1,4 @@
+use crate::preferences_file::SavedValue;
 use crate::property_presentation::{PropertyPresentation, Translations, application_translations};
 use gpui_kit::{App, Asset, ImageCacheError, ImageSource, RenderImage};
 use std::{
@@ -18,7 +19,7 @@ use wallpaperengine_app::{
 };
 use wallpaperengine_platform::wayland::WaylandHost;
 use wallpaperengine_protocol::{client::Client, *};
-use wallpaperengine_runtime::settings::{GeneralPatch, SettingsStore};
+use wallpaperengine_runtime::settings::{GeneralPatch, SettingsStore, Snapshot, StoreError};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -351,11 +352,19 @@ pub fn sort_projects(projects: &mut [Project]) {
 fn discover_projects(
     discovery: Option<&SteamDiscovery>,
     saved: impl IntoIterator<Item = PathBuf>,
-) -> Vec<Project> {
+) -> (Vec<Project>, Vec<String>) {
+    let mut warnings = Vec::new();
     let mut paths: BTreeSet<_> = saved.into_iter().collect();
     let mut examples = BTreeSet::new();
     if let Some(discovery) = discovery {
-        paths.extend(discovery.workshop_projects());
+        for project in discovery.workshop_projects() {
+            match project {
+                Ok(path) => {
+                    paths.insert(path);
+                }
+                Err(error) => warnings.push(error.to_string()),
+            }
+        }
         examples.extend(
             EXAMPLE_WORKSHOP_IDS
                 .into_iter()
@@ -366,7 +375,13 @@ fn discover_projects(
     let mut seen = BTreeSet::new();
     let mut projects: Vec<_> = paths
         .iter()
-        .filter_map(|path| Project::open_with_discovery(path, discovery).ok())
+        .filter_map(|path| match Project::open_with_discovery(path, discovery) {
+            Ok(project) => Some(project),
+            Err(error) => {
+                warnings.push(format!("Could not read {}. {error}", path.display()));
+                None
+            }
+        })
         .filter(|project| seen.insert(project.path.clone()))
         .map(|mut project| {
             project.example = examples.contains(Path::new(project.path.as_str()));
@@ -374,12 +389,13 @@ fn discover_projects(
         })
         .collect();
     sort_projects(&mut projects);
-    projects
+    (projects, warnings)
 }
 
 pub struct Catalog {
     pub projects: Vec<Project>,
     pub outputs: Vec<OutputId>,
+    pub warnings: Vec<String>,
 }
 
 fn store() -> Result<SettingsStore> {
@@ -406,44 +422,68 @@ fn read_playlist_catalog(path: &Path) -> io::Result<PlaylistCatalog> {
     PlaylistCatalog::parse(json)
 }
 
-pub(crate) fn list_playlists() -> std::result::Result<Vec<PlaylistName>, String> {
+fn playlist_choices_from(path: &Path) -> io::Result<(Vec<PlaylistName>, Vec<String>)> {
+    let catalog = read_playlist_catalog(path)?;
+    let mut warnings: Vec<_> = catalog
+        .diagnostics
+        .into_iter()
+        .map(|diagnostic| format!("{} — {}", diagnostic.location, diagnostic.message))
+        .collect();
+    let mut names = Vec::new();
+    for name in catalog.playlists.into_keys() {
+        match PlaylistName::new(name.clone()) {
+            Ok(name) => names.push(name),
+            Err(error) => warnings.push(format!("Could not use playlist {name:?}. {error}")),
+        }
+    }
+    Ok((names, warnings))
+}
+
+pub(crate) fn list_playlists() -> std::result::Result<(Vec<PlaylistName>, Vec<String>), String> {
     let discovery = steam_discovery().map_err(|error| error.to_string())?;
     match discovery
         .config_path()
-        .and_then(|path| read_playlist_catalog(&path))
+        .and_then(|path| playlist_choices_from(&path))
     {
-        Ok(catalog) => Ok(catalog
-            .playlists
-            .into_keys()
-            .filter_map(|name| PlaylistName::new(name).ok())
-            .collect()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Ok(choices) => Ok(choices),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok((Vec::new(), Vec::new())),
         Err(error) => Err(format!("Could not read Steam playlists. {error}")),
     }
 }
 
 fn playlist_preview_from(catalog_path: &Path, name: &PlaylistName) -> Result<Project> {
     let catalog = read_playlist_catalog(catalog_path)?;
+    let mut failures: Vec<_> = catalog
+        .diagnostics
+        .iter()
+        .map(|diagnostic| format!("{} — {}", diagnostic.location, diagnostic.message))
+        .collect();
     let items = &catalog
         .playlists
         .get(name.as_str())
         .ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
-                format!("Playlist not found: {}", name.as_str()),
+                format!(
+                    "Playlist not found or has no usable items. {}. {}",
+                    name.as_str(),
+                    failures.join("; ")
+                ),
             )
         })?
         .items;
-    items
-        .iter()
-        .find_map(|path| Project::open(path).ok())
-        .ok_or_else(|| {
-            io::Error::other(format!(
-                "Playlist has no valid wallpaper: {}",
-                name.as_str()
-            ))
-            .into()
-        })
+    for path in items {
+        match Project::open(path) {
+            Ok(project) => return Ok(project),
+            Err(error) => failures.push(format!("Could not read {}. {error}", path.display())),
+        }
+    }
+    Err(io::Error::other(format!(
+        "Playlist has no valid wallpaper: {}. {}",
+        name.as_str(),
+        failures.join("; ")
+    ))
+    .into())
 }
 
 pub(crate) fn playlist_preview(name: &PlaylistName) -> std::result::Result<Project, String> {
@@ -506,15 +546,19 @@ pub fn autostart() -> std::result::Result<bool, String> {
         .map_err(|error| error.to_string())
 }
 
-pub fn set_autostart(value: bool) -> std::result::Result<bool, String> {
-    (|| -> Result<bool> {
-        store()?.update_general(GeneralPatch {
+pub fn set_autostart(value: bool) -> std::result::Result<SavedValue<bool>, String> {
+    let store = store().map_err(|error| error.to_string())?;
+    let saved = read_updated_settings(
+        store.update_general(GeneralPatch {
             autostart: Some(value),
             ..Default::default()
-        })?;
-        Ok(value)
-    })()
-    .map_err(|error| error.to_string())
+        }),
+        || store.read(),
+    )?;
+    Ok(SavedValue {
+        value: saved.value.general.autostart,
+        warning: saved.warning,
+    })
 }
 
 pub(crate) fn crossfade_ms() -> std::result::Result<u64, String> {
@@ -523,39 +567,95 @@ pub(crate) fn crossfade_ms() -> std::result::Result<u64, String> {
         .map_err(|error| error.to_string())
 }
 
-pub(crate) fn set_crossfade_ms(value: u64) -> std::result::Result<(), String> {
-    (|| -> Result<()> {
-        store()?.update_general(GeneralPatch {
+pub(crate) fn set_crossfade_ms(value: u64) -> std::result::Result<SavedValue<u64>, String> {
+    let store = store().map_err(|error| error.to_string())?;
+    let saved = read_updated_settings(
+        store.update_general(GeneralPatch {
             fade_ms: Some(value),
             ..Default::default()
-        })?;
-        Ok(())
-    })()
-    .map_err(|error| error.to_string())
+        }),
+        || store.read(),
+    )?;
+    Ok(SavedValue {
+        value: saved.value.general.fade_ms,
+        warning: saved.warning,
+    })
+}
+
+pub(crate) fn gpu_active_bytes() -> std::result::Result<u64, String> {
+    store()
+        .and_then(|store| Ok(store.read()?.general.gpu_active_bytes))
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn set_gpu_active_bytes(value: u64) -> std::result::Result<SavedValue<u64>, String> {
+    let store = store().map_err(|error| error.to_string())?;
+    let saved = read_updated_settings(
+        store.update_general(GeneralPatch {
+            gpu_active_bytes: Some(value),
+            ..Default::default()
+        }),
+        || store.read(),
+    )?;
+    Ok(SavedValue {
+        value: saved.value.general.gpu_active_bytes,
+        warning: saved.warning,
+    })
+}
+
+fn read_updated_settings(
+    result: std::result::Result<Snapshot, StoreError>,
+    read: impl FnOnce() -> std::result::Result<Snapshot, StoreError>,
+) -> std::result::Result<SavedValue<Snapshot>, String> {
+    match result {
+        Ok(snapshot) => Ok(SavedValue::durable(snapshot)),
+        Err(StoreError::DurabilityUnknown(error)) => {
+            let value = read().map_err(|read_error| format!("Settings were replaced, but their current value and durability are unknown. Directory synchronization failed. {error}. Readback failed. {read_error}"))?;
+            Ok(SavedValue {
+                value,
+                warning: Some(format!(
+                    "Settings were replaced and read back, but their durability could not be confirmed. {error}"
+                )),
+            })
+        }
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 pub fn discover() -> std::result::Result<Catalog, String> {
     (|| -> Result<Catalog> {
         let snapshot = store()?.read()?;
-        let discovery = steam_discovery().ok();
+        let mut warnings = Vec::new();
+        let discovery = match steam_discovery() {
+            Ok(discovery) => Some(discovery),
+            Err(error) => {
+                warnings.push(format!("Could not discover Steam. {error}"));
+                None
+            }
+        };
         let saved = snapshot.assignments.values().filter_map(|assignment| {
             match &assignment.wallpaper.source {
                 WallpaperSource::Path { path } => Some(PathBuf::from(path.as_str())),
                 _ => None,
             }
         });
-        let projects = discover_projects(discovery.as_ref(), saved);
+        let (projects, project_warnings) = discover_projects(discovery.as_ref(), saved);
+        warnings.extend(project_warnings);
         let mut outputs: BTreeSet<_> = snapshot.assignments.keys().cloned().collect();
-        if let Ok(host) = WaylandHost::<()>::connect(30) {
-            outputs.extend(
-                host.outputs()
-                    .into_iter()
-                    .filter_map(|info| OutputId::new(info.name?).ok()),
-            );
+        match WaylandHost::<()>::connect(30) {
+            Ok(host) => {
+                outputs.extend(
+                    host.outputs()
+                        .into_iter()
+                        .filter_map(|info| OutputId::new(info.name?).ok()),
+                );
+            }
+            Err(error) => warnings.push(format!("Could not discover display outputs. {error}")),
         }
         Ok(Catalog {
             projects,
             outputs: outputs.into_iter().collect(),
+            warnings,
         })
     })()
     .map_err(|error| error.to_string())
@@ -1169,7 +1269,7 @@ mod tests {
         }
         let discovery = SteamDiscovery::new(&home.0, home.0.join("wallpaperengine-gui")).unwrap();
 
-        let projects = discover_projects(Some(&discovery), []);
+        let (projects, _) = discover_projects(Some(&discovery), []);
         let selected = projects
             .iter()
             .find(|project| project.title == "Preset")
@@ -1202,7 +1302,7 @@ mod tests {
             .unwrap();
         }
         let discovery = SteamDiscovery::new(&home.0, home.0.join("wallpaperengine-gui")).unwrap();
-        let projects = discover_projects(Some(&discovery), std::iter::empty::<PathBuf>());
+        let (projects, _) = discover_projects(Some(&discovery), std::iter::empty::<PathBuf>());
         assert_eq!(
             projects
                 .iter()
@@ -1268,5 +1368,135 @@ mod tests {
             std::fs::write(path.join("project.json"), metadata).unwrap();
             assert_eq!(Project::open(&path).unwrap().workshop_url(), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod discovery_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn playlist_choices_keep_valid_names_and_report_missing_items() {
+        let root = tempfile::tempdir().unwrap();
+        let good = root.path().join("good");
+        std::fs::create_dir(&good).unwrap();
+        let missing = root.path().join("missing");
+        let config = root.path().join("config.json");
+        std::fs::write(
+            &config,
+            serde_json::json!({"steamuser": {"general": {"playlists": [{
+                "name": "Favorites", "items": [good, missing]
+            }]}}})
+            .to_string(),
+        )
+        .unwrap();
+        let (names, warnings) = playlist_choices_from(&config).unwrap();
+        assert_eq!(names, [PlaylistName::new("Favorites").unwrap()]);
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains(missing.to_str().unwrap()))
+        );
+    }
+
+    #[test]
+    fn invalid_playlist_reports_each_candidate_and_its_reason() {
+        let root = tempfile::tempdir().unwrap();
+        let broken = root.path().join("broken");
+        std::fs::create_dir(&broken).unwrap();
+        std::fs::write(broken.join("project.json"), b"{broken").unwrap();
+        let missing = root.path().join("missing");
+        let catalog = root.path().join("config.json");
+        std::fs::write(
+            &catalog,
+            serde_json::json!({"steamuser": {"general": {"playlists": [{
+                "name": "Broken", "items": [broken, missing]
+            }]}}})
+            .to_string(),
+        )
+        .unwrap();
+        let error = playlist_preview_from(&catalog, &PlaylistName::new("Broken").unwrap())
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(error.contains(broken.to_str().unwrap()));
+        assert!(error.contains(missing.to_str().unwrap()));
+        assert!(error.contains("Could not read"));
+    }
+
+    #[test]
+    fn catalog_keeps_valid_projects_and_reports_broken_metadata() {
+        let root = tempfile::tempdir().unwrap();
+        let good = root.path().join("good");
+        let broken = root.path().join("broken");
+        for path in [&good, &broken] {
+            std::fs::create_dir(path).unwrap();
+        }
+        std::fs::write(
+            good.join("project.json"),
+            r#"{"title":"Good","type":"scene"}"#,
+        )
+        .unwrap();
+        std::fs::write(broken.join("project.json"), b"{broken").unwrap();
+        let (projects, warnings) = discover_projects(None, [good, broken.clone()]);
+        assert_eq!(projects.len(), 1);
+        assert_eq!(projects[0].title, "Good");
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.contains(broken.to_str().unwrap()))
+        );
+    }
+}
+
+#[cfg(test)]
+mod settings_recovery_tests {
+    use super::*;
+
+    #[test]
+    fn settings_readback_keeps_the_visible_value_after_directory_sync_failure() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = SettingsStore::open(directory.path().join("settings")).unwrap();
+        store
+            .update_general(GeneralPatch {
+                autostart: Some(true),
+                fade_ms: Some(700),
+                ..Default::default()
+            })
+            .unwrap();
+        let recovered = read_updated_settings(
+            Err(StoreError::DurabilityUnknown(io::Error::other(
+                "injected fsync error",
+            ))),
+            || store.read(),
+        )
+        .unwrap();
+        assert!(recovered.value.general.autostart);
+        assert_eq!(recovered.value.general.fade_ms, 700);
+        assert!(recovered.warning.unwrap().contains("injected fsync error"));
+    }
+
+    #[test]
+    fn failed_settings_readback_reports_both_failures() {
+        let error = read_updated_settings(
+            Err(StoreError::DurabilityUnknown(io::Error::other(
+                "sync failed",
+            ))),
+            || Err(StoreError::Io(io::Error::other("read failed"))),
+        )
+        .unwrap_err();
+        assert!(error.contains("current value and durability are unknown"));
+        assert!(error.contains("sync failed"));
+        assert!(error.contains("read failed"));
+    }
+
+    #[test]
+    fn a_failed_settings_write_does_not_read_back_an_uncommitted_value() {
+        let error = read_updated_settings(
+            Err(StoreError::Io(io::Error::other("write failed"))),
+            || panic!("failed writes have no replacement to read back"),
+        )
+        .unwrap_err();
+        assert!(error.contains("write failed"));
     }
 }

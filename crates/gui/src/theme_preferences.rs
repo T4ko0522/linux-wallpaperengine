@@ -1,10 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::{
-    fs::{self, File},
-    io::{self, Write},
-    os::unix::fs::DirBuilderExt,
-    path::Path,
-};
+use std::{fs, io, path::Path};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,7 +43,10 @@ impl ThemePreferences {
         }
     }
 
-    pub(crate) fn save_to(&self, directory: &Path) -> io::Result<()> {
+    pub(crate) fn save_to(
+        &self,
+        directory: &Path,
+    ) -> io::Result<crate::preferences_file::SavedValue<()>> {
         if self.seed > 0x00ff_ffff {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -56,17 +54,10 @@ impl ThemePreferences {
             ));
         }
         let bytes = serde_json::to_vec(self).map_err(io::Error::other)?;
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(directory)?;
-        let mut pending = tempfile::NamedTempFile::new_in(directory)?;
-        pending.write_all(&bytes)?;
-        pending.as_file().sync_all()?;
-        pending
-            .persist(directory.join("gui-theme.json"))
-            .map_err(|error| error.error)?;
-        File::open(directory)?.sync_all()
+        Self::load_from(directory).map_err(|error| {
+            io::Error::new(error.kind(), format!("Cannot overwrite unreadable gui-theme.json. Repair or remove the file before saving. {error}"))
+        })?;
+        crate::preferences_file::save(directory, "gui-theme.json", &bytes)
     }
 }
 
@@ -184,5 +175,23 @@ mod tests {
             ThemePreferences::load_from(directory.path()).unwrap(),
             saved
         );
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_theme_is_preserved_until_repaired() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("gui-theme.json");
+        fs::write(&path, b"{broken").unwrap();
+        assert!(
+            ThemePreferences::default()
+                .save_to(directory.path())
+                .is_err()
+        );
+        assert_eq!(fs::read(path).unwrap(), b"{broken");
     }
 }

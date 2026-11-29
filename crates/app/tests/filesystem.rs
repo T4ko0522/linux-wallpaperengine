@@ -24,7 +24,13 @@ fn steam_discovers_app_and_workshop_in_separate_library_folders() {
     assert_eq!(discovery.assets_directory(None), app);
     assert_eq!(discovery.app_directory().unwrap(), app.parent().unwrap());
     assert_eq!(discovery.workshop_directory("123").unwrap(), item);
-    assert_eq!(discovery.workshop_projects().collect::<Vec<_>>(), [item]);
+    assert_eq!(
+        discovery
+            .workshop_projects()
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap(),
+        [item]
+    );
 }
 
 #[test]
@@ -50,7 +56,10 @@ fn steam_reads_old_library_lists_and_ignores_invalid_and_duplicate_entries() {
     assert_eq!(discovery.assets_directory(None), app);
     assert_eq!(discovery.workshop_directory("456").unwrap(), standard);
     assert_eq!(
-        discovery.workshop_projects().collect::<Vec<_>>(),
+        discovery
+            .workshop_projects()
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap(),
         [standard, external]
     );
 }
@@ -100,7 +109,13 @@ fn steam_explicit_directories_override_app_and_workshop_independently() {
         Path::new("/explicit")
     );
     assert_eq!(discovery.workshop_directory("123").unwrap(), item);
-    assert_eq!(discovery.workshop_projects().collect::<Vec<_>>(), [item]);
+    assert_eq!(
+        discovery
+            .workshop_projects()
+            .collect::<io::Result<Vec<_>>>()
+            .unwrap(),
+        [item]
+    );
     assert_eq!(
         discovery.workshop_directory("missing").unwrap_err().kind(),
         io::ErrorKind::NotFound
@@ -286,4 +301,41 @@ fn parsed_wallpaper_inputs_resolve_through_the_public_discovery_api() {
             .wallpaper_path(&Wallpaper::PlaylistFirst("missing".into()), &catalog)
             .is_err()
     );
+}
+
+#[test]
+fn explicit_workshop_scan_reports_the_failed_directory() {
+    let temp = TempDir::new();
+    let root = temp.0.join("missing-workshop");
+    let discovery = SteamDiscovery::new(&temp.0, temp.0.join("app"))
+        .unwrap()
+        .with_directories(None, Some(root.clone()));
+    let errors = discovery
+        .workshop_projects()
+        .collect::<io::Result<Vec<_>>>()
+        .unwrap_err();
+    assert!(errors.to_string().contains(root.to_str().unwrap()));
+    assert_eq!(errors.kind(), io::ErrorKind::NotFound);
+}
+
+#[test]
+fn workshop_scan_keeps_other_libraries_when_one_root_is_unreadable() {
+    let temp = TempDir::new();
+    let good = temp.dir(".local/share/Steam/steamapps/workshop/content/431960/123");
+    fs::write(good.join("project.json"), "{}").unwrap();
+    let broken_parent = temp.dir(".steam/steam/steamapps/workshop/content");
+    let broken = broken_parent.join("431960");
+    fs::write(&broken, b"not a directory").unwrap();
+    let discovery = SteamDiscovery::new(&temp.0, temp.0.join("app")).unwrap();
+    let mut paths = Vec::new();
+    let mut errors = Vec::new();
+    for result in discovery.workshop_projects() {
+        match result {
+            Ok(path) => paths.push(path),
+            Err(error) => errors.push(error.to_string()),
+        }
+    }
+    assert_eq!(paths, [good]);
+    assert_eq!(errors.len(), 1);
+    assert!(errors[0].contains(broken.to_str().unwrap()));
 }
