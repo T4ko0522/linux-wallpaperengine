@@ -146,7 +146,15 @@ pkgs.rustPlatform.buildRustPackage {
   ];
   preCheck = ''
     HOME="$(mktemp -d "$TMPDIR/test-home.XXXXXXXX")"
-    export HOME
+    buildTmpDir="$TMPDIR"
+    # Tests bind Unix sockets below TMPDIR. Keep their paths within sun_path.
+    TMPDIR="$(mktemp -d /tmp/lwe-check.XXXXXXXX)"
+    export HOME TMPDIR
+  '';
+  postCheck = ''
+    rm -rf -- "$TMPDIR"
+    TMPDIR="$buildTmpDir"
+    unset buildTmpDir
   '';
 
   doInstallCheck = true;
