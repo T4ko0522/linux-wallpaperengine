@@ -95,13 +95,13 @@ impl Artwork {
                     if error.kind() == io::ErrorKind::WouldBlock {
                         self.retry_at = Some(Instant::now() + Duration::from_secs(1));
                     } else {
-                        eprintln!("Web album artwork: {error}");
+                        crate::log_diagnostic(format_args!("Web album artwork: {error}"));
                         self.completed = generation;
                     }
                 }
                 Err(_) if generation == self.desired => {
                     self.completed = generation;
-                    eprintln!("Web album artwork worker failed");
+                    crate::log_diagnostic(format_args!("Web album artwork worker failed"));
                 }
                 _ => {}
             }
@@ -132,7 +132,7 @@ impl Artwork {
                 })
             }
             Err(error) => {
-                eprintln!("Web album artwork: {error}");
+                crate::log_diagnostic(format_args!("Web album artwork: {error}"));
                 self.completed = self.desired;
             }
         }

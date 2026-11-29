@@ -29,6 +29,12 @@ use std::{
 pub use stream::{MemoryAsset, StreamStats};
 
 pub type Result<T> = std::result::Result<T, String>;
+// Diagnostics must not turn a recoverable media error into an owner panic.
+pub(crate) fn log_diagnostic(message: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr().lock(), "{message}");
+}
+
 /// Cross-thread notification only. Return promptly without calling libmpv
 /// or unwinding.
 pub type VideoWake = Arc<dyn Fn() + Send + Sync>;
@@ -327,7 +333,10 @@ fn event_signal(event: &Event<'_>) -> u8 {
             text,
             ..
         } => {
-            eprintln!("libmpv [{prefix}] {level}: {}", text.trim_end());
+            log_diagnostic(format_args!(
+                "libmpv [{prefix}] {level}: {}",
+                text.trim_end()
+            ));
             0
         }
         _ => 0,
@@ -1068,6 +1077,41 @@ mod tests {
         sync::{Arc, atomic::Ordering},
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn video_diagnostics_do_not_panic_when_stderr_is_full() {
+        const CHILD: &str = "LWE_TEST_FULL_STDERR";
+        if std::env::var_os(CHILD).is_some() {
+            assert_eq!(
+                event_signal(&Event::LogMessage {
+                    prefix: "renderer",
+                    level: "error",
+                    text: "injected video error",
+                    log_level: 20,
+                }),
+                0
+            );
+            return;
+        }
+        let full = std::fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::video_diagnostics_do_not_panic_when_stderr_is_full",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .stderr(full)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "video logging terminated the child: {status}"
+        );
+    }
 
     #[test]
     fn video_error_subscription_works_with_terminal_disabled() {
