@@ -1039,7 +1039,7 @@ fn check_preparation_gl_errors(
     lost: &std::cell::Cell<bool>,
     notify: Option<&dyn Fn(egl::Error)>,
 ) -> Result<()> {
-    let mut failed = false;
+    let mut first_error = None;
     loop {
         match next_error() {
             glow::NO_ERROR => break,
@@ -1050,14 +1050,23 @@ fn check_preparation_gl_errors(
                 }
                 return Err(egl::Error::ContextLost.into());
             }
-            _ => failed = true,
+            error => {
+                first_error.get_or_insert(error);
+            }
         }
     }
-    if failed {
-        Err("shader preparation GL error".into())
-    } else {
-        Ok(())
+    if let Some(error) = first_error {
+        let name = match error {
+            glow::INVALID_ENUM => "GL_INVALID_ENUM",
+            glow::INVALID_VALUE => "GL_INVALID_VALUE",
+            glow::INVALID_OPERATION => "GL_INVALID_OPERATION",
+            glow::INVALID_FRAMEBUFFER_OPERATION => "GL_INVALID_FRAMEBUFFER_OPERATION",
+            glow::OUT_OF_MEMORY => "GL_OUT_OF_MEMORY",
+            _ => "unknown GL error",
+        };
+        return Err(format!("shader preparation failed: {name} ({error:#06x})").into());
     }
+    Ok(())
 }
 
 #[derive(Clone, Copy)]
@@ -1487,8 +1496,14 @@ mod preparation_loss_tests {
     #[test]
     fn ordinary_gl_error_does_not_invalidate_group() {
         let lost = std::cell::Cell::new(false);
-        let mut errors = [glow::INVALID_OPERATION, glow::NO_ERROR].into_iter();
-        assert!(check_preparation_gl_errors(|| errors.next().unwrap(), &lost, None).is_err());
+        let mut errors = [glow::OUT_OF_MEMORY, glow::INVALID_OPERATION, glow::NO_ERROR].into_iter();
+        let error =
+            check_preparation_gl_errors(|| errors.next().unwrap(), &lost, None).unwrap_err();
+        assert!(
+            error.to_string().contains("GL_OUT_OF_MEMORY (0x0505)"),
+            "{error}"
+        );
+        assert!(errors.next().is_none());
         assert!(!lost.get());
         assert!(check_preparation_gl_errors(|| glow::NO_ERROR, &lost, None).is_ok());
     }
