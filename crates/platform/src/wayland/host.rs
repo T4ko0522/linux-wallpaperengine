@@ -78,7 +78,7 @@ impl<R: GpuResources> WaylandHost<R> {
         Ok(Self {
             resources: None,
             program_wakeup: None,
-            program_gpu_budget: wallpaperengine_resources::Budget::new(1 << 30)
+            program_gpu_budget: wallpaperengine_resources::Budget::gpu(usize::MAX)
                 .expect("positive GPU limit"),
             program_cache_limits: crate::gpu_cache::CacheLimits::default(),
             cache: None,
@@ -101,6 +101,9 @@ impl<R: GpuResources> WaylandHost<R> {
     }
     pub fn fullscreen_supported(&self) -> bool {
         self.client.fullscreen.supported()
+    }
+    pub fn fullscreen_unavailable_reason(&self) -> Option<&str> {
+        self.client.fullscreen.unavailable_reason()
     }
     pub fn fullscreen_pause_requested(
         &self,

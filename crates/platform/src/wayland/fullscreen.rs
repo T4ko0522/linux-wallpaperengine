@@ -42,11 +42,15 @@ pub(super) struct Fullscreen {
     manager: Option<ZwlrForeignToplevelManagerV1>,
     global: Option<u32>,
     windows: BTreeMap<u32, Window>,
+    unavailable: Option<String>,
 }
 
 impl Fullscreen {
     pub(super) fn new(globals: &GlobalList, qh: &QueueHandle<Client>) -> Self {
-        let manager = globals.bind(qh, 2..=3, ()).ok();
+        let (manager, unavailable) = match globals.bind(qh, 2..=3, ()) {
+            Ok(manager) => (Some(manager), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         let global = globals.contents().with_list(|globals| {
             globals
                 .iter()
@@ -57,10 +61,18 @@ impl Fullscreen {
             manager,
             global,
             windows: BTreeMap::new(),
+            unavailable,
         }
     }
     pub(super) fn supported(&self) -> bool {
         self.manager.as_ref().is_some_and(Proxy::is_alive)
+    }
+    pub(super) fn unavailable_reason(&self) -> Option<&str> {
+        (!self.supported()).then(|| {
+            self.unavailable
+                .as_deref()
+                .unwrap_or("foreign-toplevel manager disconnected")
+        })
     }
     pub(super) fn should_pause(&self, only_active: bool, ignored: &[String]) -> bool {
         self.supported()
@@ -69,7 +81,7 @@ impl Fullscreen {
                 .values()
                 .any(|window| window.committed.relevant(only_active, ignored))
     }
-    fn clear(&mut self) {
+    fn clear(&mut self, reason: &str) {
         for (_, window) in std::mem::take(&mut self.windows) {
             if window.handle.is_alive() {
                 window.handle.destroy();
@@ -77,6 +89,7 @@ impl Fullscreen {
         }
         self.manager = None;
         self.global = None;
+        self.unavailable = Some(reason.into());
     }
 }
 
@@ -111,7 +124,11 @@ impl Dispatch<ZwlrForeignToplevelManagerV1, ()> for Client {
                     },
                 );
             }
-            zwlr_foreign_toplevel_manager_v1::Event::Finished => state.fullscreen.clear(),
+            zwlr_foreign_toplevel_manager_v1::Event::Finished => {
+                state
+                    .fullscreen
+                    .clear("compositor ended foreign-toplevel observation");
+            }
             _ => {}
         }
     }
@@ -175,8 +192,16 @@ impl RegistryHandler<Client> for Fullscreen {
         _: u32,
     ) {
         if interface == "zwlr_foreign_toplevel_manager_v1" && !state.fullscreen.supported() {
-            let manager = state.registry().bind_specific(qh, name, 2..=3, ()).ok();
-            state.fullscreen.manager = manager;
+            match state.registry().bind_specific(qh, name, 2..=3, ()) {
+                Ok(manager) => {
+                    state.fullscreen.manager = Some(manager);
+                    state.fullscreen.unavailable = None;
+                }
+                Err(error) => {
+                    state.fullscreen.manager = None;
+                    state.fullscreen.unavailable = Some(error.to_string());
+                }
+            }
             state.fullscreen.global = Some(name);
         }
     }
@@ -196,7 +221,9 @@ impl RegistryHandler<Client> for Fullscreen {
             {
                 manager.stop();
             }
-            state.fullscreen.clear();
+            state
+                .fullscreen
+                .clear("compositor removed the foreign-toplevel global");
         }
     }
 }

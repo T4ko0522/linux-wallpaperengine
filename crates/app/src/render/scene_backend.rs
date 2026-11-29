@@ -2726,7 +2726,7 @@ impl<'a> SceneBackend<'a> {
             .rev()
             .find(|slot| !slot.stopping && !slot.failed)
             .map(|slot| &slot.wallpaper.playback);
-        let (requested, unavailable) = {
+        let (requested, unavailable, report_unavailable) = {
             let shared = self.host.0.borrow();
             let enabled = playback.is_some_and(|playback| playback.pause_on_fullscreen);
             let requested = playback
@@ -2737,12 +2737,24 @@ impl<'a> SceneBackend<'a> {
                         &playback.fullscreen_pause_ignore_app_ids,
                     )
                 });
-            (requested, enabled && !shared.host.fullscreen_supported())
+            let unavailable = if enabled {
+                shared.host.fullscreen_unavailable_reason()
+            } else {
+                None
+            };
+            let reason = unavailable
+                .filter(|_| !self.fullscreen_unavailable_reported)
+                .map(str::to_owned);
+            (requested, unavailable.is_some(), reason)
         };
-        if unavailable && !self.fullscreen_unavailable_reported {
-            self.diagnostic(
-                "fullscreen pause unavailable: compositor lacks foreign-toplevel-management v2",
+        if let Some(reason) = report_unavailable {
+            use std::io::Write;
+            let message = format!(
+                "fullscreen pause unavailable on {:?}: {reason}",
+                self.outputs
             );
+            let _ = writeln!(std::io::stderr().lock(), "{message}");
+            self.diagnostic(message);
         }
         self.fullscreen_unavailable_reported = unavailable;
         if requested != self.fullscreen_paused {
