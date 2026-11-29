@@ -36,6 +36,7 @@ on:
       - 'tests/**'
       - 'tools/*rewrite*'
       - '.github/workflows/rewrite.yml'
+      - '.github/workflows/publish-cache.yml'
       - 'Cargo.*'
       - 'crates/**'
   workflow_dispatch:
@@ -56,6 +57,7 @@ jobs:
           check-path: 'src'
           exclude-regex: '(src/External)'
   build:
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -68,6 +70,10 @@ jobs:
       - uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
       - name: Build Rust CLI and GUI with native dependencies
         run: nix build --print-build-logs .#default
+  publish:
+    # The publisher builds the same package before signing and uploading it.
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/publish-cache.yml # zizmor: ignore[self-repository] actionlint 1.7 does not support $/ syntax.
   tooling:
     runs-on: ubuntu-24.04
     steps:
