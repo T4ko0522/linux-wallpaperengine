@@ -2,6 +2,16 @@ name: Publish binary cache
 
 on:
   workflow_call:
+    secrets:
+      # A push with no publishing configuration still builds the package.
+      CACHE_PRIVATE_KEY:
+        required: false
+      ADMIN_TOKEN:
+        required: false
+      R2_ACCESS_KEY_ID:
+        required: false
+      R2_SECRET_ACCESS_KEY:
+        required: false
   workflow_dispatch:
 
 permissions:

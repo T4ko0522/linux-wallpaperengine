@@ -16,7 +16,7 @@ on:
       - 'LICENSE'
       - 'tests/**'
       - 'tools/*rewrite*'
-      - '.github/workflows/rewrite.yml'
+      - '.github/workflows/rust-native.yml'
       - 'Cargo.*'
       - 'crates/**'
   push:
@@ -35,7 +35,7 @@ on:
       - 'LICENSE'
       - 'tests/**'
       - 'tools/*rewrite*'
-      - '.github/workflows/rewrite.yml'
+      - '.github/workflows/rust-native.yml'
       - '.github/workflows/publish-cache.yml'
       - 'Cargo.*'
       - 'crates/**'
@@ -74,6 +74,11 @@ jobs:
     # The publisher builds the same package before signing and uploading it.
     if: github.event_name == 'push'
     uses: ./.github/workflows/publish-cache.yml # zizmor: ignore[self-repository] actionlint 1.7 does not support $/ syntax.
+    secrets:
+      CACHE_PRIVATE_KEY: ${{ secrets.CACHE_PRIVATE_KEY }}
+      ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
+      R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+      R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
   tooling:
     runs-on: ubuntu-24.04
     steps:

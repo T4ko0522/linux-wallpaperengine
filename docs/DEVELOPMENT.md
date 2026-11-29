@@ -53,4 +53,4 @@ ctest --test-dir build/dev -R '^(scene-abi-contract|media-)' --output-on-failure
 python3 -m unittest discover -s tests/cmake -v
 ```
 
-描画試験は隔離した headless Sway または Xvfb で実行する。Rust CLI の試験と素材は [tests/rewrite の手順](../tests/rewrite/README.md)を参照する。製品全体のビルドは `.github/workflows/rewrite.yml` の remote CI で行う。
+描画試験は隔離した headless Sway または Xvfb で実行する。Rust CLI の試験と素材は [tests/rewrite の手順](../tests/rewrite/README.md)を参照する。製品全体のビルドは `.github/workflows/rust-native.yml` の remote CI で行う。
