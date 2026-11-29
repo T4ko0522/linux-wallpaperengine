@@ -723,7 +723,7 @@ void CImage::render () {
 	    glColorMask (true, true, true, false);
 	}
 
-	(*cur)->render ();
+	(*cur)->render (cur == m_activePasses.begin ());
     }
 
 #if !NDEBUG

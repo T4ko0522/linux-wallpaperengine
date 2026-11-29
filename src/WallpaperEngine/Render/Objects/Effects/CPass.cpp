@@ -621,7 +621,7 @@ void CPass::cleanupRenderSetup () {
     }
 }
 
-void CPass::render () {
+void CPass::render (bool sourceImagePass) {
     // set the VAO for now
     glBindVertexArray (this->m_vao);
 
@@ -668,6 +668,13 @@ void CPass::render () {
 	return;
     }
 
+    if (m_imageTintWithOpacity) {
+	*m_imageTintWithOpacity = m_renderable.getColor4 ();
+	if (sourceImagePass) {
+	    // Later passes read the opacity already stored in the layer texture.
+	    m_imageTintWithOpacity->a *= m_renderable.getUserAlpha ();
+	}
+    }
     this->setupRenderFramebuffer ();
     ScopeGuard restoreUniforms ([this] { this->restoreUniformDefaults (); });
     this->setupRenderTexture ();
@@ -1028,7 +1035,13 @@ void CPass::setupUniforms () {
     this->addUniform ("g_UserAlpha", &renderable.getUserAlpha ());
     this->addUniform ("g_Alpha", &renderable.getAlpha ());
     this->addUniform ("g_Color", &renderable.getColor ());
-    this->addUniform ("g_Color4", &renderable.getColor4 ());
+    const auto& shader = m_override.shaderOverride.value_or (m_pass.shader);
+    if ((shader == "genericimage3" || shader == "genericimage4") && dynamic_cast<const CImage*> (&renderable)) {
+	// These built-in image shaders take opacity from the tint instead of g_Alpha.
+	this->addUniform ("g_Color4", &m_imageTintWithOpacity.emplace ());
+    } else {
+	this->addUniform ("g_Color4", &renderable.getColor4 ());
+    }
     if (!this->m_uniforms.contains ("g_CompositeColor")) {
 	this->addUniform ("g_CompositeColor", &renderable.getCompositeColor ());
     }

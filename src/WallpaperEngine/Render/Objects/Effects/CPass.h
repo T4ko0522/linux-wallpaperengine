@@ -33,7 +33,7 @@ public:
     );
     ~CPass ();
 
-    void render ();
+    void render (bool sourceImagePass = false);
 
     void setDestination (std::shared_ptr<const CFBO> drawTo);
     void setInput (std::shared_ptr<const TextureProvider> input);
@@ -230,6 +230,7 @@ private:
     std::shared_ptr<const TextureProvider> m_input = nullptr;
     std::shared_ptr<const TextureProvider> m_previousInput = nullptr;
     glm::vec4 m_texture0Resolution = {};
+    std::optional<glm::vec4> m_imageTintWithOpacity;
 
     GLuint m_programID = GL_NONE;
 
