@@ -279,13 +279,15 @@ void repairWorkshopEffect (std::string& source, GLSLContext::UnitType stage, con
 	// The angle is recalculated from a uniform for every invocation.
 	static const std::regex angle (R"(\bconst[ \t]+(float cosAngle = cos\(radians\(u_hueShift\)\);))");
 	source = std::regex_replace (source, angle, "$1", first);
-    } else if (stage == GLSLContext::UnitType_Fragment
-	       && filename == "workshop/3573886911/effects/frame_builder_by_gariam") {
+    } else if (
+	stage == GLSLContext::UnitType_Fragment && filename == "workshop/3573886911/effects/frame_builder_by_gariam"
+    ) {
 	// The outside mask is a float. GLSL requires a bool for the ternary condition.
 	static const std::regex selector (R"(\boutside([ \t]*\?[ \t]*inSmooth[ \t]*:[ \t]*outSmooth\b))");
 	source = std::regex_replace (source, selector, "(outside != 0.0)$1", first);
-    } else if (stage == GLSLContext::UnitType_Fragment
-	       && filename == "workshop/3573886911/effects/custom_user_texture") {
+    } else if (
+	stage == GLSLContext::UnitType_Fragment && filename == "workshop/3573886911/effects/custom_user_texture"
+    ) {
 	// input is reserved in GLSL.
 	static const std::regex blendInput (R"(\bvec4[ \t]+input[ \t]*=[ \t]*albedo;)");
 	if (std::regex_search (source, blendInput) && source.find ("sourceAlbedo") == std::string::npos) {
