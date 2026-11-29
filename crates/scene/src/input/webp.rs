@@ -4,10 +4,11 @@ use crate::Reservation;
 use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom, Write},
-    os::fd::FromRawFd,
+    os::fd::{FromRawFd, OwnedFd},
+    os::unix::net::UnixStream,
     os::unix::process::CommandExt,
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -16,6 +17,7 @@ const IMAGE_LIMIT: usize = 16 << 20;
 const ADDRESS_LIMIT: usize = 128 << 20;
 const RESPONSE_HEADER: usize = 8;
 const DECODE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_DIAGNOSTIC_BYTES: usize = 1024;
 
 pub(super) fn decode_texture(
     texture: &mut Tex,
@@ -77,12 +79,14 @@ fn decode(
     input.write_all(bytes).map_err(io_error)?;
     input.seek(SeekFrom::Start(0)).map_err(io_error)?;
     let mut output = memory_file().map_err(io_error)?;
+    let (mut stderr, child_stderr) = UnixStream::pair().map_err(io_error)?;
+    stderr.set_nonblocking(true).map_err(io_error)?;
     let mut command = Command::new(helper);
     command
         .env_clear()
         .stdin(Stdio::from(input))
         .stdout(Stdio::from(output.try_clone().map_err(io_error)?))
-        .stderr(Stdio::null());
+        .stderr(Stdio::from(OwnedFd::from(child_stderr)));
     // SAFETY: the post-fork callback only adjusts limits through libc and
     // returns the corresponding OS error. All file and command setup is above.
     unsafe {
@@ -104,11 +108,22 @@ fn decode(
             Ok(())
         });
     }
-    let mut child = command.spawn().map_err(io_error)?;
-    if let Err(error) = wait_for_decode(&mut child, budget) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
+    let mut child = command.spawn().map_err(|error| {
+        ParseError::with_detail(
+            0,
+            ErrorKind::Io(error.kind()),
+            format!("could not start WebP decoder {}: {error}", helper.display()),
+        )
+    })?;
+    let mut diagnostic = Vec::new();
+    match wait_for_decode(&mut child, budget, &mut stderr, &mut diagnostic) {
+        Ok(status) if status.success() => (),
+        Ok(status) => return Err(decode_failure(status, &diagnostic)),
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error);
+        }
     }
 
     output.seek(SeekFrom::Start(0)).map_err(io_error)?;
@@ -139,19 +154,55 @@ fn decode(
     Ok(([width, height], data))
 }
 
-fn wait_for_decode(child: &mut Child, budget: &ReadBudget<'_>) -> Result<(), ParseError> {
+fn decode_failure(status: ExitStatus, diagnostic: &[u8]) -> ParseError {
+    let detail = String::from_utf8_lossy(diagnostic);
+    let detail = detail.trim();
+    let message = if detail.is_empty() {
+        format!("WebP decoder failed ({status})")
+    } else {
+        format!("WebP decoder failed ({status}): {detail}")
+    };
+    ParseError::with_detail(0, ErrorKind::Io(io::ErrorKind::InvalidData), message)
+}
+
+fn read_diagnostic(stderr: &mut UnixStream, diagnostic: &mut Vec<u8>) -> io::Result<()> {
+    let mut chunk = [0; 4096];
+    match stderr.read(&mut chunk) {
+        Ok(n) => {
+            diagnostic.extend_from_slice(&chunk[..n.min(MAX_DIAGNOSTIC_BYTES - diagnostic.len())])
+        }
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            ) =>
+        {
+            ()
+        }
+        Err(error) => return Err(error),
+    }
+    Ok(())
+}
+
+fn wait_for_decode(
+    child: &mut Child,
+    budget: &ReadBudget<'_>,
+    stderr: &mut UnixStream,
+    diagnostic: &mut Vec<u8>,
+) -> Result<ExitStatus, ParseError> {
     let deadline = Instant::now() + DECODE_TIMEOUT;
     loop {
         budget.checkpoint(0)?;
+        read_diagnostic(stderr, diagnostic).map_err(io_error)?;
         if let Some(status) = child.try_wait().map_err(io_error)? {
-            return if status.success() {
-                Ok(())
-            } else {
-                Err(io_error(io::Error::from(io::ErrorKind::InvalidData)))
-            };
+            read_diagnostic(stderr, diagnostic).map_err(io_error)?;
+            return Ok(status);
         }
         if Instant::now() >= deadline {
-            return Err(io_error(io::Error::from(io::ErrorKind::TimedOut)));
+            return Err(io_error(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "WebP decoder timed out",
+            )));
         }
         thread::sleep(Duration::from_millis(2));
     }
@@ -172,4 +223,28 @@ fn limit() -> ParseError {
 
 fn io_error(error: io::Error) -> ParseError {
     ParseError::io(0, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn failed_decoder_keeps_exit_status_and_stderr() {
+        let cancel = AtomicBool::new(false);
+        let error = decode(
+            std::path::Path::new("/bin/sh"),
+            b"printf '%s\\n' 'specific decoder failure' >&2; exit 23\n",
+            TexLimits::default(),
+            4,
+            &ReadBudget::new(0, &cancel),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            error.contains("23") && error.contains("specific decoder failure"),
+            "{error}"
+        );
+    }
 }

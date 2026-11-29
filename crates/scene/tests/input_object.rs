@@ -87,6 +87,21 @@ fn classification_does_not_certify_unsupported_payloads() {
         assert_eq!(o.sound().is_some(), kind == ObjectKind::Sound);
     }
 }
+
+#[test]
+fn legacy_3d_model_reports_unsupported_before_identity_fallback() {
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(262144, &cancel);
+    let object = RawObject::parse(
+        br#"{"model":"models/sphere.mdl","origin":"0 0 0.02"}"#,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let error = object.validate(&budget).unwrap_err();
+    assert!(error.to_string().contains("legacy 3D model"), "{error}");
+    assert!(error.to_string().contains("models/sphere.mdl"), "{error}");
+}
 #[test]
 fn common_values_keep_unbound_scripts_references_and_unknown_raw_data() {
     use serde_json::json;

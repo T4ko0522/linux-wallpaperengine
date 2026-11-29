@@ -161,6 +161,16 @@ fn number(v: Value) -> Result<f32, ParseError> {
 fn optional_number(m: &mut Map<String, Value>, key: &str) -> Result<f32, ParseError> {
     optional(m, key).map(number).unwrap_or(Ok(0.0))
 }
+fn slider_default(value: Value) -> Result<f32, ParseError> {
+    match value {
+        Value::String(value) => value
+            .parse::<f32>()
+            .ok()
+            .filter(|number| number.is_finite())
+            .ok_or_else(invalid),
+        value => number(value),
+    }
+}
 /// Parse an override using the scene renderer's numeric conversion rules.
 pub fn parse_slider_override(raw: &str) -> Result<f32, ParseError> {
     use std::{
@@ -231,10 +241,15 @@ fn parse_property(name: String, v: Value) -> Result<Option<PropertyDefinition>, 
         "bool" => PropertyKind::Boolean(match optional(&mut m, "value") {
             None => false,
             Some(Value::Bool(v)) => v,
+            Some(Value::String(value)) => match value.as_str() {
+                "true" => true,
+                "false" => false,
+                _ => return Err(invalid()),
+            },
             _ => return Err(invalid()),
         }),
         "slider" => PropertyKind::Slider {
-            value: number(required(&mut m, "value")?)?,
+            value: slider_default(required(&mut m, "value")?)?,
             min: optional_number(&mut m, "min")?,
             max: optional_number(&mut m, "max")?,
             step: optional_number(&mut m, "step")?,

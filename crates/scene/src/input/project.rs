@@ -2,7 +2,10 @@
 use super::property::{PropertyDefinition, parse_properties};
 use super::{CheckedReader, ErrorKind, InputLimits, ParseError, ReadBudget};
 use serde_json::Value;
-use std::io::Cursor;
+use std::{
+    io::{self, Cursor},
+    path::Path,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectKind {
@@ -81,17 +84,28 @@ impl RawProject {
     }
     pub fn validate(self) -> Result<ProjectMetadata, ParseError> {
         let mut data = object(self.0)?;
-        let kind = match string(required(&mut data, "type")?)?
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "scene" => ProjectKind::Scene,
-            "video" => ProjectKind::Video,
-            "web" => ProjectKind::Web,
-            _ => return Err(invalid()),
-        };
         let title = string(required(&mut data, "title")?)?;
         let file = string(required(&mut data, "file")?)?;
+        let project_type = data
+            .remove("type")
+            .map(string)
+            .transpose()?
+            .map(|kind| kind.to_ascii_lowercase());
+        // Older projects have an entry file but no explicit kind.
+        let extension = Path::new(&file).extension().and_then(|ext| ext.to_str());
+        let kind = match project_type.as_deref() {
+            Some("scene") => ProjectKind::Scene,
+            Some("video") => ProjectKind::Video,
+            Some("web") => ProjectKind::Web,
+            Some("application" | "exe") => return Err(unsupported_application(&file)),
+            None if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("json")) => {
+                ProjectKind::Scene
+            }
+            None if extension.is_some_and(|ext| ext.eq_ignore_ascii_case("exe")) => {
+                return Err(unsupported_application(&file));
+            }
+            _ => return Err(invalid()),
+        };
         let workshop_id = match optional(&mut data, "workshopid") {
             None => None,
             Some(Value::String(s)) => Some(s),
@@ -121,6 +135,14 @@ impl RawProject {
         })
     }
 }
+fn unsupported_application(file: &str) -> ParseError {
+    unsupported(format!("application wallpapers are unsupported: {file:?}"))
+}
+
+pub(super) fn unsupported(detail: String) -> ParseError {
+    ParseError::with_detail(0, ErrorKind::Io(io::ErrorKind::Unsupported), detail)
+}
+
 pub(crate) fn invalid() -> ParseError {
     ParseError::new(0, ErrorKind::InvalidHeader)
 }
@@ -195,13 +217,14 @@ pub(super) fn decode_json(
             budget.checkpoint(len)?;
         }
         let start = i;
+        let invalid_token = || ParseError::new(start as u64, ErrorKind::InvalidHeader);
         match bytes[i] {
             b' ' | b'\n' | b'\r' | b'\t' | b',' | b':' => {
                 i += 1;
                 continue;
             }
             b'}' | b']' => {
-                depth = depth.checked_sub(1).ok_or_else(invalid)?;
+                depth = depth.checked_sub(1).ok_or_else(invalid_token)?;
                 i += 1;
                 continue;
             }
@@ -226,7 +249,11 @@ pub(super) fn decode_json(
                     }
                 }
                 if i >= bytes.len() {
-                    return Err(invalid());
+                    return Err(ParseError::with_detail(
+                        start as u64,
+                        ErrorKind::InvalidHeader,
+                        "unterminated JSON string".into(),
+                    ));
                 }
                 i += 1;
             }
@@ -242,16 +269,20 @@ pub(super) fn decode_json(
                     }
                     i += 1;
                 }
-                let token = std::str::from_utf8(&bytes[start..i]).map_err(|_| invalid())?;
+                let token = std::str::from_utf8(&bytes[start..i]).map_err(|_| invalid_token())?;
                 if matches!(bytes[start], b'-' | b'0'..=b'9') {
                     if token.contains(['.', 'e', 'E']) {
-                        if !token.parse::<f64>().map_err(|_| invalid())?.is_finite() {
-                            return Err(invalid());
+                        if !token
+                            .parse::<f64>()
+                            .map_err(|_| invalid_token())?
+                            .is_finite()
+                        {
+                            return Err(invalid_token());
                         }
                     } else if token.starts_with('-') {
-                        token.parse::<i64>().map_err(|_| invalid())?;
+                        token.parse::<i64>().map_err(|_| invalid_token())?;
                     } else {
-                        token.parse::<u64>().map_err(|_| invalid())?;
+                        token.parse::<u64>().map_err(|_| invalid_token())?;
                     }
                 }
             }
@@ -267,7 +298,15 @@ pub(super) fn decode_json(
     budget.checkpoint(len)?;
     // This is the stored JSON decoding boundary. serde_json's float_roundtrip
     // feature is required: its default significand path can change combo keys.
-    let value = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    let value = serde_json::from_slice(bytes).map_err(|error| {
+        let line_offset: usize = bytes
+            .split_inclusive(|byte| *byte == b'\n')
+            .take(error.line().saturating_sub(1))
+            .map(<[u8]>::len)
+            .sum();
+        let offset = (line_offset + error.column().saturating_sub(1)).min(bytes.len());
+        ParseError::with_detail(offset as u64, ErrorKind::InvalidHeader, error.to_string())
+    })?;
     budget.checkpoint(len)?;
     Ok((value, payload))
 }

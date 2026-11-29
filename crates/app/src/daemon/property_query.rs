@@ -836,10 +836,7 @@ impl Mount {
         budget.checkpoint(0)?;
         // Mount paths are caller-selected roots. Match the legacy factory's
         // canonical extension check before anchoring contained asset reads.
-        let path = std::fs::canonicalize(path).map_err(|e| input::ParseError {
-            offset: 0,
-            kind: input::ErrorKind::Io(e.kind()),
-        })?;
+        let path = std::fs::canonicalize(path).map_err(|error| input::ParseError::io(0, error))?;
         budget.checkpoint(0)?;
         let limits = InputLimits {
             max_asset_bytes: u64::from(u32::MAX),

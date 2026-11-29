@@ -24,6 +24,13 @@ fn raw(s: &[u8]) -> Result<RawProject, wallpaperengine_scene::input::ParseError>
     let cancel = AtomicBool::new(false);
     RawProject::parse(s, limits(), &mut ReadBudget::new(65536, &cancel))
 }
+
+#[test]
+fn malformed_project_keeps_its_syntax_location() {
+    let error = raw(b"{\n  \"file\": }").unwrap_err();
+    assert!(error.offset > 0);
+    assert!(error.to_string().contains("line 2 column 11"), "{error}");
+}
 #[test]
 fn video_web_defaults_and_raw_script_are_preserved() {
     for (name, kind) in [("VIDEO", ProjectKind::Video), ("web", ProjectKind::Web)] {
@@ -39,12 +46,38 @@ fn video_web_defaults_and_raw_script_are_preserved() {
         assert!(p.workshop_id.is_none());
     }
 }
+
+#[test]
+fn a_legacy_json_entry_is_recognized_as_a_scene() {
+    let project = raw(br#"{"title":"Legacy scene","file":"legacy.JSON"}"#)
+        .unwrap()
+        .validate()
+        .unwrap();
+    assert_eq!(project.kind, ProjectKind::Scene);
+}
+
+#[test]
+fn application_wallpaper_has_an_explicit_unsupported_diagnostic() {
+    for source in [
+        br#"{"title":"Legacy app","file":"wallpaper.EXE"}"#.as_slice(),
+        br#"{"type":"application","title":"App","file":"wallpaper.exe"}"#,
+    ] {
+        let error = raw(source).unwrap().validate().unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("application wallpapers are unsupported"),
+            "{error}"
+        );
+    }
+}
 #[test]
 fn required_fields_and_shapes_are_validated() {
     for s in [
         r#"{}"#,
         r#"{"type":"scene","title":"x"}"#,
         r#"{"type":"exe","title":"x","file":"x"}"#,
+        r#"{"type":null,"title":"x","file":"legacy.json"}"#,
         r#"{"type":"scene","title":4,"file":"x"}"#,
         r#"{"type":"scene","title":"x","file":"x","general":[]}"#,
         r#"{"type":"scene","title":"x","file":"x","general":{"properties":[]}}"#,
@@ -128,6 +161,57 @@ fn properties_are_validated_and_unknown_groups_ignored() {
     assert_eq!(p.workshop_id.as_deref(), Some("9007199254740993"));
     assert_eq!(p.properties.len(), 1);
     assert_eq!(p.properties[0].name, "format");
+}
+#[test]
+fn properties_accept_typed_legacy_text_defaults() {
+    use wallpaperengine_scene::input::PropertyKind;
+
+    let project = raw(
+        br#"{"type":"web","title":"x","file":"index.html","general":{"properties":{
+          "rings":{"type":"bool","value":"true"},
+          "bounce":{"type":"bool","value":"false"},
+          "height":{"type":"slider","value":"150","min":0,"max":650}
+        }}}"#,
+    )
+    .unwrap()
+    .validate()
+    .unwrap();
+    let property = |name| {
+        &project
+            .properties
+            .iter()
+            .find(|p| p.name == name)
+            .unwrap()
+            .kind
+    };
+    assert_eq!(*property("rings"), PropertyKind::Boolean(true));
+    assert_eq!(*property("bounce"), PropertyKind::Boolean(false));
+    assert!(
+        matches!(property("height"), PropertyKind::Slider { value, min, max, .. }
+        if (*value, *min, *max) == (150.0, 0.0, 650.0))
+    );
+}
+
+#[test]
+fn property_text_defaults_reject_invalid_and_nonfinite_values() {
+    for (kind, value) in [
+        ("bool", "maybe"),
+        ("slider", "150px"),
+        ("slider", "NaN"),
+        ("slider", "1e100"),
+    ] {
+        let source = serde_json::json!({
+            "type":"web", "title":"x", "file":"index.html",
+            "general":{"properties":{"p":{"type":kind,"value":value}}}
+        });
+        assert!(
+            raw(source.to_string().as_bytes())
+                .unwrap()
+                .validate()
+                .is_err(),
+            "{source}"
+        );
+    }
 }
 #[test]
 fn shared_metadata_fixture_matches_cpp_oracle() {

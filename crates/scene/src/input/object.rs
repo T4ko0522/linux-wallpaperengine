@@ -1,5 +1,5 @@
 //! Common object metadata and Image/Sound/Particle/Text input without asset loading.
-use super::project::{invalid, object, optional, parse_json, string};
+use super::project::{invalid, object, optional, parse_json, string, unsupported};
 use super::scene_settings::{integer, setting};
 use super::{InputLimits, ParseError, ReadBudget, SettingValue, UserSetting};
 use glam::Vec3;
@@ -111,6 +111,17 @@ impl RawObject {
         } else {
             ObjectKind::Base
         };
+        if kind == ObjectKind::Base
+            && let Some(model) = m.get("model").and_then(Value::as_str)
+            && std::path::Path::new(model)
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("mdl"))
+        {
+            return Err(unsupported(format!(
+                "legacy 3D model scene objects are unsupported: {model:?}"
+            )));
+        }
         // The native catch covers id AND name. A bool id survives only if the
         // first attempt succeeds; fallback accepts numeric ids only.
         // Reject numeric overflow even on the fallback path (native casts unsafe).

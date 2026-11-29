@@ -23,18 +23,34 @@ pub enum ErrorKind {
 pub struct ParseError {
     pub offset: u64,
     pub kind: ErrorKind,
+    detail: Option<String>,
 }
 impl ParseError {
     pub(crate) fn new(offset: u64, kind: ErrorKind) -> Self {
-        Self { offset, kind }
+        Self {
+            offset,
+            kind,
+            detail: None,
+        }
     }
-    pub(crate) fn io(offset: u64, error: io::Error) -> Self {
-        Self::new(offset, ErrorKind::Io(error.kind()))
+    pub fn io(offset: u64, error: io::Error) -> Self {
+        Self::with_detail(offset, ErrorKind::Io(error.kind()), error.to_string())
+    }
+    pub(crate) fn with_detail(offset: u64, kind: ErrorKind, detail: String) -> Self {
+        Self {
+            offset,
+            kind,
+            detail: Some(detail),
+        }
     }
 }
 impl std::fmt::Display for ParseError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "input error at byte {}: {:?}", self.offset, self.kind)
+        write!(f, "input error at byte {}: {:?}", self.offset, self.kind)?;
+        if let Some(detail) = &self.detail {
+            write!(f, ": {detail}")?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for ParseError {}
