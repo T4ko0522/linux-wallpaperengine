@@ -8,7 +8,9 @@ use std::{
 use wallpaperengine_media::{AllocationKind, CompileOutcome, ShaderSource, VideoCompiler};
 use wallpaperengine_platform::{
     Result,
-    gpu_cache::{ProgramArtifact, ProgramLease, ProgramQueueFull, ProgramRequest, VideoProgramSource},
+    gpu_cache::{
+        ProgramArtifact, ProgramLease, ProgramQueueFull, ProgramRequest, VideoProgramSource,
+    },
     wayland::{GpuResources, WaylandHost},
 };
 use wallpaperengine_resources::{Budget, Reservation};

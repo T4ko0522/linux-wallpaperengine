@@ -945,18 +945,16 @@ impl SceneSlot {
                         frame.session,
                         frame.preserve_resize,
                         error.as_ref(),
-                    ) =>
-                {
-                    ()
-                }
+                    ) => {}
                 Err(error) => return Err(error),
             }
         }
         self.target.begin_scene(proof)?;
-        let (mouse_x, mouse_y, mouse_buttons) = frame.mouse.map_or((-1.0, -1.0, 0), |(x, y, buttons)| {
-            let (width, height) = self.target.size().pixels;
-            (x * width as f32, (1.0 - y) * height as f32, buttons)
-        });
+        let (mouse_x, mouse_y, mouse_buttons) =
+            frame.mouse.map_or((-1.0, -1.0, 0), |(x, y, buttons)| {
+                let (width, height) = self.target.size().pixels;
+                (x * width as f32, (1.0 - y) * height as f32, buttons)
+            });
         let mut update = Frame {
             generation: frame.generation,
             time: frame.time,

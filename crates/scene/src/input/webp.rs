@@ -175,10 +175,7 @@ fn read_diagnostic(stderr: &mut UnixStream, diagnostic: &mut Vec<u8>) -> io::Res
             if matches!(
                 error.kind(),
                 io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-            ) =>
-        {
-            ()
-        }
+            ) => {}
         Err(error) => return Err(error),
     }
     Ok(())

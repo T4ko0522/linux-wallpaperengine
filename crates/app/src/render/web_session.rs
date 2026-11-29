@@ -42,14 +42,15 @@ pub(super) struct WebSession {
 }
 
 enum Paint {
-    Shared {
-        pending: Option<PlaybackFrame>,
-        uploaded: Option<FrameId>,
-        retry: bool,
-    },
-    Dma {
-        receiver: web::DmaReceiver,
-    },
+    Shared(Box<SharedPaint>),
+    Dma { receiver: web::DmaReceiver },
+}
+
+#[derive(Default)]
+struct SharedPaint {
+    pending: Option<PlaybackFrame>,
+    uploaded: Option<FrameId>,
+    retry: bool,
 }
 
 impl WebSession {
@@ -71,11 +72,7 @@ impl WebSession {
         } else {
             (
                 web::Playback::start(request, config, budget, mode)?,
-                Paint::Shared {
-                    pending: None,
-                    uploaded: None,
-                    retry: false,
-                },
+                Paint::Shared(Box::default()),
             )
         };
         playback.set_render_wakeup(wake);
@@ -233,12 +230,8 @@ impl WebSession {
         }
         let deadline = self.environment_deadline()?;
         let source = match &self.paint {
-            Paint::Shared {
-                pending: None,
-                retry: false,
-                ..
-            } => None,
-            Paint::Shared { .. } => return None,
+            Paint::Shared(paint) if paint.pending.is_none() && !paint.retry => None,
+            Paint::Shared(_) => return None,
             Paint::Dma { receiver, .. } => Some(receiver.as_fd()),
         };
         (deadline > Instant::now()).then_some((deadline, source))
@@ -297,12 +290,9 @@ impl WebSession {
                     self.readiness.resize();
                     self.epoch = epoch;
                     self.extent = extent;
-                    if let Paint::Shared {
-                        pending, uploaded, ..
-                    } = &mut self.paint
-                    {
-                        pending.take();
-                        *uploaded = None;
+                    if let Paint::Shared(paint) = &mut self.paint {
+                        paint.pending.take();
+                        paint.uploaded = None;
                     }
                     self.refused_resize = None;
                 }
@@ -358,14 +348,14 @@ impl WebSession {
         gpu: &Budget,
         preserve_resize: bool,
     ) -> Result<()> {
-        let Paint::Shared {
+        let Paint::Shared(paint) = &mut self.paint else {
+            return Ok(());
+        };
+        let SharedPaint {
             pending,
             uploaded,
             retry,
-        } = &mut self.paint
-        else {
-            return Ok(());
-        };
+        } = paint.as_mut();
         *retry = false;
         match self.playback.latest_frame_for_upload(*uploaded) {
             Ok(Some(frame))
