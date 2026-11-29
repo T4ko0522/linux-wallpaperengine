@@ -5,7 +5,7 @@ use crate::playlist::playback::Cursor;
 use playlist::PlaylistState;
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    io,
+    io::{self, Write},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -29,6 +29,15 @@ pub(super) type SettingsRead = Result<Arc<settings::Snapshot>, Arc<StoreError>>;
 const MAX_ASSIGNMENT_BYTES: usize = (MAX_BODY_BYTES - 64 * 1024) / 2;
 const MAX_OUTPUT_JSON_BYTES: usize = 4096;
 const CAPACITY: usize = 160; // all queued + executing Ledger lanes
+
+// Leave room for assignments and other metadata in a state frame.
+pub(crate) fn bounded_failure_reason(reason: &str) -> &str {
+    let mut end = reason.len().min(2048);
+    while !reason.is_char_boundary(end) {
+        end -= 1;
+    }
+    &reason[..end]
+}
 
 /// When installed in SettingsExecution, methods run on control and must not block,
 /// except terminal shutdown after serving ends.
@@ -97,6 +106,10 @@ pub enum BackendCommand {
 }
 #[derive(Debug)]
 pub enum BackendEvent {
+    Identified {
+        session: NativeId,
+        workshop_id: WorkshopId,
+    },
     /// The output owner's fullscreen policy changed. Applied to transition and playlist clocks.
     PauseChanged {
         paused: bool,
@@ -119,6 +132,7 @@ pub enum BackendEvent {
     },
     Failed {
         session: NativeId,
+        reason: String,
     },
     Released {
         session: NativeId,
@@ -297,6 +311,13 @@ impl Worker {
     fn poll(&self) -> Option<Reply> {
         self.receive.as_ref()?.try_recv().ok()
     }
+    fn unexpectedly_stopped(&self) -> bool {
+        !self.stopping.load(Ordering::Acquire)
+            && self
+                .thread
+                .as_ref()
+                .is_some_and(|thread| thread.is_finished())
+    }
     fn submit(&self, job: Job) -> Result<(), Box<Job>> {
         let Some(send) = &self.send else {
             return Err(Box::new(job));
@@ -327,6 +348,7 @@ struct Work {
     stop_check: Option<bool>,
     stop_check_sent: bool,
     diagnostic: Option<String>,
+    failure_logged: bool,
     durability_unknown: bool,
     playback: Option<SavedPlayback>,
 }
@@ -346,11 +368,76 @@ struct Lease {
     stopping: bool,
     checking: bool,
     assignment: Assignment,
+    source: WallpaperSource,
+    workshop_id: Option<WorkshopId>,
     protocol_id: wallpaperengine_protocol::SessionId,
     error: Option<ProtocolError>,
     playlist: Option<PlaylistState>,
     playlist_pending: bool,
     request_generation: RequestGeneration,
+}
+impl Lease {
+    fn log_failure(&self, request: Option<&RequestKey>, reason: &str) {
+        log_wallpaper_failure(
+            &self.source,
+            self.workshop_id.as_ref(),
+            format_args!(
+                "outputs={:?} session={} request_generation={} request_id={:?}",
+                self.assignment.target.outputs(),
+                self.protocol_id.as_str(),
+                self.request_generation.0,
+                request.map(|key| key.request_id.as_str()),
+            ),
+            reason,
+        );
+    }
+}
+
+pub(crate) fn log_wallpaper_failure(
+    source: &WallpaperSource,
+    workshop_id: Option<&WorkshopId>,
+    context: std::fmt::Arguments<'_>,
+    reason: &str,
+) {
+    // A closed stderr stream or a full log filesystem cannot interrupt cleanup.
+    let mut stderr = io::stderr().lock();
+    let _ = match source {
+        WallpaperSource::Workshop { id } => writeln!(
+            stderr,
+            "wallpaper failed {context} workshop_id={} reason={reason:?}",
+            id.as_str(),
+        ),
+        WallpaperSource::Path { path } => {
+            let installed_id =
+                crate::discovery::installed_workshop_id(std::path::Path::new(path.as_str()))
+                    .map(|id| id.to_string());
+            if let Some(id) = workshop_id
+                .map(WorkshopId::as_str)
+                .or(installed_id.as_deref())
+            {
+                writeln!(
+                    stderr,
+                    "wallpaper failed {context} workshop_id={id} path={:?} reason={reason:?}",
+                    path.as_str()
+                )
+            } else {
+                writeln!(
+                    stderr,
+                    "wallpaper failed {context} path={:?} reason={reason:?}",
+                    path.as_str()
+                )
+            }
+        }
+        WallpaperSource::Playlist {
+            name, catalog_path, ..
+        } => writeln!(
+            stderr,
+            "wallpaper failed {context} playlist={:?} catalog={:?} initial_workshop_id={:?} reason={reason:?}",
+            name.as_str(),
+            catalog_path.as_str(),
+            workshop_id.map(WorkshopId::as_str),
+        ),
+    };
 }
 /// Coordinates settings and transitions for one independent output or span.
 pub struct SettingsExecution<B, C = Clock> {
@@ -663,14 +750,18 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
     /// A supervisor must retire this daemon boot; pending results remain unknown
     /// after restart, never synthetic success or resource-release acknowledgments.
     pub fn restart_required(&self) -> bool {
-        self.owner_lost || self.backend.restart_required()
+        self.owner_lost || self.backend.restart_required() || self.worker.unexpectedly_stopped()
     }
     fn check_owner(&mut self) -> Result<(), ErrorCode> {
         if self.restart_required() {
             self.owner_lost = true;
             self.publication_error = Some(ProtocolError {
                 code: ErrorCode::Io,
-                message: "render owner lost; restart required; pending results are unknown".into(),
+                message: if self.worker.unexpectedly_stopped() {
+                    "settings worker stopped unexpectedly; restart required; pending operation results are unknown"
+                } else {
+                    "render owner lost; restart required; pending operation results are unknown"
+                }.into(),
             });
             Err(ErrorCode::Io)
         } else {
@@ -735,7 +826,21 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 }
             }
             if let Some(diagnostic) = &self.work[i].diagnostic {
-                error.message = diagnostic.clone();
+                error.message = bounded_failure_reason(diagnostic).into();
+            }
+            if !self.work[i].failure_logged
+                && let Operation::Select { target, wallpaper } = &self.work[i].operation
+            {
+                log_wallpaper_failure(
+                    &wallpaper.source,
+                    wallpaper.workshop_id.as_ref(),
+                    format_args!(
+                        "outputs={:?} request_id={:?}",
+                        target.outputs(),
+                        key.request_id.as_str()
+                    ),
+                    self.work[i].diagnostic.as_deref().unwrap_or(&error.message),
+                );
             }
         }
         if self.latest.as_ref() == Some(key) {
@@ -929,14 +1034,15 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                         assignment.wallpaper.source,
                         WallpaperSource::Playlist { .. }
                     ) && cursor.is_none();
+                    let wallpaper = cursor
+                        .as_ref()
+                        .map_or_else(|| assignment.wallpaper.clone(), Cursor::wallpaper);
+                    let source = wallpaper.source.clone();
+                    let workshop_id = wallpaper.workshop_id.clone();
                     let command = BackendCommand::Prepare {
                         session: lease.id(),
                         generation: request_generation,
-                        wallpaper: Box::new(
-                            cursor
-                                .as_ref()
-                                .map_or_else(|| assignment.wallpaper.clone(), Cursor::wallpaper),
-                        ),
+                        wallpaper: Box::new(wallpaper),
                     };
                     let session = lease.id();
                     self.leases.insert(
@@ -952,6 +1058,8 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                             stopping: false,
                             checking: false,
                             assignment,
+                            source,
+                            workshop_id,
                             error: None,
                             playlist: cursor
                                 .map(|cursor| PlaylistState::new(cursor, self.clock.now())),
@@ -1455,11 +1563,19 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 self.observe_external(snapshot, ledger);
             }
             Err(error) => {
-                self.read_error = Some(ProtocolError {
-                    code: store_code(error),
-                    message: "settings read failed; execution state is unavailable; retrying read"
-                        .into(),
-                });
+                let error = settings_failure(
+                    "settings read failed; execution state is unavailable; retrying read",
+                    error,
+                );
+                if self.read_error.as_ref() != Some(&error) {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "settings read failed outputs={:?} reason={:?}",
+                        self.outputs,
+                        error.message
+                    );
+                }
+                self.read_error = Some(error);
                 self.publication_error = self.read_error.clone();
             }
         }
@@ -1496,12 +1612,10 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                         Ok(false) => {}
                         Err(e) => {
                             self.pending_follow = None;
-                            self.error = Some(ProtocolError {
-                                code: store_code(&e),
-                                message:
-                                    "shared follow ordering check failed; explicit retry required"
-                                        .into(),
-                            });
+                            self.error = Some(settings_failure(
+                                "shared follow ordering check failed; explicit retry required",
+                                &e,
+                            ));
                         }
                     }
                 }
@@ -1518,11 +1632,10 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                             self.observe_external_with(snapshot, ledger, explicit);
                         }
                         Err(e) => {
-                            self.error = Some(ProtocolError {
-                                code: store_code(&e),
-                                message: "reconnect settings read failed; explicit retry required"
-                                    .into(),
-                            })
+                            self.error = Some(settings_failure(
+                                "reconnect settings read failed; explicit retry required",
+                                &e,
+                            ));
                         }
                     }
                 }
@@ -1541,14 +1654,26 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                             });
                             if !self.matches_saved(&snapshot) {
                                 self.work[i].error = Some(ErrorCode::UnsupportedOperation);
+                                self.work[i].diagnostic = Some(
+                                    "saved output membership no longer matches this playback group"
+                                        .into(),
+                                );
                             } else if assignment.as_ref().is_some_and(|a| !assignment_fits(a)) {
                                 self.work[i].error = Some(ErrorCode::CapacityExceeded);
+                                self.work[i].diagnostic =
+                                    Some("saved wallpaper exceeds execution-state capacity".into());
                             } else if saved.intent == PlaybackIntent::Playing
                                 && assignment.is_none()
                             {
                                 self.work[i].error = Some(ErrorCode::LoadFailed);
+                                self.work[i].diagnostic =
+                                    Some("no wallpaper is saved for the requested output".into());
                             } else if !self.supports_playback(&saved) {
                                 self.work[i].error = Some(ErrorCode::UnsupportedOperation);
+                                self.work[i].diagnostic = Some(
+                                    "saved wallpaper settings are unsupported by this renderer"
+                                        .into(),
+                                );
                             } else {
                                 self.work[i].playback = Some(saved);
                             }
@@ -1556,7 +1681,11 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                                 self.update_visible(snapshot);
                             }
                         }
-                        Err(e) => self.work[i].error = Some(store_code(&e)),
+                        Err(e) => {
+                            self.work[i].error = Some(store_code(&e));
+                            self.work[i].diagnostic =
+                                Some(format!("could not read saved playback: {e}"));
+                        }
                     }
                 }
             }
@@ -1566,7 +1695,11 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 if let Some(i) = self.index(&key) {
                     match result {
                         Ok(current) => self.work[i].stop_check = Some(current),
-                        Err(e) => self.work[i].error = Some(store_code(&e)),
+                        Err(e) => {
+                            self.work[i].error = Some(store_code(&e));
+                            self.work[i].diagnostic =
+                                Some(format!("could not verify the stop or save request: {e}"));
+                        }
                     }
                 }
             }
@@ -1580,13 +1713,22 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                         }
                         Err(e) => {
                             self.work[i].error = Some(store_code(&e));
+                            let mut diagnostic =
+                                format!("could not reserve the settings change: {e}");
                             if let Some(visible) = readback {
                                 self.work[i].durability_unknown = true;
-                                self.work[i].diagnostic=Some(match visible {
-                                    Ok(snapshot)=>{self.visible=snapshot; "request ordering may have changed; directory fsync failed; durability unknown (readback succeeded)".into()},
-                                    Err(_)=>"request ordering and saved visibility unknown; directory fsync and readback failed".into(),
-                                });
+                                let readback = match visible {
+                                    Ok(snapshot) => {
+                                        self.visible = snapshot;
+                                        "request ordering may have changed; durability unknown; readback succeeded".into()
+                                    }
+                                    Err(read_error) => format!(
+                                        "request ordering and saved visibility unknown; durability unknown; settings readback failed: {read_error}"
+                                    ),
+                                };
+                                diagnostic.push_str(&format!("; {readback}"));
                             }
+                            self.work[i].diagnostic = Some(diagnostic);
                         }
                     }
                 }
@@ -1597,7 +1739,11 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 }
                 if self.following.contains_key(&g) {
                     if let Some(l) = self.leases.values().find(|l| l.attempt == g && !l.stopping) {
-                        let actions = if result.is_err() {
+                        let actions = if let Err(error) = &result {
+                            l.log_failure(
+                                None,
+                                &format!("could not verify current settings: {error}"),
+                            );
                             self.transition.failed(&l.lease)
                         } else {
                             self.transition.begin_fade(
@@ -1620,6 +1766,8 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                     && self.latest.as_ref() == Some(&self.work[i].key);
                 let actions = if let Err(e) = result {
                     self.work[i].error = Some(store_code(&e));
+                    self.work[i].diagnostic =
+                        Some(format!("could not verify current settings: {e}"));
                     self.transition.failed(&l.lease)
                 } else if current && ledger.begin_apply(self.work[i].token.as_ref().unwrap()) {
                     self.transition.begin_fade(&l.lease, true)
@@ -1648,9 +1796,14 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                             self.observe_external(snapshot, ledger);
                             "applied; visible settings were read back after rename; directory fsync failed; durability unknown".into()
                         }
-                        Err(_) => {
-                            self.read_error=Some(ProtocolError{code:ErrorCode::DurabilityUnknown,message:"saved visibility and durability unknown; waiting for settings reread".into()});
-                            "applied; directory fsync and readback failed; saved visibility and durability unknown".into()
+                        Err(error) => {
+                            self.read_error = Some(ProtocolError {
+                                code: ErrorCode::DurabilityUnknown,
+                                message: bounded_failure_reason(&format!("saved visibility and durability unknown; settings readback failed: {error}")).into(),
+                            });
+                            format!(
+                                "applied; directory fsync failed; saved visibility and durability unknown; settings readback failed: {error}"
+                            )
                         }
                     });
                 }
@@ -1661,7 +1814,16 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                         SaveResult::Saved
                     }
                     Err(StoreError::Stale) => SaveResult::Stale,
-                    Err(_) => SaveResult::Failed,
+                    Err(error) => {
+                        let diagnostic = &mut self.work[i].diagnostic;
+                        let detail = format!("could not save settings: {error}");
+                        if let Some(previous) = diagnostic {
+                            previous.push_str(&format!("; {detail}"));
+                        } else {
+                            *diagnostic = Some(detail);
+                        }
+                        SaveResult::Failed
+                    }
                 };
                 self.saving = false;
                 let actions = self.transition.saved(token, status);
@@ -1869,6 +2031,16 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         }
     }
     fn event(&mut self, event: BackendEvent, ledger: &mut Ledger<Clock>) {
+        if let BackendEvent::Identified {
+            session,
+            workshop_id,
+        } = event
+        {
+            if let Some(lease) = self.leases.get_mut(&session) {
+                lease.workshop_id.get_or_insert(workshop_id);
+            }
+            return;
+        }
         if let BackendEvent::PauseChanged { paused } = event {
             let now = self.clock.now();
             // Settle elapsed time under the previous pause state before changing lifecycle.
@@ -1931,7 +2103,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         let id = match &event {
             BackendEvent::Ready { session }
             | BackendEvent::Presented { session }
-            | BackendEvent::Failed { session }
+            | BackendEvent::Failed { session, .. }
             | BackendEvent::Released { session } => *session,
             _ => unreachable!(),
         };
@@ -1944,6 +2116,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             | BackendEvent::OutputsChanged { .. }
             | BackendEvent::OwnerLost
             | BackendEvent::PropertyUpdated { .. }
+            | BackendEvent::Identified { .. }
             | BackendEvent::PauseChanged { .. } => unreachable!(),
             BackendEvent::Ready { .. } => {
                 if l.stopping || l.checking || !self.transition.first_frame(&l.lease) {
@@ -1966,8 +2139,14 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                     Job::Check(g, self.work[i].accepted.as_ref().unwrap().clone())
                 };
                 if self.worker.submit(job).is_err() {
-                    let l = &self.leases[&id];
-                    self.transition.failed(&l.lease)
+                    let reason = "could not queue settings verification after the first frame";
+                    if let Some(i) = self.attempt_index(g) {
+                        self.work[i].error = Some(ErrorCode::CapacityExceeded);
+                        self.work[i].diagnostic = Some(reason.into());
+                    } else {
+                        self.leases[&id].log_failure(None, reason);
+                    }
+                    self.transition.failed(&self.leases[&id].lease)
                 } else {
                     vec![]
                 }
@@ -1982,12 +2161,23 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 }
                 actions
             }
-            BackendEvent::Failed { .. } => {
+            BackendEvent::Failed { reason, .. } => {
                 l.error = Some(ProtocolError {
                     code: ErrorCode::LoadFailed,
-                    message: "backend session failed".into(),
+                    message: bounded_failure_reason(&reason).into(),
                 });
-                self.transition.failed(&l.lease)
+                let attempt = l.attempt;
+                let actions = self.transition.failed(&l.lease);
+                let work = self
+                    .work
+                    .iter_mut()
+                    .find(|work| work.attempt == Some(attempt));
+                l.log_failure(work.as_ref().map(|work| &work.key), &reason);
+                if let Some(work) = work {
+                    work.diagnostic = Some(reason);
+                    work.failure_logged = true;
+                }
+                actions
             }
             BackendEvent::Released { .. } => {
                 if !l.stopping {
@@ -2096,6 +2286,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             stop_check: None,
             stop_check_sent: false,
             diagnostic: None,
+            failure_logged: false,
             durability_unknown: false,
             playback: None,
         });
@@ -2190,6 +2381,12 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
         Ok(())
     }
     fn state_error(&self) -> Option<ProtocolError> {
+        if self.worker.unexpectedly_stopped() {
+            return Some(ProtocolError {
+                code: ErrorCode::Io,
+                message: "settings worker stopped unexpectedly; restart required; pending operation results are unknown".into(),
+            });
+        }
         self.publication_error.clone()
     }
     fn admitted(&mut self, key: RequestKey, operation: Operation) {
@@ -2206,9 +2403,7 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
         ledger: &mut Ledger<Clock>,
         hub: &mut StateHub,
     ) -> Result<Vec<ValidatedMessage>, ErrorCode> {
-        if self.restart_required() {
-            return Err(ErrorCode::Io);
-        }
+        self.check_owner()?;
         if self.local_settings_poll
             && !self.initial_read_pending
             && self.clock.now().0 >= self.next_initial_read.0
@@ -2327,6 +2522,12 @@ pub(super) fn store_code(error: &StoreError) -> ErrorCode {
         StoreError::CapacityExceeded => ErrorCode::CapacityExceeded,
         StoreError::UnsupportedTargets => ErrorCode::UnsupportedOperation,
         _ => ErrorCode::Io,
+    }
+}
+fn settings_failure(operation: &str, error: &StoreError) -> ProtocolError {
+    ProtocolError {
+        code: store_code(error),
+        message: bounded_failure_reason(&format!("{operation}: {error}")).into(),
     }
 }
 fn failure(code: ErrorCode, effect: FailureEffect) -> TerminalOutcome {

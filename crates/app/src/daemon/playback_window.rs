@@ -171,6 +171,8 @@ impl PlaylistTimer {
 
 struct Content {
     lease: SessionLease,
+    source: WallpaperSource,
+    workshop_id: Option<wallpaperengine_protocol::WorkshopId>,
     ready: bool,
     stopping: bool,
     start: Option<Instant>,
@@ -195,6 +197,7 @@ pub(super) struct ActiveWindow<'a> {
     interval: Duration,
     started: Instant,
     opened: bool,
+    opening_failure: Option<String>,
     last_render: Option<Instant>,
     in_flight: Option<WindowFrameState>,
     closing: Option<Result<()>>,
@@ -243,6 +246,7 @@ impl<'a> ActiveWindow<'a> {
             interval,
             started: Instant::now(),
             opened: false,
+            opening_failure: None,
             last_render: None,
             in_flight: None,
             closing: None,
@@ -280,6 +284,8 @@ impl<'a> ActiveWindow<'a> {
                     let session = lease.id();
                     self.contents.push(Content {
                         lease,
+                        source: wallpaper.source.clone(),
+                        workshop_id: wallpaper.workshop_id.clone(),
                         ready: false,
                         stopping: false,
                         start: None,
@@ -342,19 +348,16 @@ impl<'a> ActiveWindow<'a> {
                             }
                         }
                         Outcome::Failed if self.opened => {
-                            let diagnostic = self.backend.take_diagnostics().join(": ");
-                            eprintln!(
-                                "window playlist item failed; current wallpaper retained: {diagnostic}"
-                            );
                             if let Some(timer) = &mut self.timer {
                                 timer.failed(Instant::now());
                             }
                         }
                         Outcome::Failed | Outcome::AppliedNotSaved => {
-                            let diagnostic = self.backend.take_diagnostics().join(": ");
-                            return Err(
-                                format!("initial window wallpaper failed: {diagnostic}").into()
-                            );
+                            return Err(self
+                                .opening_failure
+                                .take()
+                                .unwrap_or_else(|| "initial window wallpaper failed".into())
+                                .into());
                         }
                         Outcome::Cancelled(_) => (),
                     }
@@ -591,6 +594,19 @@ impl<'a> ActiveWindow<'a> {
             || serde_json::json!({"event": format!("{event:?}")}),
         );
         let actions = match event {
+            BackendEvent::Identified {
+                session,
+                workshop_id,
+            } => {
+                if let Some(content) = self
+                    .contents
+                    .iter_mut()
+                    .find(|content| content.lease.id() == session)
+                {
+                    content.workshop_id.get_or_insert(workshop_id);
+                }
+                Vec::new()
+            }
             BackendEvent::Ready { session } => {
                 let Some(content) = self.contents.iter_mut().find(|c| c.lease.id() == session)
                 else {
@@ -622,13 +638,22 @@ impl<'a> ActiveWindow<'a> {
                 );
                 actions
             }
-            BackendEvent::Failed { session } => {
+            BackendEvent::Failed { session, reason } => {
                 if self.ready_to_fade == Some(session) {
                     self.ready_to_fade = None;
                 }
                 let Some(content) = self.contents.iter().find(|c| c.lease.id() == session) else {
                     return Ok(());
                 };
+                super::log_wallpaper_failure(
+                    &content.source,
+                    content.workshop_id.as_ref(),
+                    format_args!("window_session={}", session.get()),
+                    &reason,
+                );
+                if !self.opened {
+                    self.opening_failure.get_or_insert(reason);
+                }
                 self.transition.failed(&content.lease)
             }
             BackendEvent::Released { session } => {

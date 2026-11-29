@@ -394,7 +394,10 @@ fn finite_event_queue_keeps_order_and_all_receipts_under_backpressure() {
         queue.push_back(BackendEvent::Ready { session: id });
     }
     queue.extend([
-        BackendEvent::Failed { session: id },
+        BackendEvent::Failed {
+            session: id,
+            reason: "test render failure".into(),
+        },
         BackendEvent::Released { session: id },
         BackendEvent::OutputsReconnected,
     ]);
@@ -413,7 +416,7 @@ fn finite_event_queue_keeps_order_and_all_receipts_under_backpressure() {
     for _ in 0..24 {
         assert!(matches!(next(&mut backend), BackendEvent::Ready {session} if session==id));
     }
-    assert!(matches!(next(&mut backend), BackendEvent::Failed {session} if session==id));
+    assert!(matches!(next(&mut backend), BackendEvent::Failed {session, ..} if session==id));
     assert!(matches!(next(&mut backend), BackendEvent::Released {session} if session==id));
     assert!(matches!(
         next(&mut backend),

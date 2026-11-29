@@ -161,6 +161,8 @@ pub struct ProjectQuery {
 #[serde(try_from = "WallpaperInput")]
 pub struct Wallpaper {
     pub source: WallpaperSource,
+    /// Catalog identity for a resolved path or the initial project in a playlist.
+    pub workshop_id: Option<WorkshopId>,
     pub properties: Vec<Property>,
     pub raw_properties: Vec<RawProperty>,
     pub playback: crate::PlaybackOptions,
@@ -171,6 +173,8 @@ pub struct Wallpaper {
 #[serde(deny_unknown_fields)]
 struct WallpaperInput {
     source: WallpaperSource,
+    #[serde(default)]
+    workshop_id: Option<WorkshopId>,
     properties: Vec<Property>,
     #[serde(default)]
     raw_properties: Vec<RawProperty>,
@@ -186,6 +190,7 @@ impl TryFrom<WallpaperInput> for Wallpaper {
     fn try_from(input: WallpaperInput) -> Result<Self, Error> {
         let value = Self {
             source: input.source,
+            workshop_id: input.workshop_id,
             properties: input.properties,
             raw_properties: input.raw_properties,
             playback: input.playback,
@@ -205,6 +210,7 @@ impl Wallpaper {
     pub fn new(source: WallpaperSource) -> Self {
         Self {
             source,
+            workshop_id: None,
             properties: vec![],
             raw_properties: vec![],
             playback: Default::default(),
@@ -217,8 +223,12 @@ impl Serialize for Wallpaper {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::{Error as _, SerializeStruct};
         validate_wallpaper(self).map_err(S::Error::custom)?;
-        let mut state = serializer.serialize_struct("Wallpaper", 6)?;
+        let mut state = serializer
+            .serialize_struct("Wallpaper", 6 + usize::from(self.workshop_id.is_some()))?;
         state.serialize_field("source", &self.source)?;
+        if let Some(id) = &self.workshop_id {
+            state.serialize_field("workshop_id", id)?;
+        }
         state.serialize_field("properties", &self.properties)?;
         state.serialize_field("raw_properties", &self.raw_properties)?;
         state.serialize_field("playback", &self.playback)?;
@@ -403,6 +413,14 @@ fn validate_properties(properties: &[Property]) -> Result<(), Error> {
     Ok(())
 }
 fn validate_wallpaper(wallpaper: &Wallpaper) -> Result<(), Error> {
+    if let Some(id) = &wallpaper.workshop_id
+        && (!id.as_str().bytes().all(|byte| byte.is_ascii_digit())
+            || id.as_str().parse::<std::num::NonZeroU64>().is_err())
+    {
+        return Err(Error::Invalid(
+            "workshop_id must be a positive Steam Workshop ID",
+        ));
+    }
     validate_properties(&wallpaper.properties)?;
     wallpaper.playback.validate()?;
     validate_raw_properties(

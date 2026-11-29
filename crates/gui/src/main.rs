@@ -37,7 +37,7 @@ use theme_preferences::ThemePreferences;
 use wallpaperengine_app::daemon::playback::settings_directory;
 use wallpaperengine_protocol::{
     Dimensions, OutputId, ProjectSource, PropertyConstraints, PropertyDefinition, PropertyName,
-    PropertyValue, RawProperty, Scaling, WallpaperSource,
+    PropertyValue, RawProperty, Scaling, WallpaperSource, WorkshopId,
 };
 
 const GALLERY_PADDING: f32 = 24.;
@@ -175,6 +175,11 @@ impl Library {
             } else {
                 Vec::new()
             };
+            let workshop_id = project
+                .workshop_id()
+                .map(|id| WorkshopId::new(id.to_string()))
+                .transpose()
+                .map_err(|error| error.to_string())?;
             let project_path = project.path;
             let mut wallpaper = preferences.wallpaper(
                 WallpaperSource::Path {
@@ -183,6 +188,7 @@ impl Library {
                 project.web,
                 properties,
             );
+            wallpaper.workshop_id = workshop_id;
             if let Some(name) = &preferences.playlist {
                 wallpaper = controller::playlist_wallpaper(
                     wallpaper,

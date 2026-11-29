@@ -54,6 +54,36 @@ fn wait_for<T>(mut poll: impl FnMut() -> Option<T>) -> T {
 }
 
 #[test]
+fn failed_project_preparation_retains_the_selected_projects_metadata_identity() {
+    for id in [
+        serde_json::json!("1234567890"),
+        serde_json::json!(1234567890u64),
+    ] {
+        let fixture = Fixture::new("video", "missing.mp4");
+        fs::write(
+            fixture.0.join("project.json"),
+            serde_json::json!({"type":"video","title":"fixture","file":"missing.mp4","workshopid":id}).to_string(),
+        )
+        .unwrap();
+        let mut service = ProjectPreparer::new(Budget::default());
+        let mut ticket = fixture.submit(&mut service).unwrap();
+        let result = wait_for(|| ticket.poll());
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("missing.mp4"), "{error}");
+        assert_eq!(ticket.workshop_id().unwrap().as_str(), "1234567890");
+    }
+}
+
+#[test]
+fn project_preparation_without_metadata_identity_keeps_it_absent() {
+    let fixture = Fixture::new("video", "missing.mp4");
+    let mut service = ProjectPreparer::new(Budget::default());
+    let mut ticket = fixture.submit(&mut service).unwrap();
+    assert!(wait_for(|| ticket.poll()).is_err());
+    assert!(ticket.workshop_id().is_none());
+}
+
+#[test]
 fn video_project_requires_the_declared_media_file() {
     let fixture = Fixture::new("video", "test.mp4");
     let mut service = ProjectPreparer::new(Budget::default());
@@ -370,7 +400,7 @@ fn scene_preparation_releases_reservation_on_failure_or_cancellation() {
     let (resume_send, resume_recv) = mpsc::sync_channel(0);
     let root = fixture.0.clone();
     let ticket = service
-        .submit_job(move |budget, cancel| {
+        .submit_job(move |budget, cancel, _| {
             let classified = classify(root.clone(), vec![], budget, cancel)?;
             classified_send.send(()).unwrap();
             resume_recv.recv_timeout(Duration::from_secs(3)).unwrap();
@@ -408,7 +438,7 @@ fn web_uses_the_declared_nested_entry_and_preserves_literal_url_characters() {
     let root = fixture.0.clone();
     let mut ticket =
         service
-            .submit_job(move |budget, cancel| {
+            .submit_job(move |budget, cancel, _| {
                 classify_with_host(root, vec![], budget, cancel, Some("/trusted/web-host"))?
                     .prepare(Path::new("/unused/common-assets"), 3, budget, cancel, true)
             })
@@ -553,7 +583,7 @@ fn cancellation_waits_for_workers_and_preserves_the_two_job_bound() {
         let (exit_tx, exit_rx) = mpsc::sync_channel(1);
         let entered = entered_tx.clone();
         let ticket = service
-            .submit_job(move |budget, cancel| {
+            .submit_job(move |budget, cancel, _| {
                 let _reservation = budget.reserve(13).unwrap();
                 entered.send(()).unwrap();
                 // A dropped sender also releases the worker if the test panics.
@@ -605,7 +635,7 @@ fn worker_panic_is_unverified_even_when_its_reservation_is_released() {
     let budget = Budget::default();
     let mut service = ProjectPreparer::new(budget.clone());
     let mut ticket = service
-        .submit_job(|budget, _| {
+        .submit_job(|budget, _, _| {
             let _reservation = budget.reserve(3).unwrap();
             panic!("injected project worker panic");
         })

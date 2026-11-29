@@ -12,7 +12,7 @@ use std::{
 use wallpaperengine_app::{
     cli_client,
     daemon::{Endpoint, playback::settings_directory},
-    discovery::SteamDiscovery,
+    discovery::{SteamDiscovery, installed_workshop_id},
     playlist::PlaylistCatalog,
     project_source,
 };
@@ -190,16 +190,6 @@ pub struct Project {
     property_presentation: Arc<PropertyPresentation>,
 }
 
-fn installed_workshop_id(path: &Path) -> Option<NonZeroU64> {
-    if !path
-        .parent()?
-        .ends_with("steamapps/workshop/content/431960")
-    {
-        return None;
-    }
-    parse_workshop_id(path.file_name()?.to_str()?)
-}
-
 fn parse_workshop_id(id: &str) -> Option<NonZeroU64> {
     if !id.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
@@ -307,6 +297,10 @@ impl Project {
         Some(format!(
             "https://steamcommunity.com/sharedfiles/filedetails/?id={id}"
         ))
+    }
+
+    pub(crate) fn workshop_id(&self) -> Option<NonZeroU64> {
+        self.workshop_id
     }
 
     pub fn thumbnail_source(&self) -> Option<ImageSource> {

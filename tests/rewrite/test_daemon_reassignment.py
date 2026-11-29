@@ -185,9 +185,9 @@ void main() {
                       "the new general configuration")
 
     @contextmanager
-    def control_peer(self):
+    def control_peer(self, timeout=10):
         with socket.socket(socket.AF_UNIX) as peer:
-            peer.settimeout(10)
+            peer.settimeout(timeout)
             peer.connect(str(next(self.root.glob("we-*/control.sock"))))
             with peer.makefile("rb") as replies:
                 def receive():
@@ -348,6 +348,106 @@ void main() {
 
     def test_independent_to_span_keeps_old_playback_on_preparation_error(self):
         self.check_preparation_failure(initially_span=False)
+
+    def test_failed_workshop_apply_logs_wallpaper_id_and_missing_scene(self):
+        workshop_id = "1234567890"
+        project = self.root / "steamapps/workshop/content/431960" / workshop_id
+        project.parent.mkdir(parents=True)
+        shutil.copytree(self.invalid, project)
+
+        result = self.run_cli(*self.flags, "--screen-root", OUTPUTS[0], "--bg", project)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn('"code":"load_failed"', result.stderr)
+        self.assertIn("missing-reassignment-scene.json", result.stderr)
+        log = (self.root / "daemon.log").read_text()
+        self.assertTrue(any(
+            f"workshop_id={workshop_id}" in line and "missing-reassignment-scene.json" in line
+            for line in log.splitlines()
+        ), log)
+
+    def test_failed_apply_preserves_workshop_id_for_a_resolved_path(self):
+        workshop_id = "2234567890"
+        link = self.root / "steamapps/workshop/content/431960" / workshop_id
+        link.parent.mkdir(parents=True)
+        link.symlink_to(self.invalid, target_is_directory=True)
+        with self.control_peer() as (request, receive):
+            accepted = request("apply-resolved-workshop", {
+                "op": "select",
+                "target": {"kind": "independent", "outputs": [OUTPUTS[0]]},
+                "wallpaper": {
+                    "source": {"kind": "path", "path": str(link.resolve())},
+                    "workshop_id": workshop_id,
+                    "properties": [],
+                    "assets_override": str(self.span),
+                    "playback": {"audio_enabled": False},
+                },
+            })
+            self.assertEqual(accepted["type"], "accepted", accepted)
+            completed = receive()
+            self.assertEqual(completed["outcome"]["error"]["code"], "load_failed", completed)
+        log = (self.root / "daemon.log").read_text()
+        self.assertTrue(any(
+            f"workshop_id={workshop_id}" in line
+            and "missing-reassignment-scene.json" in line
+            for line in log.splitlines()
+        ), log)
+
+    def test_failed_playlist_item_logs_workshop_id_from_project_metadata(self):
+        workshop_id = "3234567890"
+        metadata = self.invalid / "project.json"
+        project = json.loads(metadata.read_text())
+        project["workshopid"] = workshop_id
+        metadata.write_text(json.dumps(project))
+        catalog = self.root / "playlist.json"
+        catalog.write_text(json.dumps({"steamuser": {"general": {"playlists": [{
+            "name": "diagnostics",
+            "items": [str(self.independent[0]), str(self.invalid)],
+            "settings": {"delay": 1, "timeunit": "seconds"},
+        }]}}}))
+        with self.control_peer(timeout=30) as (request, receive):
+            accepted = request("apply-playlist", {
+                "op": "select",
+                "target": {"kind": "independent", "outputs": [OUTPUTS[0]]},
+                "wallpaper": {
+                    "source": {"kind": "playlist", "name": "diagnostics", "catalog_path": str(catalog)},
+                    "properties": [],
+                    "assets_override": str(self.span),
+                    "playback": {"audio_enabled": False, "pause_on_fullscreen": False},
+                    "presentation": {"scaling": "stretch"},
+                },
+            })
+            self.assertEqual(accepted["type"], "accepted", accepted)
+            try:
+                completed = receive()
+            except TimeoutError:
+                self.fail((self.root / "daemon.log").read_text(errors="replace"))
+            self.assertEqual(completed["outcome"]["status"], "success", completed)
+        log = self.root / "daemon.log"
+        self.wait_for(lambda: any(
+            f"workshop_id={workshop_id}" in line
+            and "missing-reassignment-scene.json" in line
+            for line in log.read_text().splitlines()
+        ), "the failed second playlist item's Workshop ID and error", seconds=25)
+
+    def test_gpu_cap_can_be_enabled_and_removed_during_playback(self):
+        colors, _, before = self.start_layout(span=False)
+        project = self.make_scene("gpu-candidate", SPAN_COLOR)
+        selection = ("--screen-root", OUTPUTS[0], "--bg", project)
+
+        self.update_general(gpu_active_bytes=1)
+        saved = self.saved()
+        result = self.run_cli(*self.flags, *selection)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertRegex(result.stderr, r"GPU (?:in-use )?budget (?:exhausted|exceeded)")
+        self.assertEqual(self.saved(), saved)
+        self.assertEqual(self.status()["sessions"], before["sessions"])
+        self.assertEqual(self.pixels(), colors)
+
+        self.update_general(gpu_active_bytes=0)
+        result = self.run_cli(*self.flags, *selection)
+        self.successful_lines(result.returncode, result.stdout, result.stderr, 1)
+        self.wait_for(lambda: self.pixels() == (SPAN_COLOR, *colors[1:]),
+                      "the same wallpaper to be displayed after removing the GPU cap")
 
     def test_scene_preparation_budget_refusal_keeps_live_wallpapers_and_saved_assignments(self):
         colors, _, before = self.start_layout(span=False)

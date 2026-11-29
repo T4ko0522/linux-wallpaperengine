@@ -76,7 +76,8 @@ fn isolated_command(temp: &TempDir, desktop: &str) -> std::process::Command {
         .env("XDG_SESSION_ID", "isolated-tests")
         .env_remove("DISPLAY")
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
-        .env("XDG_CONFIG_HOME", temp.0.join("config"));
+        .env("XDG_CONFIG_HOME", temp.0.join("config"))
+        .env("XDG_STATE_HOME", temp.0.join("state"));
     command
 }
 fn private_temp() -> TempDir {

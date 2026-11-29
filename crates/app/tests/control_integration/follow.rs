@@ -114,7 +114,10 @@ fn failed_follow_keeps_old_display_and_does_not_retry_same_generation() {
     ));
     let saved = writer.store.read().unwrap();
     let failed = follower.prepared();
-    follower.event(BackendEvent::Failed { session: failed });
+    follower.event(BackendEvent::Failed {
+        session: failed,
+        reason: "test render failure".into(),
+    });
     follower.until(|n| {
         n.commands
             .iter()
@@ -494,7 +497,10 @@ fn unrelated_update_during_explicit_retry_does_not_restart_it() {
     let (mut writer, mut follower) = paired();
     first_selection(&mut writer, "/retry-target");
     let failed = follower.prepared();
-    follower.event(BackendEvent::Failed { session: failed });
+    follower.event(BackendEvent::Failed {
+        session: failed,
+        reason: "test render failure".into(),
+    });
     follower.until(|n| {
         n.commands
             .iter()
@@ -701,7 +707,10 @@ fn pending_external_follow_survives_unrelated_update_during_retry() {
     let (mut writer, mut follower) = paired();
     first_selection(&mut writer, "/retry-old");
     let failed = follower.prepared();
-    follower.event(BackendEvent::Failed { session: failed });
+    follower.event(BackendEvent::Failed {
+        session: failed,
+        reason: "test render failure".into(),
+    });
     follower.until(|n| {
         n.commands
             .iter()
@@ -759,6 +768,7 @@ fn pending_external_follow_survives_unrelated_update_during_retry() {
     }
     // Fail the in-progress retry; it cannot mask the newer saved target.
     follower.event(BackendEvent::Failed {
+        reason: "test render failure".into(),
         session: retry_native,
     });
     follower.until(|n| {
@@ -784,7 +794,10 @@ fn newly_saved_identical_target_retries_a_failed_follow_once() {
     let (mut writer, mut follower) = paired();
     first_selection(&mut writer, "/same");
     let failed = follower.prepared();
-    follower.event(BackendEvent::Failed { session: failed });
+    follower.event(BackendEvent::Failed {
+        session: failed,
+        reason: "test render failure".into(),
+    });
     follower.until(|n| {
         n.commands
             .iter()

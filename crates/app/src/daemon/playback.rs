@@ -259,11 +259,12 @@ pub struct Playback {
     capture: Option<CaptureWork>,
     windows: Vec<(RequestKey, Option<WindowWork>)>,
     previews: Previews,
-    activation_error: Option<String>,
-    failed: Vec<Dispatch>,
+    restore_errors: BTreeMap<OutputId, ProtocolError>,
+    failed: Vec<(Dispatch, String)>,
     cancel_dispatches: Vec<(Dispatch, RequestKey)>,
-    failed_keys: Vec<RequestKey>,
+    failed_keys: Vec<(RequestKey, String)>,
     restore: bool,
+    next_restore: Instant,
     metadata: Option<Metadata>,
     next_read: Instant,
     metadata_error: Option<ProtocolError>,
@@ -319,11 +320,12 @@ impl Playback {
             capture: None,
             windows: Vec::new(),
             previews: Previews::default(),
-            activation_error: None,
+            restore_errors: BTreeMap::new(),
             failed: vec![],
             cancel_dispatches: vec![],
             failed_keys: vec![],
             restore,
+            next_restore: Instant::now(),
             metadata: Some(metadata),
             next_read: Instant::now(),
             metadata_error: None,
@@ -444,6 +446,96 @@ impl Playback {
             self.renderer = Some(RenderOwner::start(self.snapshot.general.clone())?);
         }
         Ok(())
+    }
+
+    fn restore_saved(&mut self) {
+        if !self.restore || Instant::now() < self.next_restore {
+            return;
+        }
+        self.next_restore = Instant::now() + Duration::from_millis(100);
+        let targets = self
+            .snapshot
+            .assignments
+            .iter()
+            .filter(|(id, _)| {
+                self.snapshot.intents.get(*id) != Some(&settings::PlaybackIntent::Stopped)
+            })
+            .map(|(id, _)| {
+                let target = group_target(&self.snapshot, id);
+                (Self::group_key(&target), target)
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut errors = Vec::new();
+        let mut deferred = false;
+        for target in targets.into_values() {
+            let key = Self::group_key(&target);
+            if self
+                .groups
+                .iter()
+                .filter_map(|group| group.reassignment.as_ref())
+                .any(|pending| {
+                    target
+                        .outputs()
+                        .iter()
+                        .any(|output| pending.locked_outputs.contains(output))
+                })
+            {
+                deferred = true;
+                continue;
+            }
+            if self.groups.iter().any(|group| group.claimed == key) {
+                continue;
+            }
+            let wallpaper = &self.snapshot.assignments[&target.outputs()[0]].wallpaper;
+            let result =
+                if target.outputs().len() > MAX_GROUP_OUTPUTS || self.groups.len() >= MAX_GROUPS {
+                    Err(io::Error::other(
+                        "saved playback target exceeds live execution capacity",
+                    ))
+                } else if !supported_wallpaper(wallpaper) {
+                    Err(io::Error::other(
+                        "saved wallpaper or its assets are unsupported",
+                    ))
+                } else if wallpaper.playback.audio_enabled && self.audio.is_none() {
+                    Err(io::Error::other(
+                        "saved wallpaper requires the unavailable audio service",
+                    ))
+                } else {
+                    self.ensure_renderer()
+                        .and_then(|()| self.activate(target.clone(), true))
+                };
+            if let Err(error) = result {
+                errors.push((target, format!("could not restore saved playback: {error}")));
+            }
+        }
+        let mut restore_errors = BTreeMap::new();
+        for (target, reason) in &errors {
+            let error = ProtocolError {
+                code: ErrorCode::Io,
+                message: super::execution::bounded_failure_reason(reason).into(),
+            };
+            if target
+                .outputs()
+                .iter()
+                .any(|output| self.restore_errors.get(output) != Some(&error))
+            {
+                let wallpaper = &self.snapshot.assignments[&target.outputs()[0]].wallpaper;
+                super::log_wallpaper_failure(
+                    &wallpaper.source,
+                    wallpaper.workshop_id.as_ref(),
+                    format_args!("outputs={:?} operation=restore", target.outputs()),
+                    reason,
+                );
+            }
+            for output in target.outputs() {
+                restore_errors.insert(output.clone(), error.clone());
+            }
+        }
+        if restore_errors != self.restore_errors {
+            self.published = None;
+        }
+        self.restore_errors = restore_errors;
+        self.restore = deferred || !self.restore_errors.is_empty();
     }
 
     fn start_window(&mut self, dispatch: Dispatch) {
@@ -1218,7 +1310,7 @@ impl Playback {
                     .get(id)
                     .copied()
                     .unwrap_or(RequestGeneration(0)),
-                error: None,
+                error: self.restore_errors.get(id).cloned(),
             };
             bytes = bytes.saturating_add(
                 serde_json::to_vec(&state)
@@ -1400,7 +1492,10 @@ impl Execution for Playback {
     }
 
     fn restart_required(&self) -> bool {
-        self.renderer.as_ref().is_some_and(RenderOwner::lost)
+        self.metadata
+            .as_ref()
+            .is_some_and(Metadata::unexpectedly_stopped)
+            || self.renderer.as_ref().is_some_and(RenderOwner::lost)
             || self
                 .groups
                 .iter()
@@ -1486,10 +1581,7 @@ impl Execution for Playback {
                 Ok(())
             };
         }
-        if self.metadata_error.is_some()
-            || self.activation_error.is_some()
-            || self.restart_required()
-        {
+        if self.metadata_error.is_some() || self.restart_required() {
             return Err(ErrorCode::Io);
         }
         if let Operation::RetrySave { target, generation } = operation {
@@ -1574,6 +1666,16 @@ impl Execution for Playback {
     }
 
     fn state_error(&self) -> Option<ProtocolError> {
+        if self
+            .metadata
+            .as_ref()
+            .is_some_and(Metadata::unexpectedly_stopped)
+        {
+            return Some(ProtocolError {
+                code: ErrorCode::Io,
+                message: "metadata worker stopped unexpectedly; restart required; pending operation results are unknown".into(),
+            });
+        }
         self.publication_error
             .clone()
             .or_else(|| self.metadata_error.clone())
@@ -1624,7 +1726,8 @@ impl Execution for Playback {
         let target = self.target(&operation);
         if route.is_none() && target.is_none() {
             if !matches!(operation, Operation::Cancel { .. }) {
-                self.failed_keys.push(key);
+                self.failed_keys
+                    .push((key, "no playback group is available for the request".into()));
             }
             return;
         }
@@ -1633,8 +1736,8 @@ impl Execution for Playback {
             Operation::Select { .. } | Operation::Resume { .. } | Operation::Retry { .. }
         ) && let Err(error) = self.ensure_renderer()
         {
-            self.activation_error = Some(error.to_string());
-            self.failed_keys.push(key);
+            let reason = format!("could not start the shared renderer: {error}");
+            self.failed_keys.push((key, reason));
             return;
         }
         let index = if let Some(index) = route {
@@ -1670,8 +1773,8 @@ impl Execution for Playback {
                     index
                 }
                 Err(error) => {
-                    self.activation_error = Some(error.to_string());
-                    self.failed_keys.push(key);
+                    let reason = format!("could not create the playback group: {error}");
+                    self.failed_keys.push((key, reason));
                     return;
                 }
             }
@@ -1729,8 +1832,13 @@ impl Execution for Playback {
             stop.token = Some(dispatch.token);
             return;
         }
-        if let Some(index) = self.failed_keys.iter().position(|key| *key == dispatch.key) {
-            self.failed_keys.swap_remove(index);
+        let reason = if let Some(index) = self
+            .failed_keys
+            .iter()
+            .position(|(key, _)| *key == dispatch.key)
+        {
+            let (_, reason) = self.failed_keys.swap_remove(index);
+            reason
         } else if let Some(group) = self
             .groups
             .iter_mut()
@@ -1738,12 +1846,14 @@ impl Execution for Playback {
         {
             group.execution.start(dispatch);
             return;
-        }
+        } else {
+            "playback group disappeared before dispatch".into()
+        };
         if let Operation::Cancel { target } = &dispatch.operation {
             let target = target.clone();
             self.cancel_dispatches.push((dispatch, target));
         } else {
-            self.failed.push(dispatch);
+            self.failed.push((dispatch, reason));
         }
     }
 
@@ -1752,6 +1862,9 @@ impl Execution for Playback {
         ledger: &mut Ledger<Clock>,
         hub: &mut StateHub,
     ) -> Result<Vec<ValidatedMessage>, ErrorCode> {
+        if self.restart_required() {
+            return Err(ErrorCode::Io);
+        }
         self.retired.retain(|group| !group.execution.retired());
         if let Some((requests, replies)) = self.metadata.as_ref().and_then(|m| m.channels.as_ref())
         {
@@ -1786,31 +1899,7 @@ impl Execution for Playback {
                 .map_err(|_| ErrorCode::CapacityExceeded)?,
             self.snapshot.general.client_lease_ms,
         )?;
-        if std::mem::take(&mut self.restore) {
-            let targets = self
-                .snapshot
-                .assignments
-                .iter()
-                .filter(|(id, assignment)| {
-                    self.snapshot.intents.get(*id) != Some(&settings::PlaybackIntent::Stopped)
-                        && (self.audio.is_some() || !assignment.wallpaper.playback.audio_enabled)
-                        && supported_wallpaper(&assignment.wallpaper)
-                })
-                .map(|(id, _)| {
-                    let target = group_target(&self.snapshot, id);
-                    (Self::group_key(&target), target)
-                })
-                .collect::<BTreeMap<_, _>>();
-            if !targets.is_empty()
-                && targets.len() <= MAX_GROUPS
-                && targets.keys().all(|key| key.len() <= MAX_GROUP_OUTPUTS)
-            {
-                self.ensure_renderer().map_err(|_| ErrorCode::Io)?;
-                for target in targets.into_values() {
-                    self.activate(target, true).map_err(|_| ErrorCode::Io)?;
-                }
-            }
-        }
+        self.restore_saved();
         if let Some(renderer) = &self.renderer {
             renderer.configure(&self.snapshot.general);
         }
@@ -1836,13 +1925,25 @@ impl Execution for Playback {
             }
         }
         self.settle_reassignments(ledger);
-        result.extend(self.failed.drain(..).filter_map(|dispatch| {
+        result.extend(self.failed.drain(..).filter_map(|(dispatch, reason)| {
+            if let Operation::Select { target, wallpaper } = &dispatch.operation {
+                super::log_wallpaper_failure(
+                    &wallpaper.source,
+                    wallpaper.workshop_id.as_ref(),
+                    format_args!(
+                        "outputs={:?} request_id={}",
+                        target.outputs(),
+                        dispatch.key.request_id.as_str()
+                    ),
+                    &reason,
+                );
+            }
             ledger.complete(
                 &dispatch.token,
                 TerminalOutcome::Failed {
                     error: ProtocolError {
                         code: ErrorCode::Io,
-                        message: "playback request could not be dispatched".into(),
+                        message: super::execution::bounded_failure_reason(&reason).into(),
                     },
                     effect: FailureEffect::Unchanged,
                 },
@@ -2518,9 +2619,10 @@ impl Backend for Owner {
         if let BackendCommand::Prepare { session, .. } = &command {
             if self.backend.is_none() {
                 if let Err(error) = self.spawn() {
-                    eprintln!("render worker initialization failed: {error}");
-                    self.failed
-                        .push_back(BackendEvent::Failed { session: *session });
+                    self.failed.push_back(BackendEvent::Failed {
+                        session: *session,
+                        reason: format!("render worker initialization failed: {error}"),
+                    });
                     self.failed
                         .push_back(BackendEvent::Released { session: *session });
                     return;
@@ -2691,9 +2793,10 @@ impl Backend for LazyScene<'_> {
         if let BackendCommand::Prepare { session, .. } = &command {
             if self.backend.is_none() {
                 if let Err(error) = self.initialize() {
-                    eprintln!("render initialization failed: {error}");
-                    self.events
-                        .push_back(BackendEvent::Failed { session: *session });
+                    self.events.push_back(BackendEvent::Failed {
+                        session: *session,
+                        reason: format!("render initialization failed: {error}"),
+                    });
                     self.events
                         .push_back(BackendEvent::Released { session: *session });
                     return;
@@ -2722,6 +2825,13 @@ struct Metadata {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl Metadata {
+    fn unexpectedly_stopped(&self) -> bool {
+        !self.stopping.load(Ordering::Acquire)
+            && self
+                .worker
+                .as_ref()
+                .is_some_and(|worker| worker.is_finished())
+    }
     fn new(store: SettingsStore) -> io::Result<Self> {
         let (requests, receive) = mpsc::sync_channel(1);
         let (send, replies) = mpsc::sync_channel(1);
@@ -2887,20 +2997,23 @@ mod tests {
             .update_general(settings::GeneralPatch {
                 operation_queue: Some(1),
                 result_history: Some(4),
-                client_lease_ms: Some(1000),
+                client_lease_ms: Some(600_000),
                 control_message_bytes: Some(512),
                 ..Default::default()
             })
             .unwrap();
         let mut playback = Playback::open(&path, false).unwrap();
         let boot = BootId::new("settings").unwrap();
-        let clock = Clock(Instant::now());
+        let started = Instant::now();
+        let clock = Clock(started);
         let mut ledger = Ledger::new(boot.clone(), clock);
         let mut hub = StateHub::new(boot, wallpaperengine_runtime::Limits::default());
         playback.tick(&mut ledger, &mut hub).unwrap();
         assert_eq!(playback.control_message_limit(), 512);
+        let before = started.elapsed().as_millis() as u64;
         let original = ledger.acquire_client().unwrap();
-        assert!(original.expires_at.0 <= 1100);
+        let after = started.elapsed().as_millis() as u64;
+        assert!((before + 600_000..=after + 600_000).contains(&original.expires_at.0));
         let request = |id: &str| {
             validate(Message::Request {
                 id: RequestId::new(id).unwrap(),
@@ -2921,7 +3034,7 @@ mod tests {
         let updated = store
             .update_general(settings::GeneralPatch {
                 operation_queue: Some(2),
-                client_lease_ms: Some(100),
+                client_lease_ms: Some(60_000),
                 control_message_bytes: Some(128),
                 ..Default::default()
             })
@@ -2933,9 +3046,11 @@ mod tests {
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(1));
         }
+        let before = started.elapsed().as_millis() as u64;
         let short = ledger.acquire_client().unwrap();
+        let after = started.elapsed().as_millis() as u64;
         assert_eq!(playback.control_message_limit(), 128);
-        assert!(short.expires_at.0 < original.expires_at.0);
+        assert!((before + 60_000..=after + 60_000).contains(&short.expires_at.0));
         ledger.submit(request("two")).unwrap();
 
         let updated = store
@@ -3063,6 +3178,215 @@ mod tests {
         let result = playback.shutdown();
         std::fs::remove_dir_all(path).unwrap();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn metadata_worker_exit_requires_restart_before_serving_stale_settings() {
+        let path = std::env::temp_dir().join(format!("lwe-metadata-exit-{}", std::process::id()));
+        let mut playback = Playback::open(&path, false).unwrap();
+        let metadata = playback.metadata.as_mut().unwrap();
+        Metadata::join(metadata.stop()).unwrap();
+        let (requests, _commands) = mpsc::sync_channel(1);
+        let (responses, replies) = mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            drop(responses);
+            panic!("injected metadata worker exit");
+        });
+        while !worker.is_finished() {
+            std::thread::yield_now();
+        }
+        *metadata = Metadata {
+            channels: Some((requests, replies)),
+            stopping: Arc::new(AtomicBool::new(false)),
+            worker: Some(worker),
+        };
+        let boot = BootId::new("metadata-exit").unwrap();
+        let mut ledger = Ledger::new(boot.clone(), Clock(Instant::now()));
+        let mut hub = StateHub::new(boot, Default::default());
+        assert!(playback.restart_required());
+        assert_eq!(playback.tick(&mut ledger, &mut hub), Err(ErrorCode::Io));
+        assert!(playback.state_error().unwrap().message.contains("metadata"));
+        assert!(playback.shutdown().is_err());
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn restoration_failure_is_visible_and_is_retried_after_saved_intent_changes() {
+        let path = std::env::temp_dir().join(format!("lwe-restore-retry-{}", std::process::id()));
+        let store = SettingsStore::open(&path).unwrap();
+        let output = OutputId::new("requires-audio").unwrap();
+        let mut wallpaper = Wallpaper::new(WallpaperSource::Path {
+            path: FilePath::new("/restore-fixture").unwrap(),
+        });
+        wallpaper.playback.audio_enabled = true;
+        wallpaper.assets_override = Some(FilePath::new("/restore-assets").unwrap());
+        let accepted = store
+            .accept(settings::Change::Switch {
+                target: SelectionTarget::Independent {
+                    outputs: vec![output.clone()],
+                },
+                wallpaper: Box::new(wallpaper),
+            })
+            .unwrap();
+        store.persist(&accepted).unwrap();
+        let healthy = OutputId::new("already-active").unwrap();
+        let mut healthy_wallpaper = Wallpaper::new(WallpaperSource::Path {
+            path: FilePath::new("/healthy-fixture").unwrap(),
+        });
+        healthy_wallpaper.playback.audio_enabled = false;
+        healthy_wallpaper.assets_override = Some(FilePath::new("/restore-assets").unwrap());
+        let healthy_target = SelectionTarget::Independent {
+            outputs: vec![healthy.clone()],
+        };
+        let accepted = store
+            .accept(settings::Change::Switch {
+                target: healthy_target.clone(),
+                wallpaper: Box::new(healthy_wallpaper),
+            })
+            .unwrap();
+        store.persist(&accepted).unwrap();
+        let mut playback = Playback::open(&path, true).unwrap();
+        // Register a live group without starting rendering in this metadata test.
+        playback.activate(healthy_target, false).unwrap();
+        let boot = BootId::new("restore-retry").unwrap();
+        let mut ledger = Ledger::new(boot.clone(), Clock(Instant::now()));
+        let mut hub = StateHub::new(boot, Default::default());
+        playback.tick(&mut ledger, &mut hub).unwrap();
+        assert!(
+            playback.state_error().is_none(),
+            "Status must remain usable"
+        );
+        let snapshot = hub.snapshot();
+        let error = snapshot
+            .outputs
+            .iter()
+            .find(|state| state.output_id == output)
+            .and_then(|state| state.error.as_ref())
+            .expect("failed restoration must remain visible on its output");
+        assert!(error.message.contains("audio service"), "{error:?}");
+        assert!(
+            snapshot
+                .outputs
+                .iter()
+                .find(|state| state.output_id == healthy)
+                .unwrap()
+                .error
+                .is_none()
+        );
+        assert_eq!(playback.groups.len(), 1);
+        assert!(
+            playback.restore,
+            "failed targets need a later restore attempt"
+        );
+        assert!(!playback.restart_required());
+        // A later user Stop changes the durable intent. Restoration must observe
+        // that correction rather than keeping an obsolete error forever.
+        let stopped = store
+            .accept(settings::Change::Stop {
+                outputs: vec![output],
+            })
+            .unwrap();
+        playback.snapshot = store.persist(&stopped).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while playback.restore {
+            let _ = playback.tick(&mut ledger, &mut hub);
+            assert!(Instant::now() < deadline, "restoration did not recover");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(playback.restore_errors.is_empty());
+        assert_eq!(
+            playback.groups.len(),
+            1,
+            "successful groups must not be created again"
+        );
+        playback.shutdown().unwrap();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn failed_activation_does_not_block_a_later_stop_request() {
+        let path =
+            std::env::temp_dir().join(format!("lwe-activation-retry-{}", std::process::id()));
+        let mut playback = Playback::open(&path, false).unwrap();
+        let output = OutputId::new("retry-output").unwrap();
+        playback
+            .activate(
+                SelectionTarget::Independent {
+                    outputs: vec![output.clone()],
+                },
+                false,
+            )
+            .unwrap();
+        playback.restore_errors.insert(
+            output.clone(),
+            ProtocolError {
+                code: ErrorCode::Io,
+                message: "injected thread creation EAGAIN".into(),
+            },
+        );
+        assert_eq!(
+            playback.admission(&Operation::Stop {
+                targets: Targets::Outputs {
+                    outputs: vec![output]
+                },
+            }),
+            Ok(())
+        );
+        playback.shutdown().unwrap();
+        std::fs::remove_dir_all(path).unwrap();
+    }
+
+    #[test]
+    fn restoration_waits_for_an_explicit_reassignment_of_the_same_output() {
+        let path =
+            std::env::temp_dir().join(format!("lwe-restore-reassignment-{}", std::process::id()));
+        let store = SettingsStore::open(&path).unwrap();
+        let output = OutputId::new("restore-reassignment").unwrap();
+        let target = SelectionTarget::Independent {
+            outputs: vec![output.clone()],
+        };
+        let mut wallpaper = Wallpaper::new(WallpaperSource::Path {
+            path: FilePath::new("/restore-fixture").unwrap(),
+        });
+        wallpaper.playback.audio_enabled = false;
+        wallpaper.assets_override = Some(FilePath::new("/restore-assets").unwrap());
+        let accepted = store
+            .accept(settings::Change::Switch {
+                target: target.clone(),
+                wallpaper: Box::new(wallpaper),
+            })
+            .unwrap();
+        store.persist(&accepted).unwrap();
+        let mut playback = Playback::open(&path, true).unwrap();
+        let request = RequestKey {
+            scope: ClientScope {
+                boot_id: BootId::new("restore-reassignment").unwrap(),
+                client_id: ClientId::new("1").unwrap(),
+            },
+            request_id: RequestId::new("explicit-select").unwrap(),
+        };
+        playback
+            .add_group(
+                target,
+                false,
+                Some(Reassignment {
+                    request,
+                    locked_outputs: [output].into_iter().collect(),
+                    handoff: Arc::new(SurfaceHandoff::default()),
+                    stopped: false,
+                }),
+            )
+            .unwrap();
+        playback.restore_saved();
+        assert_eq!(
+            playback.groups.len(),
+            1,
+            "restoration must not create a competing playback group"
+        );
+        assert!(playback.restore);
+        assert!(playback.renderer.is_none());
+        playback.shutdown().unwrap();
+        std::fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

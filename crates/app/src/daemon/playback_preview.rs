@@ -302,9 +302,8 @@ impl<'a> ActivePreview<'a> {
                     );
                 }
                 BackendEvent::OwnerLost => return Some(Err("preview render owner lost".into())),
-                BackendEvent::Failed { .. } | BackendEvent::OutputsLost => {
-                    self.stop(Err("preview renderer failed".into()))
-                }
+                BackendEvent::Failed { reason, .. } => self.stop(Err(reason.into())),
+                BackendEvent::OutputsLost => self.stop(Err("preview output was lost".into())),
                 _ => {}
             }
         }

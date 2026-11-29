@@ -70,6 +70,8 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 let wallpaper = cursor.wallpaper();
                 let lease = self.leases.get_mut(&session).unwrap();
                 lease.playlist_pending = false;
+                lease.source = wallpaper.source.clone();
+                lease.workshop_id = wallpaper.workshop_id.clone();
                 lease.playlist = Some(PlaylistState::new(cursor, self.clock.now()));
                 self.backend.configure(&self.visible.general);
                 self.backend.command(BackendCommand::Prepare {
@@ -79,9 +81,16 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 });
             }
             Err(error) => {
+                let reason = format!("playlist load failed: {error}");
                 let attempt = lease.attempt;
-                if let Some(index) = self.attempt_index(attempt) {
-                    self.work[index].diagnostic = Some(format!("playlist load failed: {error}"));
+                let work = self
+                    .work
+                    .iter_mut()
+                    .find(|work| work.attempt == Some(attempt));
+                lease.log_failure(work.as_ref().map(|work| &work.key), &reason);
+                if let Some(work) = work {
+                    work.diagnostic = Some(reason);
+                    work.failure_logged = true;
                 }
                 let actions = self.transition.failed(&self.leases[&session].lease);
                 self.actions(actions, ledger);

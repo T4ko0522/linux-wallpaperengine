@@ -171,6 +171,7 @@ struct Slot<'a> {
     audio_monitor: Option<Rc<RefCell<SharedAudioMonitor>>>,
     stopping: bool,
     failed: bool,
+    resize_deferred: bool,
     mix: Mix,
     output_gain: f32,
     av_last_web_gain: Option<(u32, u8, bool)>,
@@ -1110,10 +1111,11 @@ impl<'a> SceneBackend<'a> {
             .borrow_mut()
             .host
             .render_sessions(key, &rendered, canvas, &self.gpu)?;
+        self.report_deferred_resizes(&report);
         if !report.failed.is_empty() {
-            for id in report.failed {
+            for (id, reason) in report.failed {
                 if let Some(mut slot) = self.slots.remove(&id) {
-                    self.failed(id, &mut slot, "window content frame failed");
+                    self.failed(id, &mut slot, reason);
                     self.slots.insert(id, slot);
                 }
             }
@@ -1346,12 +1348,17 @@ impl<'a> SceneBackend<'a> {
             canvas,
             &self.gpu,
         )?;
-        if report.failed.contains(&id) {
-            return Err("offscreen frame failed".into());
+        if let Some((_, reason)) = report
+            .failed
+            .into_iter()
+            .find(|(session, _)| *session == id)
+        {
+            return Err(reason.into());
         }
         Ok(report.current_size.contains(&id).then_some(frame))
     }
 
+    #[cfg(test)]
     pub(crate) fn take_diagnostics(&self) -> Vec<String> {
         self.monitor.take_errors()
     }
@@ -1396,16 +1403,57 @@ impl<'a> SceneBackend<'a> {
         observation.errors.push_back(error.to_string());
     }
     fn failed(&mut self, id: NativeId, slot: &mut Slot<'a>, error: impl std::fmt::Display) {
-        self.diagnostic(error);
         if !slot.failed {
-            self.events.push_back(BackendEvent::Failed { session: id });
+            self.report_failure(id, error.to_string());
         }
         self.failed_frame = true;
         slot.failed = true;
         slot.begin_stop(id);
     }
-    fn reject_prepare(&mut self, id: NativeId) {
-        self.events.push_back(BackendEvent::Failed { session: id });
+    fn report_failure(&mut self, session: NativeId, reason: String) {
+        self.diagnostic(&reason);
+        self.events
+            .push_back(BackendEvent::Failed { session, reason });
+    }
+    fn log_slot_failure(&self, session: NativeId, slot: &Slot<'_>, reason: &str) {
+        crate::daemon::log_wallpaper_failure(
+            &slot.wallpaper.source,
+            slot.wallpaper.workshop_id.as_ref(),
+            format_args!("outputs={:?} session={}", self.outputs, session.get()),
+            reason,
+        );
+    }
+    fn log_output_failure(&self, reason: &str) {
+        for (session, slot) in self.slots.iter().filter(|(_, slot)| !slot.stopping) {
+            self.log_slot_failure(*session, slot, reason);
+        }
+    }
+    fn report_deferred_resizes(&mut self, report: &super::scene::FrameReport) {
+        for id in &report.current_size {
+            if let Some(slot) = self.slots.get_mut(id) {
+                slot.resize_deferred = false;
+            }
+        }
+        for (id, reason) in &report.deferred_resize {
+            let Some(slot) = self.slots.get_mut(id) else {
+                continue;
+            };
+            if std::mem::replace(&mut slot.resize_deferred, true) {
+                continue;
+            }
+            use std::io::Write;
+            let message = format!(
+                "wallpaper resize deferred outputs={:?} session={} source={:?} reason={reason:?}",
+                self.outputs,
+                id.get(),
+                slot.wallpaper.source,
+            );
+            let _ = writeln!(std::io::stderr().lock(), "{message}");
+            self.diagnostic(message);
+        }
+    }
+    fn reject_prepare(&mut self, id: NativeId, reason: impl std::fmt::Display) {
+        self.report_failure(id, format!("wallpaper preparation failed: {reason}"));
         if !self.offscreen && self.catalog.dynamic && self.slots.is_empty() {
             if let Err(error) = self.retire_surface() {
                 self.diagnostic(error);
@@ -1433,8 +1481,7 @@ impl<'a> SceneBackend<'a> {
                 .host
                 .validate_layer(surface_layer(wallpaper.playback.layer));
             if let Err(error) = layer_result {
-                self.diagnostic(error);
-                self.reject_prepare(id);
+                self.reject_prepare(id, error);
                 return;
             }
         }
@@ -1476,18 +1523,35 @@ impl<'a> SceneBackend<'a> {
                     self.retry_open = false;
                 }
                 Ok(None) => {
-                    self.reject_prepare(id);
+                    self.reject_prepare(id, "requested outputs are unavailable");
                     return;
                 }
                 Err(error) => {
+                    crate::daemon::log_wallpaper_failure(
+                        &wallpaper.source,
+                        wallpaper.workshop_id.as_ref(),
+                        format_args!("outputs={:?} session={}", self.outputs, id.get()),
+                        &format!("could not open render surfaces: {error}"),
+                    );
                     self.diagnostic(error);
                     self.owner_lost();
                     return;
                 }
             }
         }
-        if self.slots.len() >= 2 || !self.supports_wallpaper(&wallpaper) || self.key.is_none() {
-            self.reject_prepare(id);
+        let rejection = if self.slots.len() >= 2 {
+            Some("both render session slots are in use")
+        } else if !self.catalog.supports(&wallpaper) {
+            Some("wallpaper or its assets are unsupported by the renderer")
+        } else if wallpaper.playback.audio_enabled && self.audio_client.is_none() {
+            Some("audio is enabled but the audio service is unavailable")
+        } else if self.key.is_none() {
+            Some("no render surface is available")
+        } else {
+            None
+        };
+        if let Some(reason) = rejection {
+            self.reject_prepare(id, reason);
             return;
         }
         let WallpaperSource::Path { path } = &wallpaper.source else {
@@ -1526,6 +1590,7 @@ impl<'a> SceneBackend<'a> {
                         audio_monitor: None,
                         stopping: false,
                         failed: false,
+                        resize_deferred: false,
                         mix: Mix {
                             opacity: 0.,
                             gain: 0.,
@@ -1545,8 +1610,7 @@ impl<'a> SceneBackend<'a> {
                 );
             }
             Err(error) => {
-                self.diagnostic(error);
-                self.reject_prepare(id);
+                self.reject_prepare(id, error);
             }
         }
     }
@@ -1558,7 +1622,25 @@ impl<'a> SceneBackend<'a> {
                 if slot.stopping {
                     Phase::ProjectCleanup(ticket.cancel())
                 } else {
-                    match ticket.poll() {
+                    let result = ticket.poll();
+                    let path_identity = match &slot.wallpaper.source {
+                        WallpaperSource::Path { path } => crate::discovery::installed_workshop_id(
+                            std::path::Path::new(path.as_str()),
+                        )
+                        .is_some(),
+                        _ => false,
+                    };
+                    if slot.wallpaper.workshop_id.is_none()
+                        && !path_identity
+                        && let Some(workshop_id) = ticket.workshop_id()
+                    {
+                        slot.wallpaper.workshop_id = Some(workshop_id.clone());
+                        self.events.push_back(BackendEvent::Identified {
+                            session: id,
+                            workshop_id,
+                        });
+                    }
+                    match result {
                         None => Phase::Project(ticket),
                         Some(Err(error)) => {
                             self.failed(id, slot, error);
@@ -2321,6 +2403,7 @@ impl<'a> SceneBackend<'a> {
         error: Box<dyn std::error::Error + Send + Sync>,
     ) {
         if error.is::<wallpaperengine_platform::wayland::ContextLost>() {
+            self.log_slot_failure(id, slot, &error.to_string());
             self.owner_lost();
         }
         self.failed(id, slot, error);
@@ -2612,13 +2695,16 @@ impl<'a> SceneBackend<'a> {
         Ok(())
     }
     fn initialization_failed(&mut self, error: impl std::fmt::Display) {
-        self.diagnostic(error);
+        let reason = format!("output initialization failed: {error}");
+        if self.slots.is_empty() {
+            self.diagnostic(&reason);
+        }
         // This is an admitted request failure, not an external disconnect. CPU
         // work is still drained below; no Released is emitted before group cleanup.
         let ids = self.slots.keys().copied().collect::<Vec<_>>();
         for id in ids {
             let mut slot = self.slots.remove(&id).unwrap();
-            self.failed(id, &mut slot, "Scene output initialization failed");
+            self.failed(id, &mut slot, &reason);
             self.slots.insert(id, slot);
         }
         self.want_reopen = false;
@@ -3283,10 +3369,11 @@ impl<'a> SceneBackend<'a> {
                 .borrow_mut()
                 .host
                 .render_sessions(key, &frames, canvas, &self.gpu)?;
+            self.report_deferred_resizes(&report);
             let frame_failed = !report.failed.is_empty();
-            for id in &report.failed {
+            for (id, reason) in &report.failed {
                 if let Some(mut slot) = self.slots.remove(id) {
-                    self.failed(*id, &mut slot, "Scene frame failed");
+                    self.failed(*id, &mut slot, reason);
                     self.slots.insert(*id, slot);
                 }
             }
@@ -3309,7 +3396,12 @@ impl<'a> SceneBackend<'a> {
             let crops = &self.layout.as_ref().expect("configured canvas").crops;
             let valid_frames: Vec<_> = frames
                 .iter()
-                .filter(|frame| !report.failed.contains(&frame.session))
+                .filter(|frame| {
+                    !report
+                        .failed
+                        .iter()
+                        .any(|(session, _)| *session == frame.session)
+                })
                 .cloned()
                 .collect();
             let presented_image = unblended.filter(|image| {
@@ -3746,12 +3838,14 @@ impl Backend for SceneBackend<'_> {
     fn tick(&mut self) {
         if let Err(error) = self.tick_inner() {
             if error.is::<wallpaperengine_platform::wayland::ContextLost>() {
+                self.log_output_failure(&error.to_string());
                 self.diagnostic(error);
                 self.lose_output();
                 self.owner_lost();
             } else if !self.compositing {
                 self.initialization_failed(error);
             } else {
+                self.log_output_failure(&error.to_string());
                 self.diagnostic(error);
                 self.lose_output();
             }

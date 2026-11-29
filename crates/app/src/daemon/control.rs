@@ -142,9 +142,9 @@ impl<E: Execution> Control<E> {
             Operation::Status {} => Ok(QueryResult::Status {
                 snapshot: (*self.hub.snapshot()).clone(),
             }),
-            Operation::Result { target } => Ok(QueryResult::Result {
-                result: self.ledger.result(&target),
-                target,
+            Operation::Result { ref target } => Ok(QueryResult::Result {
+                result: self.ledger.result(target),
+                target: target.clone(),
             }),
             Operation::Resync {} => match subscription {
                 Some(sub) => self.hub.resync(*sub).map(|snapshot| QueryResult::Resynced {
@@ -183,10 +183,17 @@ impl<E: Execution> Control<E> {
                         );
                     }
                     if let Err(code) = self.execution.admission(&operation) {
-                        return rejection(
-                            Some(id),
+                        let detail = (code == ErrorCode::Io)
+                            .then(|| self.execution.state_error())
+                            .flatten();
+                        return reject_operation(
+                            id,
+                            &operation,
                             code,
-                            "operation cannot fit available execution-state capacity, or state is not ready",
+                            detail.as_ref().map_or(
+                                "operation cannot fit available execution-state capacity, or state is not ready",
+                                |error| error.message.as_str(),
+                            ),
                         );
                     }
                 }
@@ -201,20 +208,46 @@ impl<E: Execution> Control<E> {
                         }
                         Message::Accepted { key }
                     }
-                    Err(code) => rejection(Some(id), code, "operation rejected"),
+                    Err(code) => reject_operation(id, &operation, code, "operation rejected"),
                 };
             }
             _ => Err(ErrorCode::UnsupportedOperation),
         };
         match result {
             Ok(result) => Message::Reply { id, result },
-            Err(code) => rejection(
-                Some(id),
+            Err(code) => reject_operation(
+                id,
+                &operation,
                 code,
                 "renderer and configuration execution are not connected",
             ),
         }
     }
+}
+
+fn reject_operation(
+    id: RequestId,
+    operation: &Operation,
+    code: ErrorCode,
+    message: &str,
+) -> Message {
+    if let Operation::Select { target, wallpaper } = operation {
+        super::log_wallpaper_failure(
+            &wallpaper.source,
+            wallpaper.workshop_id.as_ref(),
+            format_args!(
+                "outputs={:?} request_id={:?}",
+                target.outputs(),
+                id.as_str()
+            ),
+            &format!("apply request rejected ({code:?}): {message}"),
+        );
+    }
+    rejection(
+        Some(id),
+        code,
+        super::execution::bounded_failure_reason(message),
+    )
 }
 pub(super) fn rejection(id: Option<RequestId>, code: ErrorCode, message: &str) -> Message {
     Message::Rejected {

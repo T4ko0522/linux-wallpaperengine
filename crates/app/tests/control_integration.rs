@@ -304,6 +304,7 @@ fn select() -> Operation {
             outputs: vec![output()],
         },
         wallpaper: Wallpaper {
+            workshop_id: None,
             source: WallpaperSource::Path {
                 path: FilePath::new("/fixture").unwrap(),
             },
@@ -666,7 +667,10 @@ fn delayed_failure_restores_old_wallpaper_without_saving() {
             .iter()
             .any(|c| matches!(c,BackendCommand::Pause{session,..} if *session==new))
     });
-    f.event(BackendEvent::Failed { session: new });
+    f.event(BackendEvent::Failed {
+        session: new,
+        reason: "test render failure".into(),
+    });
     f.until(|n| {
         n.commands
             .iter()
@@ -1520,6 +1524,33 @@ fn initial_state_is_unavailable_until_successful_read_and_recovers_after_read_fa
     }
     assert!(!client.needs_resync());
 }
+
+#[test]
+fn retry_reports_the_settings_read_error_in_its_terminal_result() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut fixture = Fixture::with_clock(None, None, FixtureClock::manual());
+    let path = fixture.temp.0.join("settings/settings.json");
+    std::fs::write(&path, b"broken-json").unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let key = fixture.submit(
+        "retry-corrupt-settings",
+        Operation::Retry {
+            targets: Targets::Outputs {
+                outputs: vec![output()],
+            },
+        },
+    );
+    let TerminalOutcome::Failed { error, effect } = fixture.terminal(&key) else {
+        panic!("a failed settings read must not report successful retry");
+    };
+    assert_eq!(error.code, ErrorCode::Io);
+    assert_eq!(effect, FailureEffect::Unchanged);
+    assert!(
+        error.message.contains("could not read saved playback"),
+        "{error:?}"
+    );
+    assert!(error.message.contains("expected value"), "{error:?}");
+}
 #[test]
 fn publication_failure_invalidates_client_until_explicit_successful_resync() {
     use std::os::unix::fs::PermissionsExt;
@@ -1648,7 +1679,10 @@ fn explicit_retry_uses_latest_saved_after_failed_follow() {
         .unwrap();
     f.store.persist(&t).unwrap();
     let failed = f.prepared();
-    f.event(BackendEvent::Failed { session: failed });
+    f.event(BackendEvent::Failed {
+        session: failed,
+        reason: "test render failure".into(),
+    });
     f.until(|n| {
         n.commands
             .iter()

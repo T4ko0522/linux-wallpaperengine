@@ -9,14 +9,14 @@ use std::{
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
 };
 use wallpaperengine_media::VideoAsset;
-use wallpaperengine_protocol::{Property, PropertyValue, RawProperty};
+use wallpaperengine_protocol::{Property, PropertyValue, RawProperty, WorkshopId};
 use wallpaperengine_scene::{
     Budget, Reservation,
     input::{
@@ -238,9 +238,13 @@ pub struct ProjectTicket {
     job: Arc<Job>,
     result: mpsc::Receiver<io::Result<LoadedProject>>,
     delivered: bool,
+    identity: Arc<OnceLock<WorkshopId>>,
 }
 
 impl ProjectTicket {
+    pub fn workshop_id(&self) -> Option<WorkshopId> {
+        self.identity.get().cloned()
+    }
     /// Returns the completed result once, after the worker has exited.
     pub fn poll(&mut self) -> Option<io::Result<LoadedProject>> {
         if self.delivered {
@@ -301,20 +305,26 @@ impl ProjectPreparer {
     ) -> io::Result<ProjectTicket> {
         validate_root(&root)?;
         let properties = properties.into();
-        self.submit_job(move |budget, cancel| {
-            classify(root, properties, budget, cancel)?.prepare(
-                &common,
-                generation,
+        self.submit_job(move |budget, cancel, identity| {
+            classify_with_host_observed(
+                root,
+                properties,
                 budget,
                 cancel,
-                allow_direct_rendering,
-            )
+                option_env!("LWE_WEB_HOST"),
+                &mut |id| {
+                    let _ = identity.set(id);
+                },
+            )?
+            .prepare(&common, generation, budget, cancel, allow_direct_rendering)
         })
     }
 
     fn submit_job(
         &mut self,
-        classify: impl FnOnce(&Budget, &AtomicBool) -> io::Result<LoadedProject> + Send + 'static,
+        classify: impl FnOnce(&Budget, &AtomicBool, &OnceLock<WorkshopId>) -> io::Result<LoadedProject>
+        + Send
+        + 'static,
     ) -> io::Result<ProjectTicket> {
         if self.stopped {
             return Err(io::Error::new(
@@ -341,11 +351,15 @@ impl ProjectPreparer {
         let returned = Arc::new(AtomicBool::new(false));
         let worker_cancel = cancel.clone();
         let worker_returned = returned.clone();
+        let identity = Arc::new(OnceLock::new());
+        let worker_identity = identity.clone();
         let (send, result) = mpsc::sync_channel(1);
         let worker = thread::Builder::new()
             .name("project-prepare".into())
             .spawn(move || {
-                match catch_unwind(AssertUnwindSafe(|| classify(&budget, &worker_cancel))) {
+                match catch_unwind(AssertUnwindSafe(|| {
+                    classify(&budget, &worker_cancel, &worker_identity)
+                })) {
                     Ok(outcome) => {
                         let _ = send.try_send(outcome);
                         worker_returned.store(true, Ordering::Release);
@@ -363,6 +377,7 @@ impl ProjectPreparer {
             job,
             result,
             delivered: false,
+            identity,
         })
     }
     /// Cancels and joins outstanding workers. Call only during owner teardown.
@@ -396,11 +411,12 @@ impl ClassifiedProject {
                 metadata,
                 reservation,
             } => {
+                let name_display = String::from_utf8_lossy(name.as_bytes());
                 let evaluation = PreparedEvaluation::load(
                     SceneLoadInput {
                         root: &self.root,
                         common,
-                        name,
+                        name: name.clone(),
                         project: &metadata,
                         properties: &properties,
                         allow_direct_rendering,
@@ -408,7 +424,13 @@ impl ClassifiedProject {
                     generation,
                     budget,
                     cancel,
-                )?;
+                )
+                .map_err(|error| {
+                    io::Error::new(
+                        error.kind(),
+                        format!("Scene asset {name_display:?}: {error}"),
+                    )
+                })?;
                 let supports_audio_processing = metadata.supports_audio_processing;
                 scene_properties = metadata.properties;
                 drop(reservation);
@@ -472,6 +494,7 @@ fn validate_root(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn classify(
     root: PathBuf,
     properties: impl Into<PropertyOverrides>,
@@ -487,6 +510,7 @@ fn classify(
     )
 }
 
+#[cfg(test)]
 fn classify_with_host(
     root: PathBuf,
     properties: impl Into<PropertyOverrides>,
@@ -494,14 +518,34 @@ fn classify_with_host(
     cancel: &AtomicBool,
     host: Option<&str>,
 ) -> io::Result<ClassifiedProject> {
+    classify_with_host_observed(root, properties, budget, cancel, host, &mut |_| {})
+}
+
+fn classify_with_host_observed(
+    root: PathBuf,
+    properties: impl Into<PropertyOverrides>,
+    budget: &Budget,
+    cancel: &AtomicBool,
+    host: Option<&str>,
+    observe: &mut dyn FnMut(WorkshopId),
+) -> io::Result<ClassifiedProject> {
     let discovery = match crate::discovery::SteamDiscovery::from_environment() {
         Ok(discovery) => Some(discovery),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error),
     };
-    classify_with_discovery(root, properties, budget, cancel, host, discovery.as_ref())
+    classify_with_discovery_observed(
+        root,
+        properties,
+        budget,
+        cancel,
+        host,
+        discovery.as_ref(),
+        observe,
+    )
 }
 
+#[cfg(test)]
 fn classify_with_discovery(
     root: PathBuf,
     properties: impl Into<PropertyOverrides>,
@@ -510,7 +554,28 @@ fn classify_with_discovery(
     host: Option<&str>,
     discovery: Option<&crate::discovery::SteamDiscovery>,
 ) -> io::Result<ClassifiedProject> {
-    let resolved = crate::project_source::resolve(&root, discovery, budget, cancel)?;
+    classify_with_discovery_observed(
+        root,
+        properties,
+        budget,
+        cancel,
+        host,
+        discovery,
+        &mut |_| {},
+    )
+}
+
+fn classify_with_discovery_observed(
+    root: PathBuf,
+    properties: impl Into<PropertyOverrides>,
+    budget: &Budget,
+    cancel: &AtomicBool,
+    host: Option<&str>,
+    discovery: Option<&crate::discovery::SteamDiscovery>,
+    observe: &mut dyn FnMut(WorkshopId),
+) -> io::Result<ClassifiedProject> {
+    let resolved =
+        crate::project_source::resolve_observed(&root, discovery, budget, cancel, observe)?;
     let root = resolved.root;
     let project = resolved.metadata;
     let property_roots = resolved.property_roots;

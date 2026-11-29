@@ -94,6 +94,7 @@ fn switch(outputs: &[&str], span: bool) -> Change {
             SelectionTarget::Independent { outputs }
         },
         wallpaper: Box::new(Wallpaper {
+            workshop_id: None,
             source: WallpaperSource::Path {
                 path: FilePath::new("/fixture").unwrap(),
             },

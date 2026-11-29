@@ -32,6 +32,7 @@ fn reassigning_one_span_member_prepares_without_changing_saved_assignments() {
     let first = OutputId::new("first").unwrap();
     let second = OutputId::new("second").unwrap();
     let old = Wallpaper {
+        workshop_id: None,
         source: WallpaperSource::Path {
             path: FilePath::new("/old").unwrap(),
         },
@@ -98,7 +99,10 @@ fn reassigning_one_span_member_prepares_without_changing_saved_assignments() {
     };
     assert_eq!(store.read().unwrap(), before);
     execution.backend_mut().events.extend([
-        BackendEvent::Failed { session },
+        BackendEvent::Failed {
+            session,
+            reason: "test render failure".into(),
+        },
         BackendEvent::Released { session },
     ]);
     let completions = execution.tick(&mut ledger, &mut hub).unwrap();
@@ -245,4 +249,64 @@ fn worker_panic_is_reported_even_on_repeated_finish() {
     };
     assert!(worker.finish().is_err());
     assert!(worker.finish().is_err());
+}
+
+#[test]
+fn unexpected_settings_worker_exit_requires_restart_without_completing_pending_work() {
+    struct Idle;
+    impl Backend for Idle {
+        fn supports(&self, _: &Operation) -> bool {
+            true
+        }
+        fn command(&mut self, _: BackendCommand) {}
+        fn tick(&mut self) {}
+        fn poll(&mut self) -> Option<BackendEvent> {
+            None
+        }
+    }
+    let path = std::env::temp_dir().join(format!("lwe-worker-exit-{}", std::process::id()));
+    let mut execution = SettingsExecution::new(
+        OutputId::new("exit-output").unwrap(),
+        SettingsStore::open(&path).unwrap(),
+        Idle,
+    )
+    .unwrap();
+    execution.worker.finish().unwrap();
+    let (send, _jobs) = mpsc::sync_channel(CAPACITY);
+    let (results, receive) = mpsc::sync_channel(CAPACITY);
+    let thread = std::thread::spawn(move || {
+        drop(results);
+        panic!("injected settings worker exit");
+    });
+    while !thread.is_finished() {
+        std::thread::yield_now();
+    }
+    execution.worker = Worker {
+        send: Some(send),
+        receive: Some(receive),
+        stopping: Arc::new(AtomicBool::new(false)),
+        thread: Some(thread),
+        failed: false,
+    };
+    let boot = BootId::new("worker-exit").unwrap();
+    let mut ledger = Ledger::new(boot.clone(), Clock(Instant::now()));
+    let scope = ledger.acquire_client().unwrap().scope;
+    let key = ledger
+        .submit(
+            validate(Message::Request {
+                id: RequestId::new("pending").unwrap(),
+                scope: Some(scope),
+                operation: Operation::Resume {
+                    targets: Targets::All {},
+                },
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    let mut hub = StateHub::new(boot, Default::default());
+    assert!(execution.restart_required());
+    assert_eq!(execution.tick(&mut ledger, &mut hub), Err(ErrorCode::Io));
+    assert_eq!(ledger.result(&key), ResultState::Pending {});
+    assert!(execution.shutdown().is_err());
+    std::fs::remove_dir_all(path).unwrap();
 }

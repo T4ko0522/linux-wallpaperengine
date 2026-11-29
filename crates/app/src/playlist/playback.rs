@@ -8,7 +8,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use wallpaperengine_protocol::{FilePath, ProjectSource, Wallpaper, WallpaperSource};
+use wallpaperengine_protocol::{FilePath, ProjectSource, Wallpaper, WallpaperSource, WorkshopId};
 
 const MAX_CATALOG_BYTES: usize = 1024 * 1024;
 const MAX_ITEMS: usize = 256;
@@ -17,6 +17,7 @@ struct Plan {
     template: Wallpaper,
     items: Vec<FilePath>,
     settings: PlaylistSettings,
+    initial_workshop: Option<(FilePath, WorkshopId)>,
 }
 
 #[derive(Clone)]
@@ -81,6 +82,11 @@ impl Cursor {
             })
             .collect::<io::Result<Vec<_>>>()?;
         let initial = initial_project.as_ref().map(project_path).transpose()?;
+        let workshop_id = match initial_project {
+            Some(ProjectSource::Workshop { id }) => Some(id.clone()),
+            _ => wallpaper.workshop_id.clone(),
+        };
+        let initial_workshop = initial.clone().zip(workshop_id);
         let position = initial
             .as_ref()
             .and_then(|path| items.iter().position(|item| item == path));
@@ -98,6 +104,7 @@ impl Cursor {
                 template: wallpaper,
                 items,
                 settings: definition.settings.clone(),
+                initial_workshop,
             }),
         };
         if cursor.plan.settings.order == PlaylistOrder::Random {
@@ -111,13 +118,17 @@ impl Cursor {
 
     pub fn wallpaper(&self) -> Wallpaper {
         let mut wallpaper = self.plan.template.clone();
-        wallpaper.source = WallpaperSource::Path {
-            path: self
-                .initial
-                .as_ref()
-                .unwrap_or(&self.plan.items[self.order[self.position]])
-                .clone(),
-        };
+        let path = self
+            .initial
+            .as_ref()
+            .unwrap_or(&self.plan.items[self.order[self.position]]);
+        wallpaper.workshop_id = self
+            .plan
+            .initial_workshop
+            .as_ref()
+            .filter(|(initial, _)| initial == path)
+            .map(|(_, id)| id.clone());
+        wallpaper.source = WallpaperSource::Path { path: path.clone() };
         wallpaper
     }
 

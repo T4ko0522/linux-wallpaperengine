@@ -13,6 +13,7 @@ pub mod signal;
 pub mod threaded_backend;
 pub use control::{Clock, Execution, Unavailable};
 use control::{Control, rejection};
+pub(crate) use execution::log_wallpaper_failure;
 pub use execution::{Backend, BackendCommand, BackendEvent, SettingsExecution};
 pub use property_query::{PropertyQueries, format_properties};
 use std::{
@@ -157,11 +158,16 @@ impl<E: Execution> Server<E> {
     ) -> Result<(), ErrorCode> {
         publish_state(&mut self.control.hub, generation, outputs, sessions)
     }
+    fn restart_error(&self) -> io::Error {
+        let mut message = "execution owner stopped; restart daemon with a new boot ID; pending results are unknown".to_owned();
+        if let Some(error) = self.control.execution.state_error() {
+            message.push_str(&format!("; last execution error: {}", error.message));
+        }
+        io::Error::other(message)
+    }
     pub fn tick(&mut self) -> io::Result<()> {
         if self.control.execution.restart_required() {
-            return Err(io::Error::other(
-                "render owner lost; restart daemon with a new boot ID",
-            ));
+            return Err(self.restart_error());
         }
         for _ in 0..MAX_CONNECTIONS {
             match self.listener.accept() {
@@ -351,9 +357,7 @@ impl<E: Execution> Server<E> {
             }
         };
         if self.control.execution.restart_required() {
-            return Err(io::Error::other(
-                "render owner lost; restart daemon with a new boot ID",
-            ));
+            return Err(self.restart_error());
         }
         if self.control.state_error != previous_error && self.control.state_error.is_some() {
             let boot_id = self.control.hub.snapshot().cursor.boot_id.clone();

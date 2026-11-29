@@ -158,7 +158,10 @@ fn failed_item_preserves_saved_selection_and_old_session_then_advances_to_the_fo
     let saved = f.store.read().unwrap();
     clock.advance(1000);
     let (second, _) = prepared_project(&mut f);
-    f.event(BackendEvent::Failed { session: second });
+    f.event(BackendEvent::Failed {
+        session: second,
+        reason: "test render failure".into(),
+    });
     f.until(|n| {
         n.commands
             .iter()

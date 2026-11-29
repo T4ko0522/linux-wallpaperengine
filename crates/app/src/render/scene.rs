@@ -3,6 +3,53 @@
 mod tests {
     use super::*;
     #[test]
+    fn resize_deferral_requires_a_capacity_failure_and_an_existing_frame() {
+        let id = wallpaperengine_runtime::session::SessionLease::allocate()
+            .unwrap()
+            .id();
+        let mut report = FrameReport::default();
+        let failure = Budget::gpu(1).unwrap().reserve(2).unwrap_err();
+        assert!(!report.defer_resize(id, false, &failure));
+        assert!(!report.defer_resize(id, true, &std::io::Error::other("framebuffer incomplete")));
+        assert!(report.defer_resize(id, true, &failure));
+        assert_eq!(report.deferred_resize, vec![(id, failure.to_string())]);
+    }
+    #[test]
+    fn frame_report_retains_the_failed_session_and_render_error() {
+        let session = wallpaperengine_runtime::session::SessionLease::allocate()
+            .unwrap()
+            .id();
+        let mut report = FrameReport::default();
+        report
+            .record(
+                session,
+                Err("texture allocation exceeded GPU budget".into()),
+            )
+            .unwrap();
+        assert_eq!(
+            report.failed,
+            vec![(session, "texture allocation exceeded GPU budget".to_owned())]
+        );
+        assert!(report.current_size.is_empty());
+    }
+
+    #[test]
+    fn frame_report_propagates_context_loss_to_the_output_owner() {
+        let session = wallpaperengine_runtime::session::SessionLease::allocate()
+            .unwrap()
+            .id();
+        let mut report = FrameReport::default();
+        let error = report
+            .record(
+                session,
+                Err(wallpaperengine_platform::wayland::ContextLost.into()),
+            )
+            .unwrap_err();
+        assert!(error.is::<wallpaperengine_platform::wayland::ContextLost>());
+        assert!(report.failed.is_empty());
+    }
+
+    #[test]
     fn scaled_web_capture_preserves_premultiplied_rgba_and_orientation() {
         let cpu = Budget::default();
         let source = CapturePixels {
@@ -779,6 +826,7 @@ impl RustSceneSlot {
         size: BufferSize,
         budget: &Budget,
         frame: &SceneFrame,
+        report: &mut FrameReport,
     ) -> Result<bool> {
         if frame.paused {
             return Ok(self.target.size() == size);
@@ -794,7 +842,7 @@ impl RustSceneSlot {
         let next = match super::compositor::Target::new(proof, size, budget) {
             Ok(next) => next,
             Err(error)
-                if frame.preserve_resize && error.is::<wallpaperengine_scene::BudgetError>() =>
+                if report.defer_resize(frame.session, frame.preserve_resize, error.as_ref()) =>
             {
                 return Ok(false);
             }
@@ -875,6 +923,7 @@ impl SceneSlot {
         size: BufferSize,
         frame: &SceneFrame,
         budget: &Budget,
+        report: &mut FrameReport,
     ) -> Result<bool> {
         if frame.paused {
             return Ok(self.target.size() == size);
@@ -891,11 +940,15 @@ impl SceneSlot {
                     }
                     std::mem::replace(&mut self.target, next).release(proof);
                 }
-                Err(error) if error.is::<wallpaperengine_platform::wayland::ContextLost>() => {
-                    return Err(error);
+                Err(error)
+                    if report.defer_resize(
+                        frame.session,
+                        frame.preserve_resize,
+                        error.as_ref(),
+                    ) =>
+                {
+                    ()
                 }
-                // A displayed Scene can still be rendered at its previous extent.
-                Err(_) if frame.preserve_resize => (),
                 Err(error) => return Err(error),
             }
         }
@@ -1000,9 +1053,36 @@ pub(super) struct SceneFrame {
     pub mouse: Option<(f32, f32, u32)>,
     pub media: Option<std::rc::Rc<scene_ffi::media::Snapshot>>,
 }
+#[derive(Default)]
 pub(super) struct FrameReport {
-    pub failed: Vec<wallpaperengine_runtime::session::SessionId>,
+    pub failed: Vec<(SessionId, String)>,
     pub current_size: Vec<wallpaperengine_runtime::session::SessionId>,
+    pub deferred_resize: Vec<(SessionId, String)>,
+}
+impl FrameReport {
+    fn defer_resize(
+        &mut self,
+        session: SessionId,
+        preserve: bool,
+        error: &(dyn std::error::Error + 'static),
+    ) -> bool {
+        if preserve && error.is::<wallpaperengine_scene::BudgetError>() {
+            self.deferred_resize.push((session, error.to_string()));
+            return true;
+        }
+        false
+    }
+    fn record(&mut self, session: SessionId, result: Result<bool>) -> Result<()> {
+        match result {
+            Ok(true) => self.current_size.push(session),
+            Ok(false) => (),
+            Err(error) if error.is::<wallpaperengine_platform::wayland::ContextLost>() => {
+                return Err(error);
+            }
+            Err(error) => self.failed.push((session, error.to_string())),
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1511,14 +1591,10 @@ impl SceneHost {
         size: BufferSize,
         budget: &Budget,
     ) -> Result<FrameReport> {
-        use wallpaperengine_platform::wayland::ContextLost;
         let av_trace = &mut self.av_trace;
         self.host.access_resources(key, |proof, collection| {
             let collection = collection.ok_or("wallpaper collection absent")?;
-            let mut report = FrameReport {
-                failed: Vec::new(),
-                current_size: Vec::new(),
-            };
+            let mut report = FrameReport::default();
             // Apply Scene gains before drawing any native Scene. Web gains
             // use the same Mix through the independent playback worker.
             for frame in frames {
@@ -1535,21 +1611,27 @@ impl SceneHost {
                             })
                         });
                     }
-                    if result.is_err() {
-                        report.failed.push(frame.session);
-                    }
+                    report.record(frame.session, result.map(|()| false))?;
                 }
             }
             for frame in frames {
                 let Some(slot) = collection.slots.get_mut(&frame.session) else {
                     continue;
                 };
-                if report.failed.contains(&frame.session) {
+                if report
+                    .failed
+                    .iter()
+                    .any(|(session, _)| *session == frame.session)
+                {
                     continue;
                 }
                 let result = match slot {
-                    WallpaperSlot::Scene(slot) => slot.render(&proof, size, frame, budget),
-                    WallpaperSlot::RustScene(slot) => slot.render(&proof, size, budget, frame),
+                    WallpaperSlot::Scene(slot) => {
+                        slot.render(&proof, size, frame, budget, &mut report)
+                    }
+                    WallpaperSlot::RustScene(slot) => {
+                        slot.render(&proof, size, budget, frame, &mut report)
+                    }
                     WallpaperSlot::Web(web) => Ok(web.texture.pixels()
                         == (
                             frame.web_render_scale.scale_dimension(size.pixels.0 as u32) as i32,
@@ -1557,15 +1639,18 @@ impl SceneHost {
                         )),
                     WallpaperSlot::Video(video) => Ok(video.current_size(size)),
                 };
-                match result {
-                    Ok(true) => report.current_size.push(frame.session),
-                    Ok(false) => (),
-                    Err(error) if error.is::<ContextLost>() => return Err(error),
-                    Err(_) => report.failed.push(frame.session),
-                }
+                report.record(frame.session, result)?;
             }
             if let [old, new] = frames {
-                if report.failed.contains(&new.session) && !report.failed.contains(&old.session) {
+                if report
+                    .failed
+                    .iter()
+                    .any(|(session, _)| *session == new.session)
+                    && !report
+                        .failed
+                        .iter()
+                        .any(|(session, _)| *session == old.session)
+                {
                     if let Some(WallpaperSlot::Scene(slot)) = collection.slots.get_mut(&old.session)
                     {
                         let gain =
@@ -1991,8 +2076,8 @@ impl SceneHost {
     ) -> Result<()> {
         self.host.set_layer(key, layer)
     }
-    pub(super) fn fullscreen_supported(&self) -> bool {
-        self.host.fullscreen_supported()
+    pub(super) fn fullscreen_unavailable_reason(&self) -> Option<&str> {
+        self.host.fullscreen_unavailable_reason()
     }
     pub(super) fn fullscreen_pause_requested(&self, only_active: bool, ignored: &[String]) -> bool {
         self.host.fullscreen_pause_requested(only_active, ignored)

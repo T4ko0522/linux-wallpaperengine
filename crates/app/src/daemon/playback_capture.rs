@@ -98,12 +98,8 @@ impl<'a> Capture<'a> {
                     self.start = Some(Instant::now());
                     first = true;
                 }
-                BackendEvent::Failed { .. } | BackendEvent::OutputsLost => {
-                    let diagnostic = self.backend.take_diagnostics().join(": ");
-                    self.stop(Err(
-                        format!("screenshot renderer failed: {diagnostic}").into()
-                    ));
-                }
+                BackendEvent::Failed { reason, .. } => self.stop(Err(reason.into())),
+                BackendEvent::OutputsLost => self.stop(Err("screenshot output was lost".into())),
                 BackendEvent::OwnerLost => return Some(Err("screenshot render owner lost".into())),
                 BackendEvent::Released { .. } => {
                     return Some(

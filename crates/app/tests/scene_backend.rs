@@ -2459,7 +2459,7 @@ fn native_gl_failure_is_local_and_both_scenes_receive_the_same_wall_snapshot() {
     });
     unsafe { inject(102) };
     backend.tick();
-    assert!(matches!(backend.poll(),Some(BackendEvent::Failed{session}) if session==b.id()));
+    assert!(matches!(backend.poll(),Some(BackendEvent::Failed{session, ..}) if session==b.id()));
     assert_eq!(unsafe { injections() }, 1);
     assert!(
         monitor.take_output_changes().is_empty(),
@@ -2477,7 +2477,7 @@ fn native_gl_failure_is_local_and_both_scenes_receive_the_same_wall_snapshot() {
     backend.tick();
     assert_eq!(unsafe { destroy_injections() }, 1);
     assert!(
-        !matches!(backend.poll(), Some(BackendEvent::Failed { session }) if session == a.id()),
+        !matches!(backend.poll(), Some(BackendEvent::Failed { session, .. }) if session == a.id()),
         "B destroy GL error was attributed to healthy A"
     );
     assert!(
@@ -2592,7 +2592,7 @@ fn two_scene_pixels_present_gate_and_release_use_real_backend() {
         generation: RequestGeneration(3),
         wallpaper: Box::new(wallpaper(&red)),
     });
-    assert!(matches!(backend.poll(),Some(BackendEvent::Failed{session}) if session==c.id()));
+    assert!(matches!(backend.poll(),Some(BackendEvent::Failed{session, ..}) if session==c.id()));
     assert!(matches!(backend.poll(),Some(BackendEvent::Released{session}) if session==c.id()));
     for (old, new, pixel) in [(0.5, 0.5, [127, 0, 127, 255]), (0., 1., [0, 0, 254, 255])] {
         backend.command(BackendCommand::Mix {
@@ -3244,7 +3244,7 @@ fn compositor_initialization_failure_releases_and_next_select_can_retry() {
         backend.tick();
         while let Some(event) = backend.poll() {
             match event {
-                BackendEvent::Failed { session } if session == a.id() => failed = true,
+                BackendEvent::Failed { session, .. } if session == a.id() => failed = true,
                 BackendEvent::Released { session } if session == a.id() => {
                     assert!(failed, "Released preceded Failed");
                     released = true;
@@ -3339,7 +3339,7 @@ fn product_stop_and_initial_load_failure_remove_surface_until_next_select() {
     wait_event(
         &mut backend,
         &monitor,
-        |e| matches!(e, BackendEvent::Failed { session } if *session == rejected.id()),
+        |e| matches!(e, BackendEvent::Failed { session, .. } if *session == rejected.id()),
     );
     wait_event(
         &mut backend,
@@ -3361,7 +3361,7 @@ fn product_stop_and_initial_load_failure_remove_surface_until_next_select() {
     wait_event(
         &mut backend,
         &monitor,
-        |e| matches!(e, BackendEvent::Failed { session } if *session == a.id()),
+        |e| matches!(e, BackendEvent::Failed { session, .. } if *session == a.id()),
     );
     wait_event(
         &mut backend,

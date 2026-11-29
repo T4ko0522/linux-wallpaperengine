@@ -1245,6 +1245,7 @@ fn changed_saved_assignment_can_enable_reconnect_even_when_intent_stays_playing(
     let mut changed = snapshot(2, PlaybackIntent::Playing);
     changed.assignment = Some(SavedAssignment {
         wallpaper: Wallpaper {
+            workshop_id: None,
             source: WallpaperSource::Path {
                 path: FilePath::new("/new-wallpaper").unwrap(),
             },

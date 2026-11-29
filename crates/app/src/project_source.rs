@@ -37,6 +37,16 @@ pub fn resolve(
     budget: &Budget,
     cancel: &AtomicBool,
 ) -> io::Result<ResolvedProject> {
+    resolve_observed(root, discovery, budget, cancel, &mut |_| {})
+}
+
+pub(crate) fn resolve_observed(
+    root: &Path,
+    discovery: Option<&SteamDiscovery>,
+    budget: &Budget,
+    cancel: &AtomicBool,
+    observe: &mut dyn FnMut(wallpaperengine_protocol::WorkshopId),
+) -> io::Result<ResolvedProject> {
     let mut reservations = Vec::new();
     let mut reads = ReadBudget::new(3 * MAX_DOCUMENT_BYTES, cancel);
     let mut visited = BTreeSet::new();
@@ -65,6 +75,22 @@ pub fn resolve(
         let name = AssetName::new(b"project.json".to_vec()).map_err(parse_error)?;
         let bytes = assets.read(&name, &mut reads).map_err(parse_error)?;
         let project = RawProject::parse(&bytes, LIMITS, &mut reads).map_err(parse_error)?;
+        if visited.len() == 1 {
+            let id = &project.as_json()["workshopid"];
+            let id = id
+                .as_str()
+                .map(str::to_owned)
+                .or_else(|| id.as_u64().map(|id| id.to_string()));
+            if let Some(id) = id
+                && id.bytes().all(|byte| byte.is_ascii_digit())
+                && id.parse::<std::num::NonZeroU64>().is_ok()
+            {
+                observe(
+                    wallpaperengine_protocol::WorkshopId::new(id)
+                        .expect("bounded project metadata"),
+                );
+            }
+        }
         let dependency = project
             .dependency()
             .map_err(parse_error)?
@@ -144,11 +170,13 @@ mod tests {
         )
         .unwrap();
         let discovery = SteamDiscovery::new(&home, home.join("lwe")).unwrap();
-        let result = resolve(
+        let mut identity = None;
+        let result = resolve_observed(
             &preset,
             Some(&discovery),
             &Budget::default(),
             &AtomicBool::new(false),
+            &mut |id| identity = Some(id),
         )
         .unwrap();
         assert_eq!(result.root, original.canonicalize().unwrap());
@@ -156,6 +184,7 @@ mod tests {
         assert_eq!(result.metadata.title, "Preset");
         assert_eq!(result.metadata.file, "scene.json");
         assert_eq!(result.metadata.workshop_id.as_deref(), Some("200"));
+        assert_eq!(identity.unwrap().as_str(), "200");
         assert_eq!(
             result.document["general"]["properties"]["enabled"]["value"],
             true
