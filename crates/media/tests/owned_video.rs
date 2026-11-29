@@ -6,7 +6,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use wallpaperengine_media::{AudioOutput, MemoryAsset, PreparedVideo, StopReceipt, VideoPreparer};
+use wallpaperengine_media::{AudioOutput, PreparedVideo, StopReceipt, VideoAsset, VideoPreparer};
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
@@ -68,7 +68,7 @@ unsafe extern "system" fn link_program(program: u32) {
 
 fn prepare(pool: &VideoPreparer, bytes: Arc<[u8]>) -> PreparedVideo {
     let mut job = pool
-        .start(MemoryAsset::new(bytes), 1.0, true, AudioOutput::Null)
+        .start(VideoAsset::new(bytes), 1.0, true, AudioOutput::Null)
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {

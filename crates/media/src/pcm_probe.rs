@@ -96,7 +96,7 @@ fn private_pcm_linear_fade_preserves_volume_and_mute() {
     for (volume, frequency) in [(1., 400), (0.5, 800), (15. / 128., 1200)] {
         let bytes = fs::read(root.join(format!("tone-{frequency}.wav"))).unwrap();
         let mut session = VideoSession::base(
-            MemoryAsset::new(Arc::from(bytes)),
+            VideoAsset::new(Arc::from(bytes)),
             volume,
             false,
             AudioOutput::System,

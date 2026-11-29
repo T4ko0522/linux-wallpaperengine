@@ -1,7 +1,9 @@
 use libmpv2::Mpv;
 use std::{
     ffi::c_char,
-    io::{ErrorKind, Read},
+    fs::File,
+    io::{self, ErrorKind, Read},
+    os::unix::fs::FileExt,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -17,14 +19,14 @@ pub struct StreamStats {
     pub closes: AtomicUsize,
 }
 #[derive(Clone)]
-pub struct MemoryAsset {
-    bytes: Encoded,
+pub struct VideoAsset {
+    source: Encoded,
     stats: Arc<StreamStats>,
 }
 
-impl std::fmt::Debug for MemoryAsset {
+impl std::fmt::Debug for VideoAsset {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MemoryAsset")
+        f.debug_struct("VideoAsset")
             .field("encoded_bytes", &self.encoded_bytes())
             .finish_non_exhaustive()
     }
@@ -34,6 +36,7 @@ impl std::fmt::Debug for MemoryAsset {
 enum Encoded {
     Comparison(Arc<[u8]>),
     Accounted(Arc<AccountedBytes>),
+    File(Arc<FileAsset>),
 }
 
 struct AccountedBytes {
@@ -41,13 +44,35 @@ struct AccountedBytes {
     _reservation: Reservation,
 }
 
-impl MemoryAsset {
+struct FileAsset {
+    file: File,
+    len: usize,
+}
+
+impl VideoAsset {
     /// Unaccounted bytes for explicit stock comparison only.
     pub fn new(bytes: Arc<[u8]>) -> Self {
         Self {
-            bytes: Encoded::Comparison(bytes),
+            source: Encoded::Comparison(bytes),
             stats: Arc::default(),
         }
+    }
+
+    /// Stream a caller-validated file by descriptor. Each mpv stream has its
+    /// own cursor and reads directly into mpv's buffer.
+    pub fn from_file(file: File) -> io::Result<Self> {
+        let metadata = file.metadata()?;
+        let len = usize::try_from(metadata.len()).map_err(io::Error::other)?;
+        if !metadata.is_file() || i64::try_from(len).is_err() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                "video asset must be a regular file with a representable length",
+            ));
+        }
+        Ok(Self {
+            source: Encoded::File(Arc::new(FileAsset { file, len })),
+            stats: Arc::default(),
+        })
     }
 
     /// Read exactly the expected file length. Reserve before allocating and
@@ -94,7 +119,7 @@ impl MemoryAsset {
             .resize(bytes.capacity())
             .map_err(|error| error.to_string())?;
         Ok(Self {
-            bytes: Encoded::Accounted(Arc::new(AccountedBytes {
+            source: Encoded::Accounted(Arc::new(AccountedBytes {
                 bytes,
                 _reservation: reservation,
             })),
@@ -102,29 +127,27 @@ impl MemoryAsset {
         })
     }
 
-    pub fn is_accounted(&self) -> bool {
-        matches!(self.bytes, Encoded::Accounted(_))
+    pub(crate) fn is_comparison(&self) -> bool {
+        matches!(self.source, Encoded::Comparison(_))
     }
 
-    fn as_bytes(&self) -> &[u8] {
-        match &self.bytes {
-            Encoded::Comparison(bytes) => bytes,
-            Encoded::Accounted(asset) => &asset.bytes,
-        }
-    }
     pub fn stats(&self) -> Arc<StreamStats> {
         self.stats.clone()
     }
-    /// Tracked encoded buffer only, not decoder RSS or GPU allocation.
+    /// Length of the encoded stream in bytes.
     pub fn encoded_bytes(&self) -> usize {
-        self.as_bytes().len()
+        match &self.source {
+            Encoded::Comparison(bytes) => bytes.len(),
+            Encoded::Accounted(asset) => asset.bytes.len(),
+            Encoded::File(asset) => asset.len,
+        }
     }
 }
 pub(crate) struct Cursor {
-    asset: MemoryAsset,
+    asset: VideoAsset,
     offset: usize,
 }
-fn open(asset: &mut MemoryAsset, _: &str) -> Cursor {
+fn open(asset: &mut VideoAsset, _: &str) -> Cursor {
     asset.stats.opens.fetch_add(1, Ordering::Relaxed);
     Cursor {
         asset: asset.clone(),
@@ -136,14 +159,32 @@ fn read(cursor: &mut Cursor, output: &mut [c_char]) -> i64 {
     let n = output
         .len()
         .min(cursor.asset.encoded_bytes().saturating_sub(cursor.offset));
-    for (out, input) in output
-        .iter_mut()
-        .zip(&cursor.asset.as_bytes()[cursor.offset..cursor.offset + n])
-    {
-        *out = *input as c_char;
+    if n == 0 {
+        return 0;
     }
-    cursor.offset += n;
-    n as i64
+    // SAFETY: c_char and u8 are byte-sized with the same alignment, and
+    // all byte patterns are valid. This retains output's exclusive borrow.
+    let output = unsafe { std::slice::from_raw_parts_mut(output.as_mut_ptr().cast::<u8>(), n) };
+    let read = match &cursor.asset.source {
+        Encoded::Comparison(bytes) => {
+            output.copy_from_slice(&bytes[cursor.offset..cursor.offset + n]);
+            n
+        }
+        Encoded::Accounted(asset) => {
+            output.copy_from_slice(&asset.bytes[cursor.offset..cursor.offset + n]);
+            n
+        }
+        Encoded::File(asset) => loop {
+            match asset.file.read_at(output, cursor.offset as u64) {
+                Ok(0) => return -1, // The file was truncated below its advertised size.
+                Ok(read) => break read,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                Err(_) => return -1,
+            }
+        },
+    };
+    cursor.offset += read;
+    read as i64
 }
 fn seek(cursor: &mut Cursor, offset: i64) -> i64 {
     cursor.asset.stats.seeks.fetch_add(1, Ordering::Relaxed);
@@ -163,7 +204,7 @@ fn size(cursor: &mut Cursor) -> i64 {
 fn close(cursor: Box<Cursor>) {
     cursor.asset.stats.closes.fetch_add(1, Ordering::Relaxed);
 }
-pub(crate) unsafe fn register(mpv: &mut Mpv, asset: MemoryAsset) -> Result<(), String> {
+pub(crate) unsafe fn register(mpv: &mut Mpv, asset: VideoAsset) -> Result<(), String> {
     unsafe {
         mpv.register_owned_protocol("asset", asset, open, close, read, Some(seek), Some(size))
     }
@@ -174,6 +215,45 @@ pub(crate) unsafe fn register(mpv: &mut Mpv, asset: MemoryAsset) -> Result<(), S
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn file_streams_have_independent_seek_positions() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        let mut asset = VideoAsset::from_file(File::open(path).unwrap()).unwrap();
+        let expected = include_bytes!("../Cargo.toml");
+        let mut first = open(&mut asset, "asset://video");
+        let mut second = open(&mut asset, "asset://video");
+        let mut buffer = [0; 2];
+
+        assert_eq!(
+            seek(&mut first, expected.len() as i64 - 1),
+            size(&mut first) - 1
+        );
+        assert_eq!(read(&mut first, &mut buffer), 1);
+        assert_eq!(buffer[0] as u8, expected[expected.len() - 1]);
+        assert_eq!(read(&mut first, &mut buffer), 0);
+        assert_eq!(read(&mut second, &mut buffer), 2);
+        assert_eq!(buffer.map(|byte| byte as u8), expected[..2]);
+    }
+
+    #[test]
+    fn a_truncated_file_returns_a_read_error_before_the_original_eof() {
+        let path =
+            std::env::temp_dir().join(format!("lwe-video-truncation-{}", std::process::id()));
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .unwrap();
+        std::fs::remove_file(path).unwrap();
+        file.set_len(2).unwrap();
+        let mut asset = VideoAsset::from_file(file.try_clone().unwrap()).unwrap();
+        let mut cursor = open(&mut asset, "asset://video");
+        assert_eq!(seek(&mut cursor, 1), 1);
+        file.set_len(1).unwrap();
+        assert_eq!(read(&mut cursor, &mut [0]), -1);
+    }
 
     #[test]
     fn accounted_read_reserves_before_reading_and_charges_the_last_clone() {
@@ -191,7 +271,7 @@ mod tests {
             }
         }
         let budget = Budget::new(8).unwrap();
-        let asset = MemoryAsset::read_accounted(
+        let asset = VideoAsset::read_accounted(
             Probe {
                 budget: budget.clone(),
                 bytes: b"1234",
@@ -200,7 +280,7 @@ mod tests {
             &budget,
         )
         .unwrap();
-        assert!(asset.is_accounted());
+        assert!(!asset.is_comparison());
         let clone = asset.clone();
         drop(asset);
         assert_eq!(budget.used(), 4);
@@ -216,10 +296,10 @@ mod tests {
             }
         }
         let budget = Budget::new(4).unwrap();
-        assert!(MemoryAsset::read_accounted(MustNotRead, 5, &budget).is_err());
-        assert!(MemoryAsset::read_accounted(&b"x"[..], 2, &budget).is_err());
-        assert!(MemoryAsset::read_accounted(&b"xyz"[..], 2, &budget).is_err());
-        assert!(MemoryAsset::from_reserved_bytes(vec![0; 4], budget.reserve(2).unwrap()).is_err());
+        assert!(VideoAsset::read_accounted(MustNotRead, 5, &budget).is_err());
+        assert!(VideoAsset::read_accounted(&b"x"[..], 2, &budget).is_err());
+        assert!(VideoAsset::read_accounted(&b"xyz"[..], 2, &budget).is_err());
+        assert!(VideoAsset::from_reserved_bytes(vec![0; 4], budget.reserve(2).unwrap()).is_err());
         assert_eq!(budget.used(), 0);
     }
     #[derive(Clone, Copy, PartialEq)]

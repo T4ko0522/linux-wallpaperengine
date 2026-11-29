@@ -1,5 +1,5 @@
 use crate::{
-    AudioOutput, MemoryAsset, PreparedVideo, Result, StopReceipt, VideoCoreTarget, VideoDecoder,
+    AudioOutput, PreparedVideo, Result, StopReceipt, VideoAsset, VideoCoreTarget, VideoDecoder,
     VideoWake, prepare_core, prepare_core_with_wakeup, unit,
 };
 use std::{
@@ -42,7 +42,7 @@ impl VideoPreparer {
     }
     pub fn start(
         &self,
-        asset: MemoryAsset,
+        asset: VideoAsset,
         volume: f64,
         muted: bool,
         audio: AudioOutput,
@@ -56,7 +56,7 @@ impl VideoPreparer {
     /// renderer updates. Preparation and shutdown still require polling.
     pub fn start_with_wakeup(
         &self,
-        asset: MemoryAsset,
+        asset: VideoAsset,
         volume: f64,
         muted: bool,
         audio: AudioOutput,
@@ -275,7 +275,7 @@ mod tests {
             .start_job(move |permit| {
                 wait.recv().unwrap();
                 prepare_core(
-                    MemoryAsset::new(bytes),
+                    VideoAsset::new(bytes),
                     1.0,
                     false,
                     AudioOutput::Null,
@@ -291,7 +291,7 @@ mod tests {
             assert!(weak.upgrade().is_some());
             assert!(
                 pool.start(
-                    MemoryAsset::new(Arc::from([])),
+                    VideoAsset::new(Arc::from([])),
                     1.0,
                     false,
                     AudioOutput::Null
@@ -319,7 +319,7 @@ mod tests {
             .start_job(move |permit| {
                 wait.recv().unwrap();
                 prepare_core(
-                    MemoryAsset::new(bytes),
+                    VideoAsset::new(bytes),
                     1.0,
                     false,
                     AudioOutput::Null,

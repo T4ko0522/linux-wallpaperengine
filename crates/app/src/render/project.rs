@@ -15,7 +15,7 @@ use std::{
     },
     thread::{self, JoinHandle},
 };
-use wallpaperengine_media::MemoryAsset;
+use wallpaperengine_media::VideoAsset;
 use wallpaperengine_protocol::{Property, PropertyValue, RawProperty};
 use wallpaperengine_scene::{
     Budget, Reservation,
@@ -123,7 +123,7 @@ pub enum LoadedKind {
         properties: Vec<RawProperty>,
         supports_audio_processing: bool,
     },
-    Video(MemoryAsset),
+    Video(VideoAsset),
     Web {
         /// URL path relative to the host's wallpaper root, with reserved bytes escaped.
         entry: String,
@@ -435,14 +435,14 @@ impl ClassifiedProject {
             ClassifiedKind::Video(name) => {
                 let reads = ReadBudget::new(u64::MAX, cancel);
                 let assets = DirectoryAssets::open(&self.root, LIMITS).map_err(project_error)?;
-                let file = assets.open_asset(&name, &reads).map_err(|error| {
-                    let error = project_error(error);
-                    let name = String::from_utf8_lossy(name.as_bytes());
-                    io::Error::new(error.kind(), format!("Video asset {name:?}: {error}"))
-                })?;
-                let len = usize::try_from(file.metadata()?.len()).map_err(io::Error::other)?;
-                let asset =
-                    MemoryAsset::read_accounted(file, len, budget).map_err(io::Error::other)?;
+                let asset = assets
+                    .open_asset(&name, &reads)
+                    .map_err(project_error)
+                    .and_then(VideoAsset::from_file)
+                    .map_err(|error| {
+                        let name = String::from_utf8_lossy(name.as_bytes());
+                        io::Error::new(error.kind(), format!("Video asset {name:?}: {error}"))
+                    })?;
                 reads.checkpoint(0).map_err(project_error)?;
                 LoadedKind::Video(asset)
             }

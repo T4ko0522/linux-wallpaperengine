@@ -12,7 +12,7 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use wallpaperengine_media::{AudioOutput, MemoryAsset, State, VideoDecoder, VideoPreparer};
+use wallpaperengine_media::{AudioOutput, State, VideoAsset, VideoDecoder, VideoPreparer};
 use wallpaperengine_platform::{
     Result,
     wayland::{OutputKey, WaylandHost},
@@ -67,7 +67,7 @@ fn owned_video_wayland() -> Result<()> {
         println!("{}", host.graphics_info(keys[0])?);
         let input = std::fs::File::open(&path)?;
         let length = usize::try_from(input.metadata()?.len())?;
-        let asset = MemoryAsset::read_accounted(input, length, &cpu)?;
+        let asset = VideoAsset::read_accounted(input, length, &cpu)?;
         let stats = asset.stats();
         let mut preparation = pool.start_with_wakeup(
             asset,

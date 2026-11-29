@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 use wallpaperengine_media::{
-    AudioOutput, MemoryAsset, PreparedVideo, State, StopReceipt, VideoPreparer, VideoSession,
+    AudioOutput, PreparedVideo, State, StopReceipt, VideoAsset, VideoPreparer, VideoSession,
 };
 use wallpaperengine_platform::{Extent, GlResolver, X11Output};
 unsafe fn address(data: *const c_void, name: &str) -> *mut c_void {
@@ -26,7 +26,7 @@ fn volume(video: &mut VideoSession<'_>) -> Result<f64, String> {
         std::thread::sleep(Duration::from_millis(2));
     }
 }
-fn prepare(pool: &VideoPreparer, asset: MemoryAsset, volume: f64) -> Result<PreparedVideo, String> {
+fn prepare(pool: &VideoPreparer, asset: VideoAsset, volume: f64) -> Result<PreparedVideo, String> {
     let mut job = pool.start(asset, volume, false, AudioOutput::Null)?;
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -56,7 +56,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         .ok_or("provide generated red video fixture")?;
     let bytes: Arc<[u8]> = std::fs::read(path)?.into();
     let weak = Arc::downgrade(&bytes);
-    let asset = MemoryAsset::new(bytes);
+    let asset = VideoAsset::new(bytes);
     let stats = asset.stats();
     let mut output = X11Output::open_smoke_window(Extent::new(96, 64)?)?;
     println!("{}", output.graphics_info()?);
@@ -67,7 +67,7 @@ fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     unsafe fn no_address(_: *const c_void, _: &str) -> *mut c_void {
         std::ptr::null_mut()
     }
-    let bad_prepared = prepare(&pool, MemoryAsset::new(bad_bytes), 1.0)?;
+    let bad_prepared = prepare(&pool, VideoAsset::new(bad_bytes), 1.0)?;
     let Err(failure) = (unsafe { bad_prepared.attach(&resolver, no_address) }) else {
         panic!("mpv accepted a loader that resolved no GL functions");
     };

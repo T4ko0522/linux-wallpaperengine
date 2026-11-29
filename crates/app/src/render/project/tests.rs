@@ -65,10 +65,13 @@ fn video_project_requires_the_declared_media_file() {
 }
 
 #[test]
-fn video_project_holds_the_encoded_media_budget_until_drop() {
+fn video_project_can_open_media_larger_than_the_cpu_budget() {
     let fixture = Fixture::new("video", "movie.mp4");
-    let bytes = vec![1; 2 * MAX_DOCUMENT_BYTES as usize];
-    fs::write(fixture.0.join("movie.mp4"), &bytes).unwrap();
+    let size = PARSE_RESERVATION as u64 + 1;
+    fs::File::create(fixture.0.join("movie.mp4"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
     let budget = Budget::new(PARSE_RESERVATION).unwrap();
     let mut service = ProjectPreparer::new(budget.clone());
     let mut ticket = fixture.submit(&mut service).unwrap();
@@ -76,8 +79,8 @@ fn video_project_holds_the_encoded_media_budget_until_drop() {
     let LoadedKind::Video(asset) = project.kind else {
         panic!("expected Video project");
     };
-    assert_eq!(asset.encoded_bytes(), bytes.len());
-    assert_eq!(budget.used(), bytes.len());
+    assert_eq!(asset.encoded_bytes() as u64, size);
+    assert_eq!(budget.used(), 0);
     drop(asset);
     assert_eq!(budget.used(), 0);
 }

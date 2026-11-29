@@ -26,7 +26,7 @@ use std::{
     thread::JoinHandle,
     time::Duration,
 };
-pub use stream::{MemoryAsset, StreamStats};
+pub use stream::{StreamStats, VideoAsset};
 
 pub type Result<T> = std::result::Result<T, String>;
 // Diagnostics must not turn a recoverable media error into an owner panic.
@@ -137,7 +137,7 @@ pub struct PreparedVideo {
     cleanup: StopReceipt,
     mix: AudioMix,
     notifications: VideoNotifications,
-    accounted: bool,
+    production_asset: bool,
 }
 
 /// A CPU-only shutdown acknowledgment, independent of the GL context.
@@ -198,7 +198,7 @@ struct VideoCoreTarget<'a> {
 }
 
 fn prepare_core(
-    asset: MemoryAsset,
+    asset: VideoAsset,
     volume: f64,
     muted: bool,
     audio: AudioOutput,
@@ -220,7 +220,7 @@ fn prepare_core(
 }
 
 fn prepare_core_with_wakeup(
-    asset: MemoryAsset,
+    asset: VideoAsset,
     volume: f64,
     muted: bool,
     audio: AudioOutput,
@@ -258,7 +258,7 @@ fn prepare_core_with_wakeup(
         if matches!(audio, AudioOutput::Null) {
             init.set_option("ao", "null")?;
         }
-        if asset.is_accounted() {
+        if !asset.is_comparison() {
             init.set_option("keepaspect", "no")?;
         }
         Ok(())
@@ -268,8 +268,8 @@ fn prepare_core_with_wakeup(
     if version != "mpv v0.41.0" {
         return Err(format!("expected fixed mpv 0.41.0, got {version}"));
     }
-    let accounted = asset.is_accounted();
-    if accounted {
+    let production = !asset.is_comparison();
+    if production {
         mpv.request_log_messages("error")
             .map_err(|error| error.to_string())?;
     }
@@ -292,7 +292,7 @@ fn prepare_core_with_wakeup(
         cleanup: StopReceipt::new(reaper),
         mix,
         notifications,
-        accounted,
+        production_asset: production,
     })
 }
 
@@ -455,9 +455,9 @@ impl PreparedVideo {
         resolve: fn(&L, &str) -> *mut c_void,
         compiler: impl VideoCompiler + 'static,
     ) -> std::result::Result<VideoSession<'static>, VideoAttachError> {
-        if !self.accounted {
+        if !self.production_asset {
             return Err(VideoAttachError {
-                error: "async video requires an accounted encoded asset".into(),
+                error: "async video requires a file-backed or budgeted encoded asset".into(),
                 cleanup: self.shutdown(),
             });
         }
@@ -554,7 +554,7 @@ impl<'host> VideoSession<'host> {
     }
     #[cfg(test)]
     fn base(
-        asset: MemoryAsset,
+        asset: VideoAsset,
         volume: f64,
         muted: bool,
         audio: AudioOutput,
@@ -1153,14 +1153,9 @@ mod tests {
     }
     #[test]
     fn render_pending_preserves_loading_and_cannot_credit_a_present() {
-        let mut session = VideoSession::base(
-            MemoryAsset::new(wav()),
-            1.0,
-            true,
-            AudioOutput::Null,
-            "null",
-        )
-        .unwrap();
+        let mut session =
+            VideoSession::base(VideoAsset::new(wav()), 1.0, true, AudioOutput::Null, "null")
+                .unwrap();
         // Advance the renderer's reported state without a fresh native wake.
         session.loaded = true;
         session.notifications.pending = Arc::new(AtomicBool::new(false));
@@ -1203,7 +1198,7 @@ mod tests {
             }
         }
         let prepared = prepare_core(
-            MemoryAsset::new(wav()),
+            VideoAsset::new(wav()),
             1.0,
             true,
             AudioOutput::Null,
@@ -1221,7 +1216,11 @@ mod tests {
         }) else {
             panic!("product attach accepted unaccounted bytes");
         };
-        assert!(error.error.contains("accounted encoded asset"));
+        assert!(
+            error
+                .error
+                .contains("file-backed or budgeted encoded asset")
+        );
         wait_receipt(error.cleanup);
     }
     #[test]
@@ -1234,7 +1233,7 @@ mod tests {
         });
         let encoded = wav();
         let budget = Budget::new(encoded.len()).unwrap();
-        let asset = MemoryAsset::read_accounted(&encoded[..], encoded.len(), &budget).unwrap();
+        let asset = VideoAsset::read_accounted(&encoded[..], encoded.len(), &budget).unwrap();
         let stats = asset.stats();
         let prepared = prepare_core_with_wakeup(
             asset,
@@ -1336,7 +1335,7 @@ mod tests {
             .start_job(move |permit| {
                 wait.recv().unwrap();
                 prepare_core(
-                    MemoryAsset::new(wav()),
+                    VideoAsset::new(wav()),
                     1.0,
                     false,
                     AudioOutput::Null,
@@ -1373,7 +1372,7 @@ mod tests {
             .start_job(move |permit| {
                 wait.recv().unwrap();
                 prepare_core(
-                    MemoryAsset::new(wav()),
+                    VideoAsset::new(wav()),
                     1.0,
                     false,
                     AudioOutput::Null,
@@ -1424,12 +1423,7 @@ mod tests {
         let bytes = std::fs::read(std::env::var("LWE_MEDIA_FIXTURE").unwrap()).unwrap();
         let pool = VideoPreparer::new(std::num::NonZeroUsize::new(1).unwrap());
         let mut job = pool
-            .start(
-                MemoryAsset::new(bytes.into()),
-                1.0,
-                false,
-                AudioOutput::Null,
-            )
+            .start(VideoAsset::new(bytes.into()), 1.0, false, AudioOutput::Null)
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(5);
         let prepared = loop {
@@ -1515,7 +1509,7 @@ mod tests {
     #[test]
     fn shutdown_panic_never_becomes_success_on_later_polls() {
         let mut session = VideoSession::base(
-            MemoryAsset::new(wav()),
+            VideoAsset::new(wav()),
             1.0,
             false,
             AudioOutput::Null,
@@ -1542,7 +1536,7 @@ mod tests {
     #[test]
     fn event_loss_fails_and_leaves_release_under_host_control() {
         let mut session = VideoSession::base(
-            MemoryAsset::new(wav()),
+            VideoAsset::new(wav()),
             1.0,
             false,
             AudioOutput::Null,
@@ -1579,7 +1573,7 @@ mod tests {
     #[test]
     fn actual_mpv_limits_pulse_output_queue_for_session_gain_changes() {
         let session = VideoSession::base(
-            MemoryAsset::new(wav()),
+            VideoAsset::new(wav()),
             1.0,
             false,
             AudioOutput::Null,
@@ -1609,7 +1603,7 @@ mod tests {
     fn actual_mpv_stream_is_silent_prepared_and_closed_before_stop_returns() {
         let bytes = wav();
         let weak = Arc::downgrade(&bytes);
-        let asset = MemoryAsset::new(bytes);
+        let asset = VideoAsset::new(bytes);
         let stats = asset.stats();
         let mut session = VideoSession::base(asset, 0.8, false, AudioOutput::Null, "null").unwrap();
         assert_eq!(volume(&mut session), 0.0);
@@ -1691,7 +1685,7 @@ mod tests {
         let bytes: Arc<[u8]> = b"invalid media".to_vec().into();
         let weak = Arc::downgrade(&bytes);
         let mut session = VideoSession::base(
-            MemoryAsset::new(bytes),
+            VideoAsset::new(bytes),
             1.0,
             false,
             AudioOutput::Null,
