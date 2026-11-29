@@ -25,6 +25,7 @@ pub enum Error {
     Budget(BudgetError),
     InvalidMetadata,
     Native(String),
+    WorkerStart(String),
     WorkerPanic,
 }
 impl From<BudgetError> for Error {
@@ -34,7 +35,10 @@ impl From<BudgetError> for Error {
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{self:?}")
+        match self {
+            Self::WorkerStart(reason) => write!(f, "could not start Scene CPU worker: {reason}"),
+            _ => write!(f, "{self:?}"),
+        }
     }
 }
 impl std::error::Error for Error {}

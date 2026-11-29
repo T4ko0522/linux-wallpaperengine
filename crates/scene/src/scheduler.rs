@@ -478,9 +478,9 @@ impl Preparation {
                 .spawn(move || worker(core))
             {
                 Ok(handle) => result.workers.push(handle),
-                Err(_) => {
+                Err(error) => {
                     result.core.worker_count.fetch_sub(1, Ordering::AcqRel);
-                    return Err(Error::InvalidConfig);
+                    return Err(Error::WorkerStart(format!("scene-cpu-{i}: {error}")));
                 }
             }
         }
