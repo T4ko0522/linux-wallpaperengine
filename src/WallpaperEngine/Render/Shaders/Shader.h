@@ -18,10 +18,6 @@ struct PreparedShaderSources {
  */
 class Shader {
 public:
-    struct ParameterSearchResult {
-	Variables::ShaderVariable* vertex;
-	Variables::ShaderVariable* fragment;
-    };
     /**
      * Loads and preprocesses the shader pair with the pass configuration.
      *
@@ -53,13 +49,6 @@ public:
      * @return The base COMBOs supplied by the pass
      */
     [[nodiscard]] const std::map<std::string, int>& getCombos () const;
-    /**
-     * Searches for the given parameter in the two shader units and return whatever was found
-     *
-     * @param name
-     * @return
-     */
-    [[nodiscard]] ParameterSearchResult findParameter (const std::string& name) const;
 
 private:
     /**

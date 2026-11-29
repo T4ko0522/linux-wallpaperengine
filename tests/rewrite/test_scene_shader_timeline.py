@@ -70,6 +70,28 @@ void main() {
 """)
 
 
+def make_uniform_type_scene(project):
+    shutil.copytree(ASSETS, project)
+    vertex = project / "shaders/rectangle.vert"
+    vertex.write_text(vertex.read_text() + """
+#if 0
+uniform vec2 g_Tint; // {"material":"tint","default":"1 0"}
+uniform vec2 g_Accent; // {"material":"accent","default":"1 0"}
+#endif
+""")
+    (project / "shaders/rectangle.frag").write_text("""
+uniform vec4 g_Tint; // {"material":"tint","default":"1 0 0 1"}
+uniform vec4 g_Accent; // {"material":"accent","default":"0 0 1 0"}
+void main() {
+    gl_FragColor = g_Tint + g_Accent;
+}
+""")
+    material = project / "materials/rectangle.json"
+    data = json.loads(material.read_text())
+    data["passes"][0]["constantshadervalues"] = {"tint": "0 1 0 1"}
+    write_json(material, data)
+
+
 def make_script_properties_scene(project):
     shutil.copytree(ASSETS, project)
     metadata = json.loads((project / "project.json").read_text())
@@ -682,6 +704,9 @@ class SceneShaderTimelineTest(unittest.TestCase):
     def test_inactive_wider_declaration_keeps_the_active_varying_width(self):
         self.check_scene(material_children=False, varying_width="inactive")
 
+    def test_defaults_and_material_constants_use_the_linked_uniform_type(self):
+        self.check_scene(material_children=False, uniform_type=True)
+
     def test_running_image_effect_visibility_follows_scene_script(self):
         self.check_scene(material_children=False, effect_visibility="return-value")
 
@@ -720,7 +745,7 @@ class SceneShaderTimelineTest(unittest.TestCase):
 
     def check_scene(self, material_children, *, workshop_alpha=False, camera=None,
                     script_properties=False, script_order=False, puppet_clock=False,
-                    varying_width=None, effect_visibility=None,
+                    varying_width=None, uniform_type=False, effect_visibility=None,
                     system_font=False, text_utf8=False, fractional_text_scale=False):
         binary = Path(BINARY).resolve()
         outer = Path(os.environ["WAYLAND_DISPLAY"])
@@ -742,6 +767,8 @@ class SceneShaderTimelineTest(unittest.TestCase):
                 make_effect_visibility_scene(project, effect_visibility)
             elif varying_width:
                 make_varying_width_scene(project, inactive_declaration=varying_width == "inactive")
+            elif uniform_type:
+                make_uniform_type_scene(project)
             elif script_properties:
                 make_script_properties_scene(project)
             elif script_order:
@@ -947,6 +974,13 @@ class SceneShaderTimelineTest(unittest.TestCase):
                     self.assertEqual(pixels(points), swapped, "playing again does not duplicate the frame-zero event")
                 else:
                     expect_pixels(points, resting, "the effect script restores the base image")
+                daemon.terminate()
+                self.assertEqual(daemon.wait(timeout=10), 0)
+                return
+
+            if uniform_type:
+                expect_pixels(((30, 48), (80, 48)), (BACKGROUND, (0, 255, 255)),
+                              "the linked fragment uniform receives the material value and shader default")
                 daemon.terminate()
                 self.assertEqual(daemon.wait(timeout=10), 0)
                 return

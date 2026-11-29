@@ -40,6 +40,30 @@ const TextureMap DEFAULT_BINDS = {};
 const ImageEffectPassOverride DEFAULT_OVERRIDE = {};
 
 namespace {
+bool isIntegerUniform (GLenum type) {
+    return type == GL_INT || type == GL_BOOL || type == GL_SAMPLER_2D || type == GL_SAMPLER_2D_SHADOW
+	|| type == GL_INT_SAMPLER_2D || type == GL_UNSIGNED_INT_SAMPLER_2D;
+}
+
+GLenum shaderVariableType (const ShaderVariable& variable) {
+    if (variable.is<ShaderVariableFloat> ()) {
+	return GL_FLOAT;
+    }
+    if (variable.is<ShaderVariableInteger> ()) {
+	return GL_INT;
+    }
+    if (variable.is<ShaderVariableVector2> ()) {
+	return GL_FLOAT_VEC2;
+    }
+    if (variable.is<ShaderVariableVector3> ()) {
+	return GL_FLOAT_VEC3;
+    }
+    if (variable.is<ShaderVariableVector4> ()) {
+	return GL_FLOAT_VEC4;
+    }
+    return GL_NONE;
+}
+
 std::string textureSizeLabel (const std::shared_ptr<const TextureProvider>& texture) {
     if (texture == nullptr) {
 	return "<null>";
@@ -494,9 +518,7 @@ void CPass::finishSetup () {
 		components = 16;
 		break;
 	}
-	const bool integerBinding = type == Integer
-	    && (actualType == GL_BOOL || actualType == GL_SAMPLER_2D || actualType == GL_SAMPLER_2D_SHADOW
-		|| actualType == GL_INT_SAMPLER_2D || actualType == GL_UNSIGNED_INT_SAMPLER_2D);
+	const bool integerBinding = type == Integer && isIntegerUniform (actualType);
 	if ((!integerBinding && static_cast<GLenum> (actualType) != expectedType) || activeCount < 1) {
 	    throw std::runtime_error ("prepared program uniform is incompatible with renderer binding: " + name);
 	}
@@ -1118,69 +1140,66 @@ template <typename T> void CPass::addUniform (const std::string& name, UniformTy
 }
 
 void CPass::setupShaderVariables () {
-    for (const auto& cur : this->m_shader->getVertex ().getParameters ()) {
-	if (!this->m_uniforms.contains (cur->getName ())) {
-	    this->addUniform (cur.get ());
+    // The source metadata can include declarations from disabled COMBO branches.
+    // Use the linked type before choosing defaults or applying material values.
+    std::vector<const ShaderVariable*> activeParameters;
+    for (const auto* unit : { &m_shader->getVertex (), &m_shader->getFragment () }) {
+	for (const auto& variable : unit->getParameters ()) {
+	    const auto& name = variable->getName ();
+	    const char* uniformName = name.c_str ();
+	    GLuint index = GL_INVALID_INDEX;
+	    glGetUniformIndices (m_programID, 1, &uniformName, &index);
+	    if (index == GL_INVALID_INDEX) {
+		continue;
+	    }
+	    GLint linkedType = GL_NONE;
+	    glGetActiveUniformsiv (m_programID, 1, &index, GL_UNIFORM_TYPE, &linkedType);
+	    const auto declaredType = shaderVariableType (*variable);
+	    if (declaredType != static_cast<GLenum> (linkedType)
+		&& !(declaredType == GL_INT && isIntegerUniform (linkedType))) {
+		continue;
+	    }
+	    activeParameters.push_back (variable.get ());
+	    if (!m_uniforms.contains (name)) {
+		addUniform (variable.get (), variable.get ());
+	    }
 	}
     }
 
-    for (const auto& cur : this->m_shader->getFragment ().getParameters ()) {
-	if (!this->m_uniforms.contains (cur->getName ())) {
-	    this->addUniform (cur.get ());
+    for (const auto* constants : { &m_pass.constants, &m_override.constants }) {
+	for (const auto& [name, value] : *constants) {
+	    const auto match = std::ranges::find (activeParameters, name, &ShaderVariable::getIdentifierName);
+	    if (match == activeParameters.end ()) {
+		continue;
+	    }
+	    const auto* variable = *match;
+	    addUniform (variable, value->value.get ());
+	    if (!m_timelinePass.empty ()) {
+		m_timelineUniforms.insert_or_assign (variable->getName (), name);
+	    }
 	}
     }
-
-    // apply material pass constants (e.g. constantshadervalues from the material JSON)
-    for (const auto& [name, value] : this->m_pass.constants) {
-	const auto [vertex, fragment] = this->m_shader->findParameter (name);
-
-	if (vertex == nullptr && fragment == nullptr) {
-	    continue;
-	}
-
-	ShaderVariable* var = vertex == nullptr ? fragment : vertex;
-	this->addUniform (var, value->value.get ());
-	if (!m_timelinePass.empty ()) {
-	    m_timelineUniforms.insert_or_assign (var->getName (), name);
-	}
-    }
-
-    // apply override constants (highest priority, overrides both defaults and pass constants)
-    for (const auto& [name, value] : this->m_override.constants) {
-	const auto [vertex, fragment] = this->m_shader->findParameter (name);
-
-	if (vertex == nullptr && fragment == nullptr) {
-	    continue;
-	}
-
-	ShaderVariable* var = vertex == nullptr ? fragment : vertex;
-	this->addUniform (var, value->value.get ());
-	if (!m_timelinePass.empty ()) {
-	    m_timelineUniforms.insert_or_assign (var->getName (), name);
-	}
-    }
-}
-
-// define some basic methods for the template
-void CPass::addUniform (ShaderVariable* value) {
-    // no need to re-implement this, call the version that takes a CDynamicValue as second parameter
-    // and that handles casting and everything
-    this->addUniform (value, value);
 }
 
 void CPass::addUniform (const ShaderVariable* value, const DynamicValue* setting) {
-    if (value->is<ShaderVariableFloat> ()) {
-	this->addUniform (value->getName (), &setting->getFloat ());
-    } else if (value->is<ShaderVariableInteger> ()) {
-	this->addUniform (value->getName (), &setting->getInt ());
-    } else if (value->is<ShaderVariableVector2> ()) {
-	this->addUniform (value->getName (), &setting->getVec2 ());
-    } else if (value->is<ShaderVariableVector3> ()) {
-	this->addUniform (value->getName (), &setting->getVec3 ());
-    } else if (value->is<ShaderVariableVector4> ()) {
-	this->addUniform (value->getName (), &setting->getVec4 ());
-    } else {
-	sLog.error ("Cannot convert setting dynamic value  to ", value->getName (), ". Using default value");
+    switch (shaderVariableType (*value)) {
+	case GL_FLOAT:
+	    this->addUniform (value->getName (), &setting->getFloat ());
+	    break;
+	case GL_INT:
+	    this->addUniform (value->getName (), &setting->getInt ());
+	    break;
+	case GL_FLOAT_VEC2:
+	    this->addUniform (value->getName (), &setting->getVec2 ());
+	    break;
+	case GL_FLOAT_VEC3:
+	    this->addUniform (value->getName (), &setting->getVec3 ());
+	    break;
+	case GL_FLOAT_VEC4:
+	    this->addUniform (value->getName (), &setting->getVec4 ());
+	    break;
+	default:
+	    sLog.error ("Cannot convert setting dynamic value  to ", value->getName (), ". Using default value");
     }
 }
 

@@ -32,27 +32,4 @@ const ShaderUnit& Shader::getFragment () const { return this->m_fragment; }
 
 const std::map<std::string, int>& Shader::getCombos () const { return this->m_combos; }
 
-Shader::ParameterSearchResult Shader::findParameter (const std::string& name) const {
-    Variables::ShaderVariable* vertex = nullptr;
-    Variables::ShaderVariable* fragment = nullptr;
-
-    for (const auto& cur : this->m_vertex.getParameters ()) {
-	if (cur->getIdentifierName () == name) {
-	    vertex = cur.get ();
-	    break;
-	}
-    }
-
-    for (const auto& cur : this->m_fragment.getParameters ()) {
-	if (cur->getIdentifierName () == name) {
-	    fragment = cur.get ();
-	    break;
-	}
-    }
-
-    return {
-	.vertex = vertex,
-	.fragment = fragment,
-    };
-}
 } // namespace WallpaperEngine::Render::Shaders
