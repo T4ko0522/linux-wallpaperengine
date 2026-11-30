@@ -493,3 +493,35 @@ fn transform_projection_matches_native_and_visibility_inherits_from_ancestors() 
         }
     }
 }
+
+#[test]
+fn model_transforms_preserve_parent_nonuniform_scale_and_three_axis_rotation() {
+    let scene = parse(json!([
+        {"id": 1, "name": "model", "parent": 2},
+        {"id": 2, "name": "group"}
+    ]));
+    let cancel = AtomicBool::new(false);
+    let hierarchy = SceneHierarchy::compile(&scene, bounds(2, 1), &cancel).unwrap();
+    let locals = [
+        LocalObjectSnapshot {
+            origin: Vec3::X,
+            scale: Vec3::ONE,
+            angles: Vec3::new(std::f32::consts::FRAC_PI_2, 0.0, 0.0),
+            visible: true,
+        },
+        LocalObjectSnapshot {
+            origin: Vec3::new(10.0, 20.0, 30.0),
+            scale: Vec3::new(2.0, 3.0, 4.0),
+            angles: Vec3::new(0.0, std::f32::consts::FRAC_PI_2, 0.0),
+            visible: true,
+        },
+    ];
+    let transforms = hierarchy
+        .evaluate_model_transforms(&locals, &cancel)
+        .unwrap();
+    let point = transforms[0].transform_point3(Vec3::Y);
+    assert!(
+        point.abs_diff_eq(Vec3::new(14.0, 20.0, 28.0), 1e-5),
+        "{point:?}"
+    );
+}

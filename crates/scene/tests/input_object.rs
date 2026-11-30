@@ -89,18 +89,41 @@ fn classification_does_not_certify_unsupported_payloads() {
 }
 
 #[test]
-fn legacy_3d_model_reports_unsupported_before_identity_fallback() {
-    let cancel = AtomicBool::new(false);
-    let mut budget = ReadBudget::new(262144, &cancel);
-    let object = RawObject::parse(
-        br#"{"model":"models/sphere.mdl","origin":"0 0 0.02"}"#,
-        limits(),
-        &mut budget,
-    )
-    .unwrap();
-    let error = object.validate(&budget).unwrap_err();
-    assert!(error.to_string().contains("legacy 3D model"), "{error}");
-    assert!(error.to_string().contains("models/sphere.mdl"), "{error}");
+fn direct_model_keeps_its_asset_reference_and_transform() {
+    let object = parse(serde_json::json!({
+        "id": 9,
+        "name": "Ring",
+        "model": "models/ring.mdl",
+        "parent": 4,
+        "origin": "0 0 0.02",
+        "angles": "30 0 0",
+        "visible": false
+    }));
+
+    assert_eq!(object.common.id, 9);
+    assert_eq!(object.kind(), ObjectKind::Image);
+    let image = object.image().unwrap();
+    assert_eq!(image.model_reference, "models/ring.mdl");
+    assert!(image.direct_mesh);
+    assert_eq!(object.common.parent, Some(4));
+    assert_eq!(
+        object.common.origin.value,
+        SettingValue::Vec3(glam::Vec3::new(0.0, 0.0, 0.02))
+    );
+    assert_eq!(object.common.visible.value, SettingValue::Bool(false));
+}
+
+#[test]
+fn direct_model_does_not_override_existing_object_kinds() {
+    let image = parse(serde_json::json!({"image":"card.json", "model":"ring.mdl"}));
+    assert_eq!(image.kind(), ObjectKind::Image);
+    assert_eq!(image.image().unwrap().model_reference, "card.json");
+    assert!(!image.image().unwrap().direct_mesh);
+
+    let sound = parse(serde_json::json!({"sound":[], "model":"ring.mdl"}));
+    assert_eq!(sound.kind(), ObjectKind::Sound);
+    let base = parse(serde_json::json!({"model":"ring.json"}));
+    assert_eq!(base.kind(), ObjectKind::Base);
 }
 #[test]
 fn common_values_keep_unbound_scripts_references_and_unknown_raw_data() {

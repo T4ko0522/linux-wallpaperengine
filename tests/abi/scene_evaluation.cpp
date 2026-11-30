@@ -244,7 +244,7 @@ class WirePacket {
 public:
     explicit WirePacket (uint16_t kind) {
 	bytes = { 'L', 'W', 'E', 'T' };
-	integer (static_cast<uint16_t> (kind == 2 ? 7 : 2));
+	integer (static_cast<uint16_t> (kind == 2 ? 8 : 3));
 	integer (kind);
 	integer (uint64_t { 0 }); // Filled once the packet is complete.
     }
@@ -292,7 +292,7 @@ Bytes assetLayout (std::span<const Eval::ObjectLayout> objects, Eval::SceneIdent
 	    object.puppet && object.puppet->cliplessPositions ? 2 : object.puppet.has_value ()
 	));
 	packet.integer (static_cast<uint8_t> (object.parent.has_value ()));
-	packet.integer (uint8_t { 0 });
+	packet.integer (static_cast<uint8_t> (object.directMesh));
 	packet.integer (static_cast<uint32_t> (object.layerAdditive.size ()));
 	packet.integer (object.puppet ? object.puppet->vertexCount : 0u);
 	packet.append (object.puppet ? object.puppet->mdlSha256 : Eval::Sha256Digest {});
@@ -332,6 +332,11 @@ Bytes outputPacket (
 	packet.integer (uint16_t { 0 });
 	packet.integer (static_cast<uint32_t> (object.positions.size ()));
 	packet.f32 (object.alpha);
+	for (size_t column = 0; column < 4; ++column) {
+	    for (size_t row = 0; row < 4; ++row) {
+		packet.f32 (object.modelTransform[column][row]);
+	    }
+	}
 	for (const auto& value : object.positions) {
 	    packet.vec (value);
 	}
@@ -1777,7 +1782,7 @@ void checkRegisteredCliplessPuppet (const fs::path& project, const GlContext& gl
     };
     const auto initialLegacyCalls = legacySkinCalls;
     expectStatus (install (scene, packet, callback));
-    require (Eval::frameEncodedSize (callback.layout) == 216, "clipless poses belong to the asset layout");
+    require (Eval::frameEncodedSize (callback.layout) == 344, "clipless poses belong to the asset layout");
     scene.update (callback.time);
     render (scene, gl, callback);
     const auto card = gl.pixel (80, 48);

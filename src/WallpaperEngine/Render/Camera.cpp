@@ -2,6 +2,7 @@
 #include <glm/glm.hpp>
 #include <glm/gtc/matrix_transform.hpp>
 #include <limits>
+#include <numeric>
 #include <optional>
 
 #include "Camera.h"
@@ -82,12 +83,18 @@ float Camera::getNearZ () const { return this->m_camera.projection.nearz->value-
 
 float Camera::getFarZ () const { return this->m_camera.projection.farz->value->getFloat (); }
 
-void Camera::setOrthogonalProjection (const float width, const float height) {
+void Camera::setOrthogonalProjection (float width, float height, bool centerDepth) {
     this->m_width = width;
     this->m_height = height;
 
     float nearz = this->m_camera.projection.nearz->value->getFloat ();
     float farz = this->m_camera.projection.farz->value->getFloat ();
+    if (centerDepth) {
+	// A scene with 3D models needs room on both sides of the canvas at Z=0.
+	const float midpoint = std::midpoint (nearz, farz);
+	nearz -= midpoint;
+	farz -= midpoint;
+    }
 
     this->m_centeredProjection
 	= glm::ortho<float> (-width / 2.0, width / 2.0, -height / 2.0, height / 2.0, nearz, farz);

@@ -70,7 +70,7 @@ fn direct_frame_encoding_writes_exactly_the_canonical_packet() {
 
 #[test]
 fn canonical_empty_layout_has_explicit_little_endian_header() {
-    let mut packet = b"LWET\x02\0\x01\0".to_vec();
+    let mut packet = b"LWET\x03\0\x01\0".to_vec();
     packet.extend(36u64.to_le_bytes());
     packet.extend(7u64.to_le_bytes());
     packet.extend(9u64.to_le_bytes());
@@ -126,7 +126,7 @@ fn registered_clipless_poses_are_absent_from_frame_packets() {
     }
     for frame in [&first, &next] {
         let packet = encode_frame(frame, evaluator.assets(), frame.key(), limits, &cancel).unwrap();
-        assert_eq!(packet.len(), 120 + 4 * 48);
+        assert_eq!(packet.len(), 120 + 4 * 112);
         let decoded = decode_frame(&packet, &layout, frame.key(), limits, &cancel).unwrap();
         for slot in [0, 3] {
             let expected = frame.objects()[slot].puppet_positions().unwrap();
@@ -224,6 +224,10 @@ impl Fixture {
                 {"id":4,"parent":2,"image":"m.json"}
             ]
         })).unwrap());
+        self.load()
+    }
+
+    fn load(&self) -> SceneAssetGraph {
         let cancel = AtomicBool::new(false);
         let mut budget = ReadBudget::new(64 << 10, &cancel);
         let input = InputLimits {
@@ -635,7 +639,7 @@ fn rejects_noncanonical_headers_lengths_layout_rows_and_output_rows() {
         (40, 7, TransportError::InvalidLayout { slot: 0 }), // kind
         (41, 3, TransportError::InvalidLayout { slot: 0 }), // invalid pose kind
         (42, 2, TransportError::InvalidLayout { slot: 0 }), // has parent
-        (43, 1, TransportError::InvalidLayout { slot: 0 }), // reserved
+        (43, 2, TransportError::InvalidLayout { slot: 0 }), // reserved
         (48, 0, TransportError::InvalidLayout { slot: 0 }), // invalid zero vertices
         (88, 2, TransportError::InvalidLayout { slot: 0 }), // authored layer flag
     ] {
@@ -685,9 +689,15 @@ fn rejects_noncanonical_headers_lengths_layout_rows_and_output_rows() {
         decode_frame(&invalid, layout, KEY, limits, &cancel).unwrap_err(),
         TransportError::InvalidObject { slot: 0 }
     );
+    let mut invalid_matrix = frame.clone();
+    invalid_matrix[132..136].copy_from_slice(&f32::NAN.to_le_bytes());
+    assert_eq!(
+        decode_frame(&invalid_matrix, layout, KEY, limits, &cancel).unwrap_err(),
+        TransportError::InvalidObject { slot: 0 }
+    );
     for z in [1.0, f32::NAN] {
         let mut invalid = frame.clone();
-        invalid[140..144].copy_from_slice(&z.to_le_bytes());
+        invalid[204..208].copy_from_slice(&z.to_le_bytes());
         assert_eq!(
             decode_frame(&invalid, layout, KEY, limits, &cancel).unwrap_err(),
             TransportError::InvalidPose { slot: 0, vertex: 0 }
@@ -988,5 +998,105 @@ fn rejects_an_older_revision_of_the_same_frame() {
             expected: newer,
             actual: KEY
         }
+    );
+}
+
+#[test]
+fn direct_model_frames_preserve_xyz_and_parent_matrix_across_transport() {
+    let fixture = Fixture::new();
+    let mut mdl = b"MDLV0023\0".to_vec();
+    mdl.extend(15u32.to_le_bytes());
+    mdl.extend(1u32.to_le_bytes());
+    mdl.extend(1u32.to_le_bytes());
+    mdl.extend(b"a.json\0");
+    mdl.extend(0u32.to_le_bytes());
+    mdl.extend([0u8; 24]);
+    mdl.extend(15u32.to_le_bytes());
+    mdl.extend(144u32.to_le_bytes());
+    for position in [[1.0f32, 2.0, 3.0], [2.0, 2.0, 3.0], [1.0, 3.0, 3.0]] {
+        for component in position {
+            mdl.extend(component.to_le_bytes());
+        }
+        mdl.extend([0u8; 36]);
+    }
+    mdl.extend(6u32.to_le_bytes());
+    for index in [0u16, 1, 2] {
+        mdl.extend(index.to_le_bytes());
+    }
+    fixture.put("ring.mdl", &mdl);
+    fixture.put(
+        "scene.json",
+        &serde_json::to_vec(&json!({
+            "camera":{"center":"0 0 0","eye":"0 0 1","up":"0 1 0"},
+            "general":{},
+            "objects":[
+                {"id": 1, "name": "Ring", "model": "ring.mdl", "parent": 2},
+                {"id": 2, "name": "Group"}
+            ]
+        }))
+        .unwrap(),
+    );
+    let graph = fixture.load();
+    let cancel = AtomicBool::new(false);
+    let evaluator =
+        SceneFrameEvaluator::compile(&graph, KEY.scene, evaluation_limits(), &cancel).unwrap();
+    let objects = [
+        FrameObjectInput {
+            local: LocalObjectSnapshot {
+                origin: Vec3::X,
+                scale: Vec3::ONE,
+                angles: Vec3::new(std::f32::consts::FRAC_PI_2, 0.0, 0.0),
+                visible: true,
+            },
+            origin_timeline_time: None,
+            script_wrote_origin: false,
+            object_tracks: Default::default(),
+            layers: &[],
+        },
+        FrameObjectInput {
+            local: LocalObjectSnapshot {
+                origin: Vec3::new(10.0, 20.0, 30.0),
+                scale: Vec3::new(2.0, 3.0, 4.0),
+                angles: Vec3::new(0.0, std::f32::consts::FRAC_PI_2, 0.0),
+                visible: true,
+            },
+            origin_timeline_time: None,
+            script_wrote_origin: false,
+            object_tracks: Default::default(),
+            layers: &[],
+        },
+    ];
+    let frame = evaluator
+        .evaluate(
+            FrameSnapshot {
+                key: KEY,
+                time: 0.0,
+                objects: &objects,
+            },
+            &cancel,
+        )
+        .unwrap();
+    assert_eq!(
+        frame.objects()[0].puppet_positions().unwrap()[0],
+        Vec3::new(1.0, 2.0, 3.0)
+    );
+    let layout_bytes = evaluator
+        .assets()
+        .encode(transport_limits(), &cancel)
+        .unwrap();
+    let layout = AssetLayout::decode(&layout_bytes, transport_limits(), &cancel).unwrap();
+    assert!(layout.objects()[0].direct_mesh);
+    let bytes = encode_frame(&frame, evaluator.assets(), KEY, transport_limits(), &cancel).unwrap();
+    let decoded = decode_frame(&bytes, &layout, KEY, transport_limits(), &cancel).unwrap();
+    let point = decoded.objects()[0]
+        .model_transform()
+        .transform_point3(Vec3::Y);
+    assert!(
+        point.abs_diff_eq(Vec3::new(14.0, 20.0, 28.0), 1e-5),
+        "{point:?}"
+    );
+    assert_eq!(
+        decoded.objects()[0].puppet_positions(),
+        frame.objects()[0].puppet_positions()
     );
 }

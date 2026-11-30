@@ -28,14 +28,14 @@ namespace WallpaperEngine::Render::Evaluation {
 namespace {
     constexpr std::array<uint8_t, 4> magic { 'L', 'W', 'E', 'T' };
     constexpr std::array<uint8_t, 4> puppetMeshMagic { 'L', 'W', 'M', 'P' };
-    constexpr uint16_t layoutVersion = 2;
+    constexpr uint16_t layoutVersion = 3;
     constexpr uint16_t layoutPacket = 1;
     constexpr uint16_t framePacket = 2;
     constexpr uint16_t inputPacket = 3;
     constexpr size_t layoutRowSize = 52;
     constexpr size_t frameOverhead = 120;
-    constexpr uint16_t frameVersion = 7;
-    constexpr size_t frameRowSize = 48;
+    constexpr uint16_t frameVersion = 8;
+    constexpr size_t frameRowSize = 112;
     constexpr size_t positionSize = 12;
     constexpr size_t inputPrefixSize = 88;
     constexpr uint16_t inputVersion = 7;
@@ -567,6 +567,7 @@ namespace {
 	std::optional<PuppetLayout> puppet;
 	std::span<const uint8_t> layers;
 	bool clipless;
+	bool directMesh;
     };
 
     [[noreturn]] void invalidLayoutRow (size_t slot) {
@@ -585,8 +586,8 @@ namespace {
 	const auto digest = reader.digest ();
 	const auto parent = reader.i32 ();
 
-	if (kind > ObjectKind::Shape || hasMdl > 2 || hasParent > 1 || reserved != 0 || (hasParent == 0 && parent != 0)
-	    || (kind != ObjectKind::Image && (layers != 0 || hasMdl != 0))
+	if (kind > ObjectKind::Shape || hasMdl > 2 || hasParent > 1 || reserved > 1 || (reserved == 1 && hasMdl == 0)
+	    || (hasParent == 0 && parent != 0) || (kind != ObjectKind::Image && (layers != 0 || hasMdl != 0))
 	    || (hasMdl == 0 && (vertices != 0 || digest != Sha256Digest {})) || (hasMdl != 0 && vertices == 0)) {
 	    invalidLayoutRow (slot);
 	}
@@ -598,6 +599,7 @@ namespace {
 	    hasMdl != 0 ? std::optional (PuppetLayout { vertices, digest, {} }) : std::nullopt,
 	    reader.take (layers),
 	    hasMdl == 2,
+	    reserved == 1,
 	};
     }
 
@@ -652,6 +654,18 @@ namespace {
 	const auto flags = reader.take (4);
 	const auto count = reader.unsignedValue<uint32_t> ();
 	const auto alpha = reader.f32 ();
+	glm::mat4 modelTransform;
+	for (size_t column = 0; column < 4; ++column) {
+	    for (size_t row = 0; row < 4; ++row) {
+		const float value = reader.f32 ();
+		if constexpr (Validate) {
+		    if (!std::isfinite (value)) {
+			throw std::runtime_error ("invalid model transform");
+		    }
+		}
+		modelTransform[column][row] = value;
+	    }
+	}
 	if constexpr (Validate) {
 	    const auto expectedCount = frameVertexCount (descriptor);
 	    if (actualSlot != slot || id != descriptor.id || flags[0] > 1
@@ -661,7 +675,7 @@ namespace {
 		throw std::runtime_error ("invalid evaluation frame object at slot " + std::to_string (slot));
 	    }
 	}
-	return { id, origin, scale, angle, flags[0] == 1, {}, alpha, {} };
+	return { id, origin, scale, angle, flags[0] == 1, {}, alpha, {}, modelTransform };
     }
 
     class Writer {
@@ -1172,7 +1186,7 @@ ImportedSceneAssets decodePuppetMeshes (
     constexpr uint16_t effectFboFit = 1 << 14;
     constexpr uint16_t effectFboExtent = 1 << 15;
     constexpr uint16_t effectFboFlags = effectFboFit | effectFboExtent;
-    if (!std::ranges::equal (name, puppetMeshMagic) || packetVersion < 1 || packetVersion > 24
+    if (!std::ranges::equal (name, puppetMeshMagic) || packetVersion < 1 || packetVersion > 25
 	|| (flags & ~(separateRenderOrderFlag | effectVisibilityClocks | effectFboFlags))
 	    > (packetVersion == 1       ? 0
 		   : packetVersion < 18 ? 0x7ff
@@ -1354,9 +1368,9 @@ ImportedSceneAssets decodePuppetMeshes (
 	    const auto materialLength = reader.unsignedValue<uint32_t> ();
 	    const auto puppetLength = reader.unsignedValue<uint32_t> ();
 	    const bool bloom = slot == objectCount && supportsBloom && row == rows - 1;
-	    if ((!bloom && slot >= objectCount) || (!models.empty () && models.back ().slot >= slot) || modelFlags > 127
-		|| (!(modelFlags & 32) && width != 0) || (!(modelFlags & 64) && height != 0) || !std::isfinite (crop.x)
-		|| !std::isfinite (crop.y)) {
+	    if ((!bloom && slot >= objectCount) || (!models.empty () && models.back ().slot >= slot)
+		|| modelFlags > (packetVersion >= 25 ? 255u : 127u) || (!(modelFlags & 32) && width != 0)
+		|| (!(modelFlags & 64) && height != 0) || !std::isfinite (crop.x) || !std::isfinite (crop.y)) {
 		throw std::runtime_error ("invalid imported Image model row");
 	    }
 	    auto filename = readName (filenameLength, true);
@@ -1375,6 +1389,9 @@ ImportedSceneAssets decodePuppetMeshes (
 		crop,
 		modelFlags,
 	    };
+	    if ((modelFlags & 128) && (bloom || model.puppet != model.filename)) {
+		throw std::runtime_error ("invalid imported direct mesh reference");
+	    }
 	    if (bloom) {
 		if (model.filename != "models/wpenginelinux.json" || model.puppet) {
 		    throw std::runtime_error ("invalid imported Bloom model");
@@ -2286,7 +2303,7 @@ AssetLayout decodeAssetLayout (std::span<const uint8_t> packet, const ExchangeLi
 	if (row.clipless) {
 	    for (uint32_t vertex = 0; vertex < row.puppet->vertexCount; ++vertex) {
 		const auto position = checked.vec3 ();
-		if (!finite (position) || position.z != 0.0f) {
+		if (!finite (position) || (!row.directMesh && position.z != 0.0f)) {
 		    invalidLayoutRow (slot);
 		}
 	    }
@@ -2299,7 +2316,7 @@ AssetLayout decodeAssetLayout (std::span<const uint8_t> packet, const ExchangeLi
     layout.m_objects.reserve (count);
     for (size_t slot = 0; slot < count; ++slot) {
 	const auto row = readLayoutRow (reader, slot);
-	ObjectLayout object { row.id, row.kind, row.parent, row.puppet, {} };
+	ObjectLayout object { row.id, row.kind, row.parent, row.puppet, {}, row.directMesh };
 	object.layerAdditive.reserve (row.layers.size ());
 	for (const auto value : row.layers) {
 	    object.layerAdditive.push_back (value == 1);
@@ -2349,7 +2366,7 @@ EvaluatedFrame decodeFrame (
 	const auto pose = checked.take (frameVertexCount (descriptor) * positionSize);
 	for (size_t offset = 0; offset < pose.size (); offset += positionSize) {
 	    const auto position = decodeVec3 (pose.data () + offset);
-	    if (!finite (position) || position.z != 0.0f) {
+	    if (!finite (position) || (!descriptor.directMesh && position.z != 0.0f)) {
 		throw std::runtime_error (
 		    "invalid evaluation pose at slot " + std::to_string (slot) + ", vertex "
 		    + std::to_string (offset / positionSize)

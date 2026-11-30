@@ -23,6 +23,7 @@ const GENERATED_BLOOM_IMAGE_VERSION: u16 = 23;
 const CAMERA_ZOOM_VERSION: u16 = 21;
 const GENERAL_ZOOM_VERSION: u16 = 22;
 const GROUP_PARALLAX_VERSION: u16 = 24;
+const DIRECT_MESH_VERSION: u16 = 25;
 const PARTICLE_SHEETS: u16 = 1;
 const PUPPET_EVENTS: u16 = 2;
 const CHILD_PARTICLE_SHEETS: u16 = 4;
@@ -104,6 +105,7 @@ pub struct MeshPacketPlan<'a> {
     camera_zoom: bool,
     general_zoom: bool,
     group_parallax: bool,
+    direct_mesh: bool,
     effect_visibility_clocks: bool,
     particle_definitions: Vec<u8>,
     image_textures: Option<&'a BTreeMap<String, Tex>>,
@@ -168,7 +170,9 @@ impl MeshPacketPlan<'_> {
         packet.extend_from_slice(b"LWMP");
         let deferred_images = self.image_textures.is_some_and(has_deferred_images);
         let sheet_formats = self.has_sheet_formats() || deferred_images;
-        let version = if self.group_parallax {
+        let version = if self.direct_mesh {
+            DIRECT_MESH_VERSION
+        } else if self.group_parallax {
             GROUP_PARALLAX_VERSION
         } else if !self.generated_bloom.is_empty() {
             GENERATED_BLOOM_IMAGE_VERSION
@@ -415,7 +419,8 @@ fn encode_model(
         | (u32::from(data.autosize) << 3)
         | (u32::from(data.nopadding) << 4)
         | (u32::from(data.width.is_some()) << 5)
-        | (u32::from(data.height.is_some()) << 6);
+        | (u32::from(data.height.is_some()) << 6)
+        | (u32::from(data.direct_mesh) << 7);
     packet.extend_from_slice(&(slot as u32).to_le_bytes());
     packet.extend_from_slice(&flags.to_le_bytes());
     packet.extend_from_slice(&data.width.unwrap_or_default().to_le_bytes());
@@ -1827,6 +1832,7 @@ fn prepare_asset_packet<'a>(
         camera_zoom: false,
         general_zoom: false,
         group_parallax: false,
+        direct_mesh: false,
         effect_visibility_clocks: false,
         particle_definitions: Vec::new(),
         image_textures: None,
@@ -1999,11 +2005,12 @@ pub fn prepare_project_asset_packet<'a>(
     }
     let mut plan = prepare_asset_packet(graph, evaluator, cancel)?;
     plan.general_zoom = graph.input().settings.general.zoom.is_some();
-    plan.group_parallax = graph
-        .input()
-        .objects
-        .iter()
-        .any(|object| object.common.group_parallax_depth.is_some());
+    plan.group_parallax = plan.direct_mesh
+        || graph
+            .input()
+            .objects
+            .iter()
+            .any(|object| object.common.group_parallax_depth.is_some());
     plan.camera_zoom = !plan.generated_bloom.is_empty()
         || plan.general_zoom
         || plan.group_parallax
@@ -2048,6 +2055,7 @@ impl<'a> MeshPacketPlan<'a> {
     fn measure_model(&mut self, model: &ResolvedModel) -> Result<(), MeshPacketError> {
         let document = model.document();
         let data = &document.input;
+        self.direct_mesh |= data.direct_mesh;
         let names = [
             document.origin.name.as_bytes().len(),
             data.material.len(),
@@ -2068,7 +2076,8 @@ impl<'a> MeshPacketPlan<'a> {
     }
 
     fn has_sheet_formats(&self) -> bool {
-        self.native_upload_formats.is_some()
+        self.direct_mesh
+            || self.native_upload_formats.is_some()
             || self.event_rows != 0
             || self.camera_zoom
             || self.graph.generated_bloom().is_some()

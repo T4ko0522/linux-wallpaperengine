@@ -186,11 +186,16 @@ CScene::CScene (
 
     this->m_parallaxDisplacement = { 0, 0 };
 
-    // TODO: CONVERSION
-    this->m_camera->setOrthogonalProjection (width, height);
+    const bool hasDirectMesh = std::ranges::any_of (scene->objects, [] (const auto& object) {
+	return object->template is<Image> () && object->template as<Image> ()->model->directMesh;
+    });
+    this->m_camera->setOrthogonalProjection (width, height, hasDirectMesh);
 
     // setup framebuffers here as they're required for the scene setup
     this->setupFramebuffers ();
+    if (hasDirectMesh) {
+	this->getFBO ()->attachDepthBuffer ();
+    }
 
     const uint32_t sceneWidth = this->m_camera->getWidth ();
     const uint32_t sceneHeight = this->m_camera->getHeight ();
@@ -499,6 +504,10 @@ void CScene::setEvaluator (Evaluation::AssetLayout layout, EvaluateFrame evaluat
 	    throw std::runtime_error ("external evaluator object roster mismatch at slot " + std::to_string (slot));
 	}
 	const auto* consumer = this->getObject (object.id);
+	const bool directMesh = object.is<Image> () && object.as<Image> ()->model->directMesh;
+	if (descriptor.directMesh != directMesh) {
+	    throw std::runtime_error ("external evaluator direct Model layout mismatch");
+	}
 	if (object.is<Image> ()) {
 	    if (!consumer || &consumer->getObject () != &object || !consumer->is<Objects::CImage> ()
 		|| !consumer->as<Objects::CImage> ()->acceptsEvaluation ()) {
@@ -658,6 +667,9 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
 
     const auto clearColor = this->getScene ().colors.clear->value->getVec3 ();
     glClearColor (clearColor.r, clearColor.g, clearColor.b, 1.0f);
+    if (this->getFBO ()->getDepthbuffer () != GL_NONE) {
+	glDepthMask (GL_TRUE);
+    }
     glClear (GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
     for (const auto& cur : this->m_objectsByRenderOrder) {

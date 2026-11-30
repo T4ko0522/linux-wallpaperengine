@@ -33,6 +33,7 @@ ModelParser::import (const ImportedImageModel& model, const Project& project, co
 	.height = model.height,
 	.puppet = model.puppet,
 	.cropoffset = model.cropoffset,
+	.directMesh = (model.flags & 128) != 0,
     });
 }
 

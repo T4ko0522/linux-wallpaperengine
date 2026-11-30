@@ -1,5 +1,5 @@
 //! Common object metadata and Image/Sound/Particle/Text input without asset loading.
-use super::project::{invalid, object, optional, parse_json, string, unsupported};
+use super::project::{invalid, object, optional, parse_json, string};
 use super::scene_settings::{integer, setting};
 use super::{InputLimits, ParseError, ReadBudget, SettingValue, UserSetting};
 use glam::{Vec2, Vec3};
@@ -95,7 +95,7 @@ impl RawObject {
     ) -> Result<ObjectInput, ParseError> {
         budget.checkpoint(0)?;
         let mut m = object(value)?;
-        let kind = if m.get("image").is_some_and(Value::is_string) {
+        let mut kind = if m.get("image").is_some_and(Value::is_string) {
             ObjectKind::Image
         } else if m.get("sound").is_some_and(Value::is_array) {
             ObjectKind::Sound
@@ -112,16 +112,14 @@ impl RawObject {
         } else {
             ObjectKind::Base
         };
-        if kind == ObjectKind::Base
-            && let Some(model) = m.get("model").and_then(Value::as_str)
-            && std::path::Path::new(model)
-                .extension()
+        let direct_mesh = kind == ObjectKind::Base
+            && m.get("model")
+                .and_then(Value::as_str)
+                .and_then(|model| std::path::Path::new(model).extension())
                 .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| extension.eq_ignore_ascii_case("mdl"))
-        {
-            return Err(unsupported(format!(
-                "legacy 3D model scene objects are unsupported: {model:?}"
-            )));
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("mdl"));
+        if direct_mesh {
+            kind = ObjectKind::Image;
         }
         // The native catch covers id AND name. A bool id survives only if the
         // first attempt succeeds; fallback accepts numeric ids only.
@@ -180,7 +178,7 @@ impl RawObject {
             group_parallax_depth,
         };
         let image = if kind == ObjectKind::Image {
-            Some(super::image::parse(&mut m, &common, budget)?)
+            Some(super::image::parse(&mut m, &common, direct_mesh, budget)?)
         } else {
             None
         };

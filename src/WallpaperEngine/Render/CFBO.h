@@ -22,6 +22,7 @@ public:
     [[nodiscard]] uint32_t getFlags () const override;
     [[nodiscard]] GLuint getFramebuffer () const;
     [[nodiscard]] GLuint getDepthbuffer () const;
+    void attachDepthBuffer () const;
     [[nodiscard]] GLuint getTextureID (uint32_t imageIndex) const override;
     [[nodiscard]] uint32_t getTextureWidth (uint32_t imageIndex) const override;
     [[nodiscard]] uint32_t getTextureHeight (uint32_t imageIndex) const override;
@@ -45,7 +46,7 @@ public:
 private:
     void allocate () const;
     mutable GLuint m_framebuffer = GL_NONE;
-    GLuint m_depthbuffer = GL_NONE;
+    mutable GLuint m_depthbuffer = GL_NONE;
     mutable GLuint m_texture = GL_NONE;
     glm::vec4 m_resolution = {};
     float m_scale = 0;

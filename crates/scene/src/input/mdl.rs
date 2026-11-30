@@ -97,15 +97,23 @@ impl RawMdl {
             b"MDLV0023" => MdlVersion::V23,
             _ => return Err(c.invalid()),
         };
-        let structured = matches!(version, MdlVersion::V14 | MdlVersion::V17 | MdlVersion::V19);
-        let (mesh_offset, vertices, indices, skeleton) = if structured {
-            let (offset, vertices, indices) = c.structured_mesh(version)?;
+        let structured = matches!(version, MdlVersion::V14 | MdlVersion::V17 | MdlVersion::V19)
+            || version == MdlVersion::V23 && matches!(c.bytes.get(9..13), Some([9 | 15, 0, 0, 0]));
+        let (mesh_offset, vertices, indices, skeleton, material_reference) = if structured {
+            let (offset, vertices, indices, material_reference) = c.structured_mesh(version)?;
             let skeleton = match c.bytes.get(c.pos..) {
                 Some([] | [0]) => None,
+                Some(tail) if version == MdlVersion::V23 && tail == [0; 7] => None,
                 Some(tail) if tail.starts_with(b"MDLS") => Some(c.pos),
                 _ => return Err(c.invalid()),
             };
-            (offset, vertices, indices, skeleton)
+            (
+                offset,
+                vertices,
+                indices,
+                skeleton,
+                Some(material_reference),
+            )
         } else {
             let (stride, skin) = if version == MdlVersion::V13 {
                 (52, 12)
@@ -115,7 +123,7 @@ impl RawMdl {
             let skeleton = c.find(9, b"MDLS")?;
             let (offset, vertices, indices) =
                 c.mesh(skeleton.unwrap_or(c.bytes.len()), stride, skin)?;
-            (offset, vertices, indices, skeleton)
+            (offset, vertices, indices, skeleton, None)
         };
         let mut rig = Rig::default();
         let mut rig_diagnostic = None;
@@ -135,6 +143,7 @@ impl RawMdl {
         Ok(Mdl {
             version,
             mesh_offset: self.offset + mesh_offset as u64,
+            material_reference,
             source: self,
             vertices,
             indices,
@@ -252,6 +261,7 @@ pub struct MdlClip {
 #[derive(Debug)]
 pub struct Mdl {
     source: RawMdl,
+    material_reference: Option<Range<u64>>,
     decode_output_bytes: u64,
     pub version: MdlVersion,
     pub mesh_offset: u64,
@@ -271,6 +281,34 @@ pub struct Mdl {
 impl Mdl {
     pub fn source(&self) -> &RawMdl {
         &self.source
+    }
+    pub fn material_reference(&self, budget: &ReadBudget<'_>) -> Result<&str, ParseError> {
+        if let Some(range) = &self.material_reference {
+            budget.checkpoint(range.start)?;
+            let start = (range.start - self.source.offset) as usize;
+            let end = (range.end - self.source.offset) as usize;
+            return std::str::from_utf8(&self.source.bytes[start..end])
+                .map_err(|_| ParseError::new(range.start, ErrorKind::InvalidHeader));
+        }
+        let mut cursor = Cursor {
+            bytes: &self.source.bytes,
+            pos: 0,
+            base: self.source.offset,
+            budget,
+            limits: self.source.limits,
+            output: 0,
+            frames: 0,
+            scan_work: 0,
+        };
+        cursor.take(9)?;
+        cursor.u32()?;
+        if cursor.u32()? != 1 || cursor.u32()? != 1 {
+            return Err(cursor.invalid());
+        }
+        let range = cursor.string()?;
+        let start = (range.start - self.source.offset) as usize;
+        let end = (range.end - self.source.offset) as usize;
+        std::str::from_utf8(&self.source.bytes[start..end]).map_err(|_| cursor.invalid())
     }
     pub(crate) fn marker_payload(&self, marker: &MdlClipMarker) -> Option<&[u8]> {
         let start = usize::try_from(marker.name.start.checked_sub(self.source.offset())?).ok()?;
@@ -435,14 +473,14 @@ impl Cursor<'_, '_> {
     fn structured_mesh(
         &mut self,
         version: MdlVersion,
-    ) -> Result<(usize, Vec<MdlVertex>, Vec<u16>), ParseError> {
+    ) -> Result<(usize, Vec<MdlVertex>, Vec<u16>, Range<u64>), ParseError> {
         let early_mask = self.u32()?; // Earlier mask. The mask on the vertex record determines its layout.
         let materials = self.u32()?;
         let meshes = self.u32()?;
         if materials != 1 || meshes != 1 {
             return Err(self.invalid());
         }
-        self.string()?;
+        let material_reference = self.string()?;
         let flags = self.u32()?;
         let (offset, stride, skin) = if version == MdlVersion::V14 {
             if flags != 0 || early_mask != 0x0180_0009 {
@@ -474,7 +512,7 @@ impl Cursor<'_, '_> {
         let end = self.pos;
         let vertices = self.vertices(start, len / stride, stride, skin)?;
         self.pos = end;
-        Ok((offset, vertices, indices))
+        Ok((offset, vertices, indices, material_reference))
     }
 
     fn vertices(

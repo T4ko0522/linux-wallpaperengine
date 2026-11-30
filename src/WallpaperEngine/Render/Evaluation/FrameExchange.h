@@ -14,6 +14,7 @@
 #include <vector>
 
 #include <glm/gtc/quaternion.hpp>
+#include <glm/mat4x4.hpp>
 #include <glm/vec2.hpp>
 #include <glm/vec3.hpp>
 
@@ -219,6 +220,7 @@ struct ObjectLayout {
     std::optional<int32_t> parent;
     std::optional<PuppetLayout> puppet;
     std::vector<bool> layerAdditive;
+    bool directMesh = false;
 };
 
 class AssetLayout {
@@ -244,6 +246,8 @@ struct FrameObject {
     std::vector<glm::vec3> positions;
     float alpha = 1.0f;
     std::shared_ptr<const std::vector<glm::vec3>> cliplessPositions;
+
+    glm::mat4 modelTransform { 1.0f };
 
     [[nodiscard]] std::span<const glm::vec3> puppetPositions () const {
 	return cliplessPositions ? *cliplessPositions : positions;

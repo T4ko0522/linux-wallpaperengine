@@ -9,6 +9,7 @@ use serde_json::Value;
 #[derive(Debug, PartialEq)]
 pub struct ModelMetadata {
     pub material: String,
+    pub direct_mesh: bool,
     pub solidlayer: bool,
     pub fullscreen: bool,
     pub passthrough: bool,
@@ -49,6 +50,7 @@ impl RawModel {
         let mut data = object(self.0)?;
         Ok(ModelMetadata {
             material: string(required(&mut data, "material")?)?,
+            direct_mesh: false,
             solidlayer: boolean(optional(&mut data, "solidlayer"))?,
             fullscreen: boolean(optional(&mut data, "fullscreen"))?,
             passthrough: boolean(optional(&mut data, "passthrough"))?,

@@ -124,6 +124,22 @@ fn parse(bytes: &[u8], limits: MdlLimits) -> Result<Mdl, ParseError> {
 fn fixture() -> Vec<u8> {
     include_bytes!("fixtures/input_mdl/0013-0001-0001.mdl").to_vec()
 }
+
+#[test]
+fn mdlv0023_decodes_rigid_mesh_and_embedded_material() {
+    let mut bytes = observed_mesh(b"MDLV0023", false);
+    bytes.extend([0; 7]);
+    let mdl = parse(&bytes, MdlLimits::default()).unwrap();
+    assert_eq!(mdl.vertices.len(), 3);
+    assert_eq!(mdl.indices, [0, 1, 2]);
+    let cancel = AtomicBool::new(false);
+    let budget = ReadBudget::new(0, &cancel);
+    assert_eq!(
+        mdl.material_reference(&budget).unwrap(),
+        "materials/fixture.json"
+    );
+}
+
 fn find(b: &[u8], s: &[u8]) -> usize {
     b.windows(s.len()).position(|x| x == s).unwrap()
 }

@@ -434,7 +434,8 @@ impl PreparedRustScene {
                         return Ok(None);
                     };
                     let metadata = &model.document().input;
-                    if metadata.solidlayer
+                    if metadata.direct_mesh
+                        || metadata.solidlayer
                         || metadata.fullscreen
                         || metadata.passthrough
                         || metadata.nopadding

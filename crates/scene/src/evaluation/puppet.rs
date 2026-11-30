@@ -170,6 +170,7 @@ impl std::error::Error for PuppetError {}
 #[derive(Debug)]
 pub struct PreparedPuppet<'a> {
     model: PuppetModelRef<'a>,
+    model_coordinates: bool,
     bind_pose: Vec<Pose>,
     reference_pose: Vec<Option<Pose>>,
     clips_by_id: Vec<(u32, usize)>,
@@ -234,6 +235,24 @@ impl PreparedPuppet<'static> {
 }
 
 impl<'a> PreparedPuppet<'a> {
+    pub(super) fn with_model_coordinates(
+        mut self,
+        enabled: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Self, PuppetError> {
+        self.model_coordinates = enabled;
+        if enabled && let Some(positions) = &mut self.clipless_positions {
+            // This conversion runs immediately after preparation, before the
+            // evaluator shares the pose with its layout or frame outputs.
+            let positions = Arc::get_mut(positions).expect("newly prepared pose is unshared");
+            for (position, vertex) in positions.iter_mut().zip(&self.model.model().vertices) {
+                checkpoint(cancel)?;
+                *position = Vec3::from_array(vertex.position);
+            }
+        }
+        Ok(self)
+    }
+
     pub(super) fn clipless_positions(&self) -> Option<&Arc<Vec<Vec3>>> {
         self.clipless_positions.as_ref()
     }
@@ -430,6 +449,7 @@ impl<'a> PreparedPuppet<'a> {
         Ok(Self {
             ik,
             model: source,
+            model_coordinates: false,
             bind_pose,
             reference_pose,
             clips_by_id,
@@ -576,7 +596,11 @@ impl<'a> PreparedPuppet<'a> {
             checkpoint(cancel)?;
             let position =
                 skin_vertex(vertex, &skin).ok_or(PuppetError::NonFiniteVertex { vertex: index })?;
-            positions.push(mesh_position(position));
+            positions.push(if self.model_coordinates {
+                position
+            } else {
+                mesh_position(position)
+            });
         }
         checkpoint(cancel)?;
         Ok(PuppetPositions::Owned(positions))

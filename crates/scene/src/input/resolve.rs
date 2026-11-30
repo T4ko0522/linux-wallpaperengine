@@ -258,6 +258,7 @@ impl SceneAssetGraph {
         };
         let image = ImagePayload {
             model_reference: BLOOM_MODEL.into(),
+            direct_mesh: false,
             scale: setting(SettingValue::Vec3(Vec3::ONE)),
             angles: setting(SettingValue::Vec3(Vec3::ZERO)),
             visible: setting(SettingValue::Bool(true)),
@@ -377,6 +378,7 @@ pub fn load_scene_assets(
             ObjectAssetLinks::Image {
                 model: loader.model(
                     &image.model_reference,
+                    image.direct_mesh,
                     ResolveLocation::ImageModel { object: index },
                 )?,
                 effects: image
@@ -482,7 +484,7 @@ struct Loader<'a, 'cancel> {
     mdl_output_bytes: u64,
     documents: usize,
     references: usize,
-    models: BTreeMap<Vec<u8>, Arc<ResolvedModel>>,
+    models: BTreeMap<(Vec<u8>, bool), Arc<ResolvedModel>>,
     effects: BTreeMap<Vec<u8>, Arc<ResolvedEffect>>,
     particles: BTreeMap<Vec<u8>, Arc<ResolvedParticle>>,
     camera_paths: BTreeMap<Vec<u8>, Option<CameraPathDocument>>,
@@ -600,7 +602,7 @@ impl Loader<'_, '_> {
             .map_err(|e| Self::error(location.clone(), name.as_bytes().to_vec(), e))
     }
     fn bloom(&mut self) -> Result<(Arc<ResolvedModel>, Arc<ResolvedEffect>), SceneResolveError> {
-        let model = self.model(BLOOM_MODEL, ResolveLocation::GeneratedBloom)?;
+        let model = self.model(BLOOM_MODEL, false, ResolveLocation::GeneratedBloom)?;
         let effect = self.effect(BLOOM_EFFECT, ResolveLocation::GeneratedBloom)?;
         Ok((model, effect))
     }
@@ -636,11 +638,49 @@ impl Loader<'_, '_> {
     fn model(
         &mut self,
         reference: &str,
+        direct_mesh: bool,
         location: ResolveLocation,
     ) -> Result<Arc<ResolvedModel>, SceneResolveError> {
         let name = self.request(reference, location.clone())?;
-        if let Some(model) = self.models.get(name.as_bytes()) {
+        let key = (name.as_bytes().to_vec(), direct_mesh);
+        if let Some(model) = self.models.get(&key) {
             return Ok(Arc::clone(model));
+        }
+        if direct_mesh {
+            let puppet = self.puppet(reference, &name)?;
+            let material_reference = puppet
+                .input
+                .material_reference(self.budget)
+                .map_err(|error| Self::error(location, name.as_bytes().to_vec(), error))?;
+            let document = AssetDocument {
+                origin: puppet.origin.clone(),
+                input: ModelMetadata {
+                    material: material_reference.to_owned(),
+                    direct_mesh: true,
+                    solidlayer: false,
+                    fullscreen: false,
+                    passthrough: false,
+                    autosize: false,
+                    nopadding: false,
+                    width: None,
+                    height: None,
+                    puppet: Some(reference.to_owned()),
+                    cropoffset: glam::Vec2::ZERO,
+                },
+            };
+            let material = self.material(
+                &document.input.material,
+                ResolveLocation::ModelMaterial {
+                    model: name.clone(),
+                },
+            )?;
+            let model = Arc::new(ResolvedModel {
+                document,
+                material,
+                puppet: Some(puppet),
+            });
+            self.models.insert(key, Arc::clone(&model));
+            return Ok(model);
         }
         let document = self.document(name.clone(), location, |bytes, l, b| {
             let (raw, payload) = RawModel::decode_read(bytes, l, b)?;
@@ -663,8 +703,7 @@ impl Loader<'_, '_> {
             material,
             puppet,
         });
-        self.models
-            .insert(name.as_bytes().to_vec(), Arc::clone(&model));
+        self.models.insert(key, Arc::clone(&model));
         Ok(model)
     }
     fn puppet(

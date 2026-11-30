@@ -120,6 +120,7 @@ void CFBO::allocate () const {
 CFBO::~CFBO () {
     // free opengl texture and framebuffer
     glDeleteTextures (1, &this->m_texture);
+    glDeleteRenderbuffers (1, &this->m_depthbuffer);
     glDeleteFramebuffers (1, &this->m_framebuffer);
 }
 
@@ -137,6 +138,38 @@ GLuint CFBO::getFramebuffer () const {
 }
 
 GLuint CFBO::getDepthbuffer () const { return this->m_depthbuffer; }
+
+void CFBO::attachDepthBuffer () const {
+    if (this->m_depthbuffer != GL_NONE) {
+	return;
+    }
+    const GLuint framebuffer = this->getFramebuffer ();
+    GLint previousDraw = 0, previousRenderbuffer = 0;
+    glGetIntegerv (GL_DRAW_FRAMEBUFFER_BINDING, &previousDraw);
+    glGetIntegerv (GL_RENDERBUFFER_BINDING, &previousRenderbuffer);
+    ScopeGuard restore ([&] {
+	glBindFramebuffer (GL_DRAW_FRAMEBUFFER, previousDraw);
+	glBindRenderbuffer (GL_RENDERBUFFER, previousRenderbuffer);
+    });
+
+    glBindFramebuffer (GL_DRAW_FRAMEBUFFER, framebuffer);
+    glGenRenderbuffers (1, &this->m_depthbuffer);
+    ScopeGuard rollback ([this] {
+	glFramebufferRenderbuffer (GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, GL_NONE);
+	glDeleteRenderbuffers (1, &this->m_depthbuffer);
+	this->m_depthbuffer = GL_NONE;
+    });
+    if (this->m_depthbuffer == GL_NONE) {
+	sLog.exception ("Could not create scene depth buffer");
+    }
+    glBindRenderbuffer (GL_RENDERBUFFER, this->m_depthbuffer);
+    glRenderbufferStorage (GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, getTextureWidth (0), getTextureHeight (0));
+    glFramebufferRenderbuffer (GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, this->m_depthbuffer);
+    if (glCheckFramebufferStatus (GL_DRAW_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) {
+	sLog.exception ("Could not attach scene depth buffer");
+    }
+    rollback.cancel ();
+}
 
 GLuint CFBO::getTextureID (uint32_t imageIndex) const {
     allocate ();

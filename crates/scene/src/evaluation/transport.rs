@@ -6,7 +6,7 @@ use super::{
     ResolvedObjectSnapshot, SceneFrameEvaluator, SceneIdentity,
 };
 use crate::input::ObjectKind;
-use glam::{Quat, Vec3};
+use glam::{Mat4, Quat, Vec3};
 use sha2::{Digest, Sha256};
 use std::sync::{
     Arc,
@@ -22,9 +22,9 @@ const LAYOUT_PREFIX: usize = HEADER_SIZE + 20;
 const FRAME_OVERHEAD: usize = HEADER_SIZE + 104;
 const INPUT_PREFIX: usize = HEADER_SIZE + 72;
 const LAYOUT_ROW: usize = 52;
-const LAYOUT_VERSION: u16 = 2;
-const FRAME_VERSION: u16 = 7;
-const FRAME_ROW: usize = 48;
+const LAYOUT_VERSION: u16 = 3;
+const FRAME_VERSION: u16 = 8;
+const FRAME_ROW: usize = 112;
 const INPUT_VERSION: u16 = 7;
 const INPUT_ROW: usize = 84;
 const INPUT_LAYER: usize = 20;
@@ -48,6 +48,7 @@ pub struct PuppetLayout {
 pub struct ObjectLayout {
     pub id: i32,
     pub kind: ObjectKind,
+    pub direct_mesh: bool,
     pub parent: Option<i32>,
     pub puppet: Option<PuppetLayout>,
     pub(super) layer_additive: Vec<bool>,
@@ -186,7 +187,7 @@ impl AssetLayout {
             if row.clipless {
                 for vertex in 0..puppet_vertices(row.puppet) {
                     checkpoint(cancel)?;
-                    validate_position(checked.vec3()?, slot, vertex)?;
+                    validate_position(checked.vec3()?, slot, vertex, row.direct_mesh)?;
                 }
             }
         }
@@ -216,6 +217,7 @@ impl AssetLayout {
             objects.push(ObjectLayout {
                 id: row.id,
                 kind: row.kind,
+                direct_mesh: row.direct_mesh,
                 parent: row.parent,
                 puppet: row.puppet,
                 layer_additive,
@@ -326,7 +328,7 @@ impl AssetLayout {
                     u8::from(object.puppet.is_some())
                 },
                 u8::from(object.parent.is_some()),
-                0,
+                u8::from(object.direct_mesh),
             ]);
             write(&to_u32(object.layer_additive.len())?.to_le_bytes());
             match object.puppet {
@@ -344,7 +346,7 @@ impl AssetLayout {
             if let Some(positions) = &object.clipless_positions {
                 for (vertex, &position) in positions.iter().enumerate() {
                     checkpoint(cancel)?;
-                    validate_position(position, slot, vertex)?;
+                    validate_position(position, slot, vertex, object.direct_mesh)?;
                     write_vec(&mut write, position);
                 }
             }
@@ -443,6 +445,7 @@ fn write_frame(
             || count != vertex_count(descriptor)
             || !finite_transform(object.transform())
             || !object.alpha().is_finite()
+            || !object.model_transform().is_finite()
         {
             return Err(TransportError::InvalidObject { slot });
         }
@@ -460,9 +463,12 @@ fn write_frame(
         ]);
         write(&to_u32(positions.map_or(0, <[Vec3]>::len))?.to_le_bytes());
         write(&object.alpha().to_le_bytes());
+        for component in object.model_transform().to_cols_array() {
+            write(&component.to_le_bytes());
+        }
         for (vertex, &value) in positions.unwrap_or_default().iter().enumerate() {
             checkpoint(cancel)?;
-            validate_position(value, slot, vertex)?;
+            validate_position(value, slot, vertex, descriptor.direct_mesh)?;
             write_vec(&mut write, value);
         }
     }
@@ -511,7 +517,7 @@ pub fn decode_frame(
         checked.frame_row(slot, descriptor)?;
         for vertex in 0..frame_vertex_count(descriptor) {
             checkpoint(cancel)?;
-            validate_position(checked.vec3()?, slot, vertex)?;
+            validate_position(checked.vec3()?, slot, vertex, descriptor.direct_mesh)?;
         }
     }
     let camera_zoom = checked.f32()?;
@@ -535,7 +541,7 @@ pub fn decode_frame(
     let mut objects = reserve(count)?;
     for (slot, descriptor) in layout.objects.iter().enumerate() {
         checkpoint(cancel)?;
-        let (transform, alpha) = reader.frame_row(slot, descriptor)?;
+        let (transform, alpha, model_transform) = reader.frame_row(slot, descriptor)?;
         let positions = if let Some(positions) = &descriptor.clipless_positions {
             Some(PuppetPositions::Shared(Arc::clone(positions)))
         } else if descriptor.puppet.is_some() {
@@ -549,13 +555,10 @@ pub fn decode_frame(
         } else {
             None
         };
-        objects.push(FrameObjectOutput::from_parts(
-            slot,
-            descriptor.id,
-            transform,
-            positions,
-            alpha,
-        ));
+        let mut output =
+            FrameObjectOutput::from_parts(slot, descriptor.id, transform, positions, alpha);
+        output.set_model_transform(model_transform);
+        objects.push(output);
     }
     checkpoint(cancel)?;
     Ok(EvaluatedFrame::from_parts(
@@ -881,8 +884,13 @@ fn finite_transform(value: &ResolvedObjectSnapshot) -> bool {
     value.origin.is_finite() && value.scale.is_finite() && value.angle.is_finite()
 }
 
-fn validate_position(value: Vec3, slot: usize, vertex: usize) -> Result<(), TransportError> {
-    if value.is_finite() && value.z == 0.0 {
+fn validate_position(
+    value: Vec3,
+    slot: usize,
+    vertex: usize,
+    direct_mesh: bool,
+) -> Result<(), TransportError> {
+    if value.is_finite() && (direct_mesh || value.z == 0.0) {
         Ok(())
     } else {
         Err(TransportError::InvalidPose { slot, vertex })
@@ -895,6 +903,7 @@ struct Reader<'a> {
 }
 
 struct LayoutRow<'a> {
+    direct_mesh: bool,
     id: i32,
     kind: ObjectKind,
     parent: Option<i32>,
@@ -998,7 +1007,10 @@ impl<'a> Reader<'a> {
             (1, id) => Some(id),
             _ => return Err(TransportError::InvalidLayout { slot }),
         };
-        if reserved != 0 || (kind != ObjectKind::Image && layer_count != 0) {
+        if reserved > 1
+            || (reserved == 1 && puppet.is_none())
+            || (kind != ObjectKind::Image && layer_count != 0)
+        {
             return Err(TransportError::InvalidLayout { slot });
         }
         let (layers, rest) = self
@@ -1007,6 +1019,7 @@ impl<'a> Reader<'a> {
             .ok_or(TransportError::Length)?;
         self.rest = rest;
         Ok(LayoutRow {
+            direct_mesh: reserved == 1,
             id,
             kind,
             parent,
@@ -1020,7 +1033,7 @@ impl<'a> Reader<'a> {
         &mut self,
         slot: usize,
         descriptor: &ObjectLayout,
-    ) -> Result<(ResolvedObjectSnapshot, f32), TransportError> {
+    ) -> Result<(ResolvedObjectSnapshot, f32, Mat4), TransportError> {
         let actual_slot = self.u32()? as usize;
         let id = i32::from_le_bytes(self.take()?);
         let origin = self.vec3()?;
@@ -1029,6 +1042,11 @@ impl<'a> Reader<'a> {
         let [visible, has_pose, r1, r2] = self.take()?;
         let count = self.u32()? as usize;
         let alpha = self.f32()?;
+        let mut elements = [0.0; 16];
+        for component in &mut elements {
+            *component = self.f32()?;
+        }
+        let model_transform = Mat4::from_cols_array(&elements);
         let transform = ResolvedObjectSnapshot {
             origin,
             scale,
@@ -1044,10 +1062,11 @@ impl<'a> Reader<'a> {
             || count != frame_vertex_count(descriptor)
             || !finite_transform(&transform)
             || !alpha.is_finite()
+            || !model_transform.is_finite()
         {
             return Err(TransportError::InvalidObject { slot });
         }
-        Ok((transform, alpha))
+        Ok((transform, alpha, model_transform))
     }
     fn input_row(
         &mut self,

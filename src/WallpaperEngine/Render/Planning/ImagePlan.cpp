@@ -172,6 +172,10 @@ planImagePasses (const Image& image, const Project& project, const RenderSetting
 	base.passes.push_back ({ pass.get (), nullptr, nullptr, std::nullopt, "base/" + std::to_string (baseIndex++) });
     }
 
+    if (image.model->directMesh) {
+	return plan;
+    }
+
     ImagePassGroup final;
     if (!settings.debug.baseOnly) {
 	size_t effectIndex = 0;

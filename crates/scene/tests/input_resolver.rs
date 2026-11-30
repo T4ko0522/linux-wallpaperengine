@@ -570,6 +570,75 @@ fn resolver_limits() -> ResolveLimits {
 }
 
 #[test]
+fn resolves_direct_mesh_material_and_shares_the_puppet_asset() {
+    let f = Fixture::new();
+    f.put(
+        "scene.json",
+        scene(json!([
+            {"model":"ring.mdl"},
+            {"model":"ring.mdl"},
+            {"image":"model.json"}
+        ])),
+    );
+    f.put(
+        "model.json",
+        json!({"material":"material.json","puppet":"ring.mdl"}),
+    );
+    f.put("material.json", json!({"passes":[{"shader":"generic4"}]}));
+    let mut bytes = b"MDLV0023\0".to_vec();
+    for value in [15_u32, 1, 1] {
+        bytes.extend(value.to_le_bytes());
+    }
+    bytes.extend(b"material.json\0");
+    bytes.extend([0; 28]);
+    bytes.extend(15_u32.to_le_bytes());
+    bytes.extend(144_u32.to_le_bytes());
+    bytes.extend([0; 144]);
+    bytes.extend(6_u32.to_le_bytes());
+    bytes.extend([0, 0, 1, 0, 2, 0]);
+    bytes.extend([0; 7]);
+    fs::write(f.0.join("project/ring.mdl"), bytes).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(1 << 20, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &f.0.join("project"),
+        &f.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let ObjectAssetLinks::Image { model: first, .. } = &graph.objects()[0] else {
+        panic!("image")
+    };
+    let ObjectAssetLinks::Image { model: second, .. } = &graph.objects()[1] else {
+        panic!("image")
+    };
+    let ObjectAssetLinks::Image { model: normal, .. } = &graph.objects()[2] else {
+        panic!("image")
+    };
+    assert!(Arc::ptr_eq(first, second));
+    assert!(Arc::ptr_eq(
+        first.puppet().unwrap(),
+        normal.puppet().unwrap()
+    ));
+    assert!(first.document().input.direct_mesh);
+    assert!(!normal.document().input.direct_mesh);
+    assert_eq!(first.document().origin.name.as_bytes(), b"ring.mdl");
+    assert_eq!(first.document().input.puppet.as_deref(), Some("ring.mdl"));
+    assert_eq!(first.material().input.passes[0].shader, "generic4");
+    assert_eq!(first.puppet().unwrap().input.vertices.len(), 3);
+}
+
+#[test]
 fn native_scene_document_graph_matches_real_directory_and_package_sources() {
     let cases: Vec<Value> =
         serde_json::from_str(include_str!("fixtures/input_resolver/cases.json")).unwrap();

@@ -9,7 +9,7 @@ use super::{
 use crate::input::{
     AssetDocument, Mdl, ObjectAssetLinks, ReadBudget, SceneAssetGraph, SettingValue, UserSetting,
 };
-use glam::{DVec3, Quat, Vec3};
+use glam::{DVec3, Mat4, Quat, Vec3};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
@@ -162,6 +162,7 @@ pub struct FrameObjectOutput {
     transform: ResolvedObjectSnapshot,
     puppet_positions: Option<PuppetPositions>,
     alpha: f32,
+    model_transform: Mat4,
 }
 impl FrameObjectOutput {
     pub(super) fn from_parts(
@@ -177,7 +178,14 @@ impl FrameObjectOutput {
             transform,
             puppet_positions,
             alpha,
+            model_transform: Mat4::IDENTITY,
         }
+    }
+    pub fn model_transform(&self) -> Mat4 {
+        self.model_transform
+    }
+    pub(super) fn set_model_transform(&mut self, transform: Mat4) {
+        self.model_transform = transform;
     }
     pub fn slot(&self) -> usize {
         self.slot
@@ -609,8 +617,9 @@ impl<'a> SceneFrameEvaluator<'a> {
                     if pose_vertices > limits.max_pose_vertices {
                         return Err(FrameEvaluationError::LimitExceeded);
                     }
-                    let name = asset.origin.name.as_bytes();
-                    Some(if let Some(&entry) = cache.get(name) {
+                    let direct_mesh = object.image().is_some_and(|image| image.direct_mesh);
+                    let name = (asset.origin.name.as_bytes(), direct_mesh);
+                    Some(if let Some(&entry) = cache.get(&name) {
                         entry
                     } else {
                         let raw = asset.input.source().bytes();
@@ -630,6 +639,9 @@ impl<'a> SceneFrameEvaluator<'a> {
                             mdl_sha256: hash.finalize().into(),
                         };
                         let prepared = prepare(asset)
+                            .and_then(|prepared| {
+                                prepared.with_model_coordinates(direct_mesh, cancel)
+                            })
                             .map_err(|cause| FrameEvaluationError::Puppet { slot, cause })?;
                         let index = puppets.len();
                         puppets.push(prepared);
@@ -647,6 +659,7 @@ impl<'a> SceneFrameEvaluator<'a> {
             layout.push(ObjectLayout {
                 id: object.common.id,
                 kind: object.kind(),
+                direct_mesh: object.image().is_some_and(|image| image.direct_mesh),
                 parent: object.common.parent,
                 layer_additive: additive,
                 puppet: puppet.map(|(_, descriptor)| descriptor),
@@ -852,6 +865,15 @@ impl<'a> SceneFrameEvaluator<'a> {
             let local = self.sample_local(slot, object, snapshot.time)?;
             locals.push(local);
         }
+        let model_transforms = if layout.iter().any(|object| object.direct_mesh) {
+            Some(
+                self.hierarchy
+                    .evaluate_model_transforms(&locals, cancel)
+                    .map_err(FrameEvaluationError::Hierarchy)?,
+            )
+        } else {
+            None
+        };
         let transforms = self
             .hierarchy
             .evaluate(&locals, cancel)
@@ -896,6 +918,13 @@ impl<'a> SceneFrameEvaluator<'a> {
                 transform,
                 puppet_positions,
                 alpha,
+                model_transform: if layout.direct_mesh {
+                    model_transforms
+                        .as_ref()
+                        .expect("direct model transforms prepared")[slot]
+                } else {
+                    Mat4::IDENTITY
+                },
             });
         }
         let (origin, up, back) = if let Some(slot) = camera_slot {

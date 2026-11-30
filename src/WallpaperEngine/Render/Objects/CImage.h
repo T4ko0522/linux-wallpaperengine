@@ -70,6 +70,8 @@ private:
     void releaseBuffers ();
     void updatePuppetPositions ();
     void uploadPuppetPositions (std::span<const glm::vec3> positions, GLenum usage);
+    void setMeshGeometry (Effects::CPass& pass);
+    void updateDirectMeshMatrices (const glm::mat4& transform);
     ResolvedTransform updateGeometryBuffers ();
     [[nodiscard]] glm::vec2 resolveGeometrySize (float sceneWidth, float sceneHeight, glm::vec3& origin) const;
     void updateScenePosition (

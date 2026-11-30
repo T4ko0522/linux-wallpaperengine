@@ -1,5 +1,5 @@
 use crate::input::{ObjectKind, SceneInput};
-use glam::{DQuat, DVec3, EulerRot, Vec2, Vec3};
+use glam::{DQuat, DVec3, EulerRot, Mat4, Quat, Vec2, Vec3};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -198,6 +198,53 @@ impl SceneHierarchy {
         }
         checkpoint(cancel)?;
         Ok(resolved)
+    }
+
+    /// Compose authored three-dimensional transforms, including parent scale.
+    pub fn evaluate_model_transforms(
+        &self,
+        locals: &[LocalObjectSnapshot],
+        cancel: &AtomicBool,
+    ) -> Result<Vec<Mat4>, HierarchyError> {
+        if locals.len() != self.nodes.len() {
+            return Err(HierarchyError::SnapshotLength {
+                expected: self.nodes.len(),
+                actual: locals.len(),
+            });
+        }
+        let mut transforms = reserved(locals.len())?;
+        for (slot, local) in locals.iter().enumerate() {
+            checkpoint(cancel)?;
+            self.local_transform(slot, *local)?;
+            let rotation = if self.nodes[slot].kind == ObjectKind::Text {
+                Quat::IDENTITY
+            } else {
+                Quat::from_euler(
+                    EulerRot::ZYX,
+                    local.angles.z,
+                    local.angles.y,
+                    local.angles.x,
+                )
+            };
+            transforms.push(Mat4::from_scale_rotation_translation(
+                local.scale,
+                rotation,
+                local.origin,
+            ));
+        }
+        for &slot in &self.parent_first {
+            checkpoint(cancel)?;
+            if let Some(parent) = self.parent(slot) {
+                transforms[slot] = transforms[parent] * transforms[slot];
+            }
+            if !transforms[slot].is_finite() {
+                return Err(HierarchyError::NonFiniteResolved {
+                    slot,
+                    id: self.nodes[slot].id,
+                });
+            }
+        }
+        Ok(transforms)
     }
 
     pub(super) fn parent_first(&self) -> &[usize] {

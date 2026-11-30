@@ -27,7 +27,7 @@ public:
     Camera (Wallpapers::CScene& scene, const SceneData::Camera& camera);
     ~Camera ();
 
-    void setOrthogonalProjection (const float width, const float height);
+    void setOrthogonalProjection (float width, float height, bool centerDepth);
     void setLayerProjection (
 	float zoom, const glm::vec3& origin = {}, const glm::quat& orientation = { 1, 0, 0, 0 }, bool selected = false
     );

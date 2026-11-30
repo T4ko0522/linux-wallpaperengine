@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 #[derive(Debug, PartialEq)]
 pub struct ImagePayload {
     pub model_reference: String,
+    pub direct_mesh: bool,
     pub scale: UserSetting,
     pub angles: UserSetting,
     pub visible: UserSetting,
@@ -80,9 +81,10 @@ pub struct InstanceTexturePatch {
 pub(super) fn parse(
     m: &mut Map<String, Value>,
     common: &ObjectMetadata,
+    direct_mesh: bool,
     budget: &ReadBudget<'_>,
 ) -> Result<ImagePayload, ParseError> {
-    let model_reference = string(required(m, "image")?)?;
+    let model_reference = string(required(m, if direct_mesh { "model" } else { "image" })?)?;
     let alpha = setting(budget, m, "alpha", SettingValue::Float(1.0))?;
     let color = optional(m, "color")
         .map(|value| parse_setting_color(value, budget, true))
@@ -99,6 +101,7 @@ pub(super) fn parse(
 
     Ok(ImagePayload {
         model_reference,
+        direct_mesh,
         scale: common.scale.clone(),
         angles: common.angles.clone(),
         visible: common.visible.clone(),

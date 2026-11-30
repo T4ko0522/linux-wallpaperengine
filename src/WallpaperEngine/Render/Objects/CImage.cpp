@@ -120,6 +120,23 @@ CImage::CImage (
 
 void CImage::prepareResources () {
     auto& scene = this->getScene ();
+
+    if (this->m_image.model->directMesh) {
+	if (this->m_puppet.mesh.vertices.empty () || this->m_image.model->material->passes.empty ()) {
+	    throw std::runtime_error ("direct Model requires mesh geometry and a material pass");
+	}
+	this->detectTexture ();
+	if (this->m_texture == nullptr) {
+	    this->m_texture = std::make_shared<CFBO> ("", TextureFormat_ARGB8888, TextureFlags_NoFlags, 1, 1, 1, 1, 1);
+	}
+	WallpaperEngine::Data::Utils::ScopeGuard rollback ([this] { this->releaseBuffers (); });
+	this->uploadPuppetMesh ();
+	this->m_texture->incrementUsageCount ();
+	m_textureInUse = true;
+	rollback.cancel ();
+	return;
+    }
+
     // get scene width and height to calculate positions
     auto scene_width = static_cast<float> (scene.getWidth ());
     auto scene_height = static_cast<float> (scene.getHeight ());
@@ -540,11 +557,23 @@ void CImage::updateActivePasses () {
 }
 
 void CImage::setupPasses () {
+    const auto& model = *this->getImage ().model;
+    if (model.directMesh) {
+	for (auto* pass : m_activePasses) {
+	    pass->setBlendingMode (pass->getPass ().blending);
+	    pass->setModelMatrix (&this->m_modelMatrix);
+	    pass->setViewProjectionMatrix (&this->m_viewProjectionMatrix);
+	    pass->setDestination (this->getScene ().getFBO ());
+	    pass->setInput (this->getTexture ());
+	    this->setMeshGeometry (*pass);
+	}
+	return;
+    }
+
     auto main = m_mainFBO;
     auto sub = m_subFBO;
     std::shared_ptr<const CFBO> drawTo = main;
     std::shared_ptr<const TextureProvider> asInput = this->getTexture ();
-    const auto& model = *this->getImage ().model;
 
     const auto end = m_activePasses.end ();
     bool first = true;
@@ -572,7 +601,8 @@ void CImage::setupPasses () {
 	pass->setViewProjectionMatrix (&this->m_viewProjectionMatrix);
 
 	writesToTarget = this->configurePassTarget (pass, drawTo, asInput, effectInput, inTargetEffectSequence);
-	if (!writesToTarget && this->shouldRenderFinalPass (std::next (cur) == end)) {
+	const bool toScene = !writesToTarget && this->shouldRenderFinalPass (std::next (cur) == end);
+	if (toScene) {
 	    drawTo = this->getScene ().getFBO ();
 	    if (model.fullscreen) {
 		spacePosition = this->getPassSpacePosition ();
@@ -583,33 +613,19 @@ void CImage::setupPasses () {
 		projection = &this->m_modelViewProjectionScreen;
 		inverseProjection = &this->m_modelViewProjectionScreenInverse;
 	    }
-
-	    if (!this->m_puppet.mesh.vertices.empty ()) {
-		spacePosition = this->m_puppetSpacePosition;
-		texcoord = this->m_puppetTexCoord;
-		projection = &this->m_modelViewProjectionPuppet;
-		inverseProjection = &this->m_modelViewProjectionPuppetInverse;
-		pass->setGeometryCallback (
-		    {},
-		    [this] () {
-			glBindBuffer (GL_ELEMENT_ARRAY_BUFFER, this->m_puppetIndices);
-			glDrawElements (
-			    GL_TRIANGLES, static_cast<GLsizei> (this->m_puppet.mesh.indices.size ()), GL_UNSIGNED_SHORT,
-			    nullptr
-			);
-		    },
-		    {}
-		);
-	    }
 	}
 
 	pass->setDestination (drawTo);
 	pass->setInput (asInput);
 	pass->setPreviousInput (inTargetEffectSequence ? effectInput : nullptr);
-	pass->setPosition (spacePosition);
-	pass->setTexCoord (texcoord);
-	pass->setModelViewProjectionMatrix (projection);
-	pass->setModelViewProjectionMatrixInverse (inverseProjection);
+	if (toScene && !this->m_puppet.mesh.vertices.empty ()) {
+	    this->setMeshGeometry (*pass);
+	} else {
+	    pass->setPosition (spacePosition);
+	    pass->setTexCoord (texcoord);
+	    pass->setModelViewProjectionMatrix (projection);
+	    pass->setModelViewProjectionMatrixInverse (inverseProjection);
+	}
 
 	if (writesToTarget) {
 	    asInput = drawTo;
@@ -626,6 +642,23 @@ void CImage::setupPasses () {
 	m_activePasses.back ()->setBlendingMode (m_activePasses.front ()->getBlendingMode ());
 	m_activePasses.front ()->setBlendingMode (BlendingMode_Normal);
     }
+}
+
+void CImage::setMeshGeometry (Effects::CPass& pass) {
+    pass.setPosition (this->m_puppetSpacePosition);
+    pass.setTexCoord (this->m_puppetTexCoord);
+    pass.setModelViewProjectionMatrix (&this->m_modelViewProjectionPuppet);
+    pass.setModelViewProjectionMatrixInverse (&this->m_modelViewProjectionPuppetInverse);
+    pass.setGeometryCallback (
+	{},
+	[this] () {
+	    glBindBuffer (GL_ELEMENT_ARRAY_BUFFER, this->m_puppetIndices);
+	    glDrawElements (
+		GL_TRIANGLES, static_cast<GLsizei> (this->m_puppet.mesh.indices.size ()), GL_UNSIGNED_SHORT, nullptr
+	    );
+	},
+	{}
+    );
 }
 
 bool CImage::shouldRenderFinalPass (bool isLastPass) const {
@@ -690,8 +723,15 @@ void CImage::render () {
 
     glColorMask (true, true, true, true);
 
-    // Always update screen transform (handles rotation + parallax dynamically)
-    this->updateScreenSpacePosition ();
+    if (this->m_image.model->directMesh) {
+	if (!evaluated) {
+	    throw std::runtime_error ("direct Model requires an evaluated transform");
+	}
+	this->updateDirectMeshMatrices (evaluated->modelTransform);
+    } else {
+	// Update the screen transform for rotation and parallax.
+	this->updateScreenSpacePosition ();
+    }
     if (evaluated) {
 	const bool clipless = static_cast<bool> (evaluated->cliplessPositions);
 	if (!positions.empty () && (!clipless || !this->m_cliplessPuppetUploaded)) {
@@ -719,7 +759,7 @@ void CImage::render () {
 #endif /* DEBUG */
 
     for (auto cur = m_activePasses.begin (), end = m_activePasses.end (); cur != end; ++cur) {
-	if (std::next (cur) == end) {
+	if (this->m_image.model->directMesh || std::next (cur) == end) {
 	    glColorMask (true, true, true, false);
 	}
 
@@ -729,6 +769,18 @@ void CImage::render () {
 #if !NDEBUG
     glPopDebugGroup ();
 #endif /* DEBUG */
+}
+
+void CImage::updateDirectMeshMatrices (const glm::mat4& transform) {
+    const auto& camera = this->getScene ().getCamera ();
+    const glm::mat4 identity (1.0f);
+    const auto reflectY = glm::scale (identity, { 1.0f, -1.0f, 1.0f });
+    const auto center = glm::vec3 (-camera.getWidth () / 2.0f, camera.getHeight () / 2.0f, 0.0f);
+    // The authored transforms use a top-left canvas. Conjugate the transform to keep mesh winding in GL space.
+    this->m_modelMatrix = glm::translate (identity, center + this->parallaxOffset ()) * reflectY * transform * reflectY;
+    this->m_viewProjectionMatrix = camera.getProjection () * camera.getLookAt ();
+    this->m_modelViewProjectionPuppet = this->m_viewProjectionMatrix * this->m_modelMatrix;
+    this->m_modelViewProjectionPuppetInverse = glm::inverse (this->m_modelViewProjectionPuppet);
 }
 
 const float& CImage::getBrightness () const { return this->m_image.brightness->value->getFloat (); }

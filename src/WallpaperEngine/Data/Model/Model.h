@@ -32,5 +32,6 @@ struct ModelStruct {
     std::optional<std::string> puppet;
     /** Editor crop offset stored with the puppet model */
     glm::vec2 cropoffset = glm::vec2 (0.0f);
+    bool directMesh = false;
 };
 } // namespace WallpaperEngine::Data::Model
