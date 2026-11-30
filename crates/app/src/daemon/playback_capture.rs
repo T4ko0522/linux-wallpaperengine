@@ -24,6 +24,7 @@ pub(super) enum CaptureEvent {
 pub(super) struct CaptureJob {
     pub(super) wallpaper: Wallpaper,
     pub(super) delay: Duration,
+    pub(super) deadline: Option<Instant>,
     pub(super) size: wallpaperengine_protocol::Dimensions,
     pub(super) release: Arc<AtomicBool>,
     pub(super) reply: mpsc::Sender<CaptureEvent>,
@@ -37,6 +38,7 @@ pub(super) struct Capture<'a> {
     previous: Duration,
     interval: Duration,
     delay: Duration,
+    deadline: Option<Instant>,
     release: Arc<AtomicBool>,
     reply: mpsc::Sender<CaptureEvent>,
     captured: bool,
@@ -60,6 +62,7 @@ impl<'a> Capture<'a> {
             previous: Duration::ZERO,
             interval,
             delay: job.delay,
+            deadline: job.deadline,
             release: job.release,
             reply: job.reply,
             captured: false,
@@ -122,12 +125,13 @@ impl<'a> Capture<'a> {
             };
             let delta = elapsed - self.previous;
             if first || delta >= self.interval {
-                match self.backend.capture_frame(
-                    self.session.id(),
-                    elapsed,
-                    delta,
-                    elapsed >= self.delay,
-                ) {
+                let capture = self
+                    .deadline
+                    .map_or(elapsed >= self.delay, |deadline| Instant::now() >= deadline);
+                match self
+                    .backend
+                    .capture_frame(self.session.id(), elapsed, delta, capture)
+                {
                     Ok(Some(pixels)) => {
                         self.captured = true;
                         if self.reply.send(CaptureEvent::Frame(pixels)).is_err() {

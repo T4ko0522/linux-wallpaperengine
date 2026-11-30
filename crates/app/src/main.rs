@@ -1,4 +1,4 @@
-use std::{error::Error, io};
+use std::{error::Error, io, time::Instant};
 use wallpaperengine_app::{
     cli, cli_client,
     daemon::{
@@ -22,6 +22,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         || args == ["--daemon"]
         || (args.len() == 3 && args[0] == "--daemon" && args[1] == "--expected-socket")
     {
+        let screenshot_timer_start = (std::env::var_os("LWE_SCREENSHOT_DELAY_FROM_DAEMON_START")
+            .as_deref()
+            == Some(std::ffi::OsStr::new("1")))
+        .then(Instant::now);
         let settings = settings_directory()?;
         if autostart
             && !wallpaperengine_runtime::settings::SettingsStore::open(&settings)?
@@ -42,8 +46,9 @@ fn run() -> Result<(), Box<dyn Error>> {
         return unsafe {
             wallpaperengine_app::daemon::audio_service::run(move |audio| {
                 match Server::with_execution_factory(&endpoint, || {
-                    let playback =
-                        Playback::open(&settings, args.len() == 1)?.with_audio_client(audio);
+                    let playback = Playback::open(&settings, args.len() == 1)?
+                        .with_audio_client(audio)
+                        .with_screenshot_timer_start(screenshot_timer_start);
                     PropertyQueries::new(playback, discovery()?)
                 }) {
                     Ok(server) => {
