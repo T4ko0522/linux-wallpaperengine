@@ -261,6 +261,7 @@ pub struct Playback {
     reassignment_stops: VecDeque<ReassignmentStop>,
     reassignment_stop_saves: VecDeque<ReassignmentStopSave>,
     renderer: Option<RenderOwner>,
+    screenshot_timer_start: Option<Instant>,
     capture_key: Option<RequestKey>,
     capture: Option<CaptureWork>,
     windows: Vec<(RequestKey, Option<WindowWork>)>,
@@ -322,6 +323,7 @@ impl Playback {
             reassignment_stops: VecDeque::new(),
             reassignment_stop_saves: VecDeque::new(),
             renderer: None,
+            screenshot_timer_start: None,
             capture_key: None,
             capture: None,
             windows: Vec::new(),
@@ -341,6 +343,10 @@ impl Playback {
     }
     pub fn with_audio_client(mut self, audio: AudioClient) -> Self {
         self.audio = Some(audio);
+        self
+    }
+    pub fn with_screenshot_timer_start(mut self, start: Option<Instant>) -> Self {
+        self.screenshot_timer_start = start;
         self
     }
     fn target(&self, operation: &Operation) -> Option<SelectionTarget> {
@@ -670,9 +676,11 @@ impl Playback {
         let result = self.ensure_renderer().and_then(|()| {
             let renderer = self.renderer.as_ref().unwrap().registration();
             playback_capture::options(&mut wallpaper);
+            let delay = Duration::from_millis(at_ms.0);
             let job = CaptureJob {
                 wallpaper,
-                delay: Duration::from_millis(at_ms.0),
+                delay,
+                deadline: self.screenshot_timer_start.map(|start| start + delay),
                 size,
                 release: release.clone(),
                 reply: reply.clone(),
