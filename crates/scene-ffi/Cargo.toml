@@ -1,6 +1,6 @@
 [package]
 name = "wallpaperengine-scene-ffi"
-version = "0.1.0"
+version = "1.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license-file.workspace = true

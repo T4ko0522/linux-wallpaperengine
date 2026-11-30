@@ -7229,7 +7229,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaperengine-app"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cc",
  "glam",
@@ -7251,7 +7251,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaperengine-gui"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "gpui-kit",
  "html5ever",
@@ -7270,7 +7270,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaperengine-media"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "base64 0.22.1",
  "cc",
@@ -7287,7 +7287,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaperengine-platform"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "glow 0.16.0",
  "khronos-egl",
@@ -7303,7 +7303,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaperengine-protocol"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rustix",
  "serde",
@@ -7313,11 +7313,11 @@ dependencies = [
 
 [[package]]
 name = "wallpaperengine-resources"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "wallpaperengine-runtime"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "rustix",
  "serde",
@@ -7328,7 +7328,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaperengine-scene"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cc",
  "glam",
@@ -7343,7 +7343,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaperengine-scene-ffi"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "glow 0.16.0",
  "serde_json",
