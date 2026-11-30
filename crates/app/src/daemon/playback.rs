@@ -31,11 +31,17 @@ use wallpaperengine_runtime::{
 };
 use wallpaperengine_scene::{Budget, Preparation};
 
+#[path = "playback_watchdog.rs"]
+mod watchdog;
+use watchdog::RenderProgress;
+
 type Capabilities = Box<dyn Fn(&Operation) -> bool>;
 
 const MAX_GROUPS: usize = 16;
 const MAX_GROUP_OUTPUTS: usize = 16;
 const MAX_WINDOWS: usize = 8;
+const RENDER_PROGRESS_TIMEOUT: Duration = Duration::from_secs(30);
+const RENDER_PROBE_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(super) fn standalone_options(wallpaper: &mut Wallpaper) {
     let playback = &mut wallpaper.playback;
@@ -2203,9 +2209,26 @@ impl RenderOwner {
         let render_lost = health_lost.clone();
         let signal = Arc::new(RenderSignal::new()?);
         let wait_signal = signal.clone();
+        let probe_signal = signal.clone();
+        let progress = RenderProgress::watch(
+            RENDER_PROGRESS_TIMEOUT,
+            RENDER_PROBE_INTERVAL,
+            move || probe_signal.notify(),
+            || {
+                use std::io::Write;
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "Wayland render owner made no progress for {} seconds; restarting daemon",
+                    RENDER_PROGRESS_TIMEOUT.as_secs()
+                );
+                std::process::abort();
+            },
+        )?;
         let join = std::thread::Builder::new()
             .name("wayland-render".into())
             .spawn(move || {
+                // Declare before native owners so monitoring also covers their destruction.
+                let mut progress = progress;
                 let wake = wait_signal.wake(std::thread::current());
                 let configuration = std::cell::OnceCell::<RenderConfiguration>::new();
                 let mut groups = Vec::<(LazyScene<'_>, RenderWorker)>::new();
@@ -2215,6 +2238,7 @@ impl RenderOwner {
                 let mut active_previews = Vec::new();
                 let mut applied_limits = None;
                 loop {
+                    progress.report();
                     let mut poll_soon = false;
                     let settings = render_settings
                         .lock()
