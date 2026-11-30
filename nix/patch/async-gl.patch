@@ -2360,3 +2360,126 @@
      vo->hwdec_devs = ctx->hwdec_devs;
      control(vo, VOCTRL_PREINIT, NULL);
  
+--- a/player/client.c
++++ b/player/client.c
+@@ -81,6 +81,7 @@
+     int num_custom_protocols;
+
+     struct mpv_render_context *render_context;
++    int render_width, render_height;
+ };
+
+ struct observe_property {
+@@ -1477,6 +1478,19 @@
+         return MPV_ERROR_INVALID_PARAMETER;
+     if (!get_mp_type_get(format))
+         return MPV_ERROR_PROPERTY_FORMAT;
++
++    if (format == MPV_FORMAT_INT64 &&
++        (strcmp(name, "dwidth") == 0 || strcmp(name, "dheight") == 0))
++    {
++        struct mp_client_api *api = ctx->clients;
++        mp_mutex_lock(&api->lock);
++        int size = name[1] == 'w' ? api->render_width : api->render_height;
++        mp_mutex_unlock(&api->lock);
++        if (size > 0) {
++            *(int64_t *)data = size;
++            return 0;
++        }
++    }
+
+     struct getproperty_request req = {
+         .mpctx = ctx->mpctx,
+@@ -2170,10 +2184,29 @@
+     bool is_same = client_api->render_context == ctx;
+     // Can set if it doesn't remove another existing ctx.
+     bool res = is_same || !is_set;
+-    if (res)
++    if (res) {
+         client_api->render_context = active ? ctx : NULL;
++        if (!active) {
++            client_api->render_width = 0;
++            client_api->render_height = 0;
++        }
++    }
+     mp_mutex_unlock(&client_api->lock);
+     return res;
++}
++
++// Publish the dimensions of libmpv's current VO configuration so render
++// clients can query them without synchronizing with the playback thread.
++void mp_client_set_render_size(struct mp_client_api *api,
++                               struct mpv_render_context *ctx,
++                               int width, int height)
++{
++    mp_mutex_lock(&api->lock);
++    if (api->render_context == ctx) {
++        api->render_width = width;
++        api->render_height = height;
++    }
++    mp_mutex_unlock(&api->lock);
+ }
+
+ // Used by vo_libmpv. Relies on guarantees by mp_render_context_acquire().
+--- a/player/client.h
++++ b/player/client.h
+@@ -47,6 +47,9 @@
+ struct mpv_render_context;
+ bool mp_set_main_render_context(struct mp_client_api *client_api,
+                                 struct mpv_render_context *ctx, bool active);
++void mp_client_set_render_size(struct mp_client_api *api,
++                               struct mpv_render_context *ctx,
++                               int width, int height);
+ struct mpv_render_context *
+ mp_client_api_acquire_render_context(struct mp_client_api *ca);
+ void kill_video_async(struct mp_client_api *client_api);
+--- a/video/out/vo_libmpv.c
++++ b/video/out/vo_libmpv.c
+@@ -113,6 +113,7 @@
+     bool flip;
+     bool imgfmt_supported[IMGFMT_END - IMGFMT_START];
+     bool need_reconfig;
++    bool lwe_render_size_published;
+     bool need_resize;
+     bool need_reset;
+     bool need_update_external;
+@@ -439,6 +440,14 @@
+             ctx->renderer->fns->resize(ctx->renderer, &src, &dst, &osd);
+         }
+         ctx->need_resize = false;
++        // Once the target has been prepared at this size, the client can
++        // handle repeated size notifications without waking the player core.
++        if (!ctx->lwe_render_size_published && ctx->img_params.imgfmt) {
++            int width, height;
++            mp_image_params_get_dsize(&ctx->img_params, &width, &height);
++            mp_client_set_render_size(ctx->client_api, ctx, width, height);
++            ctx->lwe_render_size_published = true;
++        }
+     }
+
+     if (ctx->need_reconfig)
+@@ -908,6 +917,15 @@
+
+     mp_mutex_lock(&ctx->lock);
+     forget_frames(ctx, true);
++    if (ctx->lwe_render_size_published) {
++        int width, height, previous_width, previous_height;
++        mp_image_params_get_dsize(params, &width, &height);
++        mp_image_params_get_dsize(&ctx->img_params, &previous_width, &previous_height);
++        if (width != previous_width || height != previous_height) {
++            ctx->lwe_render_size_published = false;
++            mp_client_set_render_size(ctx->client_api, ctx, 0, 0);
++        }
++    }
+     ctx->img_params = *params;
+     ctx->need_reconfig = true;
+     ctx->need_resize = true;
+@@ -934,6 +952,8 @@
+     ctx->need_update_external = true;
+     ctx->need_reset = true;
+     ctx->vo = NULL;
++    ctx->lwe_render_size_published = false;
++    mp_client_set_render_size(ctx->client_api, ctx, 0, 0);
+
+     // The following do not normally need ctx->lock, however, ctx itself may
+     // become invalid once we release ctx->lock.

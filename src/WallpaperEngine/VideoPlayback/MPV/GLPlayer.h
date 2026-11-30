@@ -7,6 +7,7 @@
 #include <chrono>
 #include <mpv/client.h>
 #include <mpv/render.h>
+#include <optional>
 
 namespace WallpaperEngine::VideoPlayback::MPV {
 class GLPlayer : public Render::Helpers::ContextAware {
@@ -50,6 +51,7 @@ private:
     mutable int64_t m_height;
     mutable bool m_videoConfigured = false;
     mutable bool m_videoReconfigurePending = false;
+    mutable std::optional<uint64_t> m_firstSceneFrame;
     mutable bool m_softwareFallbackRequested = false;
     mutable bool m_softwareFallbackPending = false;
     mutable bool m_softwareFallbackAwaitingReply = false;

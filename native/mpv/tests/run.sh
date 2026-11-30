@@ -21,8 +21,10 @@ for test in frame-ticket frame-result; do
     "$output/$test"
 done
 
-"${cc[@]}" "$test_dir/render-init.c" "${link[@]}" -o "$output/render-init"
-"$output/render-init"
+for test in render-init display-size; do
+    "${cc[@]}" "$test_dir/$test.c" "${link[@]}" -o "$output/$test"
+    "$output/$test"
+done
 
 if [[ "${LWE_MPV_TEST_GL:-0}" == 1 ]]; then
     read -r -a gl_flags <<< "$(pkg-config --cflags --libs egl gl)"

@@ -96,6 +96,11 @@ void GLPlayer::render () const {
 	return;
     }
 
+    const auto frame = this->getContext ().getFrame ().number;
+    if (!this->m_firstSceneFrame) {
+	this->m_firstSceneFrame = frame;
+    }
+
     if (this->m_softwareFallbackPending
 	&& std::chrono::steady_clock::now () - this->m_softwareFallbackStarted >= std::chrono::seconds (15)) {
 	sLog.exception ("Video texture software decoder recovery timed out");
@@ -163,9 +168,14 @@ void GLPlayer::render () const {
 
     if (this->m_videoReconfigurePending) {
 	this->m_videoReconfigurePending = false;
+	// A texture may be updated by several layers in the first Scene frame.
+	// Use the underlying properties in that frame to keep the initial synchronization.
+	const bool initial = frame == *this->m_firstSceneFrame;
+	const char* widthProperty = initial ? "video-out-params/dw" : "dwidth";
+	const char* heightProperty = initial ? "video-out-params/dh" : "dheight";
 	int64_t width, height;
-	if (mpv_get_property (this->m_handle, "dwidth", MPV_FORMAT_INT64, &width) < 0
-	    || mpv_get_property (this->m_handle, "dheight", MPV_FORMAT_INT64, &height) < 0 || width <= 0
+	if (mpv_get_property (this->m_handle, widthProperty, MPV_FORMAT_INT64, &width) < 0
+	    || mpv_get_property (this->m_handle, heightProperty, MPV_FORMAT_INT64, &height) < 0 || width <= 0
 	    || height <= 0) {
 	    this->m_videoConfigured = false;
 	    return;
@@ -298,6 +308,7 @@ void GLPlayer::stop () {
     this->m_softwareFallbackAwaitingReply = false;
     this->m_videoConfigured = false;
     this->m_videoReconfigurePending = false;
+    this->m_firstSceneFrame.reset ();
     this->m_softwareFallbackRequested = false;
     this->m_softwareFallbackPending = false;
 

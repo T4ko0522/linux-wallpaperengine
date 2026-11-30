@@ -27,6 +27,7 @@ int renderResult = 0;
 int requestResult = 0;
 int videoWidth = 8;
 int dimensionReads = 0;
+int synchronizedDimensionReads = 0;
 int frameInfoReads = 0;
 uint64_t frameFlags = MPV_RENDER_FRAME_INFO_PRESENT;
 uint64_t fallbackId = 0;
@@ -52,6 +53,7 @@ void reset () {
     fallbackId = 0;
     videoWidth = 8;
     dimensionReads = 0;
+    synchronizedDimensionReads = 0;
     frameInfoReads = 0;
     frameFlags = MPV_RENDER_FRAME_INFO_PRESENT;
 }
@@ -85,7 +87,10 @@ int mpv_request_log_messages (mpv_handle*, const char* level) {
 int mpv_get_property (mpv_handle*, const char* name, mpv_format format, void* value) {
     assert (format == MPV_FORMAT_INT64);
     ++dimensionReads;
-    *static_cast<int64_t*> (value) = strcmp (name, "dwidth") == 0 ? videoWidth : Height;
+    synchronizedDimensionReads += strncmp (name, "video-out-params/", sizeof ("video-out-params/") - 1) == 0;
+    const bool width = strcmp (name, "dwidth") == 0 || strcmp (name, "video-out-params/dw") == 0;
+    assert (width || strcmp (name, "dheight") == 0 || strcmp (name, "video-out-params/dh") == 0);
+    *static_cast<int64_t*> (value) = width ? videoWidth : Height;
     return 0;
 }
 int mpv_set_property_async (mpv_handle*, uint64_t reply, const char* name, mpv_format format, void* data) {
@@ -189,6 +194,14 @@ int main () {
 	    glBindTexture (GL_TEXTURE_2D, texture);
 	    glGetTexLevelParameteriv (GL_TEXTURE_2D, 0, GL_TEXTURE_WIDTH, &width);
 	    assert (width == 16 && dimensionReads == 2);
+	    assert (synchronizedDimensionReads == 2);
+	    enqueue (MPV_EVENT_VIDEO_RECONFIG);
+	    video.render ();
+	    assert (dimensionReads == 4 && synchronizedDimensionReads == 4);
+	    context.setFrame ({ .number = 1 });
+	    enqueue (MPV_EVENT_VIDEO_RECONFIG);
+	    video.render ();
+	    assert (dimensionReads == 6 && synchronizedDimensionReads == 4);
 	}
 	for (const char* message : { "VK_ERROR_OUT_OF_DEVICE_MEMORY", "Error allocating a VDPAU video surface",
 				     "Failed to create decode context: 2 (resource allocation failed)." }) {
