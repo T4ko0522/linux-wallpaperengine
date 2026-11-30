@@ -24,7 +24,7 @@ use std::{
         mpsc,
     },
     thread::JoinHandle,
-    time::Duration,
+    time::{Duration, Instant},
 };
 pub use stream::{StreamStats, VideoAsset};
 
@@ -138,6 +138,7 @@ pub struct PreparedVideo {
     mix: AudioMix,
     notifications: VideoNotifications,
     production_asset: bool,
+    decoder: VideoDecoder,
 }
 
 /// A CPU-only shutdown acknowledgment, independent of the GL context.
@@ -293,6 +294,7 @@ fn prepare_core_with_wakeup(
         mix,
         notifications,
         production_asset: production,
+        decoder: target.decoder,
     })
 }
 
@@ -321,12 +323,22 @@ fn spawn_shutdown<T: Send + Sync + 'static>(
         }
     }
 }
-fn event_signal(event: &Event<'_>) -> u8 {
+#[derive(Debug, PartialEq, Eq)]
+enum VideoSignal {
+    None,
+    FileLoaded,
+    Shutdown,
+    PlaybackRestart,
+    QueueOverflow,
+    HardwareDecoderMemory,
+}
+
+fn event_signal(event: &Event<'_>) -> VideoSignal {
     match event {
-        Event::FileLoaded => 1,
-        Event::Shutdown => 2,
-        Event::PlaybackRestart => 3,
-        Event::QueueOverflow => 4,
+        Event::FileLoaded => VideoSignal::FileLoaded,
+        Event::Shutdown => VideoSignal::Shutdown,
+        Event::PlaybackRestart => VideoSignal::PlaybackRestart,
+        Event::QueueOverflow => VideoSignal::QueueOverflow,
         Event::LogMessage {
             prefix,
             level,
@@ -337,10 +349,33 @@ fn event_signal(event: &Event<'_>) -> u8 {
                 "libmpv [{prefix}] {level}: {}",
                 text.trim_end()
             ));
-            0
+            if (*prefix == "ffmpeg" || prefix.starts_with("ffmpeg/"))
+                && [
+                    "CUDA_ERROR_OUT_OF_MEMORY",
+                    "VK_ERROR_OUT_OF_DEVICE_MEMORY",
+                    "Error allocating a VDPAU video surface",
+                    "resource allocation failed",
+                ]
+                .iter()
+                .any(|message| text.contains(message))
+            {
+                VideoSignal::HardwareDecoderMemory
+            } else {
+                VideoSignal::None
+            }
         }
-        _ => 0,
+        _ => VideoSignal::None,
     }
+}
+
+const DECODER_RECOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+
+#[derive(Clone, Copy)]
+enum DecoderRecovery {
+    Hardware,
+    Switching(Instant),
+    AwaitingFrame(Instant),
+    Software,
 }
 
 /// Not Send/Sync; GL operations and destruction stay on the rendering thread.
@@ -370,6 +405,7 @@ pub struct VideoSession<'host> {
     controls: Queue,
     frame_seen: bool,
     frame_probe_sent: bool,
+    decoder_recovery: DecoderRecovery,
     notifications: VideoNotifications,
     _host: PhantomData<&'host ()>,
     _thread: PhantomData<Rc<()>>,
@@ -547,6 +583,10 @@ impl<'host> VideoSession<'host> {
             controls: Queue::default(),
             frame_seen: false,
             frame_probe_sent: false,
+            decoder_recovery: match prepared.decoder {
+                VideoDecoder::No => DecoderRecovery::Software,
+                _ => DecoderRecovery::Hardware,
+            },
             notifications: prepared.notifications,
             _host: PhantomData,
             _thread: PhantomData,
@@ -591,6 +631,7 @@ impl<'host> VideoSession<'host> {
         let mpv = self.active()?;
         let result = match action {
             Action::Load => mpv.command_async(id, "loadfile", &["asset://video"]),
+            Action::SoftwareDecode => mpv.set_property_async(id, "hwdec", "no"),
             Action::Mute(value) => mpv.set_property_async(id, "mute", value),
             Action::Volume(value) => mpv.set_property_async(id, "volume", value),
             Action::Pause(value) => mpv.set_property_async(id, "pause", value),
@@ -680,7 +721,19 @@ impl<'host> VideoSession<'host> {
         self.video_rotation.rem_euclid(180) == 90
     }
     fn frame_requested(&self) -> bool {
-        self.loaded && (self.frame_pending || self.frame_status == FrameStatus::Pending)
+        self.loaded
+            && !matches!(self.decoder_recovery, DecoderRecovery::Switching(_))
+            && (self.frame_pending || self.frame_status == FrameStatus::Pending)
+    }
+
+    /// Deadline for the decoder change and the first frame after it.
+    pub fn recovery_deadline(&self) -> Option<Instant> {
+        match self.decoder_recovery {
+            DecoderRecovery::Switching(deadline) | DecoderRecovery::AwaitingFrame(deadline) => {
+                Some(deadline)
+            }
+            _ => None,
+        }
     }
 
     /// Whether native notifications, a pending frame, or an error need service.
@@ -688,12 +741,23 @@ impl<'host> VideoSession<'host> {
     pub fn needs_update(&self) -> bool {
         self.notifications.pending.load(Ordering::Acquire)
             || self.frame_requested()
+            || self
+                .recovery_deadline()
+                .is_some_and(|deadline| Instant::now() >= deadline)
             || matches!(self.state, State::Failed | State::Stopping | State::Stopped)
     }
 
     /// Drain queued events without waiting. FileLoaded alone never signals Ready.
     pub fn update(&mut self) -> Result<bool> {
         self.active()?;
+        if self
+            .recovery_deadline()
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return self.checked(Err(
+                "Video did not recover after switching to software decoding".into(),
+            ));
+        }
         // Clear before calling mpv so a callback during either drain remains
         // pending for the next tick.
         if !self.notifications.pending.swap(false, Ordering::AcqRel) {
@@ -717,7 +781,7 @@ impl<'host> VideoSession<'host> {
                         } => {
                             current_frame = true;
                             reply = Some(reply_userdata);
-                            0
+                            VideoSignal::None
                         }
                         Event::GetPropertyReply {
                             result: libmpv2::events::PropertyData::Double(value),
@@ -726,11 +790,11 @@ impl<'host> VideoSession<'host> {
                         } => {
                             volume = Some(value);
                             reply = Some(reply_userdata);
-                            0
+                            VideoSignal::None
                         }
                         Event::SetPropertyReply(id) | Event::CommandReply(id) => {
                             reply = Some(id);
-                            0
+                            VideoSignal::None
                         }
                         Event::PropertyChange {
                             name: "video-out-params/aspect",
@@ -738,7 +802,7 @@ impl<'host> VideoSession<'host> {
                             ..
                         } => {
                             video_aspect = Some(value as f32);
-                            0
+                            VideoSignal::None
                         }
                         Event::PropertyChange {
                             name: name @ ("video-out-params/w" | "video-out-params/h"),
@@ -747,7 +811,7 @@ impl<'host> VideoSession<'host> {
                         } => {
                             let axis = usize::from(name == "video-out-params/h");
                             video_extent = Some((axis, value));
-                            0
+                            VideoSignal::None
                         }
                         Event::PropertyChange {
                             name: "video-out-params/rotate",
@@ -755,7 +819,7 @@ impl<'host> VideoSession<'host> {
                             ..
                         } => {
                             video_rotation = Some(value);
-                            0
+                            VideoSignal::None
                         }
                         _ => event_signal(&e),
                     })
@@ -772,6 +836,11 @@ impl<'host> VideoSession<'host> {
             }
             if let Some(action) = reply.and_then(|id| self.controls.complete(id)) {
                 match action {
+                    Action::SoftwareDecode => {
+                        if let DecoderRecovery::Switching(deadline) = self.decoder_recovery {
+                            self.decoder_recovery = DecoderRecovery::AwaitingFrame(deadline);
+                        }
+                    }
                     Action::GetVolume => self.observed_volume = volume,
                     Action::GetFrame if current_frame => {
                         self.frame_seen = true;
@@ -794,7 +863,9 @@ impl<'host> VideoSession<'host> {
                 self.notifications.signal();
             }
         }
-        if let Some(renderer) = &self.renderer {
+        if let Some(renderer) = &self.renderer
+            && !matches!(self.decoder_recovery, DecoderRecovery::Switching(_))
+        {
             let update = renderer.update().map_err(|e| e.to_string());
             self.frame_pending |=
                 self.checked(update)? & libmpv2::render::mpv_render_update::Frame != 0;
@@ -809,18 +880,32 @@ impl<'host> VideoSession<'host> {
         }
         Ok(self.frame_requested())
     }
-    fn handle_signal(&mut self, signal: u8) -> Result<()> {
+    fn handle_signal(&mut self, signal: VideoSignal) -> Result<()> {
         match signal {
-            1 => self.loaded = true,
-            2 => return self.checked(Err("mpv shutdown".into())),
-            3 if self.compiler.is_none() && self.renderer.is_some() && !self.frame_probe_sent => {
+            VideoSignal::FileLoaded => self.loaded = true,
+            VideoSignal::Shutdown => return self.checked(Err("mpv shutdown".into())),
+            VideoSignal::PlaybackRestart
+                if self.compiler.is_none() && self.renderer.is_some() && !self.frame_probe_sent =>
+            {
                 self.frame_probe_sent = true;
                 self.enqueue([Action::GetFrame])?;
             }
-            4 => {
+            VideoSignal::QueueOverflow => {
                 return self.checked(Err(
                     "mpv event queue overflow: session state was lost".into()
                 ));
+            }
+            VideoSignal::HardwareDecoderMemory
+                if matches!(self.decoder_recovery, DecoderRecovery::Hardware) =>
+            {
+                // Reinitialization seeks to the current video position when available.
+                // Keep the last completed image while libmpv switches decoders.
+                self.decoder_recovery =
+                    DecoderRecovery::Switching(Instant::now() + DECODER_RECOVERY_TIMEOUT);
+                log_diagnostic(format_args!(
+                    "libmpv: GPU decoder allocation failed; switching to software decoding"
+                ));
+                self.enqueue([Action::SoftwareDecode])?;
             }
             _ => {}
         }
@@ -855,12 +940,24 @@ impl<'host> VideoSession<'host> {
         if width <= 0 || height <= 0 {
             return Err("invalid render extent".into());
         }
+        if matches!(self.decoder_recovery, DecoderRecovery::Switching(_)) {
+            return Ok(FrameStatus::NoFrame);
+        }
         if !self.loaded {
             return self.apply_frame_status(FrameStatus::NoFrame);
         }
         let renderer = self.renderer.as_ref().ok_or("no renderer")?;
-        let target = renderer.frame_target_time().map_err(|e| e.to_string());
-        let target = self.checked(target)?;
+        let expects_new_frame = self.state == State::Running
+            && matches!(self.decoder_recovery, DecoderRecovery::AwaitingFrame(_));
+        let timing = if expects_new_frame {
+            renderer.frame_target_time_with_freshness()
+        } else {
+            renderer
+                .frame_target_time()
+                .map(|target| target.map(|target| (target, true)))
+        };
+        let timing = self.checked(timing.map_err(|error| error.to_string()))?;
+        let target = timing.map(|(target, _)| target);
         if self.compiler.is_none() {
             self.frame_seen |= target.is_some();
             // Stock comparison only. Without native status, a retained frame
@@ -890,6 +987,13 @@ impl<'host> VideoSession<'host> {
             return self.checked(Err(error));
         }
         let status = self.checked(status.unwrap_or(Ok(FrameStatus::Complete)))?;
+        if expects_new_frame
+            && status == FrameStatus::Complete
+            && !timing.is_some_and(|(_, fresh)| fresh)
+        {
+            // Let mpv consume its redraw while keeping the last published image.
+            return self.apply_frame_status(FrameStatus::NoFrame);
+        }
         self.apply_frame_status(status)
     }
 
@@ -903,6 +1007,11 @@ impl<'host> VideoSession<'host> {
         self.frame_status = status;
         self.present_credit = status == FrameStatus::Complete;
         self.frame_pending = false;
+        if status == FrameStatus::Complete
+            && matches!(self.decoder_recovery, DecoderRecovery::AwaitingFrame(_))
+        {
+            self.decoder_recovery = DecoderRecovery::Software;
+        }
         match status {
             FrameStatus::Complete if self.state == State::Loading => self.state = State::Ready,
             FrameStatus::Failed => {
@@ -920,6 +1029,9 @@ impl<'host> VideoSession<'host> {
     /// rather than spinning while an advertised frame's PTS is in the future.
     pub fn next_frame_delay(&self) -> Result<Option<Duration>> {
         let mpv = self.active()?;
+        if matches!(self.decoder_recovery, DecoderRecovery::Switching(_)) {
+            return Ok(None);
+        }
         self.renderer
             .as_ref()
             .map(|renderer| {
@@ -1089,7 +1201,7 @@ mod tests {
                     text: "injected video error",
                     log_level: 20,
                 }),
-                0
+                VideoSignal::None
             );
             return;
         }
@@ -1142,6 +1254,77 @@ mod tests {
         while let Some(event) = observer.wait_event(0.0) {
             assert!(!matches!(event, Ok(Event::LogMessage { .. })));
         }
+    }
+
+    #[test]
+    fn hardware_decoder_memory_error_switches_the_live_core_to_software() {
+        let mut session = VideoSession::from_prepared(
+            prepare_core_with_wakeup(
+                VideoAsset::new(wav()),
+                1.0,
+                true,
+                AudioOutput::Null,
+                VideoCoreTarget {
+                    vo: "null",
+                    decoder: VideoDecoder::Auto,
+                },
+                None,
+                None,
+            )
+            .unwrap(),
+        );
+        let event = Event::LogMessage {
+            prefix: "ffmpeg",
+            level: "error",
+            text: "Vulkan: Failed to allocate memory: VK_ERROR_OUT_OF_DEVICE_MEMORY",
+            log_level: 20,
+        };
+        session.handle_signal(event_signal(&event)).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(500);
+        loop {
+            session.update().unwrap();
+            let decoder: String = session.active().unwrap().get_property("hwdec").unwrap();
+            if decoder == "no" && session.controls_idle() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "decoder remained {decoder}");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let recovery_deadline = session.recovery_deadline().unwrap();
+        session.handle_signal(event_signal(&event)).unwrap();
+        assert!(session.controls_idle());
+        assert_eq!(session.recovery_deadline(), Some(recovery_deadline));
+        session.apply_frame_status(FrameStatus::Complete).unwrap();
+        assert_eq!(session.recovery_deadline(), None);
+        session.handle_signal(event_signal(&event)).unwrap();
+        assert!(session.controls_idle());
+        assert_eq!(session.recovery_deadline(), None);
+        wait_receipt(session.into_stop_receipt());
+    }
+
+    #[test]
+    fn decoder_switch_without_a_new_frame_exposes_a_terminal_failure() {
+        let mut session =
+            VideoSession::base(VideoAsset::new(wav()), 1.0, true, AudioOutput::Null, "null")
+                .unwrap();
+        session
+            .notifications
+            .pending
+            .store(false, Ordering::Release);
+        for recovery in [
+            DecoderRecovery::Switching(Instant::now()),
+            DecoderRecovery::AwaitingFrame(Instant::now()),
+        ] {
+            session.state = State::Running;
+            session.decoder_recovery = recovery;
+            assert!(session.needs_update());
+            assert_eq!(
+                session.update().unwrap_err(),
+                "Video did not recover after switching to software decoding"
+            );
+            assert_eq!(session.state(), State::Failed);
+        }
+        wait_receipt(session.into_stop_receipt());
     }
 
     fn wait_receipt(mut receipt: StopReceipt) {

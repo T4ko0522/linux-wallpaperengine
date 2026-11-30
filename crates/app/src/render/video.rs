@@ -217,6 +217,12 @@ impl OwnedVideo {
             .as_ref()
             .and_then(VideoSession::video_pixel_extent)
     }
+    pub(super) fn recovery_deadline(&self) -> Option<std::time::Instant> {
+        self.session
+            .as_ref()
+            .and_then(VideoSession::recovery_deadline)
+    }
+
     pub fn next_frame_delay(&self, proof: &RenderContext<'_>) -> Result<Option<Duration>> {
         self.binding.validate(proof)?;
         self.session

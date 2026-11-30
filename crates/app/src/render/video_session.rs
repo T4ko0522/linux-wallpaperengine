@@ -94,7 +94,15 @@ impl VideoSlot {
         size: BufferSize,
         frame_deadline: Option<Instant>,
     ) -> Option<VideoWait> {
-        if !self.current_size(size) || !self.video.controls_idle() {
+        if !self.current_size(size) {
+            return None;
+        }
+        if let Some(recovery) = self.video.recovery_deadline() {
+            return Some(VideoWait::Frame(
+                frame_deadline.map_or(recovery, |frame| frame.min(recovery)),
+            ));
+        }
+        if !self.video.controls_idle() {
             return None;
         }
         if self.awaiting_swap {

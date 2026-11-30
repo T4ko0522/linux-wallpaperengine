@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Action {
     Load,
+    SoftwareDecode,
     Mute(bool),
     Volume(f64),
     Pause(bool),

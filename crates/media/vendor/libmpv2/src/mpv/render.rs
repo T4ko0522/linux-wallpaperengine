@@ -428,9 +428,33 @@ impl<'a> RenderContext<'a> {
     /// The 0.41 render.h says microseconds, but vo_libmpv.c returns vo_frame.pts
     /// directly, which vo.h defines in nanoseconds. This integration pins 0.41.
     pub fn frame_target_time(&self) -> Result<Option<i64>> {
-        let mut info = libmpv2_sys::mpv_render_frame_info { flags: 0, target_time: 0 };
-        mpv_err((), unsafe { libmpv2_sys::mpv_render_context_get_info(self.ctx, libmpv2_sys::mpv_render_param { type_: 11, data: (&mut info as *mut libmpv2_sys::mpv_render_frame_info).cast() }) })?;
+        let info = self.next_frame_info()?;
         Ok(frame_time_if_present(info.flags, info.target_time))
+    }
+
+    /// Next frame target and whether it represents a newly decoded image.
+    pub fn frame_target_time_with_freshness(&self) -> Result<Option<(i64, bool)>> {
+        let info = self.next_frame_info()?;
+        let retained = RenderFrameInfoFlag::Redraw as u64 | RenderFrameInfoFlag::Repeat as u64;
+        Ok(frame_time_if_present(info.flags, info.target_time)
+            .map(|target| (target, info.flags & retained == 0)))
+    }
+
+    fn next_frame_info(&self) -> Result<libmpv2_sys::mpv_render_frame_info> {
+        let mut info = libmpv2_sys::mpv_render_frame_info {
+            flags: 0,
+            target_time: 0,
+        };
+        mpv_err((), unsafe {
+            libmpv2_sys::mpv_render_context_get_info(
+                self.ctx,
+                libmpv2_sys::mpv_render_param {
+                    type_: libmpv2_sys::mpv_render_param_type_MPV_RENDER_PARAM_NEXT_FRAME_INFO,
+                    data: (&mut info as *mut libmpv2_sys::mpv_render_frame_info).cast(),
+                },
+            )
+        })?;
+        Ok(info)
     }
 
     /// Tell the renderer that a frame was flipped at the given time. This is
