@@ -20,7 +20,7 @@ use gpui_kit::{
     component::{
         Disableable, IconName, Sizable,
         button::{Button, ButtonVariants},
-        input::{Enter, Escape, Input, InputState},
+        input::{Enter, Escape, Input, InputEvent, InputState},
         resizable::resize_handle,
         switch::Switch,
         text::TextView,
@@ -66,6 +66,23 @@ impl Gallery {
             card_width,
         }
     }
+}
+
+fn matching_project_indices(projects: &[Project], query: &str) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    let numeric = query.bytes().all(|byte| byte.is_ascii_digit());
+    projects
+        .iter()
+        .enumerate()
+        .filter(|(_, project)| {
+            project.title.to_lowercase().contains(&query)
+                || (numeric
+                    && project
+                        .workshop_id()
+                        .is_some_and(|id| id.to_string().contains(&query)))
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 fn inspector_width(viewport_width: f32, preferred_width: Option<f32>) -> f32 {
@@ -137,6 +154,7 @@ impl From<PropertyDefinition> for InspectorProperty {
 #[derive(Default)]
 struct Library {
     projects: Vec<Project>,
+    search_input: Option<Entity<InputState>>,
     selected: Option<Project>,
     outputs: Vec<OutputId>,
     output: Option<OutputId>,
@@ -161,6 +179,26 @@ struct Library {
 }
 
 impl Library {
+    fn with_search(mut self, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search title or Workshop ID"));
+        cx.subscribe(&input, |library, _, event, cx| {
+            if matches!(event, InputEvent::Change) {
+                library.gallery_wheel.cancel();
+                library
+                    .gallery_scroll
+                    .0
+                    .borrow()
+                    .base_handle
+                    .set_offset(Default::default());
+                cx.notify();
+            }
+        })
+        .detach();
+        self.search_input = Some(input);
+        self
+    }
+
     fn apply_playback(&mut self, scaling: Option<Scaling>, cx: &mut Context<Self>) {
         let mut preferences = self.playback_preferences.clone();
         if let Some(scaling) = scaling {
@@ -820,7 +858,14 @@ impl Library {
     }
 
     fn gallery(&self, layout: Gallery, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let count = self.projects.len();
+        let query = self
+            .search_input
+            .as_ref()
+            .map(|input| input.read(cx).value())
+            .unwrap_or_default();
+        let searching = !query.trim().is_empty();
+        let matches = searching.then(|| matching_project_indices(&self.projects, &query));
+        let count = matches.as_ref().map_or(self.projects.len(), Vec::len);
         let muted = cx.global::<MaterialTheme>().on_surface_variant;
         div()
             .flex()
@@ -832,27 +877,57 @@ impl Library {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .justify_between()
+                    .gap_3()
                     .pt_5()
                     .pb_4()
                     .child(
                         div()
+                            .flex_none()
                             .text_size(px(24.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("Wallpapers"),
                     )
-                    .when(count > 0, |heading| {
-                        heading.child(div().text_sm().text_color(muted).child(count.to_string()))
-                    }),
+                    .when_some(self.search_input.as_ref(), |heading, input| {
+                        heading.child(
+                            div().flex_1().min_w(px(160.)).max_w(px(360.)).child(
+                                Input::new(input)
+                                    .aria_label("Search wallpapers by title or Workshop ID")
+                                    .cleanable(true),
+                            ),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_none()
+                            .ml_auto()
+                            .items_center()
+                            .gap_2()
+                            .when(searching || count > 0, |actions| {
+                                actions.child(
+                                    div().text_sm().text_color(muted).child(count.to_string()),
+                                )
+                            })
+                            .child(
+                                Button::new("refresh-wallpapers")
+                                    .small()
+                                    .rounded(px(16.))
+                                    .icon(IconName::RefreshCw)
+                                    .accessibility_label("Refresh wallpapers")
+                                    .tooltip("Refresh wallpapers")
+                                    .on_click(cx.listener(|this, _, _, cx| this.refresh(cx))),
+                            ),
+                    ),
             )
             .when(count == 0, |gallery| {
-                gallery.child(
-                    div()
-                        .py_8()
-                        .text_color(muted)
-                        .child("Open a wallpaper folder to add it to your library."),
-                )
+                let message = if searching {
+                    "No matching wallpapers."
+                } else {
+                    "Open a wallpaper folder to add it to your library."
+                };
+                gallery.child(div().py_8().text_color(muted).child(message))
             })
             .when(count > 0, |gallery| {
                 let list = uniform_list(
@@ -861,10 +936,13 @@ impl Library {
                     cx.processor(move |this, rows: std::ops::Range<usize>, _, cx| {
                         rows.map(|row| {
                             let start = row * layout.columns;
-                            let end = (start + layout.columns).min(this.projects.len());
+                            let end = (start + layout.columns).min(count);
                             div().w_full().flex().gap(px(GALLERY_GAP)).pb_4().children(
-                                (start..end)
-                                    .map(|index| this.wallpaper_card(index, layout.card_width, cx)),
+                                (start..end).map(|index| {
+                                    let index =
+                                        matches.as_ref().map_or(index, |items| items[index]);
+                                    this.wallpaper_card(index, layout.card_width, cx)
+                                }),
                             )
                         })
                         .collect::<Vec<_>>()
@@ -1277,7 +1355,7 @@ fn main() {
                 cx,
                 move |window, cx| {
                     window.set_window_title("Linux Wallpaper Engine");
-                    cx.new(|_| library)
+                    cx.new(|cx| library.with_search(window, cx))
                 },
             );
             if let Err(error) = window {
@@ -1292,6 +1370,44 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn search_project(title: &str, workshop_id: Option<u64>) -> Project {
+        let folder = tempfile::tempdir().unwrap();
+        std::fs::write(
+            folder.path().join("project.json"),
+            serde_json::json!({
+                "type": "scene",
+                "title": title,
+                "workshopid": workshop_id,
+            })
+            .to_string(),
+        )
+        .unwrap();
+        Project::open(folder.path()).unwrap()
+    }
+
+    #[test]
+    fn gallery_search_matches_title_fragments_ignoring_case_and_outer_whitespace() {
+        let projects = [
+            search_project("Ocean", Some(12345)),
+            search_project("Étoile 夜空", None),
+        ];
+
+        assert_eq!(matching_project_indices(&projects, "  ÉTOILE 夜  "), [1]);
+    }
+
+    #[test]
+    fn gallery_search_matches_workshop_ids_without_requiring_a_title_match() {
+        let projects = [
+            search_project("Ocean", Some(4294967801)),
+            search_project("Night Sky", None),
+            search_project("Forest", Some(87654)),
+        ];
+
+        assert_eq!(matching_project_indices(&projects, "4294967801"), [0]);
+        assert_eq!(matching_project_indices(&projects, "67801"), [0]);
+        assert!(matching_project_indices(&projects, "00000").is_empty());
+    }
 
     #[test]
     fn playback_state_matches_the_file_when_a_later_general_settings_save_fails() {
