@@ -50,6 +50,13 @@ JSValue engine_get_daytime (JSContext* ctx, JSValueConst this_val, int argc, JSV
     return JS_NewFloat64 (ctx, scene.getContext ().getFrame ().daytime);
 }
 
+JSValue engine_get_canvas_size (JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    const auto& engine = *static_cast<ScriptEngine*> (JS_GetContextOpaque (ctx));
+    const auto& scene = engine.getScene ();
+    WallpaperEngine::Data::Model::DynamicValue size (glm::vec2 (scene.getWidth (), scene.getHeight ()));
+    return engine.getAdapters ().vec2->instantiate (size, true);
+}
+
 EngineObject::EngineObject (ScriptEngine& engine) : m_engine (engine), m_classId (0) {
     this->m_definition = { .class_name = "IEngine" };
     JS_NewClassID (this->m_engine.getRuntime (), &this->m_classId);
@@ -71,6 +78,11 @@ EngineObject::EngineObject (ScriptEngine& engine) : m_engine (engine), m_classId
     JS_DefinePropertyGetSet (
 	this->m_engine.getContext (), this->m_instance, JS_NewAtom (this->m_engine.getContext (), "timeOfDay"),
 	JS_NewCFunction (this->m_engine.getContext (), engine_get_daytime, "get", 0),
+	JS_NewCFunction (this->m_engine.getContext (), engine_set_value, "set", 1), JS_PROP_ENUMERABLE
+    );
+    JS_DefinePropertyGetSet (
+	this->m_engine.getContext (), this->m_instance, JS_NewAtom (this->m_engine.getContext (), "canvasSize"),
+	JS_NewCFunction (this->m_engine.getContext (), engine_get_canvas_size, "get", 0),
 	JS_NewCFunction (this->m_engine.getContext (), engine_set_value, "set", 1), JS_PROP_ENUMERABLE
     );
     JS_DefinePropertyValueStr (

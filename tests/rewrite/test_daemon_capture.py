@@ -239,6 +239,30 @@ class DaemonCaptureTest(unittest.TestCase):
         self.assertEqual(self.status(), before)
         self.capture("./scene", 0, "next.png")
 
+    def test_scene_script_positions_image_using_authored_canvas_size(self):
+        project = self.root / "scene"
+        shutil.copytree(FIXTURES / "authored-size", project)
+        scene_path = project / "scene.json"
+        scene = json.loads(scene_path.read_text())
+        scene["general"]["orthogonalprojection"] = {"width": 320, "height": 192}
+        scene["objects"][0]["origin"] = {
+            "value": "80 48 0",
+            "script": """
+export function update(value) {
+    const canvas = engine.canvasSize;
+    if (!(canvas instanceof Vec2)) throw new Error('Expected canvasSize to be a Vec2');
+    value.x = canvas.x * 0.75;
+    value.y = canvas.y * 0.75;
+    return value;
+}
+""",
+        }
+        scene_path.write_text(json.dumps(scene))
+
+        self.capture("./scene", 100, "canvas.png")
+        self.assertEqual(self.pixel("canvas.png", x=120, y=24), (224, 80, 32))
+        self.assertEqual(self.pixel("canvas.png", x=40, y=72), (51, 102, 204))
+
     def test_parent_origin_timeline_moves_scaled_child_image(self):
         project = self.root / "scene"
         shutil.copytree(FIXTURES / "authored-size", project)
