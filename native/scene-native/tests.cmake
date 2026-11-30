@@ -156,6 +156,16 @@ target_compile_options(scene-framebuffer-memory PRIVATE -UNDEBUG)
 add_test(NAME scene-framebuffer-memory COMMAND scene-framebuffer-memory)
 set_tests_properties(scene-framebuffer-memory PROPERTIES TIMEOUT 20)
 
+add_executable(scene-video-recovery
+    ${PROJECT_SOURCE_DIR}/tests/abi/scene_video_recovery.cpp
+    ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/VideoPlayback/MPV/GLPlayer.cpp)
+target_include_directories(scene-video-recovery PRIVATE ${MPV_INCLUDE_DIR})
+target_link_libraries(scene-video-recovery PRIVATE scene-native OpenGL::OpenGL OpenGL::EGL ${CMAKE_DL_LIBS})
+target_compile_options(scene-video-recovery PRIVATE -UNDEBUG)
+set_target_properties(scene-video-recovery PROPERTIES ENABLE_EXPORTS ON)
+add_test(NAME scene-video-recovery COMMAND scene-video-recovery)
+set_tests_properties(scene-video-recovery PROPERTIES TIMEOUT 20)
+
 add_executable(scene-managed-audio-contract ${PROJECT_SOURCE_DIR}/tests/abi/scene_managed_audio_contract.c)
 target_link_libraries(scene-managed-audio-contract PRIVATE scene-native)
 target_compile_options(scene-managed-audio-contract PRIVATE -UNDEBUG)

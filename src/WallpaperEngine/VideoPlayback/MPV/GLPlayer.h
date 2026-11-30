@@ -4,6 +4,7 @@
 #include "WallpaperEngine/Render/Helpers/ContextAware.h"
 
 #include <GL/glew.h>
+#include <chrono>
 #include <mpv/client.h>
 #include <mpv/render.h>
 
@@ -48,6 +49,11 @@ private:
     mutable int64_t m_width;
     mutable int64_t m_height;
     mutable bool m_videoConfigured = false;
+    mutable bool m_videoReconfigurePending = false;
+    mutable bool m_softwareFallbackRequested = false;
+    mutable bool m_softwareFallbackPending = false;
+    mutable bool m_softwareFallbackAwaitingReply = false;
+    mutable std::chrono::steady_clock::time_point m_softwareFallbackStarted;
     mpv_handle* m_handle = nullptr;
     mpv_render_context* m_renderContext = nullptr;
     double m_volume = 0.0f;

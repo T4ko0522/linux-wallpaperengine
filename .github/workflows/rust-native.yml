@@ -116,6 +116,7 @@ jobs:
             scene-native-unit-test:scene-native-unit
             scene-abi-render:scene-abi-render
             scene-abi-media:scene-abi-media
+            scene-video-recovery:scene-video-recovery
             scene-abi-particle-evaluation:scene-abi-particle-evaluation
             scene-abi-lifecycle:scene-abi-lifecycle
             scene-abi-plan:scene-abi-plan

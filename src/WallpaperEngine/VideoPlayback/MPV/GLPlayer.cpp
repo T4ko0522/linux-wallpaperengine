@@ -5,11 +5,26 @@
 #include "WallpaperEngine/Render/RenderContext.h"
 
 #include <mpv/render_gl.h>
+#include <string_view>
 #include <utility>
 
 using namespace WallpaperEngine::VideoPlayback::MPV;
 using WallpaperEngine::Data::Utils::ScopeGuard;
 using WallpaperEngine::Render::RenderContext;
+
+namespace {
+constexpr uint64_t SoftwareFallbackReply = 1;
+
+bool gpuAllocationFailed (const mpv_event_log_message& message) {
+    const std::string_view prefix = message.prefix ? message.prefix : "";
+    const std::string_view text = message.text ? message.text : "";
+    return (prefix == "ffmpeg" || prefix.starts_with ("ffmpeg/"))
+	&& (text.find ("CUDA_ERROR_OUT_OF_MEMORY") != std::string_view::npos
+	    || text.find ("VK_ERROR_OUT_OF_DEVICE_MEMORY") != std::string_view::npos
+	    || text.find ("Error allocating a VDPAU video surface") != std::string_view::npos
+	    || text.find ("resource allocation failed") != std::string_view::npos);
+}
+}
 
 void* get_proc_address (void* ctx, const char* name) {
     return static_cast<GLPlayer*> (ctx)->getContext ().getProcAddress (name);
@@ -81,40 +96,89 @@ void GLPlayer::render () const {
 	return;
     }
 
-    // read all the events available
-    while (true) {
+    if (this->m_softwareFallbackPending
+	&& std::chrono::steady_clock::now () - this->m_softwareFallbackStarted >= std::chrono::seconds (15)) {
+	sLog.exception ("Video texture software decoder recovery timed out");
+    }
+
+    // A decoder error storm must leave time for the other Scene layers and controls.
+    for (int count = 0; count < 256; ++count) {
 	const mpv_event* event = mpv_wait_event (this->m_handle, 0);
 
 	if (event == nullptr || event->event_id == MPV_EVENT_NONE) {
 	    break;
 	}
 
+	if (event->event_id == MPV_EVENT_LOG_MESSAGE && event->data
+	    && gpuAllocationFailed (*static_cast<const mpv_event_log_message*> (event->data))
+	    && !this->m_softwareFallbackRequested && this->getContext ().getSettings ().hwdec != "no") {
+	    const char* decoder = "no";
+	    if (mpv_set_property_async (this->m_handle, SoftwareFallbackReply, "hwdec", MPV_FORMAT_STRING, &decoder)
+		< 0) {
+		sLog.exception ("Cannot switch video texture to software decoding after GPU allocation failure");
+	    }
+	    this->m_softwareFallbackRequested = true;
+	    this->m_softwareFallbackPending = true;
+	    this->m_softwareFallbackAwaitingReply = true;
+	    this->m_softwareFallbackStarted = std::chrono::steady_clock::now ();
+	    sLog.diagnostic ("Video texture GPU allocation failed; switching to software decoding");
+	}
+	if (event->event_id == MPV_EVENT_SET_PROPERTY_REPLY && event->reply_userdata == SoftwareFallbackReply
+	    && this->m_softwareFallbackAwaitingReply) {
+	    if (event->error < 0) {
+		sLog.exception ("Cannot recover video texture with software decoding: ", event->error);
+	    }
+	    this->m_softwareFallbackAwaitingReply = false;
+	}
+	if (event->event_id == MPV_EVENT_SHUTDOWN || event->event_id == MPV_EVENT_QUEUE_OVERFLOW) {
+	    sLog.exception ("Video texture lost its mpv playback state");
+	}
 	if (event->event_id == MPV_EVENT_END_FILE) {
 	    this->m_videoConfigured = false;
+	    const auto* ended = static_cast<const mpv_event_end_file*> (event->data);
+	    if (ended && ended->reason == MPV_END_FILE_REASON_ERROR) {
+		sLog.exception ("Video texture playback failed: ", ended->error);
+	    }
 	}
 
-	if (event->event_id != MPV_EVENT_VIDEO_RECONFIG) {
-	    continue;
+	if (event->event_id == MPV_EVENT_VIDEO_RECONFIG) {
+	    this->m_videoReconfigurePending = true;
 	}
+    }
 
+    // Keep the last completed texture while the decoder is being reinitialized.
+    if (this->m_softwareFallbackPending) {
+	if (this->m_softwareFallbackAwaitingReply) {
+	    return;
+	}
+	mpv_render_frame_info info {};
+	if (mpv_render_context_get_info (this->m_renderContext, { MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info }) < 0) {
+	    sLog.exception ("Cannot inspect recovered video texture frame");
+	}
+	if (!(info.flags & MPV_RENDER_FRAME_INFO_PRESENT)
+	    || (info.flags & (MPV_RENDER_FRAME_INFO_REDRAW | MPV_RENDER_FRAME_INFO_REPEAT))) {
+	    return;
+	}
+    }
+
+    if (this->m_videoReconfigurePending) {
+	this->m_videoReconfigurePending = false;
 	int64_t width, height;
 	if (mpv_get_property (this->m_handle, "dwidth", MPV_FORMAT_INT64, &width) < 0
 	    || mpv_get_property (this->m_handle, "dheight", MPV_FORMAT_INT64, &height) < 0 || width <= 0
 	    || height <= 0) {
 	    this->m_videoConfigured = false;
-	    continue;
+	    return;
 	}
-
-	if (this->m_videoConfigured && width == this->m_width && height == this->m_height) {
-	    continue;
+	if (!this->m_videoConfigured || width != this->m_width || height != this->m_height) {
+	    this->m_videoConfigured = true;
+	    this->m_width = width;
+	    this->m_height = height;
+	    glBindTexture (GL_TEXTURE_2D, this->m_outputTexture);
+	    glTexImage2D (
+		GL_TEXTURE_2D, 0, GL_RGBA8, this->m_width, this->m_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr
+	    );
 	}
-
-	this->m_videoConfigured = true;
-	this->m_width = width;
-	this->m_height = height;
-	// reconfigure the texture
-	glBindTexture (GL_TEXTURE_2D, this->m_outputTexture);
-	glTexImage2D (GL_TEXTURE_2D, 0, GL_RGBA8, this->m_width, this->m_height, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     }
 
     // render the next
@@ -133,7 +197,10 @@ void GLPlayer::render () const {
 				  { MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &block_for_target_time },
 				  { MPV_RENDER_PARAM_INVALID, nullptr } };
 
-    mpv_render_context_render (this->m_renderContext, params);
+    if (mpv_render_context_render (this->m_renderContext, params) < 0) {
+	sLog.exception ("Cannot render video texture");
+    }
+    this->m_softwareFallbackPending = false;
 }
 
 void GLPlayer::prepareGL () {
@@ -182,6 +249,10 @@ void GLPlayer::init () {
 	sLog.exception ("Could not initialize mpv context");
     }
 
+    if (mpv_request_log_messages (this->m_handle, "error") < 0) {
+	sLog.exception ("Cannot observe video texture decoder errors");
+    }
+
     // ensure video is muted and plays in a loop
     const auto& hwdec = this->getContext ().getSettings ().hwdec;
     mpv_set_property_string (this->m_handle, "hwdec", hwdec.c_str ());
@@ -224,7 +295,11 @@ void GLPlayer::play () {
 }
 
 void GLPlayer::stop () {
+    this->m_softwareFallbackAwaitingReply = false;
     this->m_videoConfigured = false;
+    this->m_videoReconfigurePending = false;
+    this->m_softwareFallbackRequested = false;
+    this->m_softwareFallbackPending = false;
 
     // clean up mpv and get it ready to start again at some point
     if (this->m_renderContext) {
