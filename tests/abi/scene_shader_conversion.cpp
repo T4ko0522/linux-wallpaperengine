@@ -260,6 +260,37 @@ void main () { gl_FragColor = vec4(ratioDiff, 0.0, 1.0); }
     require (connection (lens, "uniform", "g_ratio").at ("gl_type") == 0x1406, "lens lost its ratio setting");
 }
 
+void workshopGradientAudioBarAcceptsSampleCounts () {
+    constexpr auto fragmentSource = R"glsl(
+uniform float samples32[32];
+uniform float samples64[64];
+uniform float position;
+void main () {
+#if AUDIOSAMPLES == 16
+    float left[AUDIOSAMPLES];
+#elif AUDIOSAMPLES == 32;
+    float left[AUDIOSAMPLES] = samples32;
+#elif AUDIOSAMPLES == 64;
+    float left[AUDIOSAMPLES] = samples64;
+#endif
+    float i = floor(position * AUDIOSAMPLES);
+    gl_FragColor = vec4(left[i]);
+}
+)glsl";
+    for (const auto* sampleCount : { "32", "64" }) {
+	const auto source = std::string ("#define AUDIOSAMPLES ") + sampleCount + '\n' + fragmentSource;
+	const auto converted = convertWorkshopEffect (
+	    "workshop/3403631383/effects/simple_gradient_audio_bar", "void main () { gl_Position = vec4(0.0); }\n",
+	    source.c_str ()
+	);
+	const auto uniform = std::string ("samples") + sampleCount + "[0]";
+	require (
+	    connection (converted, "uniform", uniform.c_str ()).at ("gl_type") == 0x1406,
+	    "gradient audio bar lost the selected spectrum"
+	);
+    }
+}
+
 void workshopAudioEffectUsesScalarSpectrum () {
     const auto audio = convertWorkshopEffect (
 	"workshop/3605510527/effects/video", "void main () { gl_Position = vec4(0.0); }\n",
@@ -468,6 +499,7 @@ int main (int argc, char** argv) try {
     workshopGeometricTransformCanWriteLocalCoordinates ();
     workshopEffectsUseTheAuthoredCoordinateComponents ();
     workshopLensPreservesItsRatio ();
+    workshopGradientAudioBarAcceptsSampleCounts ();
     workshopAudioEffectUsesScalarSpectrum ();
     workshopEffectsPreserveScalarMath ();
     workshopUserTextureHasAValidLocalIdentifier ();
