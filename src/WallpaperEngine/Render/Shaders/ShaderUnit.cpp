@@ -234,7 +234,9 @@ void makeFragmentTexCoordWritable (std::string& source) {
 
 void repairWorkshopEffect (std::string& source, GLSLContext::UnitType stage, const std::string& filename) {
     constexpr auto first = std::regex_constants::format_first_only;
-    if (stage == GLSLContext::UnitType_Fragment && filename == "workshop/3082978660/effects/Simple_Audio_Bars") {
+    if (stage == GLSLContext::UnitType_Fragment
+	&& (filename == "workshop/3082978660/effects/Simple_Audio_Bars"
+	    || filename == "workshop/3157623591/effects/geometric_transform")) {
 	makeFragmentTexCoordWritable (source);
     } else if (stage == GLSLContext::UnitType_Fragment && filename == "workshop/2440553694/effects/constellation") {
 	// The arithmetic uses the same XY texture coordinates as the sample above it.

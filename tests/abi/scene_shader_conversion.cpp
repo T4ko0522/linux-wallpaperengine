@@ -182,6 +182,28 @@ ConvertedShader convertWorkshopEffect (const char* name, const char* vertexSourc
     );
 }
 
+void workshopGeometricTransformCanWriteLocalCoordinates () {
+    const auto converted = convertWorkshopEffect (
+	"workshop/3157623591/effects/geometric_transform", R"glsl(
+attribute vec2 position;
+varying vec2 v_TexCoord;
+void main() { v_TexCoord = position; gl_Position = vec4(position, 0.0, 1.0); }
+)glsl",
+	R"glsl(
+varying vec2 v_TexCoord;
+uniform float strength;
+void main() {
+    v_TexCoord.y += strength;
+    gl_FragColor = vec4(v_TexCoord, 0.0, 1.0);
+}
+)glsl"
+    );
+    require (
+	connection (converted, "fragment_input", "v_TexCoord").at ("gl_type") == 0x8B50,
+	"geometric transform lost the linked texture coordinates"
+    );
+}
+
 void workshopEffectsUseTheAuthoredCoordinateComponents () {
     const auto constellation = convertWorkshopEffect (
 	"workshop/2440553694/effects/constellation", R"glsl(
@@ -443,6 +465,7 @@ int main (int argc, char** argv) try {
     parallelRoundtrip ();
     simpleAudioBarsChannelMasks ();
     simpleAudioBarsLegacyCoordinates ();
+    workshopGeometricTransformCanWriteLocalCoordinates ();
     workshopEffectsUseTheAuthoredCoordinateComponents ();
     workshopLensPreservesItsRatio ();
     workshopAudioEffectUsesScalarSpectrum ();
