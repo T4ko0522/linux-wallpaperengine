@@ -17,6 +17,7 @@ public:
      */
     static const Model::Color Black;
 
+    static Model::Color parseProperty (const std::string& value);
     static WallpaperEngine::Data::Model::Color parse (const std::string& value, float alpha = 1.0f);
 };
 }

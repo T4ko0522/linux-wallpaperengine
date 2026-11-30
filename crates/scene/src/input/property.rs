@@ -93,7 +93,7 @@ impl PropertyKind {
                 max: *max,
                 step: *step,
             },
-            Self::Color(_) => Self::Color(parse_color(raw)?),
+            Self::Color(_) => Self::Color(parse_property_color(raw)?),
             Self::Combo {
                 options, initial, ..
             } => {
@@ -254,7 +254,7 @@ fn parse_property(name: String, v: Value) -> Result<Option<PropertyDefinition>, 
             max: optional_number(&mut m, "max")?,
             step: optional_number(&mut m, "step")?,
         },
-        "color" => PropertyKind::Color(parse_color(&string(required(&mut m, "value")?)?)?),
+        "color" => PropertyKind::Color(parse_property_color(&string(required(&mut m, "value")?)?)?),
         "combo" => {
             let Value::Array(raw_options) = required(&mut m, "options")? else {
                 return Err(invalid());
@@ -306,6 +306,14 @@ fn parse_property(name: String, v: Value) -> Result<Option<PropertyDefinition>, 
     Ok(Some(PropertyDefinition { name, text, kind }))
 }
 pub(super) fn parse_color(s: &str) -> Result<[f32; 4], ParseError> {
+    parse_color_components(s, false)
+}
+
+fn parse_property_color(s: &str) -> Result<[f32; 4], ParseError> {
+    parse_color_components(s, true)
+}
+
+fn parse_color_components(s: &str, normalized_integers: bool) -> Result<[f32; 4], ParseError> {
     if let Some(digits) = s.strip_prefix('#') {
         let (bits, alpha) = match digits.len() {
             3 => (4, false),
@@ -340,7 +348,7 @@ pub(super) fn parse_color(s: &str) -> Result<[f32; 4], ParseError> {
         let n = if s.contains('.') {
             token.parse::<f32>().map_err(|_| invalid())?
         } else {
-            token.parse::<i32>().map_err(|_| invalid())? as f32 / 255.0
+            token.parse::<i32>().map_err(|_| invalid())? as f32
         };
         if !n.is_finite() {
             return Err(invalid());
@@ -350,6 +358,12 @@ pub(super) fn parse_color(s: &str) -> Result<[f32; 4], ParseError> {
     }
     if count < 3 {
         return Err(invalid());
+    }
+    let normalized = normalized_integers && color[..count].iter().all(|n| (0.0..=1.0).contains(n));
+    if !s.contains('.') && !normalized {
+        for component in &mut color[..count] {
+            *component /= 255.0;
+        }
     }
     Ok(color)
 }

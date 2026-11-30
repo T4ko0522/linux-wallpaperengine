@@ -14,6 +14,8 @@ const WallpaperEngine::Data::Model::Color WallpaperEngine::Data::Builders::Color
     = WallpaperEngine::Data::Model::Color (0.0f, 0.0f, 0.0f, 1.0f);
 
 namespace {
+using WallpaperEngine::Data::Builders::VectorBuilder;
+
 WallpaperEngine::Data::Model::Color parseHexColor (std::string_view digits, float alpha) {
     const bool shortForm = digits.size () == 3 || digits.size () == 4;
     const bool hasAlpha = digits.size () == 4 || digits.size () == 8;
@@ -37,10 +39,8 @@ WallpaperEngine::Data::Model::Color parseHexColor (std::string_view digits, floa
     const unsigned red = hasAlpha ? 3 : 2;
     return { component (red), component (red - 1), component (red - 2), hasAlpha ? component (0) : alpha };
 }
-}
 
-WallpaperEngine::Data::Model::Color
-WallpaperEngine::Data::Builders::ColorBuilder::parse (const std::string& value, float alpha) {
+WallpaperEngine::Data::Model::Color parseColor (const std::string& value, float alpha, bool normalizedIntegers) {
     if (value.starts_with ('#')) {
 	return parseHexColor (std::string_view (value).substr (1), alpha);
     }
@@ -63,11 +63,26 @@ WallpaperEngine::Data::Builders::ColorBuilder::parse (const std::string& value, 
 	const auto final = vectorSize == 3 ? glm::ivec4 (VectorBuilder::parse<glm::ivec3> (copy), alpha * 255)
 					   : VectorBuilder::parse<glm::ivec4> (copy);
 
+	if (normalizedIntegers && final.r >= 0 && final.r <= 1 && final.g >= 0 && final.g <= 1 && final.b >= 0
+	    && final.b <= 1 && (vectorSize == 3 || (final.a >= 0 && final.a <= 1))) {
+	    return { final.r, final.g, final.b, vectorSize == 3 ? alpha : final.a };
+	}
 	return { final.r / 255.0f, final.g / 255.0f, final.b / 255.0f, final.a / 255.0f };
     }
 
-    return Model::Color (
+    return WallpaperEngine::Data::Model::Color (
 	vectorSize == 3 ? glm::vec4 (VectorBuilder::parse<glm::vec3> (copy), alpha)
 			: VectorBuilder::parse<glm::vec4> (copy)
     );
+}
+}
+
+WallpaperEngine::Data::Model::Color
+WallpaperEngine::Data::Builders::ColorBuilder::parse (const std::string& value, float alpha) {
+    return parseColor (value, alpha, false);
+}
+
+WallpaperEngine::Data::Model::Color
+WallpaperEngine::Data::Builders::ColorBuilder::parseProperty (const std::string& value) {
+    return parseColor (value, 1.0f, true);
 }

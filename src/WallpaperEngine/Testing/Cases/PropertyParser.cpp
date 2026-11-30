@@ -138,3 +138,20 @@ TEST_CASE ("Hex colors preserve their RGB channels and alpha", "[property-parser
     CHECK (white.a == 1.0f);
     CHECK_THROWS_AS (ColorBuilder::parse ("#01ffzz"), std::invalid_argument);
 }
+
+TEST_CASE ("Color properties preserve normalized integer components", "[property-parser]") {
+    const auto property = PropertyParser::parse (JSON { { "type", "color" }, { "value", "1 1 1" } }, "tint");
+    REQUIRE (property != nullptr);
+    CHECK (property->getVec4 () == glm::vec4 (1.0f));
+
+    property->update (std::string ("1 0 1 0"), DynamicValue::User);
+    CHECK (property->getVec4 () == glm::vec4 (1.0f, 0.0f, 1.0f, 0.0f));
+
+    property->update (std::string ("255 128 0"), DynamicValue::User);
+    CHECK (property->getVec4 () == glm::vec4 (1.0f, 128.0f / 255.0f, 0.0f, 1.0f));
+
+    const auto sceneColor = ColorBuilder::parse ("1 1 1");
+    CHECK (sceneColor.r == 1.0f / 255.0f);
+    CHECK (sceneColor.g == 1.0f / 255.0f);
+    CHECK (sceneColor.b == 1.0f / 255.0f);
+}

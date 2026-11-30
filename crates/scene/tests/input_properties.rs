@@ -147,6 +147,20 @@ fn color_matches_cpp_hex_and_float_integer_rules() {
     }
 }
 #[test]
+fn color_properties_preserve_normalized_integer_components() {
+    let property = parse(r#"{"type":"color","value":"1 1 1"}"#).unwrap();
+    assert_eq!(property.kind, PropertyKind::Color([1.; 4]));
+    assert_eq!(
+        property.kind.with_raw_override("1 0 1 0").unwrap(),
+        Some(PropertyKind::Color([1., 0., 1., 0.]))
+    );
+    assert_eq!(
+        property.kind.with_raw_override("255 128 0").unwrap(),
+        Some(PropertyKind::Color([1., 128. / 255., 0., 1.]))
+    );
+}
+
+#[test]
 fn malformed_known_properties_fail_validation() {
     for s in [
         r#"{"type":"bool","value":1}"#,
