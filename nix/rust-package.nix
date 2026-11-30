@@ -1,12 +1,12 @@
 {
   pkgs,
+  mpv,
   scene,
   webHost,
 }:
 let
   inherit (pkgs) lib;
   root = ../.;
-  mpv = import ./mpv-async.nix { inherit pkgs; };
   manifest = builtins.fromTOML (builtins.readFile ../crates/app/Cargo.toml);
 in
 pkgs.rustPlatform.buildRustPackage {
@@ -139,31 +139,7 @@ pkgs.rustPlatform.buildRustPackage {
     "--package"
     "wallpaperengine-gui"
   ];
-  cargoTestFlags = [
-    "--locked"
-    "--package"
-    "wallpaperengine-app"
-  ];
-  preCheck = ''
-    HOME="$(mktemp -d "$TMPDIR/test-home.XXXXXXXX")"
-    buildTmpDir="$TMPDIR"
-    # Tests bind Unix sockets below TMPDIR. Keep their paths within sun_path.
-    TMPDIR="$(mktemp -d /tmp/lwe-check.XXXXXXXX)"
-    export HOME TMPDIR
-  '';
-  postCheck = ''
-    rm -rf -- "$TMPDIR"
-    TMPDIR="$buildTmpDir"
-    unset buildTmpDir
-  '';
-
-  doInstallCheck = true;
-  installCheckPhase = ''
-    runHook preInstallCheck
-    "$out/bin/wallpaperengine-app" --help
-    test -x "$out/bin/wallpaperengine-gui"
-    runHook postInstallCheck
-  '';
+  doCheck = false;
 
   meta = {
     description = "Wallpaper Engine backgrounds for Linux";

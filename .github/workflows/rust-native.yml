@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - 'flake.*'
+      - 'package.nix'
       - 'nix/**'
       - 'CMakeLists.txt'
       - 'CMakePresets.json'
@@ -23,6 +24,7 @@ on:
     branches: [main]
     paths:
       - 'flake.*'
+      - 'package.nix'
       - 'nix/**'
       - 'CMakeLists.txt'
       - 'CMakePresets.json'
@@ -70,6 +72,8 @@ jobs:
       - uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
       - name: Build Rust CLI and GUI with native dependencies
         run: nix build --print-build-logs .#default
+      - name: Check installed Rust CLI and GUI
+        run: nix build --no-link --print-build-logs .#checks.x86_64-linux.rust-app-install
   publish:
     # The publisher builds the same package before signing and uploading it.
     if: github.event_name == 'push'

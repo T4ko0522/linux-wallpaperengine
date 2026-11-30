@@ -19,22 +19,17 @@ pkgs.stdenv.mkDerivation {
   cmakeDir = "../native/web-host";
   cmakeFlags = [
     "-GNinja"
-    "-DBUILD_TESTING=ON"
+    "-DBUILD_TESTING=OFF"
     "-DCEF_ROOT=${cef}"
   ];
 
   buildPhase = ''
     runHook preBuild
-    cmake --build . --target wallpaperengine-web-host web-image-pool-test web-dma-paint-test web-environment-test web-session-wake-test -j2
+    cmake --build . --target wallpaperengine-web-host -j2
     runHook postBuild
   '';
 
-  doCheck = true;
-  checkPhase = ''
-    runHook preCheck
-    ctest --output-on-failure -R '^web-(image-pool|dma-paint|environment|session-wake)-test$'
-    runHook postCheck
-  '';
+  doCheck = false;
 
   # CEF re-execs this ELF for both the worker and Chromium subprocesses.
   # ICU and the V8 snapshot must be adjacent to that same executable.

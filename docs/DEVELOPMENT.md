@@ -43,7 +43,7 @@ cargo test --locked -p wallpaperengine-scene-ffi --lib --test layout --test nati
 clang-tidy -p build/dev src/WallpaperEngine/Maths.cpp
 ```
 
-`bash tools/linting.sh` は構成済みの C++ ソースを解析する。別の構成先は第一引数に指定する。Nix ファイルの整形には `nixfmt flake.nix nix/*.nix` を使う。
+`bash tools/linting.sh` は構成済みの C++ ソースを解析する。別の構成先は第一引数に指定する。Nix ファイルの整形には `nixfmt flake.nix package.nix nix/*.nix nix/tests/*.nix` を使う。
 
 ネイティブ試験も変更したターゲットだけをビルドする。
 

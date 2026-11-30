@@ -17,7 +17,7 @@
         system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          webCef = import ./nix/web-cef.nix { inherit pkgs; };
+          inherit (import ./package.nix { inherit pkgs; }) packages webCef;
           qualityTools = with pkgs; [
             actionlint
             cargo
@@ -38,19 +38,6 @@
               pulseaudio
               rust-analyzer
             ]);
-          packages = {
-            web-host = import ./nix/web-host-package.nix {
-              inherit pkgs;
-              cef = webCef;
-            };
-            scene = import ./nix/scene-package.nix { inherit pkgs; };
-            rust-app = import ./nix/rust-package.nix {
-              inherit pkgs;
-              scene = packages.scene;
-              webHost = packages.web-host;
-            };
-            default = packages.rust-app;
-          };
         in
         {
           inherit packages;
@@ -59,52 +46,19 @@
             program = "${packages.default}/bin/wallpaperengine-gui";
             meta.description = "Open the Linux Wallpaper Engine library";
           };
-          checks.dev-environment =
-            pkgs.runCommand "development-environment-check"
-              {
-                nativeBuildInputs = [
-                  pkgs.stdenv.cc
-                  pkgs.glfw
-                  pkgs.python3
-                ]
-                ++ packages.scene.nativeBuildInputs
-                ++ packages.web-host.nativeBuildInputs
-                ++ packages.rust-app.nativeBuildInputs
-                ++ developmentTools;
-                buildInputs = packages.scene.buildInputs ++ packages.rust-app.buildInputs ++ [ pkgs.glfw ];
-                CEF_ROOT = webCef;
-              }
-              ''
-                bash ${./tools/check-dev-environment.sh}
-                touch "$out"
-              '';
-          checks.tooling =
-            pkgs.runCommand "rewrite-tooling-tests"
-              {
-                nativeBuildInputs = [
-                  pkgs.stdenv.cc
-                  pkgs.python3
-                  pkgs.cmake
-                ];
-                src = pkgs.lib.fileset.toSource {
-                  root = ./.;
-                  fileset = pkgs.lib.fileset.unions [
-                    ./tests
-                    ./tools/sync_rewrite_issues.py
-                    ./CMakeModules/FindMPV.cmake
-                  ];
-                };
-              }
-              ''
-                cp -r "$src" source
-                chmod -R u+w source
-                cd source
-                export PYTHONDONTWRITEBYTECODE=1
-                python -m unittest discover -s tests/cmake -v
-                python -m unittest discover -s tests/rewrite_issues -v
-                python -m unittest discover -s tests/rewrite -v
-                touch "$out"
-              '';
+          checks.rust-app-install = import ./nix/tests/rust-app-install.nix {
+            inherit pkgs;
+            rustApp = packages.rust-app;
+          };
+          checks.dev-environment = import ./nix/tests/dev-environment.nix {
+            inherit
+              pkgs
+              packages
+              developmentTools
+              webCef
+              ;
+          };
+          checks.tooling = import ./nix/tests/tooling.nix { inherit pkgs; };
 
           devShells.default = pkgs.mkShell {
             inputsFrom = [

@@ -1,6 +1,6 @@
 # libmpv の拡張
 
-`nix/mpv-async.nix` は mpv 0.41.0 に[非同期GL](patches/async-gl.patch)と[連続ループ](patches/gapless-loop.patch)のパッチを適用する。拡張を使うホストは、リンク済み libmpv から `mpv_lwe_async_abi_version` とバージョン付き関数を解決し、ABI 1 を確認する。C の宣言と定数はインストールされる `mpv/lwe_async.h` にある。
+`nix/mpv-async.nix` は mpv 0.41.0 に[非同期GL](../../nix/patch/async-gl.patch)と[連続ループ](../../nix/patch/gapless-loop.patch)のパッチを適用する。拡張を使うホストは、リンク済み libmpv から `mpv_lwe_async_abi_version` とバージョン付き関数を解決し、ABI 1 を確認する。C の宣言と定数はインストールされる `mpv/lwe_async.h` にある。
 
 ## レンダラーの登録と所有権
 
