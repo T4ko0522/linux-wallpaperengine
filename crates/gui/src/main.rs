@@ -23,6 +23,7 @@ use gpui_kit::{
         input::{Enter, Escape, Input, InputState},
         resizable::resize_handle,
         switch::Switch,
+        text::TextView,
     },
     div, img,
     prelude::*,
@@ -731,6 +732,14 @@ fn button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id).small().rounded(px(16.)).label(label)
 }
 
+fn preview_title_html(title: &str) -> String {
+    let escaped = title
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!("<p>{escaped}</p>")
+}
+
 fn image_placeholder(label: &'static str, color: Hsla) -> Div {
     div()
         .size_full()
@@ -1012,9 +1021,36 @@ impl Library {
             )
             .child(
                 div()
-                    .text_size(px(18.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(project.title.clone()),
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        TextView::html(
+                            format!("preview-title-{}", project.title),
+                            preview_title_html(&project.title),
+                        )
+                        .text_size(px(18.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .selectable(true),
+                    )
+                    .when_some(project.workshop_id(), |metadata, id| {
+                        metadata.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .text_sm()
+                                .text_color(colors.on_surface_variant)
+                                .child("Workshop ID")
+                                .child(
+                                    TextView::html(
+                                        format!("preview-workshop-id-{id}"),
+                                        format!("<p>{id}</p>"),
+                                    )
+                                    .selectable(true),
+                                ),
+                        )
+                    }),
             )
             .child(displays)
             .child(
