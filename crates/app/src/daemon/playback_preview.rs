@@ -566,13 +566,6 @@ impl Previews {
             completions.extend(ledger.complete(&token, failure("preview session is unavailable")));
         }
         self.work.retain_mut(|work| {
-            if work
-                .command
-                .as_ref()
-                .is_some_and(|key| !matches!(ledger.result(key), ResultState::Pending {}))
-            {
-                work.command = None;
-            }
             if let Some(token) = &work.close {
                 if ledger.phase(token) == Some(Phase::Cancelling) {
                     completions.extend(ledger.complete(
@@ -614,7 +607,14 @@ impl Previews {
             loop {
                 let event = match replies.try_recv() {
                     Ok(event) => event,
-                    Err(mpsc::TryRecvError::Empty) => return true,
+                    Err(mpsc::TryRecvError::Empty) => {
+                        if work.command.as_ref().is_some_and(|key| {
+                            !matches!(ledger.result(key), ResultState::Pending {})
+                        }) {
+                            work.command = None;
+                        }
+                        return true;
+                    }
                     Err(mpsc::TryRecvError::Disconnected) => {
                         PreviewEvent::Released(Err("preview renderer stopped".into()))
                     }
@@ -774,6 +774,80 @@ mod tests {
     }
 
     #[test]
+    fn completed_resize_immediately_accepts_the_next_preview_command() {
+        let mut ledger = Ledger::new(BootId::new("preview-test").unwrap(), Clock(Instant::now()));
+        let scope = ledger.acquire_client().unwrap().scope;
+        let mut previews = Previews::default();
+        let open: Operation = serde_json::from_str(r#"{"op":"open_preview","wallpaper":{"source":{"kind":"path","path":"/fixture"},"properties":[]},"size":{"width":1,"height":1}}"#).unwrap();
+        let key = ledger
+            .submit(
+                validate(Message::Request {
+                    id: RequestId::new("open").unwrap(),
+                    scope: Some(scope.clone()),
+                    operation: open.clone(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        previews.admitted(7, key, &open);
+        let mut job = None;
+        previews.start(ledger.next_dispatch().unwrap(), None, |next| {
+            job = Some(next);
+            Ok(())
+        });
+        let job = job.unwrap();
+        let session_id = SessionId::new("preview").unwrap();
+        job.reply
+            .send(PreviewEvent::Opened(session_id.clone()))
+            .unwrap();
+        let mut completions = Vec::new();
+        previews.tick(&mut ledger, &mut completions);
+
+        let resize = Operation::ResizePreview {
+            session_id: session_id.clone(),
+            size: Dimensions {
+                width: 2.try_into().unwrap(),
+                height: 2.try_into().unwrap(),
+            },
+        };
+        let key = ledger
+            .submit(
+                validate(Message::Request {
+                    id: RequestId::new("resize").unwrap(),
+                    scope: Some(scope),
+                    operation: resize.clone(),
+                })
+                .unwrap(),
+            )
+            .unwrap();
+        previews.admitted(7, key.clone(), &resize);
+        previews.start(ledger.next_dispatch().unwrap(), None, |_| {
+            panic!("resize reuses its renderer")
+        });
+        assert_eq!(
+            previews.admission(&resize),
+            Err(ErrorCode::CapacityExceeded)
+        );
+        previews.tick(&mut ledger, &mut completions);
+        job.reply.send(PreviewEvent::Resized).unwrap();
+        previews.tick(&mut ledger, &mut completions);
+
+        assert!(matches!(
+            ledger.result(&key),
+            ResultState::Terminal {
+                outcome: TerminalOutcome::Success {
+                    result: SuccessResult::PreviewResized { .. },
+                },
+            }
+        ));
+        assert_eq!(previews.admission(&resize), Ok(()));
+        assert_eq!(
+            previews.admission(&Operation::ClosePreview { session_id }),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn a_preview_is_owned_by_its_connection_and_disconnect_releases_only_that_owner() {
         let mut ledger = Ledger::new(BootId::new("preview-test").unwrap(), Clock(Instant::now()));
         let scope = ledger.acquire_client().unwrap().scope;
@@ -844,6 +918,7 @@ mod tests {
             }
         ));
         assert_eq!(jobs[0].images.lock().unwrap().resize, None);
+        assert_eq!(previews.admission(&resize), Ok(()));
         previews.disconnected(7);
         assert!(jobs[0].stop.load(Ordering::Acquire));
         assert!(!jobs[1].stop.load(Ordering::Acquire));
