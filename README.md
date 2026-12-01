@@ -4,44 +4,83 @@
 
 This project is a fork of [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine).
 
-Play Wallpaper Engine Scene, Video, and Web wallpapers on Linux.
+Play Wallpaper Engine Scene, Video, and Web wallpapers on Linux. This fork focuses on improving wallpaper rendering compatibility, reimplementing components in Rust, and integrating a GUI.
 
 ## What this fork changes
 
+### Supported wallpaper types
+
+| Wallpaper type | Upstream | This project |
+| --- | --- | --- |
+| Scene (2D / 3D) | Supported (some rendering and feature limitations) | Supported, with rendering compatibility improvements |
+| Video | Supported | Supported |
+| Web (HTML / CSS / JavaScript) | Supported (significant rendering issues with some wallpapers) | Supported, with a reimplemented rendering pipeline |
+| Application | Not supported | Not supported |
+
+User properties, mouse input, audio spectrum data, and MPRIS media information and album artwork integration are also supported.
+
+Not all wallpapers are guaranteed to behave identically to Wallpaper Engine on Windows. See the [compatibility notes](docs/rewrite/COMPATIBILITY.md) for details.
+
+### Other features
+
 - **Built-in GUI.** `wallpaperengine-gui` brings downloaded Steam Workshop and local wallpapers into one library. You can preview a wallpaper without interrupting desktop playback, then apply it to a display.
 - **Rust CLI and playback daemon.** The CLI and GUI control the same background process. Wallpapers keep playing after you close the GUI, and saved display assignments can be restored at login.
-- **Scene rendering.** Rust prepares Scene assets and handles part of the scene evaluation. Supported scenes render directly in Rust, and other scenes use the C++ renderer inherited from upstream.
 - **Nix distribution.** The flake packages the CLI and GUI together.
 
 ## 📦 System requirements
 
-- Desktop playback in this fork requires a Wayland compositor with layer-shell support. Upstream also supports X11 desktops. [Upstream system requirements](https://github.com/Almamu/linux-wallpaperengine/blob/main/README.md#-system-requirements)
+- Desktop playback in this fork requires a Wayland compositor with layer-shell support.
 - Playback in a standalone window requires Xwayland.
 
-## ❄️ Install with Nix
+## ❄️ Install on NixOS
+
+### Add the flake input
+
+Add the following to the `inputs` in your `flake.nix`.
+
+```nix
+inputs.linux-wallpaperengine.url = "github:T4ko0522/linux-wallpaperengine";
+```
+
+### Add the package
+
+Add the following to a NixOS module such as `configuration.nix`.
+
+```nix
+{ inputs, pkgs, ... }:
+
+{
+  environment.systemPackages = [
+    inputs.linux-wallpaperengine.packages.${pkgs.stdenv.hostPlatform.system}.rust-app
+  ];
+}
+```
+
+Pass `inputs` to your modules through `specialArgs` in `nixpkgs.lib.nixosSystem`.
+
+```nix
+specialArgs = { inherit inputs; };
+```
 
 ### Binary cache (optional)
 
-```ini
-extra-substituters = https://nix.t4ko.pet
-extra-trusted-public-keys = nix.t4ko.pet-1:0eRO18L1/5diWYWboKKPTejQGhGCHNITwELiUaX7Kps=
-```
+To avoid building from source when a cached build is available, add the following settings.
 
-When no cached build matches, Nix builds the package from source.
+```nix
+{
+  nix.settings = {
+    extra-substituters = [
+      "https://nix.t4ko.pet"
+    ];
 
-### Install the CLI and GUI
-
-```sh
-nix profile install 'git+https://github.com/T4ko0522/linux-wallpaperengine.git?ref=main#rust-app'
+    extra-trusted-public-keys = [
+      "nix.t4ko.pet-1:0eRO18L1/5diWYWboKKPTejQGhGCHNITwELiUaX7Kps="
+    ];
+  };
+}
 ```
 
 Launch the GUI with `wallpaperengine-gui`, or run `wallpaperengine-app --help` for CLI options.
-
-Use `nix run` to try the GUI without adding it to your profile.
-
-```sh
-nix run 'git+https://github.com/T4ko0522/linux-wallpaperengine.git?ref=main#gui'
-```
 
 ## 🚀 Getting started
 
@@ -49,7 +88,7 @@ nix run 'git+https://github.com/T4ko0522/linux-wallpaperengine.git?ref=main#gui'
 
 Download wallpapers from the Steam Workshop or use a local wallpaper folder containing `project.json`. Some Scene wallpapers also need the `assets` directory from the Steam installation of Wallpaper Engine.
 
-### Use the GUI
+### GUI
 
 1. Launch `wallpaperengine-gui` and select a wallpaper from the library. For a local wallpaper, choose **Open folder**.
 2. Check the preview, select a display, and click **Apply wallpaper**.
@@ -58,7 +97,7 @@ To restore your wallpapers when you sign in, enable **Start at login** in the GU
 
 To cap active GPU memory, enable **Limit GPU memory** under **Rendering** in Settings and enter a limit in MiB. The cap is disabled by default.
 
-## 🧰 CLI usage
+## CLI usage
 
 ### Examples
 
