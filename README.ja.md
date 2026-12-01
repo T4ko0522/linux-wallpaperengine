@@ -4,13 +4,27 @@
 
 このプロジェクトは [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) のフォークです。
 
-Wallpaper Engine の Scene・Video・Web 壁紙を Linux で再生します。
+Wallpaper Engine の Scene・Video・Web 壁紙を Linux で再生します。フォーク元をベースに、壁紙の描画互換性の向上、Rust による再実装、GUI の統合を進めています。
 
 ## フォーク元との違い
 
+### 対応する壁紙形式
+
+| 壁紙形式 | フォーク元 | 本プロジェクト |
+| --- | --- | --- |
+| Scene（2D・3D） | 対応（一部の描画・機能に制限あり） | 対応・描画互換性の改善 |
+| Video | 対応 | 対応 |
+| Web（HTML / CSS / JavaScript） | 対応（一部の壁紙で大きな描画崩れが発生） | 対応・描画処理の再実装 |
+| Application | 非対応 | 非対応 |
+
+ユーザープロパティ、マウス入力、音声スペクトラム、MPRIS によるメディア情報やアルバムアートの連携にも対応しています。
+
+すべての壁紙が Windows 版 Wallpaper Engine と同じように動作することを保証するものではありません。詳細は [互換性情報](docs/rewrite/COMPATIBILITY.md) を参照してください。
+
+### その他の機能
+
 - **内蔵 GUI**。`wallpaperengine-gui` でダウンロード済みの Steam Workshop 壁紙とローカルの壁紙を一覧表示します。デスクトップの再生を続けたまま別の壁紙をプレビューし、画面を選んで適用できます。
 - **Rust 製の CLI と再生デーモン**。CLI と GUI は同じ常駐プロセスを操作します。GUI を閉じても壁紙の再生は続き、保存した画面ごとの割り当てはログイン時に復元できます。
-- **Scene の描画**。素材の準備と Scene の評価の一部を Rust で行います。対応する Scene は Rust で直接描画し、それ以外はフォーク元の C++ 描画を使います。
 - **Nix での配布**。CLI と GUI を一つの flake パッケージにまとめています。
 
 ## 📦 動作要件
@@ -18,30 +32,55 @@ Wallpaper Engine の Scene・Video・Web 壁紙を Linux で再生します。
 - このフォークでデスクトップに適用するには layer-shell に対応した Wayland コンポジターが必要です。フォーク元は X11 のデスクトップにも対応しています。[フォーク元の動作要件](https://github.com/Almamu/linux-wallpaperengine/blob/main/README.md#-system-requirements)
 - 独立ウィンドウでの再生には Xwayland が必要です。
 
-## ❄️ Nix でインストールする
+## ❄️ NixOS へのインストール
+
+### Flake input の追加
+
+`flake.nix` の `inputs` に以下を追加します。
+
+```nix
+inputs.linux-wallpaperengine.url = "github:T4ko0522/linux-wallpaperengine";
+```
+
+### パッケージの追加
+
+`configuration.nix` などの NixOS モジュールに以下を追加します。
+
+```nix
+{ inputs, pkgs, ... }:
+
+{
+  environment.systemPackages = [
+    inputs.linux-wallpaperengine.packages.${pkgs.stdenv.hostPlatform.system}.rust-app
+  ];
+}
+```
+
+`inputs` は `nixpkgs.lib.nixosSystem` の `specialArgs` を通じてモジュールに渡してください。
+
+```nix
+specialArgs = { inherit inputs; };
+```
 
 ### バイナリキャッシュ（任意）
 
-```ini
-extra-substituters = https://nix.t4ko.pet
-extra-trusted-public-keys = nix.t4ko.pet-1:0eRO18L1/5diWYWboKKPTejQGhGCHNITwELiUaX7Kps=
-```
+ソースからのビルドを省略するには、以下の設定を追加します。
 
-該当するビルドがキャッシュにない場合、Nix はソースからビルドします。
+```nix
+{
+  nix.settings = {
+    extra-substituters = [
+      "https://nix.t4ko.pet"
+    ];
 
-### CLI と GUI をインストールする
-
-```sh
-nix profile install 'git+https://github.com/T4ko0522/linux-wallpaperengine.git?ref=main#rust-app'
+    extra-trusted-public-keys = [
+      "nix.t4ko.pet-1:0eRO18L1/5diWYWboKKPTejQGhGCHNITwELiUaX7Kps="
+    ];
+  };
+}
 ```
 
 GUI は `wallpaperengine-gui` で起動します。CLI のオプションは `wallpaperengine-app --help` で確認できます。
-
-プロファイルに追加せずに GUI を試すには、`nix run` を使います。
-
-```sh
-nix run 'git+https://github.com/T4ko0522/linux-wallpaperengine.git?ref=main#gui'
-```
 
 ## 🚀 はじめに
 
