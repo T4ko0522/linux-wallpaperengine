@@ -3,9 +3,8 @@ name: Publish binary cache
 on:
   workflow_call:
     inputs:
-      restore-native-deps:
-        type: boolean
-        default: false
+      native-deps-cache-key:
+        type: string
     secrets:
       # A push with no publishing configuration still builds the package.
       CACHE_PRIVATE_KEY:
@@ -76,7 +75,9 @@ jobs:
             extra-trusted-public-keys = nix.t4ko.pet-1:0eRO18L1/5diWYWboKKPTejQGhGCHNITwELiUaX7Kps=
 
       - uses: ./.github/actions/restore-native-deps # zizmor: ignore[self-repository] actionlint 1.7 does not support $/ syntax.
-        if: inputs.restore-native-deps
+        if: inputs.native-deps-cache-key != ''
+        with:
+          cache-key: ${{ inputs.native-deps-cache-key }}
 
       - name: Setup Bun
         if: steps.publication.outputs.enabled == 'true'

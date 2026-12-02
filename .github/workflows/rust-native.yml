@@ -52,6 +52,8 @@ permissions:
 jobs:
   native-deps:
     runs-on: ubuntu-24.04
+    outputs:
+      cache-key: ${{ steps.cache-key.outputs.key }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -67,17 +69,28 @@ jobs:
             max-jobs = auto
             extra-substituters = https://nix.t4ko.pet
             extra-trusted-public-keys = nix.t4ko.pet-1:0eRO18L1/5diWYWboKKPTejQGhGCHNITwELiUaX7Kps=
+      - name: Compute native dependency cache key
+        id: cache-key
+        shell: bash
+        run: |
+          digest=$(nix path-info --derivation .#mpv .#scene .#web-host | LC_ALL=C sort | sha256sum)
+          printf 'key=native-deps-v1-%s-%s\n' "$RUNNER_ARCH" "${digest%% *}" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: native-cache
+        with:
+          key: ${{ steps.cache-key.outputs.key }}
+          path: ${{ runner.temp }}/native-deps
+          lookup-only: true
       - name: Build and export native dependencies
+        if: steps.native-cache.outputs.cache-hit != 'true'
         run: |
           nix build --no-link --print-build-logs --print-out-paths '.#mpv^*' .#scene .#web-host > "$RUNNER_TEMP/native-deps-paths"
           nix copy --to "file://$RUNNER_TEMP/native-deps?compression=zstd" --stdin < "$RUNNER_TEMP/native-deps-paths"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.native-cache.outputs.cache-hit != 'true'
         with:
-          name: native-deps
+          key: ${{ steps.cache-key.outputs.key }}
           path: ${{ runner.temp }}/native-deps
-          compression-level: 0
-          if-no-files-found: error
-          overwrite: true
   formatting:
     runs-on: ubuntu-24.04
     steps:
@@ -103,6 +116,8 @@ jobs:
         run: git -C src/External/quickjs submodule update --init --checkout --depth 1 test262
       - uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
       - uses: ./.github/actions/restore-native-deps # zizmor: ignore[self-repository] actionlint 1.7 does not support $/ syntax.
+        with:
+          cache-key: ${{ needs.native-deps.outputs.cache-key }}
       - name: Build Rust CLI and GUI with native dependencies
         run: nix build --print-build-logs .#default
       - name: Check installed Rust CLI and GUI
@@ -113,7 +128,7 @@ jobs:
     if: github.event_name == 'push'
     uses: ./.github/workflows/publish-cache.yml # zizmor: ignore[self-repository] actionlint 1.7 does not support $/ syntax.
     with:
-      restore-native-deps: true
+      native-deps-cache-key: ${{ needs.native-deps.outputs.cache-key }}
     secrets:
       CACHE_PRIVATE_KEY: ${{ secrets.CACHE_PRIVATE_KEY }}
       ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
@@ -133,6 +148,8 @@ jobs:
         with:
           nix_version: "2.34.9"
       - uses: ./.github/actions/restore-native-deps # zizmor: ignore[self-repository] actionlint 1.7 does not support $/ syntax.
+        with:
+          cache-key: ${{ needs.native-deps.outputs.cache-key }}
       - name: Check Clippy lints
         run: nix develop .#ci-native -c cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
   tooling:
@@ -148,6 +165,8 @@ jobs:
         run: git -C src/External/quickjs submodule update --init --checkout --depth 1 test262
       - uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
       - uses: ./.github/actions/restore-native-deps # zizmor: ignore[self-repository] actionlint 1.7 does not support $/ syntax.
+        with:
+          cache-key: ${{ needs.native-deps.outputs.cache-key }}
       - name: Check configuration
         run: nix flake check --no-build --all-systems
       - name: Check development toolchain
