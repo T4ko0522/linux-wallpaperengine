@@ -52,6 +52,10 @@ fn scene(objects: serde_json::Value) -> serde_json::Value {
     json!({"camera":{"center":"0 0 0","eye":"0 0 1","up":"0 1 0"},"general":{},"objects":objects})
 }
 
+fn texture_reservation() -> wallpaperengine_scene::Reservation {
+    wallpaperengine_scene::Budget::default().reserve(0).unwrap()
+}
+
 #[test]
 fn resolves_shared_authored_camera_paths() {
     let f = Fixture::new();
@@ -1608,6 +1612,7 @@ fn prepares_pic_texture_eagerly_and_retains_dimensions_when_deferred() {
         &mut budget,
     )
     .unwrap();
+    let mut eager_reservation = texture_reservation();
     let eager = graph
         .load_image_textures(
             &mut sources,
@@ -1615,12 +1620,14 @@ fn prepares_pic_texture_eagerly_and_retains_dimensions_when_deferred() {
             256,
             usize::MAX,
             &mut budget,
+            &mut eager_reservation,
         )
         .unwrap();
     let eager = &eager.textures["pic"];
     assert!(!eager.deferred_image_decode);
     assert_eq!(eager.images[0][0].decoded_size, Some([8, 8]));
     assert_eq!(eager.images[0][0].data, [12, 34, 56, 255].repeat(64));
+    assert_eq!(eager_reservation.bytes(), 256);
 
     let deferred = graph
         .load_image_textures(
@@ -1629,12 +1636,81 @@ fn prepares_pic_texture_eagerly_and_retains_dimensions_when_deferred() {
             pic.len() as u64,
             usize::MAX,
             &mut budget,
+            &mut texture_reservation(),
         )
         .unwrap();
     let deferred = &deferred.textures["pic"];
     assert!(deferred.deferred_image_decode);
     assert_eq!(deferred.images[0][0].decoded_size, Some([8, 8]));
     assert_eq!(deferred.images[0][0].data, pic);
+}
+
+#[test]
+fn image_texture_reservation_keeps_retained_payload_and_rolls_back_on_failure() {
+    use wallpaperengine_scene::{Budget, input::TexLimits};
+
+    let fixture = Fixture::new();
+    fixture.put(
+        "scene.json",
+        scene(json!([{"id": 1, "image": "models/raw.json"}])),
+    );
+    fixture.put("models/raw.json", json!({"material": "materials/raw.json"}));
+    fixture.put(
+        "materials/raw.json",
+        json!({"passes": [{"shader": "passthrough", "textures": ["raw", "extra"]}]}),
+    );
+    let raw = include_bytes!("fixtures/input_tex/b1-raw.tex");
+    for name in ["raw", "extra"] {
+        fs::write(fixture.0.join(format!("project/materials/{name}.tex")), raw).unwrap();
+    }
+    let cancel = AtomicBool::new(false);
+    let mut reads = ReadBudget::new(1 << 20, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut reads,
+    )
+    .unwrap();
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut reads,
+    )
+    .unwrap();
+    let budget = Budget::new(70).unwrap();
+    let mut working = budget.reserve(7).unwrap();
+    let error = graph
+        .load_image_textures(
+            &mut sources,
+            TexLimits::default(),
+            0,
+            usize::MAX,
+            &mut reads,
+            &mut working,
+        )
+        .unwrap_err();
+    assert_eq!(error.cause.kind, ErrorKind::Allocation);
+    assert_eq!(budget.used(), 7);
+
+    budget.set_limit(71).unwrap();
+    let textures = graph
+        .load_image_textures(
+            &mut sources,
+            TexLimits::default(),
+            0,
+            usize::MAX,
+            &mut reads,
+            &mut working,
+        )
+        .unwrap();
+    assert_eq!(textures.textures.len(), 2);
+    assert_eq!(budget.used(), 71);
+    drop(textures);
+    drop(working);
+    assert_eq!(budget.used(), 0);
 }
 
 #[test]
@@ -1713,7 +1789,14 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
         ..TexLimits::default()
     };
     let textures = graph
-        .load_image_textures(&mut sources, native_limits, 16, usize::MAX, &mut budget)
+        .load_image_textures(
+            &mut sources,
+            native_limits,
+            16,
+            usize::MAX,
+            &mut budget,
+            &mut texture_reservation(),
+        )
         .unwrap()
         .textures;
     assert_eq!(textures.len(), 4);
@@ -1740,6 +1823,7 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
             16,
             usize::MAX,
             &mut budget,
+            &mut texture_reservation(),
         )
         .unwrap();
     assert_eq!(textures.deferred_textures.get("raw"), Some(&true));
@@ -1748,7 +1832,14 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
         Some(&TextureFormat::R8)
     );
     let textures = graph
-        .load_image_textures(&mut sources, native_limits, 15, usize::MAX, &mut budget)
+        .load_image_textures(
+            &mut sources,
+            native_limits,
+            15,
+            usize::MAX,
+            &mut budget,
+            &mut texture_reservation(),
+        )
         .unwrap();
     assert_eq!(
         textures.native_upload_formats.get("png"),
@@ -1762,7 +1853,14 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
     // Exactly enough space for both primaries. The optional textures can be
     // staged individually later.
     let textures = graph
-        .load_image_textures(&mut sources, native_limits, 16, 158, &mut budget)
+        .load_image_textures(
+            &mut sources,
+            native_limits,
+            16,
+            158,
+            &mut budget,
+            &mut texture_reservation(),
+        )
         .unwrap();
     assert_eq!(
         textures
@@ -1789,7 +1887,14 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
     rgb.extend_from_slice(&pixels);
     fs::write(fixture.0.join("project/materials/raw.tex"), &rgb).unwrap();
     let prepared = graph
-        .load_image_textures(&mut sources, native_limits, 16, usize::MAX, &mut budget)
+        .load_image_textures(
+            &mut sources,
+            native_limits,
+            16,
+            usize::MAX,
+            &mut budget,
+            &mut texture_reservation(),
+        )
         .unwrap();
     assert_eq!(prepared.textures["raw"].images[0][0].data, pixels);
     let error = graph
@@ -1802,6 +1907,7 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
             16,
             usize::MAX,
             &mut budget,
+            &mut texture_reservation(),
         )
         .unwrap_err();
     assert_eq!(error.location, ResolveLocation::ImageTexture { object: 0 });
@@ -1824,6 +1930,7 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
                 16,
                 usize::MAX,
                 &mut budget,
+                &mut texture_reservation(),
             )
             .unwrap();
         let texture = &prepared.textures["raw"];
@@ -1888,6 +1995,7 @@ fn stages_the_encoded_video_tex_payload_without_decoding_it_as_pixels() {
             0,
             usize::MAX,
             &mut budget,
+            &mut texture_reservation(),
         )
         .unwrap()
         .textures;
@@ -1908,7 +2016,14 @@ fn stages_the_encoded_video_tex_payload_without_decoding_it_as_pixels() {
         (TexLimits::default(), 17),
     ] {
         let textures = graph
-            .load_image_textures(&mut sources, limits, 0, wire_bytes, &mut budget)
+            .load_image_textures(
+                &mut sources,
+                limits,
+                0,
+                wire_bytes,
+                &mut budget,
+                &mut texture_reservation(),
+            )
             .unwrap();
         assert_eq!(
             textures.native_upload_formats.get("video"),
@@ -1985,6 +2100,7 @@ fn stages_particle_pass_textures_from_root_and_child_materials() {
             0,
             usize::MAX,
             &mut budget,
+            &mut texture_reservation(),
         )
         .unwrap()
         .textures;
@@ -2062,6 +2178,7 @@ fn compiled_texs_supplies_the_entire_particle_sheet_before_sidecar_sequence_zero
             0,
             usize::MAX,
             &mut budget,
+            &mut texture_reservation(),
         )
         .unwrap()
         .textures;
@@ -2492,6 +2609,7 @@ fn reads_embedded_particle_animation_from_the_winning_package_without_loading_pi
                 0,
                 usize::MAX,
                 &mut budget,
+                &mut texture_reservation(),
             )
             .unwrap()
             .textures;

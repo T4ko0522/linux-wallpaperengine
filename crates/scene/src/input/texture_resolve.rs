@@ -116,6 +116,8 @@ impl SceneAssetGraph {
 
     /// Resolve authored Image and Particle textures, prioritizing Image primaries.
     /// Raw mipmaps and decoded embedded images have independent aggregate limits.
+    /// The caller keeps `working` alive until the returned textures are dropped.
+    /// On success it holds its original charge plus retained mipmap payloads.
     pub fn load_image_textures(
         &self,
         sources: &mut SceneAssetSources,
@@ -123,6 +125,7 @@ impl SceneAssetGraph {
         embedded_bytes: u64,
         wire_bytes: usize,
         budget: &mut ReadBudget<'_>,
+        working: &mut crate::Reservation,
     ) -> Result<PreparedImageTextures, SceneResolveError> {
         let mut primary = Vec::new();
         let mut optional = BTreeMap::new();
@@ -235,14 +238,22 @@ impl SceneAssetGraph {
         let optional = optional
             .into_iter()
             .map(|(name, object)| (object, name, false));
-        load_texture_candidates(
+        let original_charge = working.bytes();
+        let textures = load_texture_candidates(
             sources,
             primary.into_iter().chain(optional),
             limits,
             embedded_bytes,
             wire_bytes,
             budget,
-        )
+            working,
+        );
+        if textures.is_err() {
+            working
+                .resize(original_charge)
+                .expect("reduce texture charge");
+        }
+        textures
     }
 
     /// Resolve file-backed Particle grids without reading mipmap payloads.
@@ -407,6 +418,7 @@ fn load_texture_candidates<'a>(
     mut embedded_bytes: u64,
     mut wire_bytes: usize,
     budget: &mut ReadBudget<'_>,
+    working: &mut crate::Reservation,
 ) -> Result<PreparedImageTextures, SceneResolveError> {
     let mut seen = BTreeSet::new();
     let mut textures = BTreeMap::new();
@@ -416,7 +428,12 @@ fn load_texture_candidates<'a>(
     let mut remaining_mips = 16_384usize;
     let mut explicit_counts = false;
     let mut static_textures = 0;
+    let mut retained = working.bytes();
     for (object, name, required) in candidates {
+        // The previous candidate's temporary buffers have been dropped.
+        if working.bytes() != retained {
+            working.resize(retained).expect("reduce texture charge");
+        }
         budget.checkpoint(0).map_err(|cause| {
             diagnostic(
                 ResolveLocation::ImageTexture { object },
@@ -437,11 +454,11 @@ fn load_texture_candidates<'a>(
         };
         let raw = AssetName::new(path.as_bytes()).and_then(|asset| {
             sources.inspect(&asset, budget, |reader| {
-                RawTex::parse_upload(reader, limits, None)
+                RawTex::parse_upload(reader, limits, Some(working))
             })
         });
         let (format, raw) = match raw {
-            Err(cause) if !required && cause.kind != ErrorKind::Cancelled => continue,
+            Err(cause) if !required && skip_optional_texture_error(&cause) => continue,
             result => result.map_err(&error)?,
         };
         let mut keep_format = || {
@@ -453,7 +470,7 @@ fn load_texture_candidates<'a>(
         };
         if let Some(MipmapRead::Loaded(raw)) = raw {
             let mut texture = match raw.validate(budget) {
-                Err(cause) if !required && cause.kind != ErrorKind::Cancelled => continue,
+                Err(cause) if !required && skip_optional_texture_error(&cause) => continue,
                 result => result.map_err(&error)?,
             };
             if texture.is_static_webp() {
@@ -472,30 +489,30 @@ fn load_texture_candidates<'a>(
             } else {
                 &mut limits.max_expanded_bytes
             };
-            if !video {
+            if embedded {
+                let encoded = texture_payload(&texture);
                 match texture.prepare_embedded_image(
                     *available,
                     limits.max_dimension,
                     limits.max_pixels,
                     budget,
-                    |_| Ok(()),
+                    |rgba| {
+                        working
+                            .resize(retained + encoded + 5 * rgba as usize)
+                            .map_err(|_| ParseError::new(0, ErrorKind::Allocation))
+                    },
                 ) {
                     Ok(false) => {
                         deferred_textures.insert(name.to_owned(), required);
                         keep_format();
                         continue;
                     }
-                    Err(cause) if !required && cause.kind != ErrorKind::Cancelled => continue,
+                    Err(cause) if !required && skip_optional_texture_error(&cause) => continue,
                     Err(cause) => return Err(error(cause)),
                     Ok(true) => {}
                 }
             }
-            let payload: usize = texture
-                .images
-                .iter()
-                .flatten()
-                .map(|mip| mip.data.len())
-                .sum();
+            let payload = texture_payload(&texture);
             let mips = texture.images.iter().map(Vec::len).sum::<usize>();
             let mip_bytes = if embedded { 20 } else { 12 };
             let needs_counts = texture.deferred_image_decode
@@ -522,6 +539,7 @@ fn load_texture_candidates<'a>(
             *available -= payload as u64;
             explicit_counts |= needs_counts;
             static_textures += usize::from(texture.animation.is_none());
+            retained += payload;
             textures.insert(name.to_owned(), texture);
         } else {
             if matches!(raw, Some(MipmapRead::PayloadLimit(_))) {
@@ -529,6 +547,9 @@ fn load_texture_candidates<'a>(
             }
             keep_format();
         }
+    }
+    if working.bytes() != retained {
+        working.resize(retained).expect("reduce texture charge");
     }
     // The format table must not displace a staged texture. LWMP v18 also
     // requires an image count for earlier static rows.
@@ -540,6 +561,19 @@ fn load_texture_candidates<'a>(
         native_upload_formats,
         deferred_textures,
     })
+}
+
+fn skip_optional_texture_error(error: &ParseError) -> bool {
+    !matches!(error.kind, ErrorKind::Cancelled | ErrorKind::Allocation)
+}
+
+fn texture_payload(texture: &Tex) -> usize {
+    texture
+        .images
+        .iter()
+        .flatten()
+        .map(|mip| mip.data.len())
+        .sum()
 }
 
 struct SheetLoader<'a, 'b> {

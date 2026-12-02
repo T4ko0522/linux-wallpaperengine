@@ -1,7 +1,9 @@
 # Scene 準備時の CPU 予約
 
-Scene の準備は素材の規模にかかわらず、読込・JSON・MDL・TEX・PKG 索引などの上限を合算した 352 MiB を先に予約する。旧壁紙や他出力が CPU 予算を使っていると、小さい Scene でも準備開始時に拒否される。この値はアプリの追跡予約であり、実際のヒープ使用量は別途測る。[予約の計算と開始処理](../../../../crates/app/src/render/scene_evaluation.rs)・[予算の契約](../../../rewrite/ACCEPTANCE.md#容量設定耐久性)
+Scene の準備は、読込・JSON・MDL・PKG 索引などに 232 MiB を先に予約する。TEX は読み込み・展開の直前に必要分を追加し、候補の処理後は保持する画像データの分だけ残す。これらの値はアプリの追跡予算を表す。[準備開始時の予約](../../../../crates/app/src/render/scene_evaluation.rs)・[TEX の追加予約](../../../../crates/scene/src/input/texture_resolve.rs)
 
-2026-11-29 に headless Sway／Mesa の3つの独立出力で通常 CLI を試した。既存3セッションを再生中に上限を 256 MiB へ変更すると、160×96 の小さな Scene への切替が `load_failed` で拒否された。全出力の画素、セッション ID、保存割当は維持された。上限を既定の 2 GiB に戻すと、指定した出力だけが切り替わった。[切替と設定変更の回帰試験](../../../../tests/rewrite/test_daemon_reassignment.py)
+旧実装は TEX 用の上限も含め、素材の規模にかかわらず 352 MiB を先に予約していた。2026-11-29 の headless Sway／Mesa の3出力試験では、上限 256 MiB で 160×96 の Scene への切替が拒否された。全出力の画素、セッション ID、保存割当は維持された。[切替と設定変更の回帰試験](../../../../tests/rewrite/test_daemon_reassignment.py)
 
-素材や準備段階ごとに確保する案は未検証。小さい Scene と大容量 TEX について、同じ上限と複数出力で切替の成否、予約のピーク、PSS、準備時間を比較する。途中で追加予約に失敗した場合の返却と旧壁紙の継続も確認する。[予算の実装・試験](../../../../crates/resources)・[TEX 準備での測定](../../../rewrite/VALIDATION.md#p3--mipmap-合計-256-mib-超の-tex2026-11-19)
+2026-12-02 に同じ3出力構成で、フェードなしの壁紙切替を上限ごとに12回比較した。256 MiB での成功数は変更前0件、変更後12件だった。2 GiB では両方とも12件成功し、CLI の完了時間の中央値は107.0 → 104.8 ms。試行範囲は重なった。
+
+大容量 TEX を含む作品の準備時間とプロセスのピークメモリは引き続き測定対象とする。[予算の実装・試験](../../../../crates/resources)・[TEX 準備での測定](../../../rewrite/VALIDATION.md#p3--mipmap-合計-256-mib-超の-tex2026-11-19)

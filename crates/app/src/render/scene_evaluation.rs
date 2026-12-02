@@ -88,12 +88,10 @@ const EVALUATION: FrameEvaluationLimits = FrameEvaluationLimits {
 };
 
 // Source bytes, decoded JSON and MDL, up to three package indexes, plus
-// graph/compilation workspace. This tracks payload estimates, not process RSS.
+// graph/compilation workspace. Texture payloads are charged as they are read.
 pub(super) const PREPARATION_RESERVATION: usize = MAX_READ_BYTES
     + MAX_JSON_PAYLOAD
     + MAX_MDL_PAYLOAD
-    + MAX_TEXTURE_PAYLOAD
-    + MAX_EMBEDDED_TEXTURE_PAYLOAD
     + 3 * INPUT.max_index_bytes as usize
     + 16 * MIB;
 
@@ -249,6 +247,7 @@ impl PreparedEvaluation {
                 MAX_EMBEDDED_TEXTURE_PAYLOAD as u64,
                 texture_capacity,
                 &mut read,
+                &mut reservation,
             )
             .map_err(|error| io::Error::new(project_error(error.cause.clone()).kind(), error))?;
         if allow_direct_rendering

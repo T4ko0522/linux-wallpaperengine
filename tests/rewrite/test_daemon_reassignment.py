@@ -451,7 +451,11 @@ void main() {
 
     def test_scene_preparation_budget_refusal_keeps_live_wallpapers_and_saved_assignments(self):
         colors, _, before = self.start_layout(span=False)
-        self.set_cpu_budget(256 << 20)
+        self.update_general(
+            cpu_active_bytes=128 << 20,
+            cpu_queue_bytes=128 << 20,
+            image_buffer_bytes=128 << 20,
+        )
         saved = self.saved()
         project = self.make_scene("budget-candidate", SPAN_COLOR)
         selection = ("--screen-root", OUTPUTS[0], "--bg", project)
@@ -464,7 +468,7 @@ void main() {
         self.assertEqual(self.status()["sessions"], before["sessions"])
         self.assertEqual(self.pixels(), colors)
 
-        self.set_cpu_budget(2 << 30)
+        self.set_cpu_budget(256 << 20)
         result = self.run_cli(*self.flags, *selection)
         self.successful_lines(result.returncode, result.stdout, result.stderr, 1)
         self.wait_for(lambda: self.pixels() == (SPAN_COLOR, *colors[1:]), "wallpaper after budget restoration")

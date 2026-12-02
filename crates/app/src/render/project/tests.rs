@@ -42,6 +42,24 @@ impl Drop for Fixture {
     }
 }
 
+#[test]
+fn small_textured_scene_prepares_with_a_256_mib_budget() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/rewrite/fixtures/authored-size")
+        .canonicalize()
+        .unwrap();
+    let budget = Budget::new(256 << 20).unwrap();
+    let mut service = ProjectPreparer::new(budget.clone());
+    let mut ticket = service
+        .submit(root.clone(), root, 3, vec![], false)
+        .unwrap();
+    let project = wait_for(|| ticket.poll()).unwrap();
+    assert!(matches!(project.kind, LoadedKind::Scene { .. }));
+    drop(project);
+    assert!(service.shutdown());
+    assert_eq!(budget.used(), 0);
+}
+
 fn wait_for<T>(mut poll: impl FnMut() -> Option<T>) -> T {
     let deadline = Instant::now() + Duration::from_secs(3);
     loop {

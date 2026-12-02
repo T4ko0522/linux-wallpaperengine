@@ -597,7 +597,9 @@ impl RawTex {
                         let peak = metadata_bytes
                             .checked_add(payload)
                             .ok_or_else(|| limit(mip_offset))?;
-                        working.resize(peak).map_err(|_| limit(mip_offset))?;
+                        working
+                            .resize(peak)
+                            .map_err(|_| ParseError::new(mip_offset, ErrorKind::Allocation))?;
                     }
                     let data = match r.bytes(u64::from(size), limits.max_stored_bytes) {
                         Err(error) if error.kind == ErrorKind::LimitExceeded => {
