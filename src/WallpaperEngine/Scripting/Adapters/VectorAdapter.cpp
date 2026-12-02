@@ -3,6 +3,7 @@
 #include "WallpaperEngine/Data/Model/DynamicValue.h"
 #include "WallpaperEngine/Data/Utils/SFINAE.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
+#include "WallpaperEngine/Scripting/HostException.h"
 
 #include <cmath>
 #include <limits>
@@ -300,7 +301,7 @@ int vector_property_set (
 }
 
 catch (const std::exception& error) {
-    JS_ThrowInternalError (ctx, "Vec%d component assignment: %s", components, error.what ());
+    WallpaperEngine::Scripting::throwHostException (ctx, error, "Vec%d component assignment: %s", components, error.what ());
     return -1;
 } catch (...) {
     JS_ThrowInternalError (ctx, "Vec%d component assignment: native callback failed", components);

@@ -1,5 +1,6 @@
 #include "ScriptPropertiesObject.h"
 
+#include "HostException.h"
 #include "ScriptEngine.h"
 #include "WallpaperEngine/Data/Model/UserSetting.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
@@ -37,7 +38,7 @@ JSValue scriptproperties_property_get (JSContext* ctx, JSValueConst object, JSAt
 	const auto it = values.find (name);
 	return it != values.end () ? engine.dynamicToJs (*it->second->value) : JS_UNDEFINED;
     } catch (const std::exception& e) {
-	return JS_ThrowInternalError (ctx, "%s", e.what ());
+	return throwHostException (ctx, e, "%s", e.what ());
     } catch (...) {
 	return JS_ThrowInternalError (ctx, "Could not read script property");
     }

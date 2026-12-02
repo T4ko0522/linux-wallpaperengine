@@ -1,5 +1,6 @@
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Scripting/Builtins.generated.h"
+#include "WallpaperEngine/Scripting/HostException.h"
 #include "quickjs.h"
 
 #include <cstdio>
@@ -24,6 +25,16 @@ JSValue readElapsedTime (JSContext* ctx, JSValueConst, int, JSValueConst*) {
     return JS_NewFloat64 (ctx, static_cast<HostClock*> (JS_GetContextOpaque (ctx))->elapsedSeconds);
 }
 
+JSValue throwHostFailure (JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    const std::runtime_error error ("fixture");
+    return WallpaperEngine::Scripting::throwHostException (ctx, error, "host failure: %s", error.what ());
+}
+
+JSValue throwHostOutOfMemory (JSContext* ctx, JSValueConst, int, JSValueConst*) {
+    const std::bad_alloc error;
+    return WallpaperEngine::Scripting::throwHostException (ctx, error, "%s", error.what ());
+}
+
 void checkResult (JSContext* ctx, JSValueConst result) {
     if (!JS_IsException (result)) {
 	return;
@@ -41,6 +52,49 @@ void checkScript (JSContext* ctx, const char* source, const char* failure) {
     checkResult (ctx, result);
     if (JS_ToBool (ctx, result) != 1) {
 	throw std::runtime_error (failure);
+    }
+}
+
+void testHostFailure (JSContext* ctx, JSValueConst global) {
+    JS_SetPropertyStr (ctx, global, "throwHostFailure", JS_NewCFunction (ctx, throwHostFailure, "throwHostFailure", 0));
+    checkScript (
+	ctx,
+	"try { throwHostFailure(); false; } catch (error) {"
+	"  error instanceof InternalError && error.message === 'host failure: fixture';"
+	"}",
+	"A host failure must be catchable as InternalError with its original message"
+    );
+
+    JS_SetPropertyStr (
+	ctx, global, "throwHostOutOfMemory", JS_NewCFunction (ctx, throwHostOutOfMemory, "throwHostOutOfMemory", 0)
+    );
+    const char* script = "try { throwHostOutOfMemory(); } catch (error) { 'caught'; }";
+    const auto result = JS_Eval (ctx, script, std::strlen (script), "<host-oom-test>", JS_EVAL_TYPE_GLOBAL);
+    ScopeGuard releaseResult ([&] { JS_FreeValue (ctx, result); });
+    if (!JS_IsException (result)) {
+	throw std::runtime_error ("A host allocation failure must not be caught by JavaScript");
+    }
+    const auto error = JS_GetException (ctx);
+    ScopeGuard releaseError ([&] { JS_FreeValue (ctx, error); });
+    if (!JS_IsUncatchableError (error)) {
+	throw std::runtime_error ("A host allocation failure must remain uncatchable");
+    }
+}
+
+void testHostFailureAllocation (JSContext* ctx) {
+    const std::runtime_error error ("fixture");
+    JSRuntime* runtime = JS_GetRuntime (ctx);
+    JS_SetMemoryLimit (runtime, 1);
+    const auto result = WallpaperEngine::Scripting::throwHostException (ctx, error, "%s", error.what ());
+    JS_SetMemoryLimit (runtime, std::numeric_limits<size_t>::max ());
+    ScopeGuard releaseResult ([&] { JS_FreeValue (ctx, result); });
+    if (!JS_IsException (result)) {
+	throw std::runtime_error ("Failure to allocate a host error must raise an exception");
+    }
+    const auto exception = JS_GetException (ctx);
+    ScopeGuard releaseException ([&] { JS_FreeValue (ctx, exception); });
+    if (!JS_IsNull (exception) && !JS_IsUncatchableError (exception)) {
+	throw std::runtime_error ("Failure to allocate a host error must preserve the QuickJS allocation exception");
     }
 }
 
@@ -184,6 +238,8 @@ int main () {
 		JS_FreeValue (ctx, value);
 	    }
 	});
+	testHostFailure (ctx, global);
+	testHostFailureAllocation (ctx);
 	const JSValue tick = JS_Call (ctx, installer, JS_UNDEFINED, 3, args);
 	ScopeGuard releaseTick ([&] { JS_FreeValue (ctx, tick); });
 	checkResult (ctx, tick);

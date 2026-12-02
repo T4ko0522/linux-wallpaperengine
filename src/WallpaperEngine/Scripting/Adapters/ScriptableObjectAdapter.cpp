@@ -9,6 +9,7 @@
 #include <limits>
 
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
+#include "WallpaperEngine/Scripting/HostException.h"
 #include "WallpaperEngine/Scripting/ScriptEngine.h"
 #include "WallpaperEngine/Scripting/ScriptableObject.h"
 
@@ -55,7 +56,7 @@ JSValue sound_control (JSContext* ctx, JSValueConst receiver, int, JSValueConst*
 		return JS_NewBool (ctx, sound->isPlaying ());
 	}
     } catch (const std::exception& error) {
-	return JS_ThrowInternalError (ctx, "%s: %s", names[operation], error.what ());
+	return WallpaperEngine::Scripting::throwHostException (ctx, error, "%s: %s", names[operation], error.what ());
     } catch (...) {
 	return JS_ThrowInternalError (ctx, "%s: native callback failed", names[operation]);
     }
@@ -283,7 +284,7 @@ JSValue scriptableobject_property_get (JSContext* ctx, JSValueConst obj_val, JSA
     try {
 	return container->adapter.getEngine ().dynamicToJs (property->second.value);
     } catch (const std::exception& error) {
-	return JS_ThrowInternalError (ctx, "layer property %s: %s", name, error.what ());
+	return WallpaperEngine::Scripting::throwHostException (ctx, error, "layer property %s: %s", name, error.what ());
     } catch (...) {
 	return JS_ThrowInternalError (ctx, "layer property %s: native callback failed", name);
     }
