@@ -1562,7 +1562,10 @@ impl RustScene {
                     }
                     match route.blending {
                         BlendingMode::Normal => gl.disable(glow::BLEND),
-                        BlendingMode::Translucent | BlendingMode::Additive => {
+                        // Approximate sample coverage in single-sample scene targets.
+                        BlendingMode::Translucent
+                        | BlendingMode::Additive
+                        | BlendingMode::AlphaToCoverage => {
                             gl.enable(glow::BLEND);
                             gl.blend_equation(glow::FUNC_ADD);
                             let destination = if route.blending == BlendingMode::Additive {
