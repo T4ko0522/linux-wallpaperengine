@@ -9,7 +9,7 @@ fn wallpaper() -> Value {
         "assets_override":"/custom/assets",
         "presentation":{"scaling":"fill", "clamp":"repeat"},
         "playback": {
-            "fps":144, "web_render_scale":100, "hwdec":"nvdec-copy", "volume":128, "layer":"overlay",
+            "fps":144, "web_render_scale":100, "hwdec":"nvdec-copy", "video_decode_size":"output", "volume":128, "layer":"overlay",
             "pause_on_fullscreen":false, "fullscreen_pause_only_active":true,
             "fullscreen_pause_ignore_app_ids":["firefox"], "audio_enabled":false,
             "automute":false, "audio_processing":false, "mouse_enabled":false,
@@ -57,7 +57,7 @@ fn omitted_options_are_legacy_cli_defaults() {
         json!({
             "source":{"kind":"path","path":"/wallpaper"}, "properties":[], "raw_properties":[],
             "assets_override":null, "presentation":{"scaling":"default","clamp":"clamp"},
-            "playback":{"fps":30,"web_render_scale":100,"hwdec":"auto","layer":"bottom", "pause_on_fullscreen":true,
+            "playback":{"fps":30,"web_render_scale":100,"hwdec":"auto","video_decode_size":"original","layer":"bottom", "pause_on_fullscreen":true,
                 "fullscreen_pause_only_active":false,"fullscreen_pause_ignore_app_ids":[],
                 "audio_enabled":true,"volume":15,"automute":true,"audio_processing":true,
                 "mouse_enabled":true,"parallax_enabled":true,"particles_enabled":true,
@@ -65,6 +65,21 @@ fn omitted_options_are_legacy_cli_defaults() {
         })
     );
 }
+
+#[test]
+fn saved_playback_without_video_decode_size_uses_original() {
+    let mut input = wallpaper();
+    input["playback"]
+        .as_object_mut()
+        .unwrap()
+        .remove("video_decode_size");
+    let restored: Wallpaper = serde_json::from_value(input).unwrap();
+    assert_eq!(
+        restored.playback.video_decode_size,
+        VideoDecodeSize::Original
+    );
+}
+
 #[test]
 fn invalid_options_are_rejected_on_wire_and_saved_assignment_load() {
     let cases = [
@@ -75,6 +90,7 @@ fn invalid_options_are_rejected_on_wire_and_saved_assignment_load() {
         ("/playback/volume", json!(129)),
         ("/playback/volume", json!(-1)),
         ("/playback/hwdec", json!("bogus")),
+        ("/playback/video_decode_size", json!("bogus")),
         ("/playback/layer", json!("bogus")),
         ("/playback/audio_enabled", json!("true")),
         (

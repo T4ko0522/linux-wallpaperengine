@@ -67,6 +67,22 @@ impl VideoSlot {
         }
     }
 
+    pub(super) fn decode_extent(&self) -> Option<(i32, i32)> {
+        self.video.video_pixel_extent()
+    }
+
+    pub(super) fn can_replace_asset(&self) -> bool {
+        self.displayed && !self.awaiting_swap && !self.video.asset_replacement_pending()
+    }
+
+    pub(super) fn replace_asset(
+        &mut self,
+        proof: &RenderContext<'_>,
+        source: super::video::proxy_job::PreparedSource,
+    ) -> Result<()> {
+        self.video.replace_asset(proof, source)
+    }
+
     fn should_play(&self, playback: &Playback) -> bool {
         (self.displayed || playback.visible) && !playback.paused
     }

@@ -479,6 +479,8 @@ fn desktop_mapping_preserves_options_and_resolves_caller_paths() {
         "45",
         "--web-render-scale",
         "50",
+        "--video-decode-size",
+        "output",
     ]);
     let operation = desktop_operation(&options, std::path::Path::new("/caller"), None).unwrap();
     let p::Operation::Select { target, wallpaper } = operation else {
@@ -504,6 +506,10 @@ fn desktop_mapping_preserves_options_and_resolves_caller_paths() {
     assert_eq!(wallpaper.presentation.clamp, p::Clamp::Border);
     assert_eq!(wallpaper.playback.fps.get(), 45);
     assert_eq!(wallpaper.playback.web_render_scale.get(), 50);
+    assert_eq!(
+        wallpaper.playback.video_decode_size,
+        p::VideoDecodeSize::Output
+    );
     assert_eq!(wallpaper.playback.layer, p::Layer::Bottom);
     assert!(wallpaper.playback.automute && wallpaper.playback.mouse_enabled);
     assert_eq!(wallpaper.raw_properties[0].value, "0.5 0 1");
@@ -526,6 +532,8 @@ fn desktop_mapping_resolves_independent_wallpapers_and_a_shared_span() {
         "DP-2",
         "--bg",
         "./video",
+        "--video-decode-size",
+        "output",
         "--screen-root",
         "HDMI-A-1",
         "--bg",
@@ -534,10 +542,10 @@ fn desktop_mapping_resolves_independent_wallpapers_and_a_shared_span() {
     let cwd = std::path::Path::new("/caller");
     let operations = desktop_operations(&options, cwd, None).unwrap();
     assert_eq!(operations.len(), 3);
-    for (operation, (output, path)) in operations.iter().zip([
-        ("DP-1", "/caller/./scene"),
-        ("DP-2", "/caller/./video"),
-        ("HDMI-A-1", "/caller/./web"),
+    for (operation, (output, path, decode_size)) in operations.iter().zip([
+        ("DP-1", "/caller/./scene", p::VideoDecodeSize::Original),
+        ("DP-2", "/caller/./video", p::VideoDecodeSize::Output),
+        ("HDMI-A-1", "/caller/./web", p::VideoDecodeSize::Original),
     ]) {
         let p::Operation::Select { target, wallpaper } = operation else {
             panic!("select expected")
@@ -555,6 +563,7 @@ fn desktop_mapping_resolves_independent_wallpapers_and_a_shared_span() {
             },
         );
         assert_eq!(wallpaper.presentation.scaling, p::Scaling::Stretch);
+        assert_eq!(wallpaper.playback.video_decode_size, decode_size);
     }
 
     let options = run(&[
@@ -614,4 +623,23 @@ fn web_render_scale_cli_accepts_percent_and_rejects_invalid_values() {
         panic!("expected playback options");
     };
     assert_eq!(options.playback.web_render_scale, 50);
+}
+
+#[test]
+fn video_decode_size_cli_defaults_to_original_and_rejects_unknown_modes() {
+    use wallpaperengine_protocol::VideoDecodeSize;
+
+    let original = run(&["--bg", "/wallpaper"]);
+    assert_eq!(
+        original.default.video_decode_size,
+        VideoDecodeSize::Original
+    );
+
+    let explicit = run(&["--video-decode-size", "original", "--bg", "/wallpaper"]);
+    assert_eq!(
+        explicit.default.video_decode_size,
+        VideoDecodeSize::Original
+    );
+
+    assert!(parse_args(["--video-decode-size", "unknown", "--bg", "/wallpaper"]).is_err());
 }

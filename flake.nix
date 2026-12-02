@@ -78,6 +78,8 @@
             LWE_EGL_LIBRARY = packages.rust-app.LWE_EGL_LIBRARY;
             LWE_GBM_LIBRARY = packages.rust-app.LWE_GBM_LIBRARY;
             LWE_WEB_HOST = packages.rust-app.LWE_WEB_HOST;
+            LWE_FFMPEG = packages.rust-app.LWE_FFMPEG;
+            LWE_FFPROBE = packages.rust-app.LWE_FFPROBE;
           };
           devShells.quality = pkgs.mkShell {
             packages = qualityTools ++ [ pkgs.pkg-config ];
@@ -87,6 +89,8 @@
             LWE_EGL_LIBRARY = packages.rust-app.LWE_EGL_LIBRARY;
             LWE_GBM_LIBRARY = packages.rust-app.LWE_GBM_LIBRARY;
             LWE_WEB_HOST = packages.rust-app.LWE_WEB_HOST;
+            LWE_FFMPEG = packages.rust-app.LWE_FFMPEG;
+            LWE_FFPROBE = packages.rust-app.LWE_FFPROBE;
           };
           devShells.comparison = pkgs.mkShellNoCC {
             packages = with pkgs; [

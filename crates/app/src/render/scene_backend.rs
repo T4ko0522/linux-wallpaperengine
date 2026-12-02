@@ -6,7 +6,10 @@ use super::scene_evaluation::PreparedEvaluation;
 use super::web_session::WebSession;
 use super::{
     VideoCleanup,
-    video::{StopWatchdog, VideoPrograms},
+    video::{
+        StopWatchdog, VideoPrograms,
+        proxy_job::{DecodeTarget, ProxyPool, VideoProxy},
+    },
     video_session,
 };
 use super::{
@@ -165,6 +168,7 @@ struct Slot<'a> {
     wallpaper: Box<Wallpaper>,
     phase: Phase<'a>,
     video_stop: Option<StopWatchdog>,
+    video_proxy: Option<VideoProxy>,
     evaluation: Option<PreparedEvaluation>,
     scene_properties: Vec<wallpaperengine_scene::input::PropertyDefinition>,
     static_rust_scene: bool,
@@ -221,6 +225,7 @@ impl Slot<'_> {
             self.watch_video_stop(id);
         }
         self.stopping = true;
+        self.video_proxy = None;
         self.present = None;
     }
 
@@ -524,6 +529,7 @@ struct SharedSceneState {
     surfaces: BTreeMap<OutputId, PhysicalSurface>,
     next_surface_group: u64,
     wake: VideoWake,
+    video_proxies: ProxyPool,
     compositor_generation: Option<u64>,
     compositor: Option<ProgramRequest>,
     compositor_ready: bool,
@@ -702,6 +708,7 @@ impl SharedSceneHost {
             surfaces: BTreeMap::new(),
             next_surface_group: 1,
             wake,
+            video_proxies: ProxyPool::default(),
             compositor_generation: None,
             compositor: None,
             compositor_ready: false,
@@ -1584,6 +1591,7 @@ impl<'a> SceneBackend<'a> {
                         wallpaper,
                         phase: Phase::Project(ticket),
                         video_stop: None,
+                        video_proxy: None,
                         evaluation: None,
                         scene_properties: Vec::new(),
                         static_rust_scene: false,
@@ -1614,6 +1622,37 @@ impl<'a> SceneBackend<'a> {
             }
         }
     }
+    fn progress_video_proxy(&self, id: NativeId, slot: &mut Slot<'a>, shared: &SharedSceneHost) {
+        let (Some(proxy), Some(key), Ok(canvas)) =
+            (slot.video_proxy.as_mut(), self.key, self.canvas())
+        else {
+            return;
+        };
+        let mut shared = shared.0.borrow_mut();
+        if !shared.host.can_replace_video_asset(key, id) {
+            return;
+        }
+        let target = DecodeTarget::new(canvas.pixels, slot.wallpaper.playback.fps.get());
+        let result = (|| -> Result<()> {
+            if let Some((source, using_proxy)) =
+                proxy.poll(&shared.video_proxies, target, shared.wake.clone())?
+            {
+                let duration = source.duration;
+                shared.host.replace_video_asset(key, id, source)?;
+                proxy.switched(duration, using_proxy);
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.diagnostic(format!("Video proxy for {:?}: {error}", self.outputs));
+            let _ = writeln!(
+                std::io::stderr(),
+                "Video proxy for {:?}: {error}",
+                self.outputs
+            );
+        }
+    }
+
     fn progress(&mut self, id: NativeId, slot: &mut Slot<'a>, wall: WallClockSnapshot) -> bool {
         let shared = self.host.clone();
         let phase = std::mem::replace(&mut slot.phase, Phase::Cleanup(None));
@@ -1712,6 +1751,11 @@ impl<'a> SceneBackend<'a> {
                                 }
                                 LoadedKind::Video(asset) => {
                                     let playback = &slot.wallpaper.playback;
+                                    if !self.offscreen
+                                        && playback.video_decode_size == VideoDecodeSize::Output
+                                    {
+                                        slot.video_proxy = Some(VideoProxy::new(asset.clone()));
+                                    }
                                     let audio = if playback.audio_enabled {
                                         AudioOutput::System
                                     } else {
@@ -1909,6 +1953,7 @@ impl<'a> SceneBackend<'a> {
                         );
                     }
                     shared.0.borrow_mut().host.pump_video(&programs)?;
+                    self.progress_video_proxy(id, slot, &shared);
                     if let Some(error) = programs.error() {
                         return Err(error.into());
                     }

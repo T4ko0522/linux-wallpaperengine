@@ -1290,6 +1290,30 @@ impl SceneHost {
         })
     }
 
+    pub(super) fn can_replace_video_asset(&self, key: OutputKey, id: SessionId) -> bool {
+        self.host
+            .configured_resources(key)
+            .and_then(|(collection, _)| collection.slots.get(&id))
+            .is_some_and(
+                |slot| matches!(slot, WallpaperSlot::Video(video) if video.can_replace_asset()),
+            )
+    }
+
+    pub(super) fn replace_video_asset(
+        &mut self,
+        key: OutputKey,
+        id: SessionId,
+        source: super::video::proxy_job::PreparedSource,
+    ) -> Result<()> {
+        self.host.access_resources(key, |proof, collection| {
+            let Some(WallpaperSlot::Video(video)) = collection.and_then(|c| c.slots.get_mut(&id))
+            else {
+                return Err("Video replacement slot absent".into());
+            };
+            video.replace_asset(&proof, source)
+        })
+    }
+
     pub(super) fn update_video_controls(
         &mut self,
         key: OutputKey,
@@ -1319,13 +1343,25 @@ impl SceneHost {
         {
             return Ok(update);
         }
+        let trace = &mut self.av_trace;
         self.host
             .access_framebuffer_resources(key, |proof, collection| {
                 let slot = collection.and_then(|c| c.slots.get_mut(&id));
                 let Some(WallpaperSlot::Video(video)) = slot else {
                     return Err("Video slot absent".into());
                 };
-                video.update(&proof, size, playback, budget)
+                let previous = video.decode_extent();
+                let update = video.update(&proof, size, playback, budget)?;
+                if let Some(trace) = trace
+                    && let Some(extent) = video.decode_extent()
+                    && Some(extent) != previous
+                {
+                    trace.record(
+                        "video_decode_extent",
+                        || serde_json::json!({"session": id.get(), "pixels": extent}),
+                    );
+                }
+                Ok(update)
             })
     }
 

@@ -139,6 +139,7 @@ pub struct PreparedVideo {
     notifications: VideoNotifications,
     production_asset: bool,
     decoder: VideoDecoder,
+    sources: stream::Sources,
 }
 
 /// A CPU-only shutdown acknowledgment, independent of the GL context.
@@ -274,7 +275,8 @@ fn prepare_core_with_wakeup(
         mpv.request_log_messages("error")
             .map_err(|error| error.to_string())?;
     }
-    unsafe { stream::register(&mut mpv, asset) }?;
+    let sources = stream::Sources::new(asset);
+    unsafe { stream::register(&mut mpv, sources.clone()) }?;
     let notifications = VideoNotifications {
         pending: Arc::new(AtomicBool::new(true)),
         wake,
@@ -295,6 +297,7 @@ fn prepare_core_with_wakeup(
         notifications,
         production_asset: production,
         decoder: target.decoder,
+        sources,
     })
 }
 
@@ -369,6 +372,30 @@ fn event_signal(event: &Event<'_>) -> VideoSignal {
 }
 
 const DECODER_RECOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+const SOURCE_RELOAD_TIMEOUT: Duration = Duration::from_secs(15);
+const SOURCE_POSITION_TIMEOUT: Duration = Duration::from_millis(500);
+const SOURCE_POSITION_OBSERVER: u64 = 1;
+
+enum SourceReload {
+    Position {
+        period: Duration,
+        deadline: Instant,
+    },
+    Loading {
+        start: f64,
+        restoring: bool,
+        submitted: bool,
+        deadline: Instant,
+    },
+}
+
+impl SourceReload {
+    fn deadline(&self) -> Instant {
+        match self {
+            Self::Position { deadline, .. } | Self::Loading { deadline, .. } => *deadline,
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum DecoderRecovery {
@@ -406,6 +433,9 @@ pub struct VideoSession<'host> {
     frame_seen: bool,
     frame_probe_sent: bool,
     decoder_recovery: DecoderRecovery,
+    sources: Option<stream::Sources>,
+    source_index: usize,
+    source_reload: Option<SourceReload>,
     notifications: VideoNotifications,
     _host: PhantomData<&'host ()>,
     _thread: PhantomData<Rc<()>>,
@@ -587,6 +617,9 @@ impl<'host> VideoSession<'host> {
                 VideoDecoder::No => DecoderRecovery::Software,
                 _ => DecoderRecovery::Hardware,
             },
+            sources: Some(prepared.sources),
+            source_index: 0,
+            source_reload: None,
             notifications: prepared.notifications,
             _host: PhantomData,
             _thread: PhantomData,
@@ -628,9 +661,32 @@ impl<'host> VideoSession<'host> {
         let Some((id, action)) = self.controls.next() else {
             return Ok(());
         };
+        if let Action::LoadSource { source, start } = action {
+            let start = format!("start={start:.6}");
+            let result = self.active()?.command_async(
+                id,
+                "loadfile",
+                &[stream::Sources::url(source), "replace", "-1", &start],
+            );
+            if let Err(error) = result {
+                self.controls.complete(id);
+                return self.reload_failed(error.to_string());
+            }
+            // Preserve the host's previous image and presentation credit.
+            self.loaded = false;
+            self.frame_pending = false;
+            self.frame_status = FrameStatus::NoFrame;
+            self.frame_seen = false;
+            self.frame_probe_sent = false;
+            if let Some(SourceReload::Loading { submitted, .. }) = &mut self.source_reload {
+                *submitted = true;
+            }
+            return Ok(());
+        }
         let mpv = self.active()?;
         let result = match action {
-            Action::Load => mpv.command_async(id, "loadfile", &["asset://video"]),
+            Action::Load => mpv.command_async(id, "loadfile", &[stream::Sources::url(0)]),
+            Action::LoadSource { .. } => unreachable!(),
             Action::SoftwareDecode => mpv.set_property_async(id, "hwdec", "no"),
             Action::Mute(value) => mpv.set_property_async(id, "mute", value),
             Action::Volume(value) => mpv.set_property_async(id, "volume", value),
@@ -726,8 +782,15 @@ impl<'host> VideoSession<'host> {
             && (self.frame_pending || self.frame_status == FrameStatus::Pending)
     }
 
-    /// Deadline for the decoder change and the first frame after it.
+    /// Deadline for a decoder recovery or source replacement.
     pub fn recovery_deadline(&self) -> Option<Instant> {
+        self.decoder_deadline()
+            .into_iter()
+            .chain(self.source_reload.as_ref().map(SourceReload::deadline))
+            .min()
+    }
+
+    fn decoder_deadline(&self) -> Option<Instant> {
         match self.decoder_recovery {
             DecoderRecovery::Switching(deadline) | DecoderRecovery::AwaitingFrame(deadline) => {
                 Some(deadline)
@@ -747,11 +810,134 @@ impl<'host> VideoSession<'host> {
             || matches!(self.state, State::Failed | State::Stopping | State::Stopped)
     }
 
+    /// Queue a new source while retaining the current image and playback controls.
+    /// When the loop period is known, keep the current position inside the loop.
+    pub fn replace_asset(
+        &mut self,
+        asset: VideoAsset,
+        source_duration: Option<Duration>,
+    ) -> Result<()> {
+        self.active()?;
+        if !self.loaded
+            || !matches!(self.state, State::Ready | State::Running | State::Paused)
+            || self.asset_replacement_pending()
+            || self.decoder_deadline().is_some()
+        {
+            return Err("video source cannot be replaced in the current state".into());
+        }
+        self.set_pending_source(Some(asset));
+        if let Some(period) = source_duration.filter(|period| !period.is_zero())
+            && self
+                .active()?
+                .observe_property(
+                    "time-pos",
+                    libmpv2::Format::Double,
+                    SOURCE_POSITION_OBSERVER,
+                )
+                .is_ok()
+        {
+            self.source_reload = Some(SourceReload::Position {
+                period,
+                deadline: Instant::now() + SOURCE_POSITION_TIMEOUT,
+            });
+            return Ok(());
+        }
+        self.load_source(0.0, false)
+    }
+
+    pub fn asset_replacement_pending(&self) -> bool {
+        self.source_reload.is_some()
+    }
+
+    fn set_pending_source(&self, source: Option<VideoAsset>) {
+        self.sources
+            .as_ref()
+            .expect("active video sources")
+            .set(self.source_index ^ 1, source);
+    }
+
+    fn load_source(&mut self, start: f64, restoring: bool) -> Result<()> {
+        let source = self.source_index ^ usize::from(!restoring);
+        if let Err(error) = self
+            .controls
+            .enqueue([Action::LoadSource { source, start }])
+        {
+            self.source_reload = None;
+            self.set_pending_source(None);
+            return if restoring {
+                self.checked(Err(error))
+            } else {
+                Err(error)
+            };
+        }
+        self.source_reload = Some(SourceReload::Loading {
+            start,
+            restoring,
+            submitted: false,
+            deadline: Instant::now() + SOURCE_RELOAD_TIMEOUT,
+        });
+        self.dispatch()
+    }
+
+    fn source_position(&mut self, position: Option<f64>) -> Result<()> {
+        if let Some(SourceReload::Position { period, .. }) = self.source_reload {
+            let _ = self.active()?.unobserve_property(SOURCE_POSITION_OBSERVER);
+            let start = position
+                .filter(|time| time.is_finite() && *time >= 0.0)
+                .map_or(0.0, |time| time.rem_euclid(period.as_secs_f64()));
+            if let Err(error) = self.load_source(start, false) {
+                log_diagnostic(format_args!(
+                    "Video source replacement could not be queued: {error}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn reload_failed(&mut self, error: String) -> Result<()> {
+        if let Some(SourceReload::Loading {
+            start,
+            restoring: false,
+            ..
+        }) = self.source_reload
+        {
+            log_diagnostic(format_args!("Video source replacement failed: {error}"));
+            self.load_source(start, true)
+        } else {
+            self.checked(Err(error))
+        }
+    }
+
     /// Drain queued events without waiting. FileLoaded alone never signals Ready.
     pub fn update(&mut self) -> Result<bool> {
         self.active()?;
+        match self.source_reload {
+            Some(SourceReload::Position { deadline, .. }) if Instant::now() >= deadline => {
+                self.source_position(None)?;
+            }
+            Some(SourceReload::Loading {
+                deadline,
+                submitted,
+                restoring,
+                ..
+            }) if Instant::now() >= deadline => {
+                if submitted || restoring {
+                    self.controls.discard_failed_source_command();
+                    self.controls.discard_queued_sources();
+                    self.reload_failed("no frame arrived after reloading the source".into())?;
+                } else {
+                    self.controls.discard_queued_sources();
+                    self.set_pending_source(None);
+                    self.source_reload = None;
+                    log_diagnostic(format_args!(
+                        "Video source replacement was not submitted in time"
+                    ));
+                }
+            }
+            _ => {}
+        }
         if self
-            .recovery_deadline()
+            .decoder_deadline()
             .is_some_and(|deadline| Instant::now() >= deadline)
         {
             return self.checked(Err(
@@ -771,59 +957,69 @@ impl<'host> VideoSession<'host> {
             let mut video_aspect = None;
             let mut video_extent = None;
             let mut video_rotation = None;
+            let mut source_position = None;
             let event = self.active()?.wait_event(0.0).map(|event| {
-                event
-                    .map(|e| match e {
-                        Event::GetPropertyReply {
-                            result: libmpv2::events::PropertyData::Flag(_),
-                            reply_userdata,
-                            ..
-                        } => {
-                            current_frame = true;
-                            reply = Some(reply_userdata);
-                            VideoSignal::None
-                        }
-                        Event::GetPropertyReply {
-                            result: libmpv2::events::PropertyData::Double(value),
-                            reply_userdata,
-                            ..
-                        } => {
-                            volume = Some(value);
-                            reply = Some(reply_userdata);
-                            VideoSignal::None
-                        }
-                        Event::SetPropertyReply(id) | Event::CommandReply(id) => {
-                            reply = Some(id);
-                            VideoSignal::None
-                        }
-                        Event::PropertyChange {
-                            name: "video-out-params/aspect",
-                            change: libmpv2::events::PropertyData::Double(value),
-                            ..
-                        } => {
-                            video_aspect = Some(value as f32);
-                            VideoSignal::None
-                        }
-                        Event::PropertyChange {
-                            name: name @ ("video-out-params/w" | "video-out-params/h"),
-                            change: libmpv2::events::PropertyData::Int64(value),
-                            ..
-                        } => {
-                            let axis = usize::from(name == "video-out-params/h");
-                            video_extent = Some((axis, value));
-                            VideoSignal::None
-                        }
-                        Event::PropertyChange {
-                            name: "video-out-params/rotate",
-                            change: libmpv2::events::PropertyData::Int64(value),
-                            ..
-                        } => {
-                            video_rotation = Some(value);
-                            VideoSignal::None
-                        }
-                        _ => event_signal(&e),
-                    })
-                    .map_err(|e| e.to_string())
+                event.map(|e| match e {
+                    Event::GetPropertyReply {
+                        result: libmpv2::events::PropertyData::Flag(_),
+                        reply_userdata,
+                        ..
+                    } => {
+                        current_frame = true;
+                        reply = Some(reply_userdata);
+                        VideoSignal::None
+                    }
+                    Event::GetPropertyReply {
+                        result: libmpv2::events::PropertyData::Double(value),
+                        reply_userdata,
+                        ..
+                    } => {
+                        volume = Some(value);
+                        reply = Some(reply_userdata);
+                        VideoSignal::None
+                    }
+                    Event::SetPropertyReply(id) | Event::CommandReply(id) => {
+                        reply = Some(id);
+                        VideoSignal::None
+                    }
+                    Event::PropertyChange {
+                        name: "video-out-params/aspect",
+                        change: libmpv2::events::PropertyData::Double(value),
+                        ..
+                    } => {
+                        video_aspect = Some(value as f32);
+                        VideoSignal::None
+                    }
+                    Event::PropertyChange {
+                        name: name @ ("video-out-params/w" | "video-out-params/h"),
+                        change: libmpv2::events::PropertyData::Int64(value),
+                        ..
+                    } => {
+                        let axis = usize::from(name == "video-out-params/h");
+                        video_extent = Some((axis, value));
+                        VideoSignal::None
+                    }
+                    Event::PropertyChange {
+                        name: "video-out-params/rotate",
+                        change: libmpv2::events::PropertyData::Int64(value),
+                        ..
+                    } => {
+                        video_rotation = Some(value);
+                        VideoSignal::None
+                    }
+                    Event::PropertyChange {
+                        name: "time-pos",
+                        change,
+                        reply_userdata: SOURCE_POSITION_OBSERVER,
+                    } => {
+                        source_position = Some(match change {
+                            libmpv2::events::PropertyData::Double(value) => Some(value),
+                            _ => None,
+                        });
+                        VideoSignal::None
+                    }
+                    _ => event_signal(&e),
+                })
             });
             if let Some(aspect) = video_aspect.filter(|value| (0.0001..=10_000.).contains(value)) {
                 self.video_aspect = Some(aspect);
@@ -833,6 +1029,9 @@ impl<'host> VideoSession<'host> {
             }
             if let Some(rotation) = video_rotation {
                 self.video_rotation = rotation;
+            }
+            if let Some(position) = source_position {
+                self.source_position(position)?;
             }
             if let Some(action) = reply.and_then(|id| self.controls.complete(id)) {
                 match action {
@@ -857,7 +1056,26 @@ impl<'host> VideoSession<'host> {
             match event {
                 None => break,
                 Some(Ok(signal)) => self.handle_signal(signal)?,
-                Some(Err(e)) => return self.checked(Err(e)),
+                Some(Err(error)) => {
+                    let rejected_load = error == libmpv2::Error::Raw(libmpv2::mpv_error::Command)
+                        && self.controls.discard_failed_source_command();
+                    let failed_file = matches!(
+                        error,
+                        libmpv2::Error::Raw(
+                            libmpv2::mpv_error::LoadingFailed
+                                | libmpv2::mpv_error::NothingToPlay
+                                | libmpv2::mpv_error::UnknownFormat
+                                | libmpv2::mpv_error::Unsupported
+                                | libmpv2::mpv_error::VoInitFailed
+                                | libmpv2::mpv_error::AoInitFailed
+                        )
+                    );
+                    if rejected_load || failed_file {
+                        self.reload_failed(error.to_string())?;
+                    } else {
+                        return self.checked(Err(error.to_string()));
+                    }
+                }
             }
             if index == MAX_EVENTS - 1 {
                 self.notifications.signal();
@@ -947,8 +1165,14 @@ impl<'host> VideoSession<'host> {
             return self.apply_frame_status(FrameStatus::NoFrame);
         }
         let renderer = self.renderer.as_ref().ok_or("no renderer")?;
-        let expects_new_frame = self.state == State::Running
-            && matches!(self.decoder_recovery, DecoderRecovery::AwaitingFrame(_));
+        let expects_new_frame = matches!(
+            self.source_reload,
+            Some(SourceReload::Loading {
+                submitted: true,
+                ..
+            })
+        ) || (self.state == State::Running
+            && matches!(self.decoder_recovery, DecoderRecovery::AwaitingFrame(_)));
         let timing = if expects_new_frame {
             renderer.frame_target_time_with_freshness()
         } else {
@@ -1012,6 +1236,19 @@ impl<'host> VideoSession<'host> {
         {
             self.decoder_recovery = DecoderRecovery::Software;
         }
+        if status == FrameStatus::Complete
+            && let Some(SourceReload::Loading {
+                restoring,
+                submitted: true,
+                ..
+            }) = self.source_reload
+        {
+            if !restoring {
+                self.source_index ^= 1;
+            }
+            self.set_pending_source(None);
+            self.source_reload = None;
+        }
         match status {
             FrameStatus::Complete if self.state == State::Loading => self.state = State::Ready,
             FrameStatus::Failed => {
@@ -1029,7 +1266,7 @@ impl<'host> VideoSession<'host> {
     /// rather than spinning while an advertised frame's PTS is in the future.
     pub fn next_frame_delay(&self) -> Result<Option<Duration>> {
         let mpv = self.active()?;
-        if matches!(self.decoder_recovery, DecoderRecovery::Switching(_)) {
+        if !self.loaded || matches!(self.decoder_recovery, DecoderRecovery::Switching(_)) {
             return Ok(None);
         }
         self.renderer
@@ -1171,6 +1408,8 @@ impl<'host> VideoSession<'host> {
         drop(self.renderer.take());
         drop(self.compiler.take());
         drop(self.mpv.take());
+        self.sources.take();
+        self.source_reload = None;
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
@@ -1477,6 +1716,146 @@ mod tests {
             stats.closes.load(Ordering::SeqCst),
         );
     }
+    #[test]
+    fn replacing_loaded_asset_keeps_pause_and_audio_settings() {
+        let mut session = VideoSession::base(
+            VideoAsset::new(wav()),
+            0.5,
+            false,
+            AudioOutput::Null,
+            "null",
+        )
+        .unwrap();
+        session.load().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.loaded {
+            assert!(Instant::now() < deadline);
+            session.update().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // A null output provides no GL image. Advance only the initial
+        // presentation checkpoint so this test can exercise the native core.
+        session.apply_frame_status(FrameStatus::Complete).unwrap();
+        session.play().unwrap();
+        session.set_audio(0.75, 1.0, false).unwrap();
+        while !session.controls_idle() {
+            assert!(Instant::now() < deadline);
+            session.update().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let position = |session: &VideoSession<'_>| {
+            session
+                .active()
+                .unwrap()
+                .get_property::<f64>("time-pos")
+                .ok()
+        };
+        while !position(&session).is_some_and(|time| time >= 2.25) {
+            assert!(
+                Instant::now() < deadline,
+                "source time-pos: {:?}",
+                position(&session)
+            );
+            session.update().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        session.pause().unwrap();
+        while session.state() != State::Paused {
+            assert!(Instant::now() < deadline);
+            session.update().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let expected_position = position(&session).unwrap().rem_euclid(1.0);
+        let replacement = VideoAsset::new(wav());
+        let stats = replacement.stats();
+        session
+            .replace_asset(replacement, Some(Duration::from_secs(1)))
+            .unwrap();
+        while !session.loaded
+            || !session.controls_idle()
+            || stats.opens.load(Ordering::Acquire) == 0
+        {
+            assert!(Instant::now() < deadline);
+            session.update().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let start: String = session
+            .active()
+            .unwrap()
+            .get_property("options/start")
+            .unwrap();
+        let start: f64 = start.parse().expect("absolute position in seconds");
+        assert!(
+            (start - expected_position).abs() < 0.05,
+            "start={start}, expected={expected_position}"
+        );
+        assert_eq!(session.state(), State::Paused);
+        assert!(
+            session
+                .active()
+                .unwrap()
+                .get_property::<bool>("pause")
+                .unwrap()
+        );
+        assert_eq!(
+            session
+                .active()
+                .unwrap()
+                .get_property::<f64>("volume")
+                .unwrap(),
+            75.0
+        );
+        wait_receipt(session.into_stop_receipt());
+        assert_eq!(
+            stats.opens.load(Ordering::Acquire),
+            stats.closes.load(Ordering::Acquire)
+        );
+    }
+
+    #[test]
+    fn invalid_replacement_reloads_the_playing_source_and_allows_retry() {
+        let original = VideoAsset::new(wav());
+        let original_stats = original.stats();
+        let mut session =
+            VideoSession::base(original, 1.0, true, AudioOutput::Null, "null").unwrap();
+        session.load().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !session.loaded {
+            assert!(Instant::now() < deadline);
+            session.update().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        session.apply_frame_status(FrameStatus::Complete).unwrap();
+
+        let opens = original_stats.opens.load(Ordering::Acquire);
+        let invalid = VideoAsset::new(Arc::from(&b"invalid generated media"[..]));
+        session.replace_asset(invalid, None).unwrap();
+        while !session.loaded || original_stats.opens.load(Ordering::Acquire) <= opens {
+            assert!(Instant::now() < deadline);
+            session.update().unwrap();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        session.apply_frame_status(FrameStatus::Complete).unwrap();
+        assert!(!session.asset_replacement_pending());
+        assert_eq!(session.state(), State::Ready);
+
+        // This replacement and the following one both have valid content.
+        // One load uses each URI, and the decoder releases both cursors.
+        for _ in 0..2 {
+            let replacement = VideoAsset::new(wav());
+            let stats = replacement.stats();
+            session.replace_asset(replacement, None).unwrap();
+            while !session.loaded || stats.opens.load(Ordering::Acquire) == 0 {
+                assert!(Instant::now() < deadline);
+                session.update().unwrap();
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            session.apply_frame_status(FrameStatus::Complete).unwrap();
+            assert!(!session.asset_replacement_pending());
+        }
+        wait_receipt(session.into_stop_receipt());
+    }
+
     #[test]
     fn stop_receipt_does_not_wait_for_an_unfinished_worker() {
         let (release, wait) = mpsc::channel();

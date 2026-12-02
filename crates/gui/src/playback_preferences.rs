@@ -448,7 +448,7 @@ mod tests {
 
     #[test]
     fn saves_playback_preferences_separately_from_theme_and_assignments() {
-        use wallpaperengine_protocol::{FrameRate, HardwareDecoder, Position};
+        use wallpaperengine_protocol::{FrameRate, HardwareDecoder, Position, VideoDecodeSize};
 
         let directory = tempfile::tempdir().unwrap();
         assert_eq!(
@@ -467,6 +467,7 @@ mod tests {
             },
             playback: PlaybackOptions {
                 hwdec: HardwareDecoder::NvdecCopy,
+                video_decode_size: VideoDecodeSize::Output,
                 fps: FrameRate::new(60).unwrap(),
                 ..defaults.playback
             },

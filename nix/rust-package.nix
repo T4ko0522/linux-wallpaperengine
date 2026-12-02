@@ -94,6 +94,8 @@ pkgs.rustPlatform.buildRustPackage {
   LWE_SCENE_NATIVE_LIB_DIR = "${scene}/lib";
   # The app embeds this trusted executable path at compile time, as for EGL.
   LWE_WEB_HOST = "${webHost}/bin/wallpaperengine-web-host";
+  LWE_FFMPEG = lib.getExe' pkgs.ffmpeg "ffmpeg";
+  LWE_FFPROBE = lib.getExe' pkgs.ffmpeg "ffprobe";
 
   postInstall = ''
     mkdir -p "$out/etc/xdg/autostart"

@@ -3,6 +3,7 @@ use std::{
     fmt,
     path::PathBuf,
 };
+use wallpaperengine_protocol::VideoDecodeSize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputError(pub String);
@@ -99,6 +100,7 @@ pub struct Selection {
     pub playlist: Option<String>,
     pub scaling: Scaling,
     pub clamp: Clamp,
+    pub video_decode_size: VideoDecodeSize,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -409,6 +411,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
                     selection: Selection {
                         scaling: cli.default.scaling,
                         clamp: cli.default.clamp,
+                        video_decode_size: cli.default.video_decode_size,
                         ..Selection::default()
                     },
                 });
@@ -490,6 +493,17 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
                     "nvdec-copy" => HardwareDecoder::NvdecCopy,
                     "no" => HardwareDecoder::No,
                     _ => return Err(invalid("invalid hardware decoder")),
+                }
+            }
+            "--video-decode-size" => {
+                let size = match value()? {
+                    "original" => VideoDecodeSize::Original,
+                    "output" => VideoDecodeSize::Output,
+                    _ => return Err(invalid("video decode size must be original or output")),
+                };
+                match cli.targets.last_mut() {
+                    Some(target) => target.selection.video_decode_size = size,
+                    None => cli.default.video_decode_size = size,
                 }
             }
             "--no-fullscreen-pause" => cli.playback.pause_on_fullscreen = false,
@@ -940,6 +954,7 @@ fn playback_wallpaper(
             HardwareDecoder::NvdecCopy => p::HardwareDecoder::NvdecCopy,
             HardwareDecoder::No => p::HardwareDecoder::No,
         },
+        video_decode_size: selection.video_decode_size,
         pause_on_fullscreen: b.pause_on_fullscreen,
         fullscreen_pause_only_active: b.fullscreen_pause_only_active,
         fullscreen_pause_ignore_app_ids: b.fullscreen_pause_ignore_app_ids.clone(),
