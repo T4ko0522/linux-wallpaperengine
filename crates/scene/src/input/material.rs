@@ -29,6 +29,7 @@ pub enum BlendingMode {
     Normal,
     Translucent,
     Additive,
+    AlphaToCoverage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +100,7 @@ fn parse_pass(value: Value, budget: &ReadBudget<'_>) -> Result<MaterialPass, Par
         blending: match mode(&mut data, "blending")?.as_deref() {
             Some("translucent") => BlendingMode::Translucent,
             Some("additive") => BlendingMode::Additive,
+            Some("alphatocoverage") => BlendingMode::AlphaToCoverage,
             _ => BlendingMode::Normal,
         },
         cull_mode: match mode(&mut data, "cullmode")?.as_deref() {

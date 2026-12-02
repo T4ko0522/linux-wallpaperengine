@@ -260,6 +260,7 @@ fn pass_json(pass: &MaterialPass) -> Value {
         BlendingMode::Normal => 1,
         BlendingMode::Translucent => 2,
         BlendingMode::Additive => 3,
+        BlendingMode::AlphaToCoverage => 4,
     };
     let cull = match pass.cull_mode {
         CullingMode::Normal => 1,

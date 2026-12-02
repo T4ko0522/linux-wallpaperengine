@@ -22,7 +22,8 @@ MaterialUniquePtr MaterialParser::load (const Project& project, const std::strin
 	material->filename = filename;
 	material->passes.reserve (found->second.size ());
 	for (const auto& pass : found->second) {
-	    constexpr BlendingMode blending[] { BlendingMode_Normal, BlendingMode_Translucent, BlendingMode_Additive };
+	    constexpr BlendingMode blending[] { BlendingMode_Normal, BlendingMode_Translucent, BlendingMode_Additive,
+						BlendingMode_AlphaToCoverage };
 	    material->passes.push_back (
 		std::make_unique<MaterialPass> (MaterialPass {
 		    .blending = blending[pass.modes & 3],
@@ -113,6 +114,10 @@ BlendingMode MaterialParser::parseBlendMode (const std::string& mode) {
 
     if (mode == "translucent") {
 	return BlendingMode_Translucent;
+    }
+
+    if (mode == "alphatocoverage") {
+	return BlendingMode_AlphaToCoverage;
     }
 
     sLog.error ("Unknown blending mode: ", mode, " defaulting to normal");

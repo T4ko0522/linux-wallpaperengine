@@ -511,6 +511,7 @@ fn encode_materials(
                 BlendingMode::Normal => 0,
                 BlendingMode::Translucent => 1,
                 BlendingMode::Additive => 2,
+                BlendingMode::AlphaToCoverage => 3,
             };
             let modes = blending
                 | ((pass.cull_mode == CullingMode::Normal) as usize) << 2

@@ -148,6 +148,8 @@ void CPass::setupRenderFramebuffer () const {
 
     // set texture blending
     switch (this->getBlendingMode ()) {
+	// Single-sample scene targets approximate sample coverage with source alpha.
+	case BlendingMode_AlphaToCoverage:
 	case BlendingMode_Translucent:
 	    glEnable (GL_BLEND);
 	    glBlendFuncSeparate (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA, GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);

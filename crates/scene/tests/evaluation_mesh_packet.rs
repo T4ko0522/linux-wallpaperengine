@@ -944,6 +944,36 @@ fn transports_effect_once_with_ordered_fbos_passes_and_binds() {
 }
 
 #[test]
+fn transports_alpha_to_coverage_in_particle_material() {
+    let fixture = Fixture::new();
+    fixture.put(
+        "a.json",
+        json!({"passes": [{"shader": "test", "blending": "alphatocoverage"}]}),
+    );
+    let graph = fixture.graph(json!([{"id": 1, "particle": {"material": "a.json"}}]));
+    let cancel = AtomicBool::new(false);
+    let evaluator = SceneFrameEvaluator::compile(&graph, IDENTITY, limits(), &cancel).unwrap();
+    let packet = prepare_mesh_packet(&graph, &evaluator, &cancel)
+        .unwrap()
+        .encode(&cancel)
+        .unwrap();
+    let mut expected = Vec::new();
+    for bytes in [
+        &1_u32.to_le_bytes()[..],
+        &6_u32.to_le_bytes(),
+        b"a.json",
+        &1_u32.to_le_bytes(),
+        &3_u32.to_le_bytes(),
+        &4_u32.to_le_bytes(),
+        b"test",
+        &[0; 16],
+    ] {
+        expected.extend_from_slice(bytes);
+    }
+    assert!(packet.ends_with(&expected), "material mode must be 3");
+}
+
+#[test]
 fn transports_material_constants_as_typed_settings() {
     let fixture = Fixture::new();
     fixture.put("model.json", json!({"material": "a.json"}));
