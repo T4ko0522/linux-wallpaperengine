@@ -228,7 +228,7 @@ void checkImportedMaterial (const fs::path& directory) {
     name ("materials/rectangle.json");
     word (1);
     const auto mode = packet.size ();
-    word (0);
+    word (3); // Alpha-to-coverage.
     name ("rectangle");
     word (1);
     word (0);
@@ -256,7 +256,7 @@ void checkImportedMaterial (const fs::path& directory) {
 	.project_directory = slice (path),
 	.assets_directory = slice (path),
     };
-    packet[mode] = 3;
+    packet[mode] = 32; // Unknown mode bit.
     lwe_scene_plan* rejected = nullptr;
     assert (lwe_scene_plan_create_with_meshes_v1 (&options, packet.data (), packet.size (), &rejected) == LWE_FAILED);
     assert (rejected == nullptr);

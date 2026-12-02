@@ -14,6 +14,8 @@ pkgs.stdenv.mkDerivation {
       ../LICENSE
       ../include
       ../native/scene-native
+      ../crates/scene/src/input/pic.c
+      ../crates/scene/src/input/pic.h
       ../src/WallpaperEngine
       ../src/External/glslang-WallpaperEngine
       ../src/External/SPIRV-Cross-WallpaperEngine

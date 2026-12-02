@@ -230,6 +230,19 @@ target_link_libraries(scene-script-clock-test PRIVATE qjs)
 add_test(NAME scene-script-clock COMMAND scene-script-clock-test)
 set_tests_properties(scene-script-clock PROPERTIES TIMEOUT 15)
 
+add_executable(scene-pic-decode-test
+    ${PROJECT_SOURCE_DIR}/crates/scene/tests/pic_decode.c
+    ${PROJECT_SOURCE_DIR}/crates/scene/src/input/embedded_image.c
+    ${PROJECT_SOURCE_DIR}/crates/scene/src/input/pic.c)
+target_include_directories(scene-pic-decode-test PRIVATE
+    ${PROJECT_SOURCE_DIR}/crates/scene/src/input
+    ${PROJECT_SOURCE_DIR}/src/External/stb)
+set_target_properties(scene-pic-decode-test PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON)
+target_compile_options(scene-pic-decode-test PRIVATE -UNDEBUG)
+target_link_libraries(scene-pic-decode-test PRIVATE m)
+add_test(NAME scene-pic-decode COMMAND scene-pic-decode-test)
+set_tests_properties(scene-pic-decode PROPERTIES TIMEOUT 15)
+
 add_subdirectory(${PROJECT_SOURCE_DIR}/src/External/Catch2 ${PROJECT_BINARY_DIR}/catch2 EXCLUDE_FROM_ALL)
 add_executable(scene-native-unit-test
     ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Testing/Cases/PropertyParser.cpp

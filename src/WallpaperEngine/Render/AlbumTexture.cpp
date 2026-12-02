@@ -6,10 +6,12 @@
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Media/MediaSource.h"
 #include "stb_image.h"
+#include "pic.h"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <stdexcept>
 #include <vector>
@@ -84,6 +86,12 @@ void albumtexture_skip (void* user, int n) {
 }
 
 int albumtexture_eof (void* user) { return static_cast<ReadStream*> (user)->eof (); }
+
+size_t albumtexture_pic_read (void* user, uint8_t* data, size_t size) {
+    auto* stream = static_cast<ReadStream*> (user);
+    stream->read (reinterpret_cast<char*> (data), static_cast<std::streamsize> (size));
+    return static_cast<size_t> (stream->gcount ());
+}
 
 stbi_io_callbacks album_texture_callbacks
     = { .read = albumtexture_read, .skip = albumtexture_skip, .eof = albumtexture_eof };
@@ -170,14 +178,29 @@ void AlbumTexture::load () const {
 
 	    int width, height, channels;
 
-	    auto* dataptr
-		= stbi_load_from_callbacks (&album_texture_callbacks, contents.get (), &width, &height, &channels, 4);
+	    const auto position = contents->tellg ();
+	    std::array<uint8_t, 4> prefix {};
+	    bool isPic = false;
+	    if (position != std::streampos (-1)) {
+		contents->read (reinterpret_cast<char*> (prefix.data ()), prefix.size ());
+		isPic = lwe_pic_is (prefix.data (), static_cast<size_t> (contents->gcount ()));
+		contents->clear ();
+		contents->seekg (position);
+	    } else {
+		contents->clear ();
+	    }
+	    auto* dataptr = isPic ? lwe_pic_load (albumtexture_pic_read, contents.get (), &width, &height)
+				  : stbi_load_from_callbacks (
+					&album_texture_callbacks, contents.get (), &width, &height, &channels, 4);
 
 	    if (dataptr == nullptr) {
 		continue;
 	    }
 
-	    ScopeGuard guard ([dataptr] { stbi_image_free (dataptr); });
+	    ScopeGuard guard ([dataptr, isPic] {
+		if (isPic) std::free (dataptr);
+		else stbi_image_free (dataptr);
+	    });
 
 	    if (width == 0 || height == 0) {
 		continue;

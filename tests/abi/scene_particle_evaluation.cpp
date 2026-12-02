@@ -846,6 +846,33 @@ void checkDefaultEventChildCount (const Fixture& fixture, const lwe_scene_target
     assert (scene.draw (target, bands) == empty + 42);
 }
 
+void checkAlphaToCoverage (const Fixture& fixture, const lwe_scene_target& target) {
+    auto authored = fixture.scene;
+    authored["objects"][0]["particle"]["material"] = "materials/coverage.json";
+    fixture.write (authored);
+    std::ofstream (fixture.directory / "materials/coverage.json") << R"({
+        "passes":[{"shader":"coverage","blending":"alphatocoverage","textures":["rectangle"]}]
+    })";
+    const auto shaders = fixture.directory / "shaders";
+    fs::copy_file (shaders / "particle.vert", shaders / "coverage.vert");
+    std::ofstream (shaders / "coverage.frag") << R"glsl(
+void main() {
+    float alpha = gl_FragCoord.x < 80.0 ? 0.0 : 0.4;
+    gl_FragColor = vec4(1.0, 0.0, 0.0, alpha);
+}
+)glsl";
+
+    Scene scene (fixture);
+    const std::array<float, 16> bands {};
+    scene.draw (target, bands);
+    scene.draw (target, bands);
+    assert (pixel (target, 78, 48) == background);
+    const auto covered = pixel (target, 82, 48);
+    assert (covered[0] >= 132 && covered[0] <= 133);
+    assert (covered[1] >= 61 && covered[1] <= 62);
+    assert (covered[2] >= 122 && covered[2] <= 123);
+}
+
 void writeSpriteSheetPhaseAssets (const Fixture& fixture) {
     fs::copy_file (fs::path (fixture.assets) / "materials/rectangle.tex", fixture.directory / "materials/rectangle.tex");
     std::ofstream (fixture.directory / "materials/rectangle.tex-json") << json {
@@ -1037,6 +1064,7 @@ int main (int argc, char** argv) {
     checkDeathChildBudget (fixture, target);
     checkEventChildCount (fixture, target);
     checkDefaultEventChildCount (fixture, target);
+    checkAlphaToCoverage (fixture, target);
     writeSpriteSheetPhaseAssets (fixture);
     checkSpriteSequenceUsesParticleLifetime (fixture, target);
     checkRandomSpritePhaseStaysFixed (fixture, target);

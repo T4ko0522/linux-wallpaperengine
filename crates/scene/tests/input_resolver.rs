@@ -1555,6 +1555,89 @@ fn rejects_cycles_within_a_single_object_order() {
 }
 
 #[test]
+fn prepares_pic_texture_eagerly_and_retains_dimensions_when_deferred() {
+    use wallpaperengine_scene::input::TexLimits;
+
+    let fixture = Fixture::new();
+    fixture.put(
+        "scene.json",
+        scene(json!([{"id": 1, "image": "models/pic.json"}])),
+    );
+    fixture.put("models/pic.json", json!({"material": "materials/pic.json"}));
+    fixture.put(
+        "materials/pic.json",
+        json!({"passes": [{"shader": "passthrough", "textures": ["pic"]}]}),
+    );
+
+    let mut pic = vec![0u8; 108];
+    pic[..4].copy_from_slice(b"\x53\x80\xf6\x34");
+    pic[88..92].copy_from_slice(b"PICT");
+    pic[93] = 8;
+    pic[95] = 8;
+    pic[105] = 8;
+    pic[106] = 1;
+    pic[107] = 0xe0;
+    for _ in 0..8 {
+        pic.extend_from_slice(&[8, 12, 34, 56]);
+    }
+    let mut tex = b"TEXV0005\0TEXI0001\0".to_vec();
+    for word in [9u32, 0, 8, 8, 8, 8, 0] {
+        tex.extend_from_slice(&word.to_le_bytes());
+    }
+    tex.extend_from_slice(b"TEXB0003\0");
+    for word in [1u32, 13, 1, 8, 8, 0, pic.len() as u32, pic.len() as u32] {
+        tex.extend_from_slice(&word.to_le_bytes());
+    }
+    tex.extend_from_slice(&pic);
+    fs::write(fixture.0.join("project/materials/pic.tex"), tex).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(1 << 20, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let eager = graph
+        .load_image_textures(
+            &mut sources,
+            TexLimits::default(),
+            256,
+            usize::MAX,
+            &mut budget,
+        )
+        .unwrap();
+    let eager = &eager.textures["pic"];
+    assert!(!eager.deferred_image_decode);
+    assert_eq!(eager.images[0][0].decoded_size, Some([8, 8]));
+    assert_eq!(eager.images[0][0].data, [12, 34, 56, 255].repeat(64));
+
+    let deferred = graph
+        .load_image_textures(
+            &mut sources,
+            TexLimits::default(),
+            pic.len() as u64,
+            usize::MAX,
+            &mut budget,
+        )
+        .unwrap();
+    let deferred = &deferred.textures["pic"];
+    assert!(deferred.deferred_image_decode);
+    assert_eq!(deferred.images[0][0].decoded_size, Some([8, 8]));
+    assert_eq!(deferred.images[0][0].data, pic);
+}
+
+#[test]
 fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
     use wallpaperengine_scene::input::{TexLimits, TextureFormat};
 

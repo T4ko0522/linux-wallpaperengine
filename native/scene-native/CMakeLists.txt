@@ -44,7 +44,10 @@ include("${PROJECT_SOURCE_DIR}/CMakeModules/EmbedBloomAssets.cmake")
 include(shader-toolchain.cmake)
 include(sources.cmake)
 list(TRANSFORM SCENE_NATIVE_SOURCES PREPEND "${PROJECT_SOURCE_DIR}/")
+set_source_files_properties(${PROJECT_SOURCE_DIR}/crates/scene/src/input/pic.c
+    PROPERTIES COMPILE_OPTIONS "-fvisibility=hidden")
 add_library(scene-native SHARED ${SCENE_NATIVE_SOURCES}
+    ${PROJECT_SOURCE_DIR}/crates/scene/src/input/pic.c
     ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/ABI/Media.cpp
     ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/ABI/Scene.cpp
     ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/Media/DBusMediaSource.cpp
@@ -72,6 +75,7 @@ target_include_directories(scene-native PUBLIC
     ${PROJECT_SOURCE_DIR}/src/External/SPIRV-Cross-WallpaperEngine
     ${PROJECT_SOURCE_DIR}/src/External/MimeTypes
     ${PROJECT_SOURCE_DIR}/src/External/stb
+    ${PROJECT_SOURCE_DIR}/crates/scene/src/input
     ${PULSEAUDIO_INCLUDE_DIR}
     ${LZ4_INCLUDE_DIR})
 if(GLEW_USE_STATIC_LIBS)
