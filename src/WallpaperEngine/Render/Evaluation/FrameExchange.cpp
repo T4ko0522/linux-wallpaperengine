@@ -1436,7 +1436,7 @@ ImportedSceneAssets decodePuppetMeshes (
 	    passes.reserve (passCount);
 	    for (uint32_t pass = 0; pass < passCount; ++pass) {
 		const auto modes = reader.unsignedValue<uint32_t> ();
-		if (modes > 31 || (modes & 3) == 3) {
+		if (modes > 31) {
 		    throw std::runtime_error ("invalid imported Material modes");
 		}
 		auto shader = readName (reader.unsignedValue<uint32_t> (), false);
