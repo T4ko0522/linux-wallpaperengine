@@ -48,6 +48,9 @@ public:
     void collectPuppetEvents (std::vector<Evaluation::CrossedPuppetEvent>& events, size_t limit);
     [[nodiscard]] std::optional<float> puppetClipTime (size_t layer, uint32_t clipId) const;
     [[nodiscard]] glm::vec2 getSize () const;
+    [[nodiscard]] const std::string& getAlignment () const { return m_alignment; }
+    void setAlignment (std::string alignment) { m_alignment = std::move (alignment); }
+    [[nodiscard]] std::optional<glm::vec3> cursorLocalPosition (glm::vec3 position) const;
 
     [[nodiscard]] GLuint getSceneSpacePosition () const;
     [[nodiscard]] GLuint getCopySpacePosition () const;
@@ -126,6 +129,7 @@ private:
     bool m_textureInUse = false;
 
     const Image& m_image;
+    std::string m_alignment;
     float m_renderAlpha = 1.0f;
 
     struct EffectVisibility {

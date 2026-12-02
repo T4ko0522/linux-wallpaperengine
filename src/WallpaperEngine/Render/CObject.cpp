@@ -48,6 +48,10 @@ CObject::ResolvedTransform CObject::resolveTransform (const Object& object) cons
     if (const auto* state = this->getScene ().evaluatedObject (object)) {
 	return { state->origin, state->scale, state->angle };
     }
+    return resolveAuthoredTransform (object);
+}
+
+CObject::ResolvedTransform CObject::resolveAuthoredTransform (const Object& object) const {
     // Walk up the parent chain leaf-first, bounded by kMaxParentDepth to guard
     // against cycles. chain[0] is the requested object; the last entry is the root.
     const Object* chain[kMaxParentDepth + 1];

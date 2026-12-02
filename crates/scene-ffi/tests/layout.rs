@@ -224,6 +224,11 @@ fn rust_layout_matches_the_c_header() {
     get_proc_address: Option<raw::GetProcAddress>,
     debug: raw::DebugOptions,
     });
+    layout!(PointerSample, "lwe_scene_pointer_sample", {
+    x: f32,
+    y: f32,
+    buttons: u32,
+    });
     layout!(Update, "lwe_scene_update", {
     struct_size: u32,
     generation: u64,
@@ -351,6 +356,12 @@ fn rust_function_signatures_match_the_c_oracle() {
         raw::lwe_scene_create;
     let _: unsafe extern "C" fn(*mut raw::Scene, *const raw::Update) -> i32 =
         raw::lwe_scene_update_frame;
+    let _: unsafe extern "C" fn(
+        *mut raw::Scene,
+        *const raw::Update,
+        *const raw::PointerSample,
+        u32,
+    ) -> i32 = raw::lwe_scene_update_with_pointer;
     let _: unsafe extern "C" fn(*mut raw::Scene, *const raw::Target) -> i32 = raw::lwe_scene_render;
     let _: unsafe extern "C" fn(*mut raw::Scene, u32, u32) -> i32 = raw::lwe_scene_resize;
     let _: unsafe extern "C" fn(*mut raw::Scene, raw::StringSlice, raw::StringSlice) -> i32 =

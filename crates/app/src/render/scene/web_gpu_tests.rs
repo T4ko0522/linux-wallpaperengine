@@ -138,6 +138,7 @@ fn web_dmabuf_copies_before_return_and_preserves_pixels_after_resize() -> Result
     let session = session_id();
     let mut frame = SceneFrame {
         mouse: None,
+        pointer_samples: Default::default(),
         session,
         generation: 1,
         time: 0.,
@@ -465,6 +466,7 @@ fn web_gpu_preserves_orientation_and_premultiplied_alpha() -> Result<()> {
     }
     let mut frame = SceneFrame {
         mouse: None,
+        pointer_samples: Default::default(),
         session,
         generation: 1,
         time: 0.0,

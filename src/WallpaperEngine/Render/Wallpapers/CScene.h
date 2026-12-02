@@ -58,6 +58,9 @@ public:
 
     [[nodiscard]] const std::vector<CObject*>& getObjectsByRenderOrder () const;
     [[nodiscard]] const CObject* getObject (int id) const;
+    [[nodiscard]] std::optional<glm::vec3> cursorWorldPosition (glm::dvec2 position) const;
+    void setCursorSamples (std::span<const lwe_scene_pointer_sample> samples);
+    std::vector<lwe_scene_pointer_sample> takeCursorSamples ();
 
     // Returned bytes remain valid until the next evaluation or callback destruction.
     using EvaluateFrame = std::function<std::span<const uint8_t> (const std::vector<uint8_t>&, size_t)>;
@@ -131,6 +134,8 @@ private:
     std::map<int, std::unique_ptr<CObject>> m_objects;
     std::vector<CObject*> m_objectsByRenderOrder = {};
     std::vector<DynamicValue*> m_scriptedValues = {};
+    glm::ivec4 m_cursorViewport { 0, 0, 0, 0 };
+    std::vector<lwe_scene_pointer_sample> m_cursorSamples;
     glm::vec2 m_mousePosition = {};
     glm::vec2 m_mousePositionLast = {};
     glm::vec2 m_mousePositionNormalized = {};

@@ -950,11 +950,28 @@ impl SceneSlot {
             }
         }
         self.target.begin_scene(proof)?;
-        let (mouse_x, mouse_y, mouse_buttons) =
-            frame.mouse.map_or((-1.0, -1.0, 0), |(x, y, buttons)| {
-                let (width, height) = self.target.size().pixels;
-                (x * width as f32, (1.0 - y) * height as f32, buttons)
-            });
+        let (width, height) = self.target.size().pixels;
+        let output_pointer = |pointer: ScenePointer| {
+            pointer.map_or(
+                scene_ffi::PointerSample {
+                    x: -1.,
+                    y: -1.,
+                    buttons: 0,
+                },
+                |(x, y, buttons)| scene_ffi::PointerSample {
+                    x: x * width as f32,
+                    y: (1.0 - y) * height as f32,
+                    buttons,
+                },
+            )
+        };
+        let pointer = output_pointer(frame.mouse);
+        let samples: Vec<_> = frame
+            .pointer_samples
+            .iter()
+            .copied()
+            .map(output_pointer)
+            .collect();
         let mut update = Frame {
             generation: frame.generation,
             time: frame.time,
@@ -962,9 +979,10 @@ impl SceneSlot {
             daytime: frame.wall.daytime(),
             unix_time_ms: frame.wall.unix_time_ms(),
             bands: frame.bands,
-            mouse_x,
-            mouse_y,
-            mouse_buttons,
+            mouse_x: pointer.x,
+            mouse_y: pointer.y,
+            mouse_buttons: pointer.buttons,
+            pointer_samples: &samples,
             ..Default::default()
         };
         if let Some(media) = &frame.media {
@@ -1033,6 +1051,8 @@ pub(super) struct SceneSessionResources<'a> {
     pub evaluation: super::scene_evaluation::PreparedEvaluation,
     pub canvas: BufferSize,
 }
+pub(super) type ScenePointer = Option<(f32, f32, u32)>;
+
 #[derive(Clone)]
 pub(super) struct SceneFrame {
     pub session: wallpaperengine_runtime::session::SessionId,
@@ -1048,7 +1068,8 @@ pub(super) struct SceneFrame {
     pub wall: super::scene_clock::WallClockSnapshot,
     pub bands: scene_ffi::AudioBands,
     /// Top-left-origin normalized canvas position and left/right button mask.
-    pub mouse: Option<(f32, f32, u32)>,
+    pub mouse: ScenePointer,
+    pub pointer_samples: std::collections::VecDeque<ScenePointer>,
     pub media: Option<std::rc::Rc<scene_ffi::media::Snapshot>>,
 }
 #[derive(Default)]

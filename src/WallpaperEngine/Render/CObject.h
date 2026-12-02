@@ -42,6 +42,7 @@ public:
     [[nodiscard]] static ResolvedTransform localTransform (const Object& object);
 
 protected:
+    [[nodiscard]] ResolvedTransform resolveAuthoredTransform (const Object& object) const;
     [[nodiscard]] glm::vec3 parallaxOffset () const;
 
 private:

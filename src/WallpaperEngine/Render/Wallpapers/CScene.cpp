@@ -708,11 +708,49 @@ void CScene::updateMouse (const glm::ivec4& viewport) {
     this->m_mousePositionNormalized.x = uvs.ustart + mouseX * (uvs.uend - uvs.ustart);
     this->m_mousePositionNormalized.y = uvs.vstart + normalizedMouseY * (uvs.vend - uvs.vstart);
 
+    m_cursorViewport = viewport;
+
     // Invert previous normalization of Y to match what the shader expects
     double mouseY = 1.0 - normalizedMouseY;
 
     this->m_mousePosition.x = this->m_mousePositionNormalized.x;
     this->m_mousePosition.y = uvs.vstart + mouseY * (uvs.vend - uvs.vstart);
+}
+
+void CScene::setCursorSamples (std::span<const lwe_scene_pointer_sample> samples) {
+    m_cursorSamples.assign (samples.begin (), samples.end ());
+}
+
+std::vector<lwe_scene_pointer_sample> CScene::takeCursorSamples () { return std::exchange (m_cursorSamples, {}); }
+
+std::optional<glm::vec3> CScene::cursorWorldPosition (glm::dvec2 position) const {
+    const auto& viewport = m_cursorViewport;
+    const glm::dvec2 pixel = position - glm::dvec2 (viewport.x, viewport.y);
+    if (!m_camera->isOrthogonal () || viewport.z <= 0 || viewport.w <= 0 || pixel.x < 0 || pixel.x >= viewport.z
+	|| pixel.y < 0 || pixel.y > viewport.w) {
+	return std::nullopt;
+    }
+    const auto uvs = getState ().getTextureUVs ();
+    // Match the final blit. The bottom edge of the output samples vend.
+    const glm::vec2 uv { glm::mix (uvs.ustart, uvs.uend, static_cast<float> (pixel.x / viewport.z)),
+			 glm::mix (uvs.vend, uvs.vstart, static_cast<float> (pixel.y / viewport.w)) };
+    if (uv.x < 0 || uv.x > 1 || uv.y < 0 || uv.y > 1) {
+	return std::nullopt;
+    }
+    const auto inverse = glm::inverse (m_camera->getProjection () * m_camera->getLookAt ());
+    const auto ndc = uv * 2.0f - glm::vec2 (1.0f);
+    const auto near = inverse * glm::vec4 (ndc, -1.0f, 1.0f);
+    const auto far = inverse * glm::vec4 (ndc, 1.0f, 1.0f);
+    const auto start = glm::vec3 (near) / near.w;
+    const auto ray = glm::vec3 (far) / far.w - start;
+    if (ray.z == 0.0f) {
+	return std::nullopt;
+    }
+    const auto point = start - (start.z / ray.z) * ray;
+    if (!std::isfinite (point.x) || !std::isfinite (point.y)) {
+	return std::nullopt;
+    }
+    return glm::vec3 { point.x + getWidth () / 2.0f, getHeight () / 2.0f - point.y, 0.0f };
 }
 
 const Scene& CScene::getScene () const { return *this->getWallpaperData ().as<Scene> (); }

@@ -100,6 +100,8 @@ ObjectUniquePtr ObjectParser::parse (
 	}
     }
 
+    basedata.solid = it.optional ("solid", false);
+
     if (imageIt != it.end () && imageIt->is_string ()) {
 	return parseImage (it, project, std::move (basedata), *imageIt, model, importedEffects);
     }
@@ -126,7 +128,7 @@ ObjectUniquePtr ObjectParser::parse (
 	    basedata.cameraZoom = it.user ("zoom", project.properties, 1.0f);
 	}
     } else {
-	if (!it.optional ("solid", false)) {
+	if (!basedata.solid) {
 	    // dump the object for now, might want to change later
 	    // TODO: RE-EVALUATE IF THIS MAKES SENSE, THERE'S OBJECTS THAT CONTAIN OTHER OBJECTS AND THUS AREN'T REALLY
 	    // ANYTHING SPECIAL

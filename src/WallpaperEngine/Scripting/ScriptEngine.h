@@ -114,6 +114,8 @@ public:
      * timeouts, intervals AND calls any update() functions.
      */
     void tick ();
+    glm::vec3 inputCursorWorldPosition () const { return m_cursorWorld.value_or (glm::vec3 (0)); }
+    bool inputCursorLeftDown () const { return m_cursorDown; }
     JSValue registerAudioBuffers (int argc, JSValueConst* argv);
     void userPropertyChanged (const std::string& name);
     uint32_t
@@ -204,6 +206,9 @@ private:
     LayerUpdates& scheduleLayer (int layerId);
     void refreshLayerOrder ();
     void dispatchTimelineEvents ();
+    void dispatchCursorEvents ();
+    void dispatchCursorSample (glm::dvec2 position, bool leftDown);
+    void callPropertyScript (LoadedModule& module, const char* hook);
     template <typename VisitModule, typename VisitText>
     void visitLayerScripts (int layerId, const VisitModule& visitModule, const VisitText& visitText);
     template <typename VisitModule, typename VisitText>
@@ -258,6 +263,16 @@ private:
     std::vector<TimelineCursor> m_timelineCursors;
     std::multimap<const TimelineEvents*, uint32_t> m_shaderOverrideCursors;
     LoadedModule* m_runningModule = nullptr;
+    std::vector<LoadedModule*> m_pendingInitializers;
+
+    struct CursorLayer {
+	bool hovered = false;
+	bool pressed = false;
+	glm::vec3 local = {};
+    };
+    std::map<int, CursorLayer> m_cursorLayers;
+    std::optional<glm::vec3> m_cursorWorld;
+    bool m_cursorDown = false;
 
     ScriptLayerHandle m_nextLayerId = 1;
     bool m_layerRegistryReady = false;

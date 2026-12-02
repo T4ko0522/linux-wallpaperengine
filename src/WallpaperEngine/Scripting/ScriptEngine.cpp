@@ -15,6 +15,7 @@
 #include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Render/AlbumTexture.h"
 #include "WallpaperEngine/Render/CObject.h"
+#include "WallpaperEngine/Render/Objects/CImage.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
 #include "WallpaperEngine/Scripting/Builtins.generated.h"
 #include "quickjs.h"
@@ -47,6 +48,12 @@ using namespace WallpaperEngine::Scripting;
 using namespace WallpaperEngine::Data::Model;
 
 extern char** environ;
+
+namespace {
+constexpr std::array cursorHooks {
+    "cursorEnter", "cursorLeave", "cursorMove", "cursorDown", "cursorUp", "cursorClick"
+};
+}
 
 void scriptengine_dump (JSContext* ctx, JSValueConst obj) {
     JSPropertyEnum* props;
@@ -309,6 +316,9 @@ void ScriptEngine::releaseScript () {
     this->m_scriptLayerOrder.clear ();
     this->m_layerUpdates.clear ();
     this->m_scriptModules.clear ();
+    if (m_adapters.object) {
+	m_adapters.object->clear ();
+    }
 
     if (this->m_context) {
 	JS_FreeContext (this->m_context);
@@ -753,10 +763,22 @@ void ScriptEngine::queueScript (
     if (JS_IsException (module.module)) {
 	logJSException (ctx, "read SceneScript exports");
 	module.module = JS_UNDEFINED;
-    } else if (target == Target::Effect) {
-	this->scheduleLayer (object.getId ()).effects.push_back (&module);
+	return;
+    }
+    m_pendingInitializers.push_back (&module);
+    if (std::ranges::any_of (cursorHooks, [&] (const char* name) {
+	    const auto hook = JS_GetPropertyStr (ctx, module.module, name);
+	    const bool present = JS_IsFunction (ctx, hook);
+	    JS_FreeValue (ctx, hook);
+	    return present;
+	})) {
+	m_cursorLayers.try_emplace (object.getId ());
+    }
+    auto& updates = this->scheduleLayer (object.getId ());
+    if (target == Target::Effect) {
+	updates.effects.push_back (&module);
     } else {
-	this->scheduleLayer (object.getId ()).properties.emplace (entry->first, &module);
+	updates.properties.emplace (entry->first, &module);
     }
 }
 
@@ -1062,6 +1084,91 @@ void ScriptEngine::visitLayerScripts (
     }
 }
 
+void ScriptEngine::dispatchCursorEvents () {
+    for (const auto& sample : m_scene.takeCursorSamples ()) {
+	dispatchCursorSample ({ sample.x, sample.y }, (sample.buttons & 1) != 0);
+    }
+    const auto& mouse = m_scene.getContext ().getFrame ().mouse;
+    dispatchCursorSample (mouse.position, mouse.leftClick == WallpaperEngine::Input::Clicked);
+}
+
+void ScriptEngine::dispatchCursorSample (glm::dvec2 position, bool leftDown) {
+    const auto world = m_scene.cursorWorldPosition (position);
+    const bool down = world && leftDown;
+    const bool pressed = down && !m_cursorDown;
+    const bool released = !down && m_cursorDown;
+    const bool moved = world && world != m_cursorWorld;
+    const auto previousWorld = std::exchange (m_cursorWorld, world);
+    m_cursorDown = down;
+
+    if (m_cursorLayers.empty () || (!world && !previousWorld)) {
+	return;
+    }
+
+    for (auto& [layerId, layer] : m_cursorLayers) {
+	const auto* object = m_scene.getObject (layerId);
+	if (!object || !object->is<WallpaperEngine::Render::Objects::CImage> ()) {
+	    continue;
+	}
+	const auto& image = *object->as<WallpaperEngine::Render::Objects::CImage> ();
+	const auto local = world ? image.cursorLocalPosition (*world) : std::nullopt;
+	const auto size = image.getSize ();
+	const bool hovered = local && local->x >= 0 && local->x < size.x && local->y >= 0 && local->y < size.y;
+	layer.local = local.value_or (layer.local);
+
+	const auto send = [&] (const char* hook) {
+	    visitLayerScripts (
+		layerId,
+		[&] (LoadedModule& module) {
+		    const auto function = JS_GetPropertyStr (m_context, module.module, hook);
+		    ScopeGuard freeFunction ([&] { JS_FreeValue (m_context, function); });
+		    if (!JS_IsFunction (m_context, function)) {
+			return;
+		    }
+		    auto event = JS_NewObject (m_context);
+		    const auto vector = [&] (glm::vec3 position) {
+			DynamicValue value (position);
+			return m_adapters.vec3->instantiate (value, true);
+		    };
+		    JS_SetPropertyStr (m_context, event, "worldPosition", vector (world ? *world : *previousWorld));
+		    JS_SetPropertyStr (m_context, event, "localPosition", vector (layer.local));
+		    m_runningModule = &module;
+		    ScopeGuard clearRunningModule ([&] { m_runningModule = nullptr; });
+		    const auto result = JS_Call (m_context, function, module.module, 1, &event);
+		    if (JS_IsException (result)) {
+			logJSException (m_context, hook);
+		    }
+		    JS_FreeValue (m_context, result);
+		    JS_FreeValue (m_context, event);
+		},
+		[] (ScriptLayerHandle) {}
+	    );
+	};
+
+	if (hovered != layer.hovered) {
+	    send (hovered ? "cursorEnter" : "cursorLeave");
+	    layer.hovered = hovered;
+	}
+	// Keep delivering motion and the release to the layer that started a drag.
+	if (moved && (hovered || layer.pressed)) {
+	    send ("cursorMove");
+	}
+	if (pressed && hovered) {
+	    layer.pressed = true;
+	    send ("cursorDown");
+	}
+	if (released) {
+	    if (hovered || layer.pressed) {
+		send ("cursorUp");
+	    }
+	    if (hovered && layer.pressed) {
+		send ("cursorClick");
+	    }
+	    layer.pressed = false;
+	}
+    }
+}
+
 void ScriptEngine::dispatchTimelineEvents () {
     struct Cue {
 	double time;
@@ -1236,7 +1343,36 @@ JSValue ScriptEngine::registerAudioBuffers (int argc, JSValueConst* argv) {
     return this->m_engineObject->registerAudioBuffers (argc, argv);
 }
 
+void ScriptEngine::callPropertyScript (LoadedModule& module, const char* hook) {
+    this->m_runningModule = &module;
+    ScopeGuard clearPropertyModule ([this] { this->m_runningModule = nullptr; });
+    JSValue update = JS_GetPropertyStr (this->m_context, module.module, hook);
+    ScopeGuard releaseUpdate ([&] { JS_FreeValue (this->m_context, update); });
+    if (!JS_IsFunction (this->m_context, update)) {
+	return;
+    }
+
+    JSValue args[] = { this->dynamicToJs (module.value) };
+    JSValue result = JS_Call (this->m_context, update, module.module, 1, args);
+    ScopeGuard guard ([result, args, this] () {
+	JS_FreeValue (this->m_context, result);
+	JS_FreeValue (this->m_context, args[0]);
+    });
+
+    if (JS_IsException (result)) {
+	logJSException (this->m_context, hook);
+	return;
+    }
+
+    this->writeJsValue (result, module.value);
+}
+
 void ScriptEngine::tick () {
+    for (auto* module : std::exchange (m_pendingInitializers, {})) {
+	if (!module->layerLifetime.expired ()) {
+	    callPropertyScript (*module, "init");
+	}
+    }
     this->m_engineObject->updateAudioBuffers ();
     const auto timerResult = JS_Call (this->m_context, this->m_tickTimers, JS_UNDEFINED, 0, nullptr);
     if (JS_IsException (timerResult)) {
@@ -1275,35 +1411,15 @@ void ScriptEngine::tick () {
 	    retryProperties.cancel ();
 	}
     }
+    dispatchCursorEvents ();
     dispatchTimelineEvents ();
-
-    const auto updateProperty = [this] (LoadedModule& module) {
-	this->m_runningModule = &module;
-	ScopeGuard clearPropertyModule ([this] { this->m_runningModule = nullptr; });
-	JSValue update = JS_GetProperty (this->m_context, module.module, atom (Atom::Update));
-	ScopeGuard releaseUpdate ([&] { JS_FreeValue (this->m_context, update); });
-	if (!JS_IsFunction (this->m_context, update)) {
-	    return;
-	}
-
-	JSValue args[] = { this->dynamicToJs (module.value) };
-	JSValue result = JS_Call (this->m_context, update, module.module, 1, args);
-	ScopeGuard guard ([result, args, this] () {
-	    JS_FreeValue (this->m_context, result);
-	    JS_FreeValue (this->m_context, args[0]);
-	});
-
-	if (JS_IsException (result)) {
-	    logJSException (this->m_context, "update");
-	    return;
-	}
-
-	this->writeJsValue (result, module.value);
-    };
 
     // Scripts read earlier writes in authored layer order. Drawing uses the snapshot
     // taken after this pass, including writes to layers earlier in the scene.
-    visitSceneScripts (updateProperty, [this] (ScriptLayerHandle handle) { this->tickLayer (handle); });
+    visitSceneScripts (
+	[this] (LoadedModule& module) { callPropertyScript (module, "update"); },
+	[this] (ScriptLayerHandle handle) { this->tickLayer (handle); }
+    );
 }
 
 void ScriptEngine::notifyMediaUpdate (const Media::MediaSource::MediaInfo& media) {

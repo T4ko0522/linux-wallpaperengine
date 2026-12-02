@@ -8,6 +8,7 @@ typedef void* (*get_proc_address_fn)(void*, const char*);
 #define SIGNATURE(F, P) _Static_assert(_Generic(&F, P: 1, default: 0), "function type: " #F)
 SIGNATURE(lwe_scene_create, lwe_status (*)(const lwe_scene_options*, lwe_scene**));
 SIGNATURE(lwe_scene_update_frame, lwe_status (*)(lwe_scene*, const lwe_scene_update*));
+SIGNATURE(lwe_scene_update_with_pointer, lwe_status (*)(lwe_scene*, const lwe_scene_update*, const lwe_scene_pointer_sample*, uint32_t));
 SIGNATURE(lwe_scene_audio_monitor_create, lwe_status (*)(lwe_scene_audio_monitor**));
 SIGNATURE(lwe_scene_audio_monitor_poll_stereo, lwe_status (*)(lwe_scene_audio_monitor*, lwe_scene_audio_bands*));
 SIGNATURE(lwe_scene_audio_monitor_destroy, void (*)(lwe_scene_audio_monitor*));
@@ -225,6 +226,10 @@ FIELD(lwe_scene_audio_spectrum, audio64, float (*)[64]);
 TYPE(lwe_scene_audio_bands);
 FIELD(lwe_scene_audio_bands, left, lwe_scene_audio_spectrum*);
 FIELD(lwe_scene_audio_bands, right, lwe_scene_audio_spectrum*);
+TYPE(lwe_scene_pointer_sample);
+FIELD(lwe_scene_pointer_sample, x, float*);
+FIELD(lwe_scene_pointer_sample, y, float*);
+FIELD(lwe_scene_pointer_sample, buttons, uint32_t*);
 TYPE(lwe_scene_update);
 FIELD(lwe_scene_update, struct_size, uint32_t*);
 FIELD(lwe_scene_update, generation, uint64_t*);

@@ -33,6 +33,7 @@ struct ObjectData {
     UserSettingUniquePtr groupVisible;
     UserSettingUniquePtr cameraZoom {};
     UserSettingUniquePtr groupParallaxDepth {};
+    bool solid = false;
 };
 
 /**

@@ -193,7 +193,8 @@ public:
 
     void update (
 	float time, const lwe_scene_audio_bands& bands = {}, std::string_view title = {}, std::string_view artwork = {},
-	double position = 0
+	double position = 0, float mouseX = -1, float mouseY = -1, uint32_t buttons = 0,
+	std::span<const lwe_scene_pointer_sample> samples = {}
     ) const {
 	lwe_scene_update update {};
 	update.struct_size = sizeof (update);
@@ -205,7 +206,10 @@ public:
 	update.artwork_url = text (artwork);
 	update.position = position;
 	update.bands = bands;
-	expectStatus (lwe_scene_update_frame (handle, &update));
+	update.mouse_x = mouseX;
+	update.mouse_y = mouseY;
+	update.mouse_buttons = buttons;
+	expectStatus (lwe_scene_update_with_pointer (handle, &update, samples.data (), samples.size ()));
     }
 
     lwe_scene* handle = nullptr;
@@ -1163,6 +1167,81 @@ void checkEffectThumbnail (const fs::path& project, const fs::path& art, const G
     draw (1.25f, "file:///nonexistent/lwe-fixture-cover.ppm", rectangle);
 }
 
+void checkSceneScriptPointer (const fs::path& project, const GlContext& gl) {
+    TemporaryProject fixture (project);
+    const auto path = fixture.path / "scene.json";
+    auto authored = nlohmann::json::parse (std::ifstream (path));
+    authored["objects"].push_back (
+	{ { "id", 10 }, { "name", "Pointer test parent" }, { "solid", true }, { "origin", "0 0 0" } }
+    );
+    authored["objects"][0]["parent"] = 10;
+    authored["objects"][0]["solid"] = true;
+    authored["objects"][0]["visible"] = false;
+    authored["objects"][0]["origin"] = { { "value", "80 48 0" }, { "script", R"JS(
+            let dragging = false;
+            let released = false;
+            let origin;
+            let parent;
+            export function init(value) { parent = thisLayer.getParent(); }
+            export function cursorEnter() { thisLayer.visible = true; }
+            export function cursorLeave() { thisLayer.visible = false; }
+            export function cursorDown(event) {
+                released = false;
+                dragging = parent.name === "Pointer test parent" && input.cursorLeftDown
+                    && Math.abs(event.localPosition.x - 32) < 0.01
+                    && Math.abs(input.cursorWorldPosition.y - event.worldPosition.y) < 0.01;
+            }
+            export function cursorMove(event) {
+                if (dragging) origin = event.worldPosition.add(new Vec3(0, 0, 0));
+            }
+            export function cursorUp() {
+                dragging = false;
+                released = !input.cursorLeftDown;
+                thisLayer.visible = true;
+            }
+            export function cursorClick() {
+                if (released) origin = new Vec3(40, 24, 0);
+            }
+            export function update(value) { return origin || value; }
+        )JS" } };
+    std::ofstream (path) << authored;
+
+    const Scene scene (fixture.path, project);
+    const auto frame = [&] (float time, float x, float y, uint32_t buttons) {
+	scene.update (time, {}, {}, {}, 0, x, y, buttons);
+	expectStatus (lwe_scene_render (scene.handle, &gl.target));
+    };
+    frame (0, -1, -1, 0);
+    require (gl.pixel (80, 48) == background, "the Solid handle starts hidden");
+    frame (0.1f, 80, 48, 0);
+    require (gl.pixel (80, 48) == rectangle, "entering a hidden Solid handle reveals it");
+    frame (0.2f, 80, 48, 2);
+    frame (0.3f, 80, 48, 0);
+    require (gl.pixel (80, 48) == rectangle, "right click does not fire cursorClick");
+
+    frame (0.4f, 80, 48, 1);
+    frame (0.5f, 127, 71, 1);
+    require (gl.pixel (80, 48) == background, "leaving the dragged layer dispatches cursorLeave");
+    frame (0.6f, -1, -1, 0);
+    require (
+	gl.pixel (127, 71) == rectangle && gl.pixel (127, 25) == background && gl.pixel (40, 24) == background,
+	"drag moves the layer to the pointer and releasing off the canvas cancels click"
+    );
+    frame (0.7f, 40, 24, 0);
+    require (
+	gl.pixel (127, 71) == rectangle && gl.pixel (40, 24) == background,
+	"release outside the canvas ends the SceneScript drag"
+    );
+
+    const std::array click { lwe_scene_pointer_sample { 127, 71, 1 }, lwe_scene_pointer_sample { 127, 71, 0 } };
+    scene.update (0.8f, {}, {}, {}, 0, 127, 71, 0, click);
+    expectStatus (lwe_scene_render (scene.handle, &gl.target));
+    require (
+	gl.pixel (40, 72) == rectangle && gl.pixel (127, 71) == background,
+	"releasing on the same layer calls cursorUp before cursorClick"
+    );
+}
+
 void checkEvaluatedAlpha (const fs::path& project, const GlContext& gl) {
     TemporaryProject fixture (project);
     std::ofstream (fixture.path / "materials/rectangle.json") << R"({
@@ -1810,13 +1889,22 @@ void checkRegisteredCliplessPuppet (const fs::path& project, const GlContext& gl
 int main (int argc, char** argv) {
     try {
 	const std::string_view test = argc == 3 ? argv[2] : "";
-	require (argc == 2 || (argc == 3 && (test == "texture-animation" || test == "timeline-sound" ||
-		 test == "property-batch" || test == "album-art" || test == "clipless-puppet")),
-		 "usage: scene-evaluation-live REPOSITORY_ROOT [texture-animation|timeline-sound|property-batch|album-art|clipless-puppet]");
+	require (
+	    argc == 2
+		|| (argc == 3
+		    && (test == "texture-animation" || test == "timeline-sound" || test == "property-batch"
+			|| test == "album-art" || test == "clipless-puppet" || test == "scene-pointer")),
+	    "usage: scene-evaluation-live REPOSITORY_ROOT "
+	    "[texture-animation|timeline-sound|property-batch|album-art|clipless-puppet|scene-pointer]"
+	);
 	const fs::path root = argv[1];
 	const auto assets = root / "tests/rewrite/fixtures";
 	const auto projects = root / "tests/abi/fixtures/evaluation";
 	const GlContext gl;
+	if (test == "scene-pointer") {
+	    checkSceneScriptPointer (assets / "authored-size", gl);
+	    return EXIT_SUCCESS;
+	}
 	if (test == "clipless-puppet") {
 	    checkRegisteredCliplessPuppet (assets / "puppet-effects", gl);
 	    return EXIT_SUCCESS;
@@ -1840,6 +1928,7 @@ int main (int argc, char** argv) {
 	    std::cout << "external TEX frame selection and invalid frame recovery verified\n";
 	    return EXIT_SUCCESS;
 	}
+	checkSceneScriptPointer (assets / "authored-size", gl);
 	checkEffectThumbnail (assets / "authored-size", projects.parent_path () / "media/cover.ppm", gl);
 	checkImageAndFrames (projects / "scripted-image", assets / "authored-size", gl);
 	checkText (assets / "parented-text", gl);

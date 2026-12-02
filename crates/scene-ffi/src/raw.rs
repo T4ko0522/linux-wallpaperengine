@@ -169,6 +169,14 @@ pub struct DebugOptions {
     pub skip_effect_count: u32,
 }
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct PointerSample {
+    pub x: f32,
+    pub y: f32,
+    pub buttons: u32,
+}
+
+#[repr(C)]
 pub struct Update {
     pub struct_size: u32,
     pub generation: u64,
@@ -493,6 +501,12 @@ unsafe extern "C" {
 unsafe extern "C" {
     pub fn lwe_scene_create(options: *const Options, out_scene: *mut *mut Scene) -> i32;
     pub fn lwe_scene_update_frame(scene: *mut Scene, update: *const Update) -> i32;
+    pub fn lwe_scene_update_with_pointer(
+        scene: *mut Scene,
+        update: *const Update,
+        samples: *const PointerSample,
+        count: u32,
+    ) -> i32;
     pub fn lwe_scene_render(scene: *mut Scene, target: *const Target) -> i32;
     pub fn lwe_scene_resize(scene: *mut Scene, width: u32, height: u32) -> i32;
     pub fn lwe_scene_set_property(scene: *mut Scene, name: StringSlice, value: StringSlice) -> i32;

@@ -704,6 +704,12 @@ extern "C" lwe_status lwe_scene_set_texture_animation_evaluator_v1 (
     });
 }
 extern "C" lwe_status lwe_scene_update_frame (lwe_scene* scene, const lwe_scene_update* update) {
+    return lwe_scene_update_with_pointer (scene, update, nullptr, 0);
+}
+
+extern "C" lwe_status lwe_scene_update_with_pointer (
+    lwe_scene* scene, const lwe_scene_update* update, const lwe_scene_pointer_sample* samples, uint32_t count
+) {
     return boundary ([&] {
 	require (scene && update, "null update argument");
 	scene->check ();
@@ -722,6 +728,17 @@ extern "C" lwe_status lwe_scene_update_frame (lwe_scene* scene, const lwe_scene_
 	    update->mouse_buttons <= 3 && update->media_available <= 1 && update->playback_state <= 2
 		&& std::isfinite (update->duration) && std::isfinite (update->position),
 	    "invalid media or input values"
+	);
+	require (count <= 256 && (count == 0 || samples), "invalid pointer sample count");
+	const std::span events (samples, count);
+	require (
+	    std::ranges::all_of (
+		events,
+		[] (const auto& sample) {
+		    return std::isfinite (sample.x) && std::isfinite (sample.y) && sample.buttons <= 3;
+		}
+	    ),
+	    "invalid pointer sample"
 	);
 	const auto readSpectrum = [] (const lwe_scene_audio_spectrum& spectrum) {
 	    const auto finite = [] (float value) { return std::isfinite (value); };
@@ -759,6 +776,7 @@ extern "C" lwe_status lwe_scene_update_frame (lwe_scene* scene, const lwe_scene_
 	frame.mouse.position = { update->mouse_x, update->mouse_y };
 	frame.mouse.leftClick = update->mouse_buttons & 1 ? Input::Clicked : Input::Released;
 	frame.mouse.rightClick = update->mouse_buttons & 2 ? Input::Clicked : Input::Released;
+	scene->renderer->setCursorSamples (events);
 	scene->context->setFrame (frame);
 	scene->recorder.setBands (left, right);
 	(scene->plan ? scene->plan->media : scene->media).publish (std::move (media));

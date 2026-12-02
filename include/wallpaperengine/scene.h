@@ -728,6 +728,18 @@ lwe_status lwe_scene_set_particle_animation_evaluator_v1 (
 );
 
 lwe_status lwe_scene_update_frame (lwe_scene* scene, const lwe_scene_update* update);
+
+typedef struct lwe_scene_pointer_sample {
+    float x;
+    float y;
+    uint32_t buttons;
+} lwe_scene_pointer_sample;
+
+/* Up to 256 ordered pointer samples before the final state in update. Coordinates
+ * and button bits match the frame snapshot. The samples are copied. */
+lwe_status lwe_scene_update_with_pointer (
+    lwe_scene* scene, const lwe_scene_update* update, const lwe_scene_pointer_sample* samples, uint32_t count
+);
 lwe_status lwe_scene_render (lwe_scene* scene, const lwe_scene_target* target);
 lwe_status lwe_scene_resize (lwe_scene* scene, uint32_t width, uint32_t height);
 lwe_status lwe_scene_set_property (lwe_scene* scene, lwe_string name, lwe_string value);

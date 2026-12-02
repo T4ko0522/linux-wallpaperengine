@@ -16,6 +16,7 @@
 using namespace WallpaperEngine::Data::Model;
 using namespace WallpaperEngine::Data::Utils;
 using namespace WallpaperEngine::Scripting::Adapters;
+using WallpaperEngine::Render::Objects::CImage;
 using WallpaperEngine::Render::Objects::CSound;
 using WallpaperEngine::Scripting::ScriptEngine;
 
@@ -31,6 +32,20 @@ struct OpaqueScriptableObjectAdapter {
 void scriptableobject_finalizer (JSRuntime* rt, JSValueConst val);
 
 namespace {
+JSValue get_parent (JSContext* ctx, JSValueConst receiver, int, JSValueConst*) {
+    auto& adapter = *static_cast<ScriptEngine*> (JS_GetContextOpaque (ctx))->getAdapters ().object;
+    const auto* target = static_cast<OpaqueScriptableObjectAdapter*> (JS_GetOpaque (receiver, adapter.getClassId ()));
+    if (!target || target->lifetime.expired ()) {
+	return JS_UNDEFINED;
+    }
+    const auto& parentId = target->object.getObject ().parent;
+    const auto* parent = parentId ? target->object.getScene ().getObject (*parentId) : nullptr;
+    using WallpaperEngine::Scripting::ScriptableObject;
+    return parent && parent->is<ScriptableObject> ()
+	? adapter.instantiate (const_cast<ScriptableObject&> (*parent->as<ScriptableObject> ()))
+	: JS_UNDEFINED;
+}
+
 JSValue sound_control (JSContext* ctx, JSValueConst receiver, int, JSValueConst*, int operation) {
     static const char* names[] = { "play", "pause", "stop", "isPlaying" };
     const auto* engine = static_cast<const ScriptEngine*> (JS_GetContextOpaque (ctx));
@@ -276,6 +291,17 @@ JSValue scriptableobject_property_get (JSContext* ctx, JSValueConst obj_val, JSA
     if (std::string_view (name) == "getAnimation") {
 	return JS_NewCFunction (ctx, get_animation, "getAnimation", 1);
     }
+    if (std::string_view (name) == "getParent") {
+	return JS_NewCFunction (ctx, get_parent, "getParent", 0);
+    }
+    if (std::string_view (name) == "name") {
+	const auto& layerName = container->object.getObject ().name;
+	return JS_NewStringLen (ctx, layerName.data (), layerName.size ());
+    }
+    if (std::string_view (name) == "alignment" && container->object.is<CImage> ()) {
+	const auto& alignment = container->object.as<CImage> ()->getAlignment ();
+	return JS_NewStringLen (ctx, alignment.data (), alignment.size ());
+    }
     const auto& properties = container->object.getProperties ();
     const auto property = properties.find (name);
     if (property == properties.end ()) {
@@ -305,6 +331,25 @@ int scriptableobject_property_set (
 	return -1;
     }
     ScopeGuard releaseName ([&] { JS_FreeCString (ctx, name); });
+    if (std::string_view (name) == "alignment" && container->object.is<CImage> ()) {
+	if (!JS_IsString (val)) {
+	    JS_ThrowTypeError (ctx, "alignment must be a string");
+	    return -1;
+	}
+	size_t size = 0;
+	const auto* text = JS_ToCStringLen (ctx, &size, val);
+	if (!text) {
+	    return -1;
+	}
+	ScopeGuard releaseText ([&] { JS_FreeCString (ctx, text); });
+	try {
+	    container->object.as<CImage> ()->setAlignment (std::string (text, size));
+	} catch (const std::exception& error) {
+	    WallpaperEngine::Scripting::throwHostException (ctx, error, "layer alignment: %s", error.what ());
+	    return -1;
+	}
+	return 1;
+    }
     const auto& properties = container->object.getProperties ();
     const auto property = properties.find (name);
     if (property == properties.end ()) {
@@ -338,14 +383,33 @@ ScriptableObjectAdapter::ScriptableObjectAdapter (ScriptEngine& engine, std::str
 }
 
 JSValue ScriptableObjectAdapter::instantiate (ScriptableObject& object) {
+    const auto found = m_layers.find (object.getId ());
+    if (found != m_layers.end ()) {
+	if (!found->second.lifetime.expired ()) {
+	    return JS_DupValue (m_engine.getContext (), found->second.value);
+	}
+	JS_FreeValue (m_engine.getContext (), found->second.value);
+	m_layers.erase (found);
+    }
     JSValue result = this->ObjectAdapter::instantiate (object);
+    if (JS_IsException (result)) {
+	return result;
+    }
     JS_SetOpaque (
 	result,
 	new OpaqueScriptableObjectAdapter {
 	    .magic = SCRIPTABLE_OPAQUE_MAGIC, .adapter = *this, .object = object, .lifetime = object.lifetime () }
     );
 
+    m_layers.emplace (object.getId (), Layer { object.lifetime (), JS_DupValue (m_engine.getContext (), result) });
     return result;
+}
+
+void ScriptableObjectAdapter::clear () {
+    for (const auto& [id, layer] : m_layers) {
+	JS_FreeValue (m_engine.getContext (), layer.value);
+    }
+    m_layers.clear ();
 }
 
 void scriptableobject_finalizer (JSRuntime* rt, JSValueConst val) {

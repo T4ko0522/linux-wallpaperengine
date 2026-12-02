@@ -423,7 +423,16 @@ JSValue vector_constructor (JSContext* ctx, JSValueConst new_target, int argc, J
 	return JS_ThrowTypeError (ctx, "Vec%d constructor requires a value and active adapter", components);
     }
 
-    const auto value = vector_get<components> (ctx, argv[0]);
+    auto value = vector_get<components> (ctx, argv[0]);
+    if (argc == components) {
+	for (int index = 0; index < components; ++index) {
+	    double component = 0;
+	    if (JS_ToFloat64 (ctx, &component, argv[index]) < 0) {
+		return JS_EXCEPTION;
+	    }
+	    value[index] = static_cast<float> (component);
+	}
+    }
     JSValue result = it->second.instantiate ();
     JSClassID classId = 0;
     auto* container = static_cast<VectorOpaqueContainer<components>*> (JS_GetAnyOpaque (result, &classId));

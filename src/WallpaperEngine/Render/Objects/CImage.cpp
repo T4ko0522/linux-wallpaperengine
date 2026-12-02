@@ -87,7 +87,8 @@ CImage::CImage (
     m_texcoordCopy (GL_NONE), m_texcoordPass (GL_NONE), m_modelViewProjectionScreen (),
     m_modelViewProjectionPass (glm::mat4 (1.0)), m_modelViewProjectionCopy (), m_modelViewProjectionScreenInverse (),
     m_modelViewProjectionPassInverse (glm::inverse (m_modelViewProjectionPass)), m_modelViewProjectionCopyInverse (),
-    m_modelMatrix (), m_viewProjectionMatrix (), m_image (image), m_pos (), m_initialized (false) {
+    m_modelMatrix (), m_viewProjectionMatrix (), m_image (image), m_alignment (image.alignment), m_pos (),
+    m_initialized (false) {
     // register any properties in use on this object
     this->registerProperty ("alpha", *image.alpha);
     this->registerProperty ("color", *image.color);
@@ -154,8 +155,6 @@ void CImage::prepareResources () {
 	    size.x = scene_width;
 	    size.y = scene_height;
 	}
-	// if (this->m_image->isSolid ()) // layer receives cursor events:
-	// https://docs.wallpaperengine.io/en/scene/scenescript/reference/event/cursor.html same applies to effects
 	// TODO: create a dummy texture of correct size, fbo constructors should be enough, but this should be properly
 	// handled
 	this->m_texture = std::make_shared<CFBO> (
@@ -166,35 +165,7 @@ void CImage::prepareResources () {
     size = this->resolveGeometrySize (scene_width, scene_height, origin);
     this->m_size = size;
 
-    glm::vec2 scaledSize = size * glm::vec2 (scale);
-
-    // calculate the center and shift from there
-    this->m_pos.x = origin.x - (scaledSize.x / 2);
-    this->m_pos.w = origin.y + (scaledSize.y / 2);
-    this->m_pos.z = origin.x + (scaledSize.x / 2);
-    this->m_pos.y = origin.y - (scaledSize.y / 2);
-
-    if (this->getImage ().alignment.find ("top") != std::string::npos) {
-	this->m_pos.y -= scaledSize.y / 2;
-	this->m_pos.w -= scaledSize.y / 2;
-    } else if (this->getImage ().alignment.find ("bottom") != std::string::npos) {
-	this->m_pos.y += scaledSize.y / 2;
-	this->m_pos.w += scaledSize.y / 2;
-    }
-
-    if (this->getImage ().alignment.find ("left") != std::string::npos) {
-	this->m_pos.x += scaledSize.x / 2;
-	this->m_pos.z += scaledSize.x / 2;
-    } else if (this->getImage ().alignment.find ("right") != std::string::npos) {
-	this->m_pos.x -= scaledSize.x / 2;
-	this->m_pos.z -= scaledSize.x / 2;
-    }
-
-    // wallpaper engine
-    this->m_pos.x -= scene_width / 2;
-    this->m_pos.y = scene_height / 2 - this->m_pos.y;
-    this->m_pos.z -= scene_width / 2;
-    this->m_pos.w = scene_height / 2 - this->m_pos.w;
+    this->updateScenePosition (origin, size, scale, scene_width, scene_height);
 
     // register both FBOs into the scene
     std::ostringstream nameA, nameB;
@@ -810,30 +781,51 @@ glm::vec2 CImage::resolveGeometrySize (float sceneWidth, float sceneHeight, glm:
     return imageGeometrySize (this->getImage ().size, textureSize, modelSize);
 }
 
+namespace {
+glm::vec2 alignedCenter (glm::vec2 origin, glm::vec2 scaledSize, std::string_view alignment) {
+    if (alignment.find ("top") != std::string_view::npos) {
+	origin.y -= scaledSize.y / 2.0f;
+    } else if (alignment.find ("bottom") != std::string_view::npos) {
+	origin.y += scaledSize.y / 2.0f;
+    }
+    if (alignment.find ("left") != std::string_view::npos) {
+	origin.x += scaledSize.x / 2.0f;
+    } else if (alignment.find ("right") != std::string_view::npos) {
+	origin.x -= scaledSize.x / 2.0f;
+    }
+    return origin;
+}
+}
+
+std::optional<glm::vec3> CImage::cursorLocalPosition (glm::vec3 position) const {
+    if (!m_image.solid && !m_image.model->solidlayer) {
+	return std::nullopt;
+    }
+    auto transform = resolveAuthoredTransform (m_image);
+    const auto size = resolveGeometrySize (getScene ().getWidth (), getScene ().getHeight (), transform.origin);
+    const glm::vec2 scale (transform.scale);
+    if (size.x <= 0 || size.y <= 0 || scale.x == 0 || scale.y == 0) {
+	return std::nullopt;
+    }
+    const auto offset = parallaxOffset ();
+    const auto center
+	= alignedCenter (glm::vec2 (transform.origin), size * scale, m_alignment) + glm::vec2 (offset.x, -offset.y);
+    const auto delta = glm::vec2 (position) - center;
+    const float sine = std::sin (transform.angle);
+    const float cosine = std::cos (transform.angle);
+    const glm::vec2 rotated (cosine * delta.x + sine * delta.y, -sine * delta.x + cosine * delta.y);
+    return glm::vec3 (rotated / scale + size / 2.0f, 0.0f);
+}
+
 void CImage::updateScenePosition (
     const glm::vec3& origin, const glm::vec2& size, const glm::vec3& scale, float sceneWidth, float sceneHeight
 ) {
     const glm::vec2 scaledSize = size * glm::vec2 (scale);
-    this->m_pos.x = origin.x - (scaledSize.x / 2.0f);
-    this->m_pos.w = origin.y + (scaledSize.y / 2.0f);
-    this->m_pos.z = origin.x + (scaledSize.x / 2.0f);
-    this->m_pos.y = origin.y - (scaledSize.y / 2.0f);
-
-    if (this->getImage ().alignment.find ("top") != std::string::npos) {
-	this->m_pos.y -= scaledSize.y / 2.0f;
-	this->m_pos.w -= scaledSize.y / 2.0f;
-    } else if (this->getImage ().alignment.find ("bottom") != std::string::npos) {
-	this->m_pos.y += scaledSize.y / 2.0f;
-	this->m_pos.w += scaledSize.y / 2.0f;
-    }
-
-    if (this->getImage ().alignment.find ("left") != std::string::npos) {
-	this->m_pos.x += scaledSize.x / 2.0f;
-	this->m_pos.z += scaledSize.x / 2.0f;
-    } else if (this->getImage ().alignment.find ("right") != std::string::npos) {
-	this->m_pos.x -= scaledSize.x / 2.0f;
-	this->m_pos.z -= scaledSize.x / 2.0f;
-    }
+    const auto center = alignedCenter (glm::vec2 (origin), scaledSize, m_alignment);
+    this->m_pos.x = center.x - scaledSize.x / 2.0f;
+    this->m_pos.z = center.x + scaledSize.x / 2.0f;
+    this->m_pos.y = center.y - scaledSize.y / 2.0f;
+    this->m_pos.w = center.y + scaledSize.y / 2.0f;
 
     this->m_pos.x -= sceneWidth / 2.0f;
     this->m_pos.y = sceneHeight / 2.0f - this->m_pos.y;

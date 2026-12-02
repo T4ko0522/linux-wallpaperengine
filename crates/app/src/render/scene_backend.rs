@@ -15,8 +15,8 @@ use super::{
 use super::{
     compositor,
     scene::{
-        self, CompositionLayer, SceneCancellation, SceneFrame, SceneHost, SceneShaders,
-        SceneValidation,
+        self, CompositionLayer, SceneCancellation, SceneFrame, SceneHost, ScenePointer,
+        SceneShaders, SceneValidation,
     },
 };
 use crate::daemon::{Backend, BackendCommand, BackendEvent};
@@ -188,6 +188,7 @@ struct Slot<'a> {
     auto_muted: bool,
     cpu_receipt: Option<CleanupReceipt>,
     displayed: bool,
+    pointer_samples: VecDeque<ScenePointer>,
 }
 impl Slot<'_> {
     fn watch_video_stop(&mut self, id: NativeId) {
@@ -381,6 +382,27 @@ impl CanvasPointer {
     fn scene(self, enabled: bool, inside: bool) -> Option<(f32, f32, u32)> {
         (enabled && inside).then_some((self.position.0, self.position.1, self.buttons & 3))
     }
+}
+
+fn queue_scene_pointer(pending: &mut VecDeque<ScenePointer>, sample: ScenePointer) {
+    if pending.back() == Some(&sample) {
+        return;
+    }
+    let buttons = sample.map(|(_, _, buttons)| buttons);
+    // Preserve the position of button and surface transitions during a motion burst.
+    if pending.len() >= 2
+        && pending
+            .iter()
+            .rev()
+            .take(2)
+            .all(|previous| previous.map(|(_, _, buttons)| buttons) == buttons)
+    {
+        pending.pop_back();
+    }
+    if pending.len() == 256 {
+        pending.pop_front();
+    }
+    pending.push_back(sample);
 }
 
 struct OutputLayout {
@@ -1102,6 +1124,7 @@ impl<'a> SceneBackend<'a> {
                     slot.wallpaper.playback.mouse_enabled,
                     self.pointer_origin.is_some(),
                 ),
+                pointer_samples: VecDeque::new(),
                 media: matches!(slot.phase, Phase::Live { .. }).then(|| self.host.media_snapshot()),
                 bands: slot
                     .audio_monitor
@@ -1340,6 +1363,7 @@ impl<'a> SceneBackend<'a> {
                 slot.wallpaper.playback.mouse_enabled,
                 self.pointer_origin.is_some(),
             ),
+            pointer_samples: VecDeque::new(),
             media: matches!(slot.phase, Phase::Live { .. }).then(|| self.host.media_snapshot()),
             bands: slot
                 .audio_monitor
@@ -1614,6 +1638,7 @@ impl<'a> SceneBackend<'a> {
                         auto_muted: false,
                         cpu_receipt: None,
                         displayed: false,
+                        pointer_samples: VecDeque::new(),
                     },
                 );
             }
@@ -2773,6 +2798,11 @@ impl<'a> SceneBackend<'a> {
                     self.pointer.buttons,
                     self.pointer_origin.is_some(),
                 );
+            } else if matches!(slot.phase, Phase::Live { .. }) && !slot.paused {
+                queue_scene_pointer(
+                    &mut slot.pointer_samples,
+                    self.pointer.scene(true, self.pointer_origin.is_some()),
+                );
             }
         }
     }
@@ -3396,6 +3426,7 @@ impl<'a> SceneBackend<'a> {
                             slot.wallpaper.playback.mouse_enabled,
                             self.pointer_origin.is_some(),
                         ),
+                        pointer_samples: std::mem::take(&mut slot.pointer_samples),
                         media: matches!(slot.phase, Phase::Live { .. })
                             .then(|| self.host.media_snapshot()),
                         bands: slot
@@ -5965,6 +5996,20 @@ void main() {
         assert!(SceneCatalog::product().supports(&wallpaper));
         wallpaper.playback.mouse_enabled = false;
         assert!(SceneCatalog::product().supports(&wallpaper));
+    }
+
+    #[test]
+    fn scene_pointer_queue_keeps_click_positions_during_a_motion_burst() {
+        let mut pending = VecDeque::new();
+        let pressed = Some((0.25, 0.5, 1));
+        let released = Some((0.75, 0.5, 0));
+        queue_scene_pointer(&mut pending, pressed);
+        for index in 1..=1024 {
+            queue_scene_pointer(&mut pending, Some((index as f32 / 2048.0, 0.5, 1)));
+        }
+        queue_scene_pointer(&mut pending, released);
+        queue_scene_pointer(&mut pending, None);
+        assert_eq!(pending, [pressed, Some((0.5, 0.5, 1)), released, None]);
     }
 
     #[test]

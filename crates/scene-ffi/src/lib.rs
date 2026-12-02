@@ -55,6 +55,7 @@ pub use audio_monitor::{AudioBands, AudioMonitor, AudioSpectrum};
 pub use evaluation::ParticleEvaluator;
 pub mod media;
 pub mod raw;
+pub use raw::PointerSample;
 mod staged;
 pub use staged::*;
 
@@ -591,6 +592,8 @@ pub struct Frame<'a> {
     pub mouse_x: f32,
     pub mouse_y: f32,
     pub mouse_buttons: u32,
+    /// Ordered input collected before the final mouse coordinates and button mask.
+    pub pointer_samples: &'a [PointerSample],
     pub media_available: bool,
     pub playback_state: u32,
     pub title: Text<'a>,
@@ -613,6 +616,7 @@ impl Default for Frame<'_> {
             mouse_x: 0.0,
             mouse_y: 0.0,
             mouse_buttons: 0,
+            pointer_samples: &[],
             media_available: false,
             playback_state: 0,
             title: Text::default(),
@@ -1099,6 +1103,7 @@ impl<'host> NativeScene<'host> {
     }
 
     fn update(&mut self, frame: &Frame<'_>) -> Result<(), Error> {
+        let samples = frame.pointer_samples;
         let frame = raw::Update {
             struct_size: size_of::<raw::Update>() as u32,
             generation: frame.generation,
@@ -1120,7 +1125,15 @@ impl<'host> NativeScene<'host> {
             position: frame.position,
             bands: frame.bands,
         };
-        self.result(unsafe { raw::lwe_scene_update_frame(self.active()?, &frame) })
+        let scene = self.active()?;
+        self.result(unsafe {
+            raw::lwe_scene_update_with_pointer(
+                scene,
+                &frame,
+                samples.as_ptr(),
+                samples.len().try_into().unwrap_or(u32::MAX),
+            )
+        })
     }
 
     fn render(&mut self, framebuffer: u32, flip_y: bool) -> Result<(), Error> {
