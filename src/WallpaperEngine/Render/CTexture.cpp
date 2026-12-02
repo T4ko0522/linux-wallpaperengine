@@ -3,12 +3,14 @@
 #include "WallpaperEngine/Logging/Log.h"
 
 #include <lz4.h>
+#include <cstdlib>
 #include <utility>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "RenderContext.h"
 
 #include <stb_image.h>
+#include "pic.h"
 
 using namespace WallpaperEngine::Render;
 using WallpaperEngine::Data::Utils::ScopeGuard;
@@ -117,7 +119,11 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header, std::functi
 
 	for (const auto& mipmap : mipmaps) {
 	    stbi_uc* handle = nullptr;
-	    ScopeGuard releaseImage ([&handle] { stbi_image_free (handle); });
+	    bool picAllocation = false;
+	    ScopeGuard releaseImage ([&] {
+		if (picAllocation) std::free (handle);
+		else stbi_image_free (handle);
+	    });
 	    const void* dataptr = mipmap->uncompressedData.get ();
 	    int width = mipmap->width;
 	    int height = mipmap->height;
@@ -133,13 +139,27 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header, std::functi
 		    return width == static_cast<int> (mipmap->decodedWidth)
 			&& height == static_cast<int> (mipmap->decodedHeight);
 		};
+		const bool isPic = lwe_pic_is (encoded, bufferSize);
 		if (this->m_header->deferredImageDecode
-		    && (!stbi_info_from_memory (encoded, bufferSize, &width, &height, &fileChannels)
+		    && (!(isPic ? lwe_pic_info (encoded, bufferSize, &width, &height)
+				: stbi_info_from_memory (encoded, bufferSize, &width, &height, &fileChannels))
 			|| !matchesInspectedSize ())) {
 		    sLog.exception ("Imported TEX image dimensions do not match");
 		}
 
-		dataptr = handle = stbi_load_from_memory (encoded, bufferSize, &width, &height, &fileChannels, 4);
+		if (isPic) {
+		    picAllocation = true;
+		    if (lwe_pic_info (encoded, bufferSize, &width, &height)) {
+			handle = static_cast<stbi_uc*> (std::malloc (static_cast<size_t> (width) * height * 4));
+			if (handle && !lwe_pic_decode (encoded, bufferSize, width, height, handle)) {
+			    std::free (handle);
+			    handle = nullptr;
+			}
+		    }
+		    dataptr = handle;
+		} else {
+		    dataptr = handle = stbi_load_from_memory (encoded, bufferSize, &width, &height, &fileChannels, 4);
+		}
 		if (this->m_header->deferredImageDecode && (!handle || !matchesInspectedSize ())) {
 		    sLog.exception ("Cannot decode imported TEX image");
 		}
