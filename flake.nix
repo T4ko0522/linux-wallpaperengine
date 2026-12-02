@@ -82,6 +82,9 @@
             LWE_FFPROBE = packages.rust-app.LWE_FFPROBE;
           };
           devShells.quality = pkgs.mkShell {
+            packages = qualityTools;
+          };
+          devShells.ci-native = pkgs.mkShell {
             packages = qualityTools ++ [ pkgs.pkg-config ];
             buildInputs = packages.rust-app.buildInputs;
             LWE_SCENE_NATIVE_LIB_DIR = "${packages.scene}/lib";

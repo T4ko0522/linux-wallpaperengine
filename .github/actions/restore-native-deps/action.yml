@@ -1,0 +1,14 @@
+name: Restore native dependencies
+description: Import the native Nix store paths built earlier in this run
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+      with:
+        name: native-deps
+        path: ${{ runner.temp }}/native-deps
+    - name: Import native dependencies into the Nix store
+      shell: bash
+      # The unsigned cache comes from the dependency job in this workflow run.
+      run: nix copy --from "file://$RUNNER_TEMP/native-deps" --no-check-sigs --all

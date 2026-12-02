@@ -17,7 +17,9 @@ on:
       - 'LICENSE'
       - 'tests/**'
       - 'tools/*rewrite*'
+      - '.github/actions/restore-native-deps/**'
       - '.github/workflows/rust-native.yml'
+      - '.github/workflows/publish-cache.yml'
       - 'Cargo.*'
       - 'crates/**'
   push:
@@ -37,6 +39,7 @@ on:
       - 'LICENSE'
       - 'tests/**'
       - 'tools/*rewrite*'
+      - '.github/actions/restore-native-deps/**'
       - '.github/workflows/rust-native.yml'
       - '.github/workflows/publish-cache.yml'
       - 'Cargo.*'
@@ -47,6 +50,34 @@ permissions:
   contents: read
 
 jobs:
+  native-deps:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+      # The flake includes submodules, and QuickJS marks test262 as update=none.
+      - name: Fetch the pinned QuickJS test suite
+        run: git -C src/External/quickjs submodule update --init --checkout --depth 1 test262
+      - uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
+        with:
+          nix_version: "2.34.9"
+          nix_conf: |
+            max-jobs = auto
+            extra-substituters = https://nix.t4ko.pet
+            extra-trusted-public-keys = nix.t4ko.pet-1:0eRO18L1/5diWYWboKKPTejQGhGCHNITwELiUaX7Kps=
+      - name: Build and export native dependencies
+        run: |
+          nix build --no-link --print-build-logs --print-out-paths '.#mpv^*' .#scene .#web-host > "$RUNNER_TEMP/native-deps-paths"
+          nix copy --to "file://$RUNNER_TEMP/native-deps?compression=zstd" --stdin < "$RUNNER_TEMP/native-deps-paths"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: native-deps
+          path: ${{ runner.temp }}/native-deps
+          compression-level: 0
+          if-no-files-found: error
+          overwrite: true
   formatting:
     runs-on: ubuntu-24.04
     steps:
@@ -59,6 +90,7 @@ jobs:
           check-path: 'src'
           exclude-regex: '(src/External)'
   build:
+    needs: native-deps
     if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     steps:
@@ -70,20 +102,41 @@ jobs:
       - name: Fetch the pinned QuickJS test suite
         run: git -C src/External/quickjs submodule update --init --checkout --depth 1 test262
       - uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
+      - uses: ./.github/actions/restore-native-deps # zizmor: ignore[self-repository] actionlint 1.7 does not support $/ syntax.
       - name: Build Rust CLI and GUI with native dependencies
         run: nix build --print-build-logs .#default
       - name: Check installed Rust CLI and GUI
         run: nix build --no-link --print-build-logs .#checks.x86_64-linux.rust-app-install
   publish:
+    needs: native-deps
     # The publisher builds the same package before signing and uploading it.
     if: github.event_name == 'push'
     uses: ./.github/workflows/publish-cache.yml # zizmor: ignore[self-repository] actionlint 1.7 does not support $/ syntax.
+    with:
+      restore-native-deps: true
     secrets:
       CACHE_PRIVATE_KEY: ${{ secrets.CACHE_PRIVATE_KEY }}
       ADMIN_TOKEN: ${{ secrets.ADMIN_TOKEN }}
       R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
       R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+  clippy:
+    needs: native-deps
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Fetch the pinned QuickJS test suite
+        run: git -C src/External/quickjs submodule update --init --checkout --depth 1 test262
+      - uses: nixbuild/nix-quick-install-action@e0ea8f6061c766e5c1d927cea8be769a1c5108a9 # v36
+        with:
+          nix_version: "2.34.9"
+      - uses: ./.github/actions/restore-native-deps # zizmor: ignore[self-repository] actionlint 1.7 does not support $/ syntax.
+      - name: Check Clippy lints
+        run: nix develop .#ci-native -c cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
   tooling:
+    needs: native-deps
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -94,6 +147,7 @@ jobs:
       - name: Fetch the pinned QuickJS test suite
         run: git -C src/External/quickjs submodule update --init --checkout --depth 1 test262
       - uses: nixbuild/nix-quick-install-action@9f63be77f412a248c9d9a65a4c82cf066cdf8f0c # v35
+      - uses: ./.github/actions/restore-native-deps # zizmor: ignore[self-repository] actionlint 1.7 does not support $/ syntax.
       - name: Check configuration
         run: nix flake check --no-build --all-systems
       - name: Check development toolchain
@@ -151,7 +205,7 @@ jobs:
         run: nix develop -c python -m unittest discover -s tests/rewrite_issues -v
       - name: Test Rust Scene FFI
         run: >-
-          nix develop .#quality -c cargo test --locked -p wallpaperengine-scene-ffi
+          nix develop .#ci-native -c cargo test --locked -p wallpaperengine-scene-ffi
           --lib --test layout --test native --test text --test staged
       - name: Test Rust Scene FFI documentation
-        run: nix develop .#quality -c cargo test --locked -p wallpaperengine-scene-ffi --doc
+        run: nix develop .#ci-native -c cargo test --locked -p wallpaperengine-scene-ffi --doc

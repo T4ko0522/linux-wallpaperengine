@@ -6,7 +6,6 @@ cd "$(dirname "$0")/.."
 cargo fmt --all --check
 find flake.nix package.nix nix -name '*.nix' -exec nixfmt --check {} +
 actionlint
-zizmor --offline .github/workflows
+zizmor --offline .github
 cargo deny --locked --all-features check
 cargo machete
-cargo clippy --locked --workspace --all-targets --all-features -- -D warnings

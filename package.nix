@@ -19,7 +19,7 @@ in
 {
   inherit webCef;
   packages = {
-    inherit scene;
+    inherit mpv scene;
     web-host = webHost;
     rust-app = rustApp;
     default = rustApp;
