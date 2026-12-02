@@ -7229,7 +7229,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaperengine-app"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "cc",
  "glam",
@@ -7251,7 +7251,7 @@ dependencies = [
 
 [[package]]
 name = "wallpaperengine-gui"
-version = "1.1.1"
+version = "1.1.2"
 dependencies = [
  "gpui-kit",
  "html5ever",
