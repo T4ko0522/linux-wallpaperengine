@@ -1141,7 +1141,7 @@ void ScriptEngine::dispatchCursorSample (glm::dvec2 position, bool leftDown) {
 		    JS_FreeValue (m_context, result);
 		    JS_FreeValue (m_context, event);
 		},
-		[] (ScriptLayerHandle) {}
+		[] (ScriptLayerHandle) { }
 	    );
 	};
 

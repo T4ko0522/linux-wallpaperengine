@@ -256,8 +256,9 @@ void repairWorkshopEffect (std::string& source, GLSLContext::UnitType stage, con
 	    R"((#define ratioDiff \(vec2\(g_ratio, 1\.0\)\))\r?\n#else\r?\n\3\r?\n#endif(?=\r?\n|$))"
 	);
 	source = std::regex_replace (source, duplicateBranches, "$1$2$3$2$2$2", first);
-    } else if (stage == GLSLContext::UnitType_Fragment
-	       && filename == "workshop/3403631383/effects/simple_gradient_audio_bar") {
+    } else if (
+	stage == GLSLContext::UnitType_Fragment && filename == "workshop/3403631383/effects/simple_gradient_audio_bar"
+    ) {
 	// GLSL directives end at the newline, and spectrum array indices must be integers.
 	static const std::regex sampleBranch (
 	    R"((^|\n)([ \t]*#elif[ \t]+AUDIOSAMPLES[ \t]*==[ \t]*(?:32|64));(?=[ \t]*(?://|\r?\n|$)))"

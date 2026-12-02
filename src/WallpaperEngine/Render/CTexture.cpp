@@ -2,15 +2,15 @@
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Logging/Log.h"
 
-#include <lz4.h>
 #include <cstdlib>
+#include <lz4.h>
 #include <utility>
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "RenderContext.h"
 
-#include <stb_image.h>
 #include "pic.h"
+#include <stb_image.h>
 
 using namespace WallpaperEngine::Render;
 using WallpaperEngine::Data::Utils::ScopeGuard;
@@ -121,8 +121,11 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header, std::functi
 	    stbi_uc* handle = nullptr;
 	    bool picAllocation = false;
 	    ScopeGuard releaseImage ([&] {
-		if (picAllocation) std::free (handle);
-		else stbi_image_free (handle);
+		if (picAllocation) {
+		    std::free (handle);
+		} else {
+		    stbi_image_free (handle);
+		}
 	    });
 	    const void* dataptr = mipmap->uncompressedData.get ();
 	    int width = mipmap->width;

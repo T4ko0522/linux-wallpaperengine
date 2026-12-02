@@ -310,7 +310,9 @@ JSValue scriptableobject_property_get (JSContext* ctx, JSValueConst obj_val, JSA
     try {
 	return container->adapter.getEngine ().dynamicToJs (property->second.value);
     } catch (const std::exception& error) {
-	return WallpaperEngine::Scripting::throwHostException (ctx, error, "layer property %s: %s", name, error.what ());
+	return WallpaperEngine::Scripting::throwHostException (
+	    ctx, error, "layer property %s: %s", name, error.what ()
+	);
     } catch (...) {
 	return JS_ThrowInternalError (ctx, "layer property %s: native callback failed", name);
     }

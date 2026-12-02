@@ -5,8 +5,8 @@
 #include "WallpaperEngine/Assets/AssetLocator.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Media/MediaSource.h"
-#include "stb_image.h"
 #include "pic.h"
+#include "stb_image.h"
 
 #include <algorithm>
 #include <array>
@@ -189,17 +189,20 @@ void AlbumTexture::load () const {
 	    } else {
 		contents->clear ();
 	    }
-	    auto* dataptr = isPic ? lwe_pic_load (albumtexture_pic_read, contents.get (), &width, &height)
-				  : stbi_load_from_callbacks (
-					&album_texture_callbacks, contents.get (), &width, &height, &channels, 4);
+	    auto* dataptr = isPic
+		? lwe_pic_load (albumtexture_pic_read, contents.get (), &width, &height)
+		: stbi_load_from_callbacks (&album_texture_callbacks, contents.get (), &width, &height, &channels, 4);
 
 	    if (dataptr == nullptr) {
 		continue;
 	    }
 
 	    ScopeGuard guard ([dataptr, isPic] {
-		if (isPic) std::free (dataptr);
-		else stbi_image_free (dataptr);
+		if (isPic) {
+		    std::free (dataptr);
+		} else {
+		    stbi_image_free (dataptr);
+		}
 	    });
 
 	    if (width == 0 || height == 0) {

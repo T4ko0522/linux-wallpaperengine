@@ -301,7 +301,9 @@ int vector_property_set (
 }
 
 catch (const std::exception& error) {
-    WallpaperEngine::Scripting::throwHostException (ctx, error, "Vec%d component assignment: %s", components, error.what ());
+    WallpaperEngine::Scripting::throwHostException (
+	ctx, error, "Vec%d component assignment: %s", components, error.what ()
+    );
     return -1;
 } catch (...) {
     JS_ThrowInternalError (ctx, "Vec%d component assignment: native callback failed", components);
