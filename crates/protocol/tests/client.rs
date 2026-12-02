@@ -1,4 +1,10 @@
-use std::{os::unix::net::UnixListener, thread, time::Duration};
+use std::{
+    io::ErrorKind,
+    net::Shutdown,
+    os::unix::net::{UnixListener, UnixStream},
+    thread,
+    time::{Duration, Instant},
+};
 use wallpaperengine_protocol::*;
 #[test]
 fn client_round_trip_over_unix_socket() {
@@ -376,4 +382,121 @@ fn daemon_startup_rejects_an_unsafe_log_file() {
         .unwrap();
     std::fs::remove_dir_all(root).unwrap();
     assert!(status.success());
+}
+
+fn subscribed_client() -> (client::Client, UnixStream, Snapshot) {
+    let (socket, mut server) = UnixStream::pair().unwrap();
+    let mut client = client::Client::from_stream(socket, Duration::from_secs(1)).unwrap();
+    let snapshot = Snapshot {
+        cursor: StateCursor {
+            boot_id: BootId::new("boot").unwrap(),
+            revision: Revision(0),
+        },
+        config_generation: ConfigGeneration(0),
+        outputs: vec![],
+        sessions: vec![],
+    };
+    write_message(
+        &mut server,
+        Message::Reply {
+            id: RequestId::new("resync").unwrap(),
+            result: QueryResult::Resynced {
+                snapshot: snapshot.clone(),
+            },
+        },
+    );
+    client.receive().unwrap();
+    assert!(!client.needs_resync());
+    (client, server, snapshot)
+}
+
+fn write_message(socket: &mut UnixStream, message: Message) {
+    FrameWriter::new(&validate(message).unwrap())
+        .unwrap()
+        .write_to(socket)
+        .unwrap();
+}
+
+#[test]
+fn consecutive_notifications_advance_the_cursor() {
+    let (mut client, mut server, mut snapshot) = subscribed_client();
+    for revision in [Revision(1), Revision(2)] {
+        let previous = snapshot.cursor.clone();
+        snapshot.cursor.revision = revision;
+        write_message(
+            &mut server,
+            Message::StateChanged {
+                previous,
+                snapshot: snapshot.clone(),
+            },
+        );
+        assert!(matches!(
+            client.receive().unwrap(),
+            Message::StateChanged { snapshot: received, .. } if received == snapshot
+        ));
+        assert!(!client.needs_resync());
+    }
+}
+
+#[test]
+fn request_from_server_invalidates_the_connection() {
+    let (mut client, mut server, _) = subscribed_client();
+    write_message(
+        &mut server,
+        Message::Request {
+            id: RequestId::new("unexpected").unwrap(),
+            scope: None,
+            operation: Operation::Status {},
+        },
+    );
+    assert!(matches!(client.receive(), Err(Error::Invalid(_))));
+    assert!(client.needs_resync());
+    assert!(matches!(client.receive(), Err(Error::Poisoned)));
+}
+
+#[test]
+fn failed_write_invalidates_the_connection_and_cursor() {
+    let (mut client, server, _) = subscribed_client();
+    server.shutdown(Shutdown::Read).unwrap();
+    let send_status = |client: &mut client::Client| {
+        client.send(
+            RequestId::new("status").unwrap(),
+            None,
+            Operation::Status {},
+        )
+    };
+    assert!(
+        matches!(send_status(&mut client), Err(Error::Io(error)) if error.kind() == ErrorKind::BrokenPipe)
+    );
+    assert!(client.needs_resync());
+    assert!(matches!(send_status(&mut client), Err(Error::Poisoned)));
+}
+
+#[test]
+fn blocking_receive_disables_the_timeout_then_restores_it_after_eof() {
+    let (socket, server) = UnixStream::pair().unwrap();
+    let socket_options = socket.try_clone().unwrap();
+    let timeout = Duration::from_secs(1);
+    let mut client = client::Client::from_stream(socket, timeout).unwrap();
+
+    let (disabled, result) = thread::scope(|scope| {
+        let receiver = scope.spawn(|| client.receive_blocking());
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let disabled = loop {
+            if socket_options.read_timeout().unwrap().is_none() {
+                break true;
+            }
+            if Instant::now() >= deadline {
+                break false;
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        server.shutdown(Shutdown::Write).unwrap();
+        (disabled, receiver.join().unwrap())
+    });
+
+    assert!(disabled);
+    assert!(matches!(result, Err(Error::Truncated)));
+    assert_eq!(socket_options.read_timeout().unwrap(), Some(timeout));
+    assert!(matches!(client.receive(), Err(Error::Poisoned)));
 }
