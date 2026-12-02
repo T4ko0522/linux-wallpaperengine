@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Action {
     Load,
+    LoadSource { source: usize, start: f64 },
     SoftwareDecode,
     Mute(bool),
     Volume(f64),
@@ -47,6 +48,23 @@ impl Queue {
             None
         }
     }
+    pub fn discard_failed_source_command(&mut self) -> bool {
+        if self
+            .flight
+            .is_some_and(|(_, action)| matches!(action, Action::LoadSource { .. }))
+        {
+            self.flight.take();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn discard_queued_sources(&mut self) {
+        self.waiting
+            .retain(|action| !matches!(action, Action::LoadSource { .. }));
+    }
+
     pub fn cancel(&mut self) {
         self.waiting.clear();
         self.flight = None;

@@ -1,6 +1,6 @@
 [package]
-name = "wallpaperengine-app"
-version = "1.0.2"
+name = "wallpaperengine-app
+version = "1.1.0"
 default-run = "wallpaperengine-app"
 edition.workspace = true
 rust-version.workspace = true

@@ -96,6 +96,14 @@ pub enum HardwareDecoder {
     NvdecCopy,
     No,
 }
+/// Resolution policy for standalone Video wallpapers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VideoDecodeSize {
+    #[default]
+    Original,
+    Output,
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Layer {
@@ -143,6 +151,7 @@ pub struct PlaybackOptions {
     pub fps: FrameRate,
     pub web_render_scale: WebRenderScale,
     pub hwdec: HardwareDecoder,
+    pub video_decode_size: VideoDecodeSize,
     pub layer: Layer,
     pub pause_on_fullscreen: bool,
     pub fullscreen_pause_only_active: bool,
@@ -164,6 +173,7 @@ impl Default for PlaybackOptions {
             fps: FrameRate(30),
             web_render_scale: WebRenderScale(100),
             hwdec: HardwareDecoder::Auto,
+            video_decode_size: VideoDecodeSize::Original,
             layer: Layer::Bottom,
             pause_on_fullscreen: true,
             fullscreen_pause_only_active: false,

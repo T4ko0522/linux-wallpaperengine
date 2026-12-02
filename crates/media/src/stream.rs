@@ -5,7 +5,7 @@ use std::{
     io::{self, ErrorKind, Read},
     os::unix::fs::FileExt,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -127,6 +127,14 @@ impl VideoAsset {
         })
     }
 
+    /// Clone a descriptor for background processing without reopening the source path.
+    pub fn try_clone_file(&self) -> io::Result<Option<File>> {
+        match &self.source {
+            Encoded::File(asset) => asset.file.try_clone().map(Some),
+            _ => Ok(None),
+        }
+    }
+
     pub(crate) fn is_comparison(&self) -> bool {
         matches!(self.source, Encoded::Comparison(_))
     }
@@ -204,9 +212,47 @@ fn size(cursor: &mut Cursor) -> i64 {
 fn close(cursor: Box<Cursor>) {
     cursor.asset.stats.closes.fetch_add(1, Ordering::Relaxed);
 }
-pub(crate) unsafe fn register(mpv: &mut Mpv, asset: VideoAsset) -> Result<(), String> {
+const SOURCE_URLS: [&str; 2] = ["asset://video", "asset://replacement"];
+
+/// Two source names let old demuxers reopen their source until the new image
+/// is ready. Open cursors keep their own asset even after its name is retired.
+#[derive(Clone)]
+pub(crate) struct Sources(Arc<Mutex<[Option<VideoAsset>; 2]>>);
+
+impl Sources {
+    pub fn new(asset: VideoAsset) -> Self {
+        Self(Arc::new(Mutex::new([Some(asset), None])))
+    }
+
+    pub fn set(&self, index: usize, asset: Option<VideoAsset>) {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())[index] = asset;
+    }
+
+    pub fn url(index: usize) -> &'static str {
+        SOURCE_URLS[index]
+    }
+}
+
+fn open_source(sources: &mut Sources, uri: &str) -> Cursor {
+    let asset = SOURCE_URLS
+        .iter()
+        .position(|url| *url == uri)
+        .and_then(|index| sources.0.lock().unwrap_or_else(|e| e.into_inner())[index].clone());
+    let mut asset = asset.unwrap_or_else(|| VideoAsset::new(Arc::from([])));
+    open(&mut asset, uri)
+}
+
+pub(crate) unsafe fn register(mpv: &mut Mpv, sources: Sources) -> Result<(), String> {
     unsafe {
-        mpv.register_owned_protocol("asset", asset, open, close, read, Some(seek), Some(size))
+        mpv.register_owned_protocol(
+            "asset",
+            sources,
+            open_source,
+            close,
+            read,
+            Some(seek),
+            Some(size),
+        )
     }
     .map_err(|e| e.to_string())
 }

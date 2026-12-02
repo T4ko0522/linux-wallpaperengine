@@ -14,11 +14,13 @@ use gpui_kit::{
 };
 use wallpaperengine_app::render::scene_backend::SceneCatalog;
 use wallpaperengine_protocol::{
-    Clamp, FilePath, FrameRate, HardwareDecoder, Layer, Scaling, Volume, WebRenderScale,
+    Clamp, FilePath, FrameRate, HardwareDecoder, Layer, Scaling, VideoDecodeSize, Volume,
+    WebRenderScale,
 };
 
 use crate::{
-    material_theme::MaterialTheme, playback_preferences::PlaybackPreferences,
+    material_theme::MaterialTheme,
+    playback_preferences::{DisplayMode, PlaybackPreferences},
     settings_dialog::SettingsDialog,
 };
 
@@ -67,6 +69,7 @@ pub(crate) struct PlaybackControls {
     fps: Entity<InputState>,
     web_scale: Entity<InputState>,
     decoder: Choice<HardwareDecoder>,
+    video_decode_size: Choice<VideoDecodeSize>,
     ignore_app_ids: Entity<TextareaState>,
     volume: Entity<InputState>,
     audio_processing: Choice<Option<bool>>,
@@ -123,6 +126,15 @@ impl PlaybackControls {
                     (HardwareDecoder::No, "Disabled"),
                 ],
                 draft.playback.hwdec,
+                window,
+                cx,
+            ),
+            video_decode_size: choice(
+                [
+                    (VideoDecodeSize::Original, "Original"),
+                    (VideoDecodeSize::Output, "Match output"),
+                ],
+                draft.playback.video_decode_size,
                 window,
                 cx,
             ),
@@ -206,6 +218,9 @@ impl PlaybackControls {
         if let Some(decoder) = self.decoder.read(cx).selected_value() {
             draft.playback.hwdec = *decoder;
         }
+        if let Some(size) = self.video_decode_size.read(cx).selected_value() {
+            draft.playback.video_decode_size = *size;
+        }
         if let Some(audio_processing) = self.audio_processing.read(cx).selected_value() {
             draft.audio_processing = *audio_processing;
         }
@@ -247,6 +262,11 @@ impl PlaybackControls {
                 .child(row(
                     "Hardware decoding",
                     dropdown(&self.decoder, "Hardware decoding"),
+                ))
+                .child(row(
+                    "Video decode size",
+                    dropdown(&self.video_decode_size, "Video decode size")
+                        .disabled(draft.mode == DisplayMode::Window),
                 ))
                 .child(assets(draft, colors, cx)),
             PlaybackSection::Fullscreen => settings
@@ -363,7 +383,7 @@ fn choice<T: Copy + PartialEq + 'static>(
 fn dropdown<T: Copy + PartialEq + 'static>(
     state: &Choice<T>,
     label: &'static str,
-) -> impl IntoElement {
+) -> Select<SearchableVec<OptionItem<T>>> {
     Select::new(state)
         .small()
         .w(px(177.))

@@ -1,6 +1,10 @@
 //! Video ownership: shared preparation, private candidates and deferred release.
 #[path = "video/programs.rs"]
 mod programs;
+#[path = "video/proxy.rs"]
+mod proxy;
+#[path = "video/proxy_job.rs"]
+pub(super) mod proxy_job;
 #[path = "video/shutdown.rs"]
 mod shutdown;
 #[path = "video/targets.rs"]
@@ -256,6 +260,20 @@ impl OwnedVideo {
     }
     pub fn update(&mut self, proof: &RenderContext<'_>) -> Result<bool> {
         self.call(proof, VideoSession::update)
+    }
+    pub(super) fn asset_replacement_pending(&self) -> bool {
+        self.session
+            .as_ref()
+            .is_some_and(VideoSession::asset_replacement_pending)
+    }
+    pub(super) fn replace_asset(
+        &mut self,
+        proof: &RenderContext<'_>,
+        source: proxy_job::PreparedSource,
+    ) -> Result<()> {
+        self.call(proof, |video| {
+            video.replace_asset(source.asset, source.duration)
+        })
     }
     pub fn play(&mut self, proof: &RenderContext<'_>) -> Result<()> {
         self.call(proof, VideoSession::play)
