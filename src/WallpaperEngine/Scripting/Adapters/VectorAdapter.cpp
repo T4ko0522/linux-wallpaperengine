@@ -14,7 +14,6 @@ using namespace WallpaperEngine::Data::Model;
 using namespace WallpaperEngine::Scripting::Adapters;
 
 static uint32_t VectorInstanceId = 0;
-static uint32_t VectorAdapterInstanceId = 0;
 static constexpr int InvalidVectorInstanceId = 0;
 
 // magic value used to ensure the assigned opaque value we got back is valid
@@ -46,7 +45,7 @@ static constexpr int InvalidVectorInstanceId = 0;
 	}                                                                                                              \
     }
 
-template <int components> std::map<uint32_t, VectorAdapter<components>&> vectorAdapterInstances;
+template <int components> std::map<JSContext*, VectorAdapter<components>&> vectorAdapterInstances;
 
 template <int components> struct VectorOpaqueContainer {
     int magic;
@@ -414,12 +413,12 @@ template <int components> JSValue vector_length_sqr (JSContext* ctx, JSValueCons
 }
 
 template <int components>
-JSValue vector_constructor (JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv, int magic) try {
+JSValue vector_constructor (JSContext* ctx, JSValueConst new_target, int argc, JSValueConst* argv) try {
     if (argc == 0) {
 	return JS_ThrowTypeError (ctx, "Vec%d constructor requires a value and active adapter", components);
     }
 
-    auto it = vectorAdapterInstances<components>.find (magic);
+    auto it = vectorAdapterInstances<components>.find (ctx);
 
     if (it == vectorAdapterInstances<components>.end ()) {
 	return JS_ThrowTypeError (ctx, "Vec%d constructor requires a value and active adapter", components);
@@ -455,9 +454,9 @@ catch (const std::exception& error) {
     return JS_ThrowInternalError (ctx, "Vec%d constructor: native callback failed", components);
 }
 
-template JSValue vector_constructor<2> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
-template JSValue vector_constructor<3> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
-template JSValue vector_constructor<4> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic);
+template JSValue vector_constructor<2> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+template JSValue vector_constructor<3> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
+template JSValue vector_constructor<4> (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv);
 
 template <int components> void vector_finalizer (JSRuntime* rt, JSValueConst val) {
     JSClassID classId = 0;
@@ -868,14 +867,14 @@ template JSValue vector_toString<4> (JSContext* ctx, JSValueConst this_val, int 
 
 template <int components>
 VectorAdapter<components>::VectorAdapter (JSContext* context) :
-    ObjectAdapter (context), m_instanceId (++VectorAdapterInstanceId), m_name ("Vec" + std::to_string (components)),
+    ObjectAdapter (context), m_name ("Vec" + std::to_string (components)),
     m_exoticMethods (
 	{
 	    .get_own_property = vector_property_get<components>,
 	    .set_property = vector_property_set<components>,
 	}
     ) {
-    vectorAdapterInstances<components>.emplace (this->m_instanceId, *this);
+    vectorAdapterInstances<components>.emplace (this->m_context, *this);
     this->registerType (
 	{
 	    .class_name = this->m_name.c_str (),
@@ -887,9 +886,8 @@ VectorAdapter<components>::VectorAdapter (JSContext* context) :
     // build the prototype for the Vector and assign the required methods
     const JSValue prototype = JS_NewObject (this->m_context);
 
-    JSValue ctor = JS_NewCFunctionMagic (
-	this->m_context, vector_constructor<components>, this->m_name.c_str (), 1, JS_CFUNC_constructor_magic,
-	this->m_instanceId
+    JSValue ctor = JS_NewCFunction2 (
+	this->m_context, vector_constructor<components>, this->m_name.c_str (), 1, JS_CFUNC_constructor, 0
     );
 
     JS_SetConstructor (this->m_context, ctor, prototype);
@@ -984,7 +982,7 @@ VectorAdapter<components>::VectorAdapter (JSContext* context) :
 }
 
 template <int components> VectorAdapter<components>::~VectorAdapter () {
-    vectorAdapterInstances<components>.erase (this->m_instanceId);
+    vectorAdapterInstances<components>.erase (this->m_context);
 }
 
 template <int components> JSValue VectorAdapter<components>::instantiate (ScriptableObject& object) {

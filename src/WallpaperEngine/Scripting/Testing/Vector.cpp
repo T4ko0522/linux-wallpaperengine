@@ -30,7 +30,57 @@ extern JSValue engine_set_value (JSContext*, JSValueConst, int, JSValueConst*);
 extern JSValue input_set_value (JSContext*, JSValueConst, int, JSValueConst*);
 extern JSValue scene_set_value (JSContext*, JSValueConst, int, JSValueConst*);
 
+void checkAdapterRecreation () {
+    for (unsigned i = 0; i < 10930; ++i) {
+	auto* runtime = JS_NewRuntime ();
+	auto* context = JS_NewContext (runtime);
+	ScopeGuard release ([&] {
+	    JS_FreeContext (context);
+	    JS_FreeRuntime (runtime);
+	});
+	VectorAdapter<4> vec4 (context);
+	VectorAdapter<3> vec3 (context);
+	VectorAdapter<2> vec2 (context);
+	if (i >= 10920) {
+	    check (context, "new Vec4(1).add(2).x === 3 && new Vec3(1).add(2).x === 3 && new Vec2(1).add(2).x === 3");
+	}
+    }
+    auto* firstRuntime = JS_NewRuntime ();
+    auto* first = JS_NewContext (firstRuntime);
+    auto* second = JS_NewContext (firstRuntime);
+    ScopeGuard release ([&] {
+	JS_FreeContext (first);
+	JS_FreeContext (second);
+	JS_FreeRuntime (firstRuntime);
+    });
+    VectorAdapter<4> first4 (first), second4 (second);
+    VectorAdapter<3> first3 (first), second3 (second);
+    VectorAdapter<2> first2 (first), second2 (second);
+    for (auto* context : { first, second }) {
+	check (context, R"JS((() => {
+            for (const C of [Vec2, Vec3, Vec4]) {
+                const value = new C(1);
+                if (Object.getPrototypeOf(value) !== C.prototype ||
+                    Object.getPrototypeOf(value.add(2)) !== C.prototype) return false;
+            }
+            return true;
+        })())JS");
+    }
+    for (const auto* script :
+	 { "new Vec4(1).add(2).x === 3 && new Vec3(1).add(2).x === 3 && new Vec2(1).add(2).x === 3",
+	   "new Vec4(4).subtract(1).x === 3 && new Vec3(4).subtract(1).x === 3 && new Vec2(4).subtract(1).x === 3" }) {
+	check (first, script);
+	check (second, script);
+    }
+}
+
 int main () {
+    try {
+	checkAdapterRecreation ();
+    } catch (const std::exception& error) {
+	std::fprintf (stderr, "%s\n", error.what ());
+	return 1;
+    }
     auto runtime = JS_NewRuntime ();
     auto context = JS_NewContext (runtime);
     VectorAdapter<2> vec2 (context);
