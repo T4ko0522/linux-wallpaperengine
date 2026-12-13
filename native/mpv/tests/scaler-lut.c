@@ -6,6 +6,7 @@
 #include <assert.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 
 #include "mpv/lwe_async.h"
@@ -86,17 +87,67 @@ static void release_program(void *opaque, uint64_t lease)
     glDeleteProgram(lease);
 }
 
+static unsigned fences;
+
+static GLsync count_fence(GLenum condition, GLbitfield flags)
+{
+    fences++;
+    return glFenceSync(condition, flags);
+}
+
 static void *get_proc(void *opaque, const char *name)
 {
     (void)opaque;
+    if (strcmp(name, "glFenceSync") == 0)
+        return (void *)count_fence;
     return (void *)eglGetProcAddress(name);
 }
 
-static void render_clip(const char *clip, mpv_opengl_fbo *target, bool reject_lut)
+static void render_scene_texture(mpv_render_context *render, mpv_render_param *args)
 {
+    // Scene textures use libmpv without the async compiler. The host
+    // presents the FBO, so mpv never swaps to retire vsync fences.
+    for (unsigned i = 0; !(mpv_render_context_update(render) & MPV_RENDER_UPDATE_FRAME); i++) {
+        assert(i < 500);
+        nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
+    }
+    for (unsigned i = 0; i < 120; i++) {
+        assert(mpv_render_context_render(render, args) == 0);
+        mpv_render_context_report_swap(render);
+    }
+}
+
+static void render_video(mpv_render_context *render, mpv_render_param *args,
+                         const struct allocations *allocations)
+{
+    int status = LWE_FRAME_NO_FRAME;
+    int result = 0;
+    for (unsigned i = 0; i < 500 && status == LWE_FRAME_NO_FRAME; i++) {
+        mpv_render_context_update(render);
+        result = mpv_render_context_render(render, args);
+        status = mpv_lwe_frame_status_v1();
+        if (status == LWE_FRAME_NO_FRAME)
+            nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
+    }
+    assert(allocations->lut_requests == 1);
+    if (allocations->reject_lut) {
+        assert(result < 0 && status == LWE_FRAME_FAILED);
+    } else {
+        assert(result == 0 && status == LWE_FRAME_COMPLETE);
+        mpv_render_context_report_swap(render);
+    }
+}
+
+enum render_mode { SYNC, ASYNC, ASYNC_REJECT_LUT };
+
+static void render_clip(const char *clip, mpv_opengl_fbo *target, enum render_mode mode)
+{
+    bool reject_lut = mode == ASYNC_REJECT_LUT;
     struct allocations allocations = {.reject_lut = reject_lut};
-    assert(mpv_lwe_set_allocator_v1(reserve, release_storage, &allocations) == 0);
-    assert(mpv_lwe_set_compiler_v1(compile, release_program, NULL) == 0);
+    if (mode != SYNC) {
+        assert(mpv_lwe_set_allocator_v1(reserve, release_storage, &allocations) == 0);
+        assert(mpv_lwe_set_compiler_v1(compile, release_program, NULL) == 0);
+    }
     mpv_handle *mpv = mpv_create();
     assert(mpv);
     assert(mpv_set_option_string(mpv, "config", "no") == 0);
@@ -126,22 +177,11 @@ static void render_clip(const char *clip, mpv_opengl_fbo *target, bool reject_lu
         {MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME, &no_block},
         {0}
     };
-    int status = LWE_FRAME_NO_FRAME;
-    int result = 0;
-    for (unsigned i = 0; i < 500 && status == LWE_FRAME_NO_FRAME; i++) {
-        mpv_render_context_update(render);
-        result = mpv_render_context_render(render, args);
-        status = mpv_lwe_frame_status_v1();
-        if (status == LWE_FRAME_NO_FRAME)
-            nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
-    }
-    assert(allocations.lut_requests == 1);
-    if (reject_lut) {
-        assert(result < 0 && status == LWE_FRAME_FAILED);
-    } else {
-        assert(result == 0 && status == LWE_FRAME_COMPLETE);
-        mpv_render_context_report_swap(render);
-    }
+    if (mode == SYNC)
+        render_scene_texture(render, args);
+    else
+        render_video(render, args, &allocations);
+    assert(fences == 0);
     mpv_render_context_free(render);
     mpv_terminate_destroy(mpv);
     assert(!allocations.live);
@@ -167,14 +207,17 @@ int main(int argc, char **argv)
     assert(glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
     mpv_opengl_fbo target = {.fbo = fbo, .w = 96, .h = 64, .internal_format = GL_RGBA8};
 
-    render_clip(argv[1], &target, false);
-    render_clip(argv[1], &target, true);
-    render_clip(argv[1], &target, false);
+    render_clip(argv[1], &target, SYNC);
+    render_clip(argv[1], &target, ASYNC);
+    render_clip(argv[1], &target, ASYNC_REJECT_LUT);
+    render_clip(argv[1], &target, ASYNC);
+    render_clip(argv[1], &target, SYNC);
 
     glDeleteFramebuffers(1, &fbo);
     glDeleteTextures(1, &texture);
     assert(eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));
     assert(eglDestroyContext(display, context));
     assert(eglTerminate(display));
+    puts("PASS embedded FBO rendering creates no vsync fences");
     puts("PASS failed scaler LUT reservation leaves the next renderer usable");
 }

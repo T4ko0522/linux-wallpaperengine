@@ -8,6 +8,7 @@ mpv.overrideAttrs (old: {
   patches = (old.patches or [ ]) ++ [
     ./patch/async-gl.patch
     ./patch/gapless-loop.patch
+    ./patch/libmpv-fences.patch
   ];
   # The embedded OpenGL renderer loads CUDA from libmpv itself.
   postFixup =

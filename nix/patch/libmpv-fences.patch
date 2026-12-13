@@ -1,0 +1,9 @@
+Backport https://github.com/mpv-player/mpv/commit/f74adc4243bd9e1a8ee96d187c939e6232510650
+--- a/video/out/opengl/context.c
++++ b/video/out/opengl/context.c
+@@ -235,4 +235,4 @@
+-    if (gl->FenceSync) {
++    if (gl->FenceSync && p->params.swap_buffers) {
+         GLsync fence = gl->FenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+         if (fence)
+             MP_TARRAY_APPEND(p, p->vsync_fences, p->num_vsync_fences, fence);
