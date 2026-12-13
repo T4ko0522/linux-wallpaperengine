@@ -336,7 +336,7 @@ enum VideoSignal {
     HardwareDecoderMemory,
 }
 
-fn event_signal(event: &Event<'_>) -> VideoSignal {
+fn event_signal(event: &Event) -> VideoSignal {
     match event {
         Event::FileLoaded => VideoSignal::FileLoaded,
         Event::Shutdown => VideoSignal::Shutdown,
@@ -983,35 +983,35 @@ impl<'host> VideoSession<'host> {
                         VideoSignal::None
                     }
                     Event::PropertyChange {
-                        name: "video-out-params/aspect",
+                        name,
                         change: libmpv2::events::PropertyData::Double(value),
                         ..
-                    } => {
+                    } if name == "video-out-params/aspect" => {
                         video_aspect = Some(value as f32);
                         VideoSignal::None
                     }
                     Event::PropertyChange {
-                        name: name @ ("video-out-params/w" | "video-out-params/h"),
+                        name,
                         change: libmpv2::events::PropertyData::Int64(value),
                         ..
-                    } => {
+                    } if matches!(name.as_str(), "video-out-params/w" | "video-out-params/h") => {
                         let axis = usize::from(name == "video-out-params/h");
                         video_extent = Some((axis, value));
                         VideoSignal::None
                     }
                     Event::PropertyChange {
-                        name: "video-out-params/rotate",
+                        name,
                         change: libmpv2::events::PropertyData::Int64(value),
                         ..
-                    } => {
+                    } if name == "video-out-params/rotate" => {
                         video_rotation = Some(value);
                         VideoSignal::None
                     }
                     Event::PropertyChange {
-                        name: "time-pos",
+                        name,
                         change,
                         reply_userdata: SOURCE_POSITION_OBSERVER,
-                    } => {
+                    } if name == "time-pos" => {
                         source_position = Some(match change {
                             libmpv2::events::PropertyData::Double(value) => Some(value),
                             _ => None,
@@ -1435,9 +1435,9 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             assert_eq!(
                 event_signal(&Event::LogMessage {
-                    prefix: "renderer",
-                    level: "error",
-                    text: "injected video error",
+                    prefix: "renderer".into(),
+                    level: "error".into(),
+                    text: "injected video error".into(),
                     log_level: 20,
                 }),
                 VideoSignal::None
@@ -1513,9 +1513,9 @@ mod tests {
             .unwrap(),
         );
         let event = Event::LogMessage {
-            prefix: "ffmpeg",
-            level: "error",
-            text: "Vulkan: Failed to allocate memory: VK_ERROR_OUT_OF_DEVICE_MEMORY",
+            prefix: "ffmpeg".into(),
+            level: "error".into(),
+            text: "Vulkan: Failed to allocate memory: VK_ERROR_OUT_OF_DEVICE_MEMORY".into(),
             log_level: 20,
         };
         session.handle_signal(event_signal(&event)).unwrap();

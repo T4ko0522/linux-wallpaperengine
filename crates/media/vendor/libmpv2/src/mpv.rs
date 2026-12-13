@@ -81,6 +81,12 @@ unsafe impl SetData for i64 {
 }
 
 unsafe impl GetData for bool {
+    fn get_from_c_void<T, F: FnMut(*mut ctype::c_void) -> Result<T>>(mut fun: F) -> Result<Self> {
+        let mut value: ctype::c_int = 0;
+        fun((&mut value as *mut ctype::c_int).cast())?;
+        Ok(value != 0)
+    }
+
     fn get_format() -> Format {
         Format::Flag
     }
@@ -88,8 +94,8 @@ unsafe impl GetData for bool {
 
 unsafe impl SetData for bool {
     fn call_as_c_void<T, F: FnMut(*mut ctype::c_void) -> Result<T>>(self, mut fun: F) -> Result<T> {
-        let mut cpy: i64 = if self { 1 } else { 0 };
-        fun(&mut cpy as *mut i64 as *mut _)
+        let mut cpy: ctype::c_int = self.into();
+        fun(&mut cpy as *mut ctype::c_int as *mut _)
     }
 
     fn get_format() -> Format {
@@ -277,6 +283,7 @@ pub struct Mpv {
     /// The handle to the mpv core
     pub ctx: NonNull<libmpv2_sys::mpv_handle>,
     wakeup_callback_cleanup: Option<Box<dyn FnOnce()>>,
+    event_lock: std::sync::Mutex<()>,
     // Only used for clients
     // Need this to free client name later on
     name_ptr: *const ffi::c_char,
@@ -397,6 +404,7 @@ impl Mpv {
         Ok(Mpv {
             ctx,
             wakeup_callback_cleanup: None,
+            event_lock: std::sync::Mutex::new(()),
             name_ptr: null(),
             primary: true,
             core: std::sync::Arc::new(CoreLifetime { handles: std::sync::Mutex::new(1), protocol_userdata: std::sync::Mutex::new(Vec::new()) }),
@@ -426,7 +434,7 @@ impl Mpv {
         let handle = unsafe { libmpv2_sys::mpv_create_client(self.ctx.as_ptr(), ptr) };
         let ctx = NonNull::new(handle).ok_or(Error::Null)?;
         *self.core.handles.lock().unwrap_or_else(|e| e.into_inner()) += 1;
-        Ok(Mpv { ctx, wakeup_callback_cleanup: None, name_ptr: null(), primary: false, core: self.core.clone() })
+        Ok(Mpv { ctx, wakeup_callback_cleanup: None, event_lock: std::sync::Mutex::new(()), name_ptr: null(), primary: false, core: self.core.clone() })
     }
 
     /// Request log events for this client at the given mpv log level.
@@ -572,5 +580,37 @@ mod string_tests {
         assert!(text.starts_with("mpv "));
         drop(text);
         FREES.with(|count| assert_eq!(count.get(), 2));
+    }
+}
+
+#[cfg(test)]
+mod flag_tests {
+    use super::*;
+    #[test]
+    fn synchronous_flags_round_trip() {
+        let mpv = Mpv::new().unwrap();
+        for expected in [true, false, true, false] {
+            mpv.set_property("pause", expected).unwrap();
+            assert_eq!(mpv.get_property::<bool>("pause").unwrap(), expected);
+            expected
+                .call_as_c_void(|pointer| {
+                    assert_eq!(
+                        unsafe { *pointer.cast::<ctype::c_int>() },
+                        ctype::c_int::from(expected)
+                    );
+                    Ok(())
+                })
+                .unwrap();
+        }
+        for value in [0 as ctype::c_int, 1, 256, -1] {
+            let flag = bool::get_from_c_void(|pointer| {
+                unsafe {
+                    *pointer.cast::<ctype::c_int>() = value;
+                }
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(flag, value != 0);
+        }
     }
 }

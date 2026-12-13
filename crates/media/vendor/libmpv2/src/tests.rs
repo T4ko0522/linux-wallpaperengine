@@ -98,12 +98,10 @@ fn properties() {
 }
 
 macro_rules! assert_event_occurs {
-    ($ctx:ident, $timeout:literal, $( $expected:pat),+) => {
+    ($ctx:ident, $timeout:literal, $( $expected:pat $(if $guard:expr)?),+) => {
         loop {
             match $ctx.wait_event($timeout) {
-                $( Some($expected) )|+ => {
-                    break;
-                },
+                $( Some($expected) $(if $guard)? => { break; }, )+
                 None => {
                     continue
                 },
@@ -115,12 +113,10 @@ macro_rules! assert_event_occurs {
 
 // Asserts that events from mpv are in the subset of given events
 macro_rules! assert_events_subset {
-    ($ctx:ident, $timeout:literal, $( $expected:pat),+) => {
+    ($ctx:ident, $timeout:literal, $( $expected:pat $(if $guard:expr)?),+) => {
         loop {
             match $ctx.wait_event($timeout) {
-                $( Some($expected) )|+ => {
-                    continue;
-                },
+                $( Some($expected) $(if $guard)? => { continue; }, )+
                 None => {
                     break
                 },
@@ -149,10 +145,10 @@ fn events() {
         mpv,
         3.,
         Ok(Event::PropertyChange {
-            name: "volume",
+            name,
             change: PropertyData::Int64(100),
             reply_userdata: 0,
-        })
+        }) if name == "volume"
     );
 
     mpv.set_property("volume", 0).unwrap();
@@ -160,19 +156,19 @@ fn events() {
         mpv,
         10.,
         Ok(Event::PropertyChange {
-            name: "media-title",
+            name,
             change: PropertyData::None,
             reply_userdata: 1,
-        })
+        }) if name == "media-title"
     );
     assert_event_occurs!(
         mpv,
         10.,
         Ok(Event::PropertyChange {
-            name: "volume",
+            name,
             change: PropertyData::Int64(0),
             reply_userdata: 0,
-        })
+        }) if name == "volume"
     );
     assert!(mpv.wait_event(3.).is_none());
     mpv.command("loadfile", &["test-data/jellyfish.mp4", "append-play"])
@@ -183,15 +179,15 @@ fn events() {
         3.,
         Ok(Event::StartFile),
         Ok(Event::PropertyChange {
-            name: "media-title",
-            change: PropertyData::Str("jellyfish.mp4"),
+            name,
+            change: PropertyData::Str(value),
             reply_userdata: 1,
-        }),
+        }) if name == "media-title" && value == "jellyfish.mp4",
         Ok(Event::PropertyChange {
-            name: "media-title",
+            name,
             change: PropertyData::None,
             reply_userdata: 1,
-        }),
+        }) if name == "media-title",
         Ok(Event::AudioReconfig),
         Ok(Event::FileLoaded),
         Ok(Event::VideoReconfig),
@@ -207,15 +203,15 @@ fn events() {
         3.,
         Ok(Event::StartFile),
         Ok(Event::PropertyChange {
-            name: "media-title",
-            change: PropertyData::Str("speech_12kbps_mb.wav"),
+            name,
+            change: PropertyData::Str(value),
             reply_userdata: 1,
-        }),
+        }) if name == "media-title" && value == "speech_12kbps_mb.wav",
         Ok(Event::PropertyChange {
-            name: "media-title",
+            name,
             change: PropertyData::None,
             reply_userdata: 1,
-        }),
+        }) if name == "media-title",
         Ok(Event::AudioReconfig),
         Ok(Event::FileLoaded),
         Ok(Event::VideoReconfig),
