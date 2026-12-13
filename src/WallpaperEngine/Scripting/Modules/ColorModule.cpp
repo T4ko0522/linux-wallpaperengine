@@ -1,49 +1,59 @@
 #include "ColorModule.h"
 
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
+
 #include "WallpaperEngine/Scripting/ScriptEngine.h"
 
 using namespace WallpaperEngine::Scripting::Modules;
 
-#define min_f(a, b, c) (fminf (a, fminf (b, c)))
-#define max_f(a, b, c) (fmaxf (a, fmaxf (b, c)))
-
-static uint32_t ColorModuleInstanceId = 0;
-std::map<uint32_t, ColorModule&> colorModules;
-
-int wecolor_init (JSContext* ctx, JSModuleDef* m) {
-
-    JS_AddModuleExport (ctx, m, "rgb2hsv");
-    JS_AddModuleExport (ctx, m, "hsv2rgb");
-    JS_AddModuleExport (ctx, m, "normalizeColor");
-    JS_AddModuleExport (ctx, m, "expandColor");
-
-    return 0;
+namespace {
+bool readColor (JSContext* ctx, int argc, JSValueConst* argv, bool numericOnly, double& x, double& y, double& z) {
+    if (argc != 1 || !JS_IsObject (argv[0])) {
+	JS_ThrowTypeError (ctx, "Expected a color vector");
+	return false;
+    }
+    JSValue components[] = { JS_UNDEFINED, JS_UNDEFINED, JS_UNDEFINED };
+    WallpaperEngine::Data::Utils::ScopeGuard release ([&] {
+	for (const auto component : components) {
+	    JS_FreeValue (ctx, component);
+	}
+    });
+    constexpr const char* names[] = { "x", "y", "z" };
+    double* values[] = { &x, &y, &z };
+    for (size_t i = 0; i < 3; ++i) {
+	components[i] = JS_GetPropertyStr (ctx, argv[0], names[i]);
+	if (JS_IsException (components[i])) {
+	    return false;
+	}
+	if (numericOnly && !JS_IsNumber (components[i])) {
+	    JS_ThrowTypeError (ctx, "Color components must be numbers");
+	    return false;
+	}
+	if (JS_ToFloat64 (ctx, values[i], components[i]) < 0) {
+	    return false;
+	}
+    }
+    return true;
 }
 
-JSValue wecolor_rgb2hsv (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
-    if (argc != 1) {
+JSValue newVector (JSContext* ctx) {
+    auto* engine = static_cast<WallpaperEngine::Scripting::ScriptEngine*> (JS_GetContextOpaque (ctx));
+    return engine->getAdapters ().vec3->instantiate ();
+}
+}
+
+JSValue wecolor_rgb2hsv (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    double xVal = 0.0, yVal = 0.0, zVal = 0.0;
+    if (!readColor (ctx, argc, argv, false, xVal, yVal, zVal)) {
 	return JS_EXCEPTION;
     }
-
-    if (JS_VALUE_GET_TAG (argv[0]) != JS_TAG_OBJECT) {
-	return JS_EXCEPTION;
-    }
-
-    JSValue x = JS_GetPropertyStr (ctx, argv[0], "x");
-    JSValue y = JS_GetPropertyStr (ctx, argv[0], "y");
-    JSValue z = JS_GetPropertyStr (ctx, argv[0], "z");
-
-    double xVal = 0.0f, yVal = 0.0f, zVal = 0.0f;
-
-    JS_ToFloat64 (ctx, &xVal, x);
-    JS_ToFloat64 (ctx, &yVal, y);
-    JS_ToFloat64 (ctx, &zVal, z);
 
     // conversion code from https://gist.github.com/yoggy/8999625
-    float h, s, v; // h:0-360.0, s:0.0-1.0, v:0.0-1.0
+    double h, s, v; // h:0-360.0, s:0.0-1.0, v:0.0-1.0
 
-    float max = max_f (xVal, yVal, zVal);
-    float min = min_f (xVal, yVal, zVal);
+    const auto [min, max] = std::minmax ({ xVal, yVal, zVal });
 
     v = max;
 
@@ -69,13 +79,7 @@ JSValue wecolor_rgb2hsv (JSContext* ctx, JSValueConst this_val, int argc, JSValu
 	h += 360.0f;
     }
 
-    const auto it = colorModules.find (magic);
-
-    if (it == colorModules.end ()) {
-	return JS_UNDEFINED;
-    }
-
-    JSValue value = it->second.getEngine ().getAdapters ().vec3->instantiate ();
+    JSValue value = newVector (ctx);
 
     JS_SetPropertyStr (ctx, value, "x", JS_NewFloat64 (ctx, h));
     JS_SetPropertyStr (ctx, value, "y", JS_NewFloat64 (ctx, s));
@@ -84,30 +88,29 @@ JSValue wecolor_rgb2hsv (JSContext* ctx, JSValueConst this_val, int argc, JSValu
     return value;
 }
 
-JSValue wecolor_hsv2rgb (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
-    if (argc != 1) {
+JSValue wecolor_hsv2rgb (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    double xVal = 0.0, yVal = 0.0, zVal = 0.0;
+    if (!readColor (ctx, argc, argv, false, xVal, yVal, zVal)) {
 	return JS_EXCEPTION;
     }
 
-    if (JS_VALUE_GET_TAG (argv[0]) != JS_TAG_OBJECT) {
-	return JS_EXCEPTION;
+    if (!std::isfinite (xVal) || !std::isfinite (yVal) || !std::isfinite (zVal)) {
+	return JS_ThrowTypeError (ctx, "HSV components must be finite numbers");
     }
-
-    JSValue x = JS_GetPropertyStr (ctx, argv[0], "x");
-    JSValue y = JS_GetPropertyStr (ctx, argv[0], "y");
-    JSValue z = JS_GetPropertyStr (ctx, argv[0], "z");
-
-    double xVal = 0.0f, yVal = 0.0f, zVal = 0.0f;
-
-    JS_ToFloat64 (ctx, &xVal, x);
-    JS_ToFloat64 (ctx, &yVal, y);
-    JS_ToFloat64 (ctx, &zVal, z);
+    double hue = std::fmod (xVal, 360.0);
+    if (hue < 0) {
+	hue += 360.0;
+    }
+    // Adding a very small negative hue to 360 can round to a full revolution.
+    if (hue == 360.0) {
+	hue = 0;
+    }
 
     // conversion code from https://gist.github.com/yoggy/8999625
     float r, g, b; // 0.0-1.0
 
-    int hi = (int)(xVal / 60.0f) % 6;
-    float f = (xVal / 60.0f) - hi;
+    int hi = static_cast<int> (hue / 60.0);
+    float f = (hue / 60.0) - hi;
     float p = zVal * (1.0f - yVal);
     float q = zVal * (1.0f - yVal * f);
     float t = zVal * (1.0f - yVal * (1.0f - f));
@@ -136,13 +139,7 @@ JSValue wecolor_hsv2rgb (JSContext* ctx, JSValueConst this_val, int argc, JSValu
 	    break;
     }
 
-    const auto it = colorModules.find (magic);
-
-    if (it == colorModules.end ()) {
-	return JS_UNDEFINED;
-    }
-
-    JSValue value = it->second.getEngine ().getAdapters ().vec3->instantiate ();
+    JSValue value = newVector (ctx);
 
     JS_SetPropertyStr (ctx, value, "x", JS_NewFloat64 (ctx, r));
     JS_SetPropertyStr (ctx, value, "y", JS_NewFloat64 (ctx, g));
@@ -151,36 +148,13 @@ JSValue wecolor_hsv2rgb (JSContext* ctx, JSValueConst this_val, int argc, JSValu
     return value;
 }
 
-JSValue wecolor_normalizecolor (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
-    if (argc != 1) {
+JSValue wecolor_normalizecolor (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    double xVal = 0.0, yVal = 0.0, zVal = 0.0;
+    if (!readColor (ctx, argc, argv, true, xVal, yVal, zVal)) {
 	return JS_EXCEPTION;
     }
 
-    if (JS_VALUE_GET_TAG (argv[0]) != JS_TAG_OBJECT) {
-	return JS_EXCEPTION;
-    }
-
-    const auto it = colorModules.find (magic);
-
-    if (it == colorModules.end ()) {
-	return JS_UNDEFINED;
-    }
-
-    JSValue x = JS_GetPropertyStr (ctx, argv[0], "x");
-    JSValue y = JS_GetPropertyStr (ctx, argv[0], "y");
-    JSValue z = JS_GetPropertyStr (ctx, argv[0], "z");
-
-    if (!JS_IsNumber (x) || !JS_IsNumber (y) || !JS_IsNumber (z)) {
-	return JS_EXCEPTION;
-    }
-
-    double xVal = 0.0f, yVal = 0.0f, zVal = 0.0f;
-
-    JS_ToFloat64 (ctx, &xVal, x);
-    JS_ToFloat64 (ctx, &yVal, y);
-    JS_ToFloat64 (ctx, &zVal, z);
-
-    JSValue value = it->second.getEngine ().getAdapters ().vec3->instantiate ();
+    JSValue value = newVector (ctx);
 
     JS_SetPropertyStr (ctx, value, "x", JS_NewFloat64 (ctx, xVal / 255.0f));
     JS_SetPropertyStr (ctx, value, "y", JS_NewFloat64 (ctx, yVal / 255.0f));
@@ -189,36 +163,13 @@ JSValue wecolor_normalizecolor (JSContext* ctx, JSValueConst this_val, int argc,
     return value;
 }
 
-JSValue wecolor_expandcolor (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
-    if (argc != 1) {
+JSValue wecolor_expandcolor (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
+    double xVal = 0.0, yVal = 0.0, zVal = 0.0;
+    if (!readColor (ctx, argc, argv, true, xVal, yVal, zVal)) {
 	return JS_EXCEPTION;
     }
 
-    if (JS_VALUE_GET_TAG (argv[0]) != JS_TAG_OBJECT) {
-	return JS_EXCEPTION;
-    }
-
-    const auto it = colorModules.find (magic);
-
-    if (it == colorModules.end ()) {
-	return JS_UNDEFINED;
-    }
-
-    JSValue x = JS_GetPropertyStr (ctx, argv[0], "x");
-    JSValue y = JS_GetPropertyStr (ctx, argv[0], "y");
-    JSValue z = JS_GetPropertyStr (ctx, argv[0], "z");
-
-    if (!JS_IsNumber (x) || !JS_IsNumber (y) || !JS_IsNumber (z)) {
-	return JS_EXCEPTION;
-    }
-
-    double xVal = 0.0f, yVal = 0.0f, zVal = 0.0f;
-
-    JS_ToFloat64 (ctx, &xVal, x);
-    JS_ToFloat64 (ctx, &yVal, y);
-    JS_ToFloat64 (ctx, &zVal, z);
-
-    JSValue value = it->second.getEngine ().getAdapters ().vec3->instantiate ();
+    JSValue value = newVector (ctx);
 
     JS_SetPropertyStr (ctx, value, "x", JS_NewFloat64 (ctx, xVal * 255.0f));
     JS_SetPropertyStr (ctx, value, "y", JS_NewFloat64 (ctx, yVal * 255.0f));
@@ -227,40 +178,22 @@ JSValue wecolor_expandcolor (JSContext* ctx, JSValueConst this_val, int argc, JS
     return value;
 }
 
-ColorModule::ColorModule (ScriptEngine& engine) : ScriptModule (engine, "WEColor", wecolor_init) {
-    this->m_instanceId = ++ColorModuleInstanceId;
+namespace {
+const JSCFunctionListEntry exports[] = {
+    JS_CFUNC_DEF ("rgb2hsv", 1, wecolor_rgb2hsv),
+    JS_CFUNC_DEF ("hsv2rgb", 1, wecolor_hsv2rgb),
+    JS_CFUNC_DEF ("normalizeColor", 1, wecolor_normalizecolor),
+    JS_CFUNC_DEF ("expandColor", 1, wecolor_expandcolor),
+};
+constexpr int exportCount = sizeof (exports) / sizeof (*exports);
 
-    JS_SetModuleExport (
-	this->getEngine ().getContext (), this->getDefinition (), "rgb2hsv",
-	JS_NewCFunctionMagic (
-	    this->getEngine ().getContext (), wecolor_rgb2hsv, "rgb2hsv", 1, JS_CFUNC_generic_magic, this->m_instanceId
-	)
-    );
-
-    JS_SetModuleExport (
-	this->getEngine ().getContext (), this->getDefinition (), "hsv2rgb",
-	JS_NewCFunctionMagic (
-	    this->getEngine ().getContext (), wecolor_hsv2rgb, "hsv2rgb", 1, JS_CFUNC_generic_magic, this->m_instanceId
-	)
-    );
-
-    JS_SetModuleExport (
-	this->getEngine ().getContext (), this->getDefinition (), "normalizeColor",
-	JS_NewCFunctionMagic (
-	    this->getEngine ().getContext (), wecolor_normalizecolor, "normalizeColor", 1, JS_CFUNC_generic_magic,
-	    this->m_instanceId
-	)
-    );
-
-    JS_SetModuleExport (
-	this->getEngine ().getContext (), this->getDefinition (), "expandColor",
-	JS_NewCFunctionMagic (
-	    this->getEngine ().getContext (), wecolor_expandcolor, "expandColor", 1, JS_CFUNC_generic_magic,
-	    this->m_instanceId
-	)
-    );
-
-    colorModules.emplace (this->m_instanceId, *this);
+int initialize (JSContext* context, JSModuleDef* module) {
+    return JS_SetModuleExportList (context, module, exports, exportCount);
+}
 }
 
-ColorModule::~ColorModule () { colorModules.erase (this->m_instanceId); }
+ColorModule::ColorModule (ScriptEngine& engine) : ScriptModule (engine, "WEColor", initialize) {
+    if (JS_AddModuleExportList (engine.getContext (), getDefinition (), exports, exportCount) < 0) {
+	throw std::runtime_error ("Failed to declare WEColor exports");
+    }
+}

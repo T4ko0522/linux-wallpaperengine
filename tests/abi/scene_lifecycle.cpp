@@ -27,6 +27,8 @@ extern "C" {
 #include <string>
 #include <unordered_set>
 
+void checkScriptModules (WallpaperEngine::Scripting::ScriptEngine& engine);
+
 namespace {
 enum class GLObject { Buffer, VertexArray, Texture, Framebuffer, Shader, Program, Count };
 constexpr std::array names { "buffer", "vertex array", "texture", "framebuffer", "shader", "program" };
@@ -413,6 +415,7 @@ void checkSubscriptionLifetime (
 	    *project->wallpaper, context, audio, Render::WallpaperState::TextureUVsScaling::StretchUVs, 0
 	);
 	checkScriptJobs (renderer, promiseValue);
+	checkScriptModules (renderer.getScriptEngine ());
 	auto* js = renderer.getScriptEngine ().getContext ();
 	const char* source
 	    = "(() => { for (let i = 0; i < 16; ++i) {"
