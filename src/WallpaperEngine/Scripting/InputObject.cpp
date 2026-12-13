@@ -1,6 +1,7 @@
 #include "InputObject.h"
 
 #include "EngineObject.h"
+#include "Property.h"
 #include "ScriptEngine.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
 
@@ -47,20 +48,18 @@ InputObject::InputObject (ScriptEngine& engine, Render::Wallpapers::CScene& scen
 
     // set properties
     JS_SetOpaque (this->m_instance, this);
-    JS_DefinePropertyGetSet (
-	this->m_engine.getContext (), this->m_instance,
-	JS_NewAtom (this->m_engine.getContext (), "cursorWorldPosition"),
+    definePropertyGetSet (
+	this->m_engine.getContext (), this->m_instance, "cursorWorldPosition",
 	JS_NewCFunction (this->m_engine.getContext (), get_cursor_world_position, "get", 0),
 	JS_NewCFunction (this->m_engine.getContext (), input_set_value, "set", 1), JS_PROP_ENUMERABLE
     );
-    JS_DefinePropertyGetSet (
-	this->m_engine.getContext (), this->m_instance,
-	JS_NewAtom (this->m_engine.getContext (), "cursorScreenPosition"),
+    definePropertyGetSet (
+	this->m_engine.getContext (), this->m_instance, "cursorScreenPosition",
 	JS_NewCFunction (this->m_engine.getContext (), get_cursor_screen_position, "get", 0),
 	JS_NewCFunction (this->m_engine.getContext (), input_set_value, "set", 1), JS_PROP_ENUMERABLE
     );
-    JS_DefinePropertyGetSet (
-	this->m_engine.getContext (), this->m_instance, JS_NewAtom (this->m_engine.getContext (), "cursorLeftDown"),
+    definePropertyGetSet (
+	this->m_engine.getContext (), this->m_instance, "cursorLeftDown",
 	JS_NewCFunction (this->m_engine.getContext (), get_cursor_left_down, "get", 0),
 	JS_NewCFunction (this->m_engine.getContext (), input_set_value, "set", 1), JS_PROP_ENUMERABLE
     );

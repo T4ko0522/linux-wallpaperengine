@@ -44,7 +44,9 @@ target_link_libraries(scene-abi-particle-evaluation PRIVATE scene-native glfw)
 target_compile_options(scene-abi-particle-evaluation PRIVATE -UNDEBUG)
 add_test(NAME scene-abi-particle-evaluation COMMAND scene-abi-particle-evaluation ${PROJECT_SOURCE_DIR})
 set_tests_properties(scene-abi-particle-evaluation PROPERTIES TIMEOUT 30)
-add_executable(scene-abi-lifecycle ${PROJECT_SOURCE_DIR}/tests/abi/scene_lifecycle.cpp)
+add_executable(scene-abi-lifecycle
+    ${PROJECT_SOURCE_DIR}/tests/abi/scene_lifecycle.cpp
+    ${PROJECT_SOURCE_DIR}/tests/abi/scene_script_modules.cpp)
 target_link_libraries(scene-abi-lifecycle PRIVATE scene-native glfw ${CMAKE_DL_LIBS})
 target_compile_options(scene-abi-lifecycle PRIVATE -UNDEBUG)
 set_target_properties(scene-abi-lifecycle PROPERTIES ENABLE_EXPORTS ON)

@@ -1,26 +1,12 @@
 #include "MathModule.h"
 
+#include <stdexcept>
+
 #include "WallpaperEngine/Scripting/ScriptEngine.h"
 
 using namespace WallpaperEngine::Scripting::Modules;
 
-#define min_f(a, b, c) (fminf (a, fminf (b, c)))
-#define max_f(a, b, c) (fmaxf (a, fmaxf (b, c)))
-
-static uint32_t MathModuleInstanceId = 0;
-std::map<uint32_t, MathModule&> mathModules;
-
-int wemath_init (JSContext* ctx, JSModuleDef* m) {
-
-    JS_AddModuleExport (ctx, m, "smoothStep");
-    JS_AddModuleExport (ctx, m, "mix");
-    JS_AddModuleExport (ctx, m, "deg2rad");
-    JS_AddModuleExport (ctx, m, "rad2deg");
-
-    return 0;
-}
-
-JSValue wemath_smoothstep (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
+JSValue wemath_smoothstep (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     if (argc != 3) {
 	return JS_EXCEPTION;
     }
@@ -40,7 +26,7 @@ JSValue wemath_smoothstep (JSContext* ctx, JSValueConst this_val, int argc, JSVa
     return JS_NewFloat64 (ctx, glm::smoothstep (edge0, edge1, x));
 }
 
-JSValue wemath_mix (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv, int magic) {
+JSValue wemath_mix (JSContext* ctx, JSValueConst this_val, int argc, JSValueConst* argv) {
     if (argc != 3) {
 	return JS_EXCEPTION;
     }
@@ -60,35 +46,22 @@ JSValue wemath_mix (JSContext* ctx, JSValueConst this_val, int argc, JSValueCons
     return JS_NewFloat64 (ctx, glm::mix (a, b, value));
 }
 
-MathModule::MathModule (ScriptEngine& engine) : ScriptModule (engine, "WEMath", wemath_init) {
-    this->m_instanceId = ++MathModuleInstanceId;
+namespace {
+const JSCFunctionListEntry exports[] = {
+    JS_CFUNC_DEF ("smoothStep", 3, wemath_smoothstep),
+    JS_CFUNC_DEF ("mix", 3, wemath_mix),
+    JS_PROP_DOUBLE_DEF ("deg2rad", 0.01745329251994329576923690768489, 0),
+    JS_PROP_DOUBLE_DEF ("rad2deg", 57.295779513082320876798154814105, 0),
+};
+constexpr int exportCount = sizeof (exports) / sizeof (*exports);
 
-    JS_SetModuleExport (
-	this->getEngine ().getContext (), this->getDefinition (), "smoothStep",
-	JS_NewCFunctionMagic (
-	    this->getEngine ().getContext (), wemath_smoothstep, "smoothStep", 3, JS_CFUNC_generic_magic,
-	    this->m_instanceId
-	)
-    );
-
-    JS_SetModuleExport (
-	this->getEngine ().getContext (), this->getDefinition (), "mix",
-	JS_NewCFunctionMagic (
-	    this->getEngine ().getContext (), wemath_mix, "mix", 1, JS_CFUNC_generic_magic, this->m_instanceId
-	)
-    );
-
-    JS_SetModuleExport (
-	this->getEngine ().getContext (), this->getDefinition (), "deg2rad",
-	JS_NewFloat64 (this->getEngine ().getContext (), 0.01745329251994329576923690768489)
-    );
-
-    JS_SetModuleExport (
-	this->getEngine ().getContext (), this->getDefinition (), "rad2deg",
-	JS_NewFloat64 (this->getEngine ().getContext (), 57.295779513082320876798154814105)
-    );
-
-    mathModules.emplace (this->m_instanceId, *this);
+int initialize (JSContext* context, JSModuleDef* module) {
+    return JS_SetModuleExportList (context, module, exports, exportCount);
+}
 }
 
-MathModule::~MathModule () { mathModules.erase (this->m_instanceId); }
+MathModule::MathModule (ScriptEngine& engine) : ScriptModule (engine, "WEMath", initialize) {
+    if (JS_AddModuleExportList (engine.getContext (), getDefinition (), exports, exportCount) < 0) {
+	throw std::runtime_error ("Failed to declare WEMath exports");
+    }
+}

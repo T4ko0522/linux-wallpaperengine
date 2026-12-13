@@ -30,19 +30,19 @@ pub mod mpv_event_id {
 
 #[derive(Debug)]
 /// Data that is returned by both `GetPropertyReply` and `PropertyChange` events.
-pub enum PropertyData<'a> {
-    Str(&'a str),
-    OsdStr(&'a str),
+pub enum PropertyData {
+    Str(String),
+    OsdStr(String),
     Flag(bool),
     Int64(i64),
     Double(ctype::c_double),
     None,
 }
 
-impl<'a> PropertyData<'a> {
+impl PropertyData {
     // SAFETY: meant to extract the data from an event property. See `mpv_event_property` in
     // `client.h`
-    unsafe fn from_raw(format: MpvFormat, ptr: *mut ctype::c_void) -> Result<PropertyData<'a>> {
+    unsafe fn from_raw(format: MpvFormat, ptr: *mut ctype::c_void) -> Result<PropertyData> {
         // This happens if the property is not available. For example,
         // if you reached EndFile while observing a property.
         if format == mpv_format::None {
@@ -52,14 +52,14 @@ impl<'a> PropertyData<'a> {
 
         unsafe {
             match format {
-                mpv_format::Flag => Ok(PropertyData::Flag(*(ptr as *mut bool))),
+                mpv_format::Flag => Ok(PropertyData::Flag(*(ptr as *mut ctype::c_int) != 0)),
                 mpv_format::String => {
                     let char_ptr = *(ptr as *mut *mut ctype::c_char);
-                    Ok(PropertyData::Str(mpv_cstr_to_str!(char_ptr)?))
+                    Ok(PropertyData::Str(mpv_cstr_to_str!(char_ptr)?.to_owned()))
                 }
                 mpv_format::OsdString => {
                     let char_ptr = *(ptr as *mut *mut ctype::c_char);
-                    Ok(PropertyData::OsdStr(mpv_cstr_to_str!(char_ptr)?))
+                    Ok(PropertyData::OsdStr(mpv_cstr_to_str!(char_ptr)?.to_owned()))
                 }
                 mpv_format::Double => Ok(PropertyData::Double(*(ptr as *mut f64))),
                 mpv_format::Int64 => Ok(PropertyData::Int64(*(ptr as *mut i64))),
@@ -70,20 +70,20 @@ impl<'a> PropertyData<'a> {
 }
 
 #[derive(Debug)]
-pub enum Event<'a> {
+pub enum Event {
     /// Received when the player is shutting down
     Shutdown,
     /// *Has not been tested*, received when explicitly asked to MPV
     LogMessage {
-        prefix: &'a str,
-        level: &'a str,
-        text: &'a str,
+        prefix: String,
+        level: String,
+        text: String,
         log_level: LogLevel,
     },
     /// Received when using get_property_async
     GetPropertyReply {
-        name: &'a str,
-        result: PropertyData<'a>,
+        name: String,
+        result: PropertyData,
         reply_userdata: u64,
     },
     /// Received when using set_property_async
@@ -96,7 +96,7 @@ pub enum Event<'a> {
     EndFile(EndFileReason),
     /// Event received when a file has been *loaded*, but has not been started
     FileLoaded,
-    ClientMessage(Vec<&'a str>),
+    ClientMessage(Vec<String>),
     VideoReconfig,
     AudioReconfig,
     /// The player changed current position
@@ -104,14 +104,14 @@ pub enum Event<'a> {
     PlaybackRestart,
     /// Received when used with observe_property
     PropertyChange {
-        name: &'a str,
-        change: PropertyData<'a>,
+        name: String,
+        change: PropertyData,
         reply_userdata: u64,
     },
     /// Received when the Event Queue is full
     QueueOverflow,
     /// A deprecated event
-    Deprecated(libmpv2_sys::mpv_event),
+    Deprecated(EventId),
 }
 
 unsafe extern "C" fn wu_wrapper<F: Fn() + Send + 'static>(ctx: *mut c_void) {
@@ -184,12 +184,16 @@ impl Mpv {
     /// Wait for `timeout` seconds for an `Event`. Passing `0` as `timeout` will poll.
     /// For more information, as always, see the mpv-sys docs of `mpv_wait_event`.
     ///
-    /// This function is intended to be called repeatedly in a wait-event loop.
+    /// Returned events own their data and remain valid across subsequent waits.
+    /// Calls on the same handle are serialized through copying the event data.
     ///
     /// Returns `Some(Err(...))` if there was invalid utf-8, or if either an
     /// `MPV_EVENT_GET_PROPERTY_REPLY`, `MPV_EVENT_SET_PROPERTY_REPLY`, `MPV_EVENT_COMMAND_REPLY`,
     /// or `MPV_EVENT_PROPERTY_CHANGE` event failed, or if `MPV_EVENT_END_FILE` reported an error.
-    pub fn wait_event(&self, timeout: f64) -> Option<Result<Event<'_>>> {
+    pub fn wait_event(&self, timeout: f64) -> Option<Result<Event>> {
+        // Event storage belongs to this handle until its next wait. Copy all
+        // borrowed data while holding the per-handle lock.
+        let _lock = self.event_lock.lock().unwrap_or_else(|e| e.into_inner());
         let event = unsafe { *libmpv2_sys::mpv_wait_event(self.ctx.as_ptr(), timeout) };
         if event.event_id != mpv_event_id::None {
             if let Err(e) = mpv_err((), event.error) {
@@ -207,9 +211,9 @@ impl Mpv {
                 let prefix = unsafe { mpv_cstr_to_str!(log_message.prefix) };
                 Some(prefix.and_then(|prefix| {
                     Ok(Event::LogMessage {
-                        prefix,
-                        level: unsafe { mpv_cstr_to_str!(log_message.level)? },
-                        text: unsafe { mpv_cstr_to_str!(log_message.text)? },
+                        prefix: prefix.to_owned(),
+                        level: unsafe { mpv_cstr_to_str!(log_message.level)?.to_owned() },
+                        text: unsafe { mpv_cstr_to_str!(log_message.text)?.to_owned() },
                         log_level: log_message.log_level,
                     })
                 }))
@@ -223,7 +227,7 @@ impl Mpv {
                     let result = unsafe { PropertyData::from_raw(property.format, property.data) }?;
 
                     Ok(Event::GetPropertyReply {
-                        name,
+                        name: name.to_owned(),
                         result,
                         reply_userdata: event.reply_userdata,
                     })
@@ -252,15 +256,12 @@ impl Mpv {
                 let client_message =
                     unsafe { *(event.data as *mut libmpv2_sys::mpv_event_client_message) };
                 let messages = unsafe {
-                    slice::from_raw_parts_mut(client_message.args, client_message.num_args as _)
+                    slice::from_raw_parts(client_message.args, client_message.num_args as _)
                 };
-                Some(Ok(Event::ClientMessage(
-                    messages
-                        .iter()
-                        .map(|msg| unsafe { mpv_cstr_to_str!(*msg) })
-                        .collect::<Result<Vec<_>>>()
-                        .unwrap(),
-                )))
+                Some(messages.iter()
+                    .map(|msg| unsafe { mpv_cstr_to_str!(*msg) }.map(str::to_owned))
+                    .collect::<Result<Vec<_>>>()
+                    .map(Event::ClientMessage))
             }
             mpv_event_id::VideoReconfig => Some(Ok(Event::VideoReconfig)),
             mpv_event_id::AudioReconfig => Some(Ok(Event::AudioReconfig)),
@@ -275,14 +276,14 @@ impl Mpv {
                     let change = unsafe { PropertyData::from_raw(property.format, property.data) }?;
 
                     Ok(Event::PropertyChange {
-                        name,
+                        name: name.to_owned(),
                         change,
                         reply_userdata: event.reply_userdata,
                     })
                 }))
             }
             mpv_event_id::QueueOverflow => Some(Ok(Event::QueueOverflow)),
-            _ => Some(Ok(Event::Deprecated(event))),
+            _ => Some(Ok(Event::Deprecated(event.event_id))),
         }
     }
 
@@ -340,5 +341,143 @@ impl Mpv {
         {
             old_callback_cleanup();
         }
+    }
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    #[test]
+    fn flags_read_the_whole_c_integer() {
+        for value in [0 as ctype::c_int, 1, 256, -256] {
+            let mut value = value;
+            let property = unsafe {
+                PropertyData::from_raw(mpv_format::Flag, (&mut value as *mut ctype::c_int).cast())
+            }
+            .unwrap();
+            assert!(matches!(property, PropertyData::Flag(flag) if flag == (value != 0)));
+        }
+    }
+    #[test]
+    fn property_strings_are_copied_before_native_storage_changes() {
+        for format in [mpv_format::String, mpv_format::OsdString] {
+            let mut bytes = *b"before\0";
+            let mut address = bytes.as_mut_ptr().cast::<ctype::c_char>();
+            let property = unsafe {
+                PropertyData::from_raw(format, (&mut address as *mut *mut ctype::c_char).cast())
+            }
+            .unwrap();
+            bytes[..6].copy_from_slice(b"after!");
+            match property {
+                PropertyData::Str(value) | PropertyData::OsdStr(value) => {
+                    assert_eq!(value, "before")
+                }
+                other => panic!("unexpected property {other:?}"),
+            }
+        }
+    }
+
+    fn next_property(mpv: &Mpv) -> Event {
+        for _ in 0..100 {
+            if let Some(Ok(event @ Event::GetPropertyReply { .. })) = mpv.wait_event(0.01) {
+                return event;
+            }
+        }
+        panic!("property reply did not arrive");
+    }
+
+    #[test]
+    fn events_outlive_the_next_wait_and_their_handle() {
+        let mpv = Mpv::new().unwrap();
+        mpv.get_property_async(1, "mpv-version", Format::String)
+            .unwrap();
+        let first = next_property(&mpv);
+        mpv.get_property_async(2, "pause", Format::Flag).unwrap();
+        let second = next_property(&mpv);
+        drop(mpv);
+        assert!(
+            matches!(first, Event::GetPropertyReply { name, result: PropertyData::Str(text), reply_userdata: 1 }
+            if name == "mpv-version" && text.starts_with("mpv "))
+        );
+        assert!(
+            matches!(second, Event::GetPropertyReply { name, result: PropertyData::Flag(false), reply_userdata: 2 }
+            if name == "pause")
+        );
+    }
+
+    #[test]
+    fn concurrent_waits_preserve_each_reply_on_one_handle() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let mpv = Arc::new(Mpv::new().unwrap());
+        for id in 0..32 {
+            mpv.get_property_async(id, "mpv-version", Format::String)
+                .unwrap();
+        }
+        let received = Arc::new(AtomicUsize::new(0));
+        let events = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for _ in 0..4 {
+                let mpv = Arc::clone(&mpv);
+                let received = Arc::clone(&received);
+                workers.push(scope.spawn(move || {
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                    let mut events = Vec::new();
+                    while received.load(Ordering::SeqCst) < 32 {
+                        assert!(std::time::Instant::now() < deadline);
+                        if let Some(Ok(event @ Event::GetPropertyReply { .. })) =
+                            mpv.wait_event(0.01)
+                        {
+                            events.push(event);
+                            received.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                    events
+                }));
+            }
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let mut ids = events
+            .into_iter()
+            .map(|event| match event {
+                Event::GetPropertyReply {
+                    name,
+                    result: PropertyData::Str(text),
+                    reply_userdata,
+                } if name == "mpv-version" && text.starts_with("mpv ") => reply_userdata,
+                other => panic!("unexpected reply {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        ids.sort_unstable();
+        assert_eq!(ids, (0..32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn separate_handles_have_independent_wait_locks_and_event_queues() {
+        let first = Mpv::new().unwrap();
+        let second = first.create_client(None).unwrap();
+        let _held = first.event_lock.lock().unwrap();
+        second.get_property_async(2, "pause", Format::Flag).unwrap();
+        assert!(matches!(
+            next_property(&second),
+            Event::GetPropertyReply {
+                reply_userdata: 2,
+                ..
+            }
+        ));
+        drop(_held);
+        first.get_property_async(1, "pause", Format::Flag).unwrap();
+        assert!(matches!(
+            next_property(&first),
+            Event::GetPropertyReply {
+                reply_userdata: 1,
+                ..
+            }
+        ));
     }
 }

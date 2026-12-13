@@ -1,10 +1,12 @@
 #include "WallpaperEngine/Scripting/ScriptEngine.h"
+#include "WallpaperEngine/Scripting/ScriptableObject.h"
 #include "wallpaperengine/scene.h"
 
 #include "WallpaperEngine/Assets/SceneAssets.h"
 #include "WallpaperEngine/Audio/Drivers/SDLAudioDriver.h"
 #include "WallpaperEngine/Data/Parsers/ProjectParser.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
+#include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Media/MediaSource.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
 #include <GL/glew.h>
@@ -23,8 +25,11 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <sstream>
 #include <string>
 #include <unordered_set>
+
+void checkScriptModules (WallpaperEngine::Scripting::ScriptEngine& engine);
 
 namespace {
 enum class GLObject { Buffer, VertexArray, Texture, Framebuffer, Shader, Program, Count };
@@ -327,12 +332,123 @@ public:
     void emit (const char* label, const std::string& artworkUrl) {
 	MediaInfo info {};
 	info.available = true;
+	info.playbackState = Playing;
+	info.duration = 60;
 	info.title = label;
 	info.album = label;
 	info.url = artworkUrl;
 	publishMediaInfo (std::move (info));
     }
 };
+
+void checkSceneSettings (WallpaperEngine::Render::Wallpapers::CScene& renderer) {
+    using WallpaperEngine::Data::Model::DynamicValue;
+    const auto& scene = renderer.getScene ();
+    scene.colors.ambient->value->update (glm::vec3 (1, 0, 0), DynamicValue::User);
+    scene.colors.skylight->value->update (glm::vec3 (0, 1, 0), DynamicValue::User);
+    const auto& bloom = scene.camera.bloom;
+    bloom.strength->value->update (0.75f, DynamicValue::User);
+    bloom.threshold->value->update (0.25f, DynamicValue::User);
+
+    auto* ctx = renderer.getScriptEngine ().getContext ();
+    for (const bool enabled : { false, true }) {
+	bloom.enabled->value->update (enabled, DynamicValue::User);
+	const char* source = "thisScene.ambientcolor.x === 1 && thisScene.skylightcolor.y === 1 && "
+			     "thisScene.bloomstrength === 0.75 && thisScene.bloomthreshold === 0.25 && "
+			     "thisScene.clearenabled === true";
+	const auto result = JS_Eval (ctx, source, std::strlen (source), "<scene-settings>", JS_EVAL_TYPE_GLOBAL);
+	assert (!JS_IsException (result) && JS_ToBool (ctx, result) == 1);
+	JS_FreeValue (ctx, result);
+    }
+    bloom.enabled->value->update (false, DynamicValue::User);
+}
+
+void checkScriptJobs (
+    WallpaperEngine::Render::Wallpapers::CScene& scene, WallpaperEngine::Data::Model::DynamicValue& value
+) {
+    auto& engine = scene.getScriptEngine ();
+    auto* ctx = engine.getContext ();
+    auto* runtime = engine.getRuntime ();
+    auto& layer
+	= dynamic_cast<WallpaperEngine::Scripting::ScriptableObject&> (*scene.getObjectsByRenderOrder ().at (0));
+    value.setScriptSource (R"JS(
+        let completed = 0;
+        export function update(value) {
+            Promise.resolve().then(() => { ++completed; return value; });
+            return completed;
+        }
+    )JS");
+    engine.queueScript ("promise-test", value, layer);
+    const auto runBatch = [&] {
+	for (int i = 0; i < 10000; ++i) {
+	    engine.tick ();
+	    assert (!JS_IsJobPending (runtime));
+	}
+	JS_RunGC (runtime);
+	JSMemoryUsage usage {};
+	JS_ComputeMemoryUsage (runtime, &usage);
+	return usage.malloc_size;
+    };
+    const auto warm = runBatch ();
+    const auto after = runBatch ();
+    assert (value.getInt () == 19999);
+    assert (after <= warm + 4096);
+
+    // A job throwing directly (unlike a rejected promise) leaves a pending exception.
+    assert (
+	JS_EnqueueJob (
+	    ctx, [] (JSContext* context, int, JSValueConst*) { return JS_ThrowInternalError (context, "test job"); }, 0,
+	    nullptr
+	)
+	== 0
+    );
+    engine.tick ();
+    assert (!JS_HasException (ctx) && !JS_IsJobPending (runtime));
+
+    const char* loop = "globalThis.repeat = true;"
+		       "(function again() { if (repeat) Promise.resolve().then(again); })()";
+    auto result = JS_Eval (ctx, loop, std::strlen (loop), "<repeat>", JS_EVAL_TYPE_GLOBAL);
+    assert (!JS_IsException (result));
+    JS_FreeValue (ctx, result);
+    engine.tick ();
+    assert (JS_IsJobPending (runtime));
+    assert (JS_SetPropertyStr (ctx, engine.getGlobalThis (), "repeat", JS_FALSE) >= 0);
+    engine.tick ();
+    assert (!JS_IsJobPending (runtime));
+}
+
+void checkMediaErrors (
+    WallpaperEngine::Render::Wallpapers::CScene& renderer, PersistentMediaSource& media, const std::string& artworkUrl,
+    WallpaperEngine::Data::Model::DynamicValue& throwing, WallpaperEngine::Data::Model::DynamicValue& observing
+) {
+    auto& engine = renderer.getScriptEngine ();
+    auto& layer
+	= dynamic_cast<WallpaperEngine::Scripting::ScriptableObject&> (*renderer.getObjectsByRenderOrder ().at (0));
+    throwing.setScriptSource (R"JS(
+        function fail() { throw Error("media fixture"); }
+        export { fail as mediaPropertiesChanged, fail as mediaPlaybackChanged,
+                 fail as mediaTimelineChanged, fail as mediaThumbnailChanged };
+    )JS");
+    observing.setScriptSource (R"JS(
+        let count = 0;
+        function record() { count++; }
+        export { record as mediaPropertiesChanged, record as mediaPlaybackChanged,
+                 record as mediaTimelineChanged, record as mediaThumbnailChanged };
+        export function update() { return count; }
+    )JS");
+    engine.queueScript ("media-a", throwing, layer);
+    engine.queueScript ("media-b", observing, layer);
+    static std::ostringstream errors;
+    sLog.addError (&errors);
+    media.emit ("While the scene is alive", artworkUrl);
+    assert (!JS_HasException (engine.getContext ()));
+    engine.tick ();
+    assert (observing.getInt () == 4);
+    for (const auto* name :
+	 { "mediaPropertiesChanged", "mediaPlaybackChanged", "mediaTimelineChanged", "mediaThumbnailChanged" }) {
+	assert (errors.str ().find (std::string (name) + "]: Error: media fixture") != std::string::npos);
+    }
+}
 
 void checkSubscriptionLifetime (
     const char* projectDirectory, const char* assetsDirectory, const std::string& artworkUrl, bool broken
@@ -353,9 +469,13 @@ void checkSubscriptionLifetime (
 	Render::RenderSettings settings;
 	settings.failOnObjectSetupError = true;
 	Render::RenderContext context (settings, media, { project->assetLocator.get () });
+	Data::Model::DynamicValue promiseValue (0), throwing (0), observing (0);
 	Render::Wallpapers::CScene renderer (
 	    *project->wallpaper, context, audio, Render::WallpaperState::TextureUVsScaling::StretchUVs, 0
 	);
+	checkSceneSettings (renderer);
+	checkScriptJobs (renderer, promiseValue);
+	checkScriptModules (renderer.getScriptEngine ());
 	auto* js = renderer.getScriptEngine ().getContext ();
 	const char* source
 	    = "(() => { for (let i = 0; i < 16; ++i) {"
@@ -369,7 +489,7 @@ void checkSubscriptionLifetime (
 	JS_FreeValue (js, result);
 	JS_RunGC (renderer.getScriptEngine ().getRuntime ());
 	const auto before = subscriptions;
-	media.emit ("While the scene is alive", artworkUrl);
+	checkMediaErrors (renderer, media, artworkUrl, throwing, observing);
 	for (size_t i = 0; i < subscriptions.size (); ++i) {
 	    assert (subscriptions[i].callbacks > before[i].callbacks);
 	}

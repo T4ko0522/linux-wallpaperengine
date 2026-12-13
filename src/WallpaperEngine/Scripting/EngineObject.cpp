@@ -1,4 +1,5 @@
 #include "EngineObject.h"
+#include "Property.h"
 #include "ScriptEngine.h"
 #include "WallpaperEngine/Audio/AudioContext.h"
 #include "WallpaperEngine/Audio/Drivers/Recorders/PlaybackRecorder.h"
@@ -65,23 +66,23 @@ EngineObject::EngineObject (ScriptEngine& engine) : m_engine (engine), m_classId
 
     // set properties
     JS_SetOpaque (this->m_instance, this);
-    JS_DefinePropertyGetSet (
-	this->m_engine.getContext (), this->m_instance, JS_NewAtom (this->m_engine.getContext (), "frametime"),
+    definePropertyGetSet (
+	this->m_engine.getContext (), this->m_instance, "frametime",
 	JS_NewCFunction (this->m_engine.getContext (), engine_get_frametime, "get", 0),
 	JS_NewCFunction (this->m_engine.getContext (), engine_set_value, "set", 1), JS_PROP_ENUMERABLE
     );
-    JS_DefinePropertyGetSet (
-	this->m_engine.getContext (), this->m_instance, JS_NewAtom (this->m_engine.getContext (), "runtime"),
+    definePropertyGetSet (
+	this->m_engine.getContext (), this->m_instance, "runtime",
 	JS_NewCFunction (this->m_engine.getContext (), engine_get_runtime, "get", 0),
 	JS_NewCFunction (this->m_engine.getContext (), engine_set_value, "set", 1), JS_PROP_ENUMERABLE
     );
-    JS_DefinePropertyGetSet (
-	this->m_engine.getContext (), this->m_instance, JS_NewAtom (this->m_engine.getContext (), "timeOfDay"),
+    definePropertyGetSet (
+	this->m_engine.getContext (), this->m_instance, "timeOfDay",
 	JS_NewCFunction (this->m_engine.getContext (), engine_get_daytime, "get", 0),
 	JS_NewCFunction (this->m_engine.getContext (), engine_set_value, "set", 1), JS_PROP_ENUMERABLE
     );
-    JS_DefinePropertyGetSet (
-	this->m_engine.getContext (), this->m_instance, JS_NewAtom (this->m_engine.getContext (), "canvasSize"),
+    definePropertyGetSet (
+	this->m_engine.getContext (), this->m_instance, "canvasSize",
 	JS_NewCFunction (this->m_engine.getContext (), engine_get_canvas_size, "get", 0),
 	JS_NewCFunction (this->m_engine.getContext (), engine_set_value, "set", 1), JS_PROP_ENUMERABLE
     );

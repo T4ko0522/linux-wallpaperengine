@@ -144,74 +144,6 @@ struct ProtocolData<T, U> {
     size_fn: Option<StreamSize<T>>,
 }
 
-/// `Protocol` holds all state used by a custom protocol.
-pub struct Protocol<'parent, T: Sized + RefUnwindSafe, U: RefUnwindSafe> {
-    mpv: &'parent Mpv,
-    name: String,
-    data: *mut InitProtocolData<T, U>,
-}
-
-unsafe impl<'parent, T: RefUnwindSafe, U: RefUnwindSafe> Send for Protocol<'parent, T, U> {}
-unsafe impl<'parent, T: RefUnwindSafe, U: RefUnwindSafe> Sync for Protocol<'parent, T, U> {}
-
-impl<'parent, T: RefUnwindSafe, U: RefUnwindSafe> Drop for Protocol<'parent, T, U> {
-    fn drop(&mut self) {
-        let _ = unsafe { Box::from_raw(self.data) };
-    }
-}
-
-impl<'parent, T: RefUnwindSafe, U: RefUnwindSafe> Protocol<'parent, T, U> {
-    /// `name` is the prefix of the protocol, e.g. `name://path`.
-    ///
-    /// `user_data` is data that will be passed to `open_fn`.
-    ///
-    /// # Safety
-    /// Do not call libmpv functions in any supplied function.
-    /// All panics of the provided functions are catched and can be used as generic error returns.
-    pub unsafe fn new(
-        mpv: &'parent Mpv,
-        name: String,
-        user_data: U,
-        open_fn: StreamOpen<T, U>,
-        close_fn: StreamClose<T>,
-        read_fn: StreamRead<T>,
-        seek_fn: Option<StreamSeek<T>>,
-        size_fn: Option<StreamSize<T>>,
-    ) -> Protocol<'parent, T, U> {
-        let data = Box::into_raw(Box::new(InitProtocolData {
-            user_data: std::sync::Mutex::new(user_data),
-
-            open_fn,
-            close_fn,
-            read_fn,
-            seek_fn,
-            size_fn,
-        }));
-
-        Protocol { mpv, name, data }
-    }
-
-    /// This will register the `Protocol`, and invoke the given callbacks if an
-    /// URI with the matching protocol prefix is opened.
-    ///
-    /// Will return `Err` if a `Protocol` with the same name is already
-    /// registered
-    pub fn register(&self) -> Result<()> {
-        let name = CString::new(&self.name[..])?;
-        unsafe {
-            mpv_err(
-                (),
-                libmpv2_sys::mpv_stream_cb_add_ro(
-                    self.mpv.ctx.as_ptr(),
-                    name.as_ptr(),
-                    self.data as *mut _,
-                    Some(open_wrapper::<T, U>),
-                ),
-            )
-        }
-    }
-}
-
 impl Mpv {
     /// Retain protocol callback state until the last client's synchronous shutdown.
     /// # Safety
@@ -266,5 +198,38 @@ mod ownership_tests {
             }
         });
         assert_eq!(data.completed.load(Ordering::SeqCst), 8);
+    }
+
+    struct Lifetime(Arc<AtomicUsize>);
+    impl Drop for Lifetime {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn owned_protocol_releases_failed_registration_and_waits_for_the_last_client() {
+        let mut mpv = Mpv::new().unwrap();
+        let drops = Arc::new(AtomicUsize::new(0));
+        for expected in [true, false] {
+            let result = unsafe {
+                mpv.register_owned_protocol(
+                    "lwetest",
+                    Lifetime(Arc::clone(&drops)),
+                    |_, _| (),
+                    |_: Box<()>| {},
+                    |_, _| 0,
+                    None,
+                    None,
+                )
+            };
+            assert_eq!(result.is_ok(), expected);
+        }
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        let client = mpv.create_client(None).unwrap();
+        drop(mpv);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+        drop(client);
+        assert_eq!(drops.load(Ordering::SeqCst), 2);
     }
 }

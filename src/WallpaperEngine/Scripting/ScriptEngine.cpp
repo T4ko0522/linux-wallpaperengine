@@ -336,15 +336,15 @@ void ScriptEngine::releaseScript () {
 
 /// Helper to check for and log JS exceptions
 static void logJSException (JSContext* ctx, const char* context) {
-    JSValue exc = JS_GetException (ctx);
-    if (!JS_IsNull (exc) && !JS_IsUndefined (exc)) {
-	const char* str = JS_ToCString (ctx, exc);
-	if (str) {
-	    sLog.error ("ScriptEngine [", context, "]: ", str);
-	    JS_FreeCString (ctx, str);
-	}
+    const auto exception = JS_GetException (ctx);
+    ScopeGuard release ([&] { JS_FreeValue (ctx, exception); });
+    const char* message = JS_ToCString (ctx, exception);
+    ScopeGuard releaseMessage ([&] { JS_FreeCString (ctx, message); });
+    if (!message) {
+	// A thrown object's toString can itself throw.
+	JS_FreeValue (ctx, JS_GetException (ctx));
     }
-    JS_FreeValue (ctx, exc);
+    sLog.error ("ScriptEngine [", context, "]: ", message ? message : "<unprintable exception>");
 }
 
 namespace {
@@ -1420,6 +1420,20 @@ void ScriptEngine::tick () {
 	[this] (LoadedModule& module) { callPropertyScript (module, "update"); },
 	[this] (ScriptLayerHandle handle) { this->tickLayer (handle); }
     );
+
+    // Run promise reactions after all synchronous updates. A job can enqueue
+    // itself indefinitely, so defer excess work to the next frame.
+    constexpr int maxJobsPerTick = 256;
+    for (int i = 0; i < maxJobsPerTick; ++i) {
+	JSContext* context = nullptr;
+	const int status = JS_ExecutePendingJob (m_runtime, &context);
+	if (status == 0) {
+	    break;
+	}
+	if (status < 0) {
+	    logJSException (context, "pending job");
+	}
+    }
 }
 
 void ScriptEngine::notifyMediaUpdate (const Media::MediaSource::MediaInfo& media) {
@@ -1476,7 +1490,11 @@ void ScriptEngine::dispatchMediaEvent (const char* name, JSValue event) {
 	    continue;
 	}
 	this->m_runningModule = &module;
-	JS_FreeValue (m_context, this->call (module.module, 1, &event, name));
+	const auto result = this->call (module.module, 1, &event, name);
+	if (JS_IsException (result)) {
+	    logJSException (m_context, name);
+	}
+	JS_FreeValue (m_context, result);
     }
     JS_FreeValue (m_context, event);
 }

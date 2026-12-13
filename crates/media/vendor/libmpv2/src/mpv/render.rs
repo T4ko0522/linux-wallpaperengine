@@ -8,12 +8,10 @@ use std::ptr;
 mod async_compiler;
 pub use async_compiler::{AsyncCompilerV1, CompileV1, FrameStatus, ReleaseV1, ReserveV1};
 
-type DeleterFn = unsafe fn(*mut c_void);
-
 pub struct RenderContext<'a> {
     ctx: *mut libmpv2_sys::mpv_render_context,
     update_callback_cleanup: Option<Box<dyn FnOnce()>>,
-    _init_params: Vec<RenderParamAllocation>,
+    _init_params: Vec<OwnedRenderParam>,
     _marker: PhantomData<&'a Mpv>,
     _owner: Option<std::sync::Arc<Mpv>>,
 }
@@ -53,33 +51,7 @@ pub enum RenderFrameInfoFlag {
     BlockVSync = libmpv2_sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_BLOCK_VSYNC,
 }
 
-impl From<u64> for RenderFrameInfoFlag {
-    // mpv_render_frame_info_flag is u32, but mpv_render_frame_info.flags is u64 o\
-    fn from(val: u64) -> Self {
-        let val = val as u32;
-        match val {
-            libmpv2_sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_PRESENT => {
-                RenderFrameInfoFlag::Present
-            }
-            libmpv2_sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_REDRAW => {
-                RenderFrameInfoFlag::Redraw
-            }
-            libmpv2_sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_REPEAT => {
-                RenderFrameInfoFlag::Repeat
-            }
-            libmpv2_sys::mpv_render_frame_info_flag_MPV_RENDER_FRAME_INFO_BLOCK_VSYNC => {
-                RenderFrameInfoFlag::BlockVSync
-            }
-            _ => panic!("Tried converting invalid value to RenderFrameInfoFlag"),
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct RenderFrameInfo {
-    pub flags: RenderFrameInfoFlag,
-    pub target_time: i64,
-}
+pub use libmpv2_sys::mpv_render_frame_info as RenderFrameInfo;
 
 pub use libmpv2_sys::mpv_render_update_flag as MpvRenderUpdate;
 pub mod mpv_render_update {
@@ -148,72 +120,76 @@ unsafe extern "C" fn ru_wrapper<F: Fn() + Send + 'static>(ctx: *mut c_void) {
     }
 }
 
-impl<C> From<OpenGLInitParams<C>> for libmpv2_sys::mpv_opengl_init_params {
-    fn from(val: OpenGLInitParams<C>) -> Self {
+// Keep the native representation and its storage together through every FFI call.
+// InitParams also owns the resolver for the entire render-context lifetime.
+struct OwnedRenderParam {
+    raw: libmpv2_sys::mpv_render_param,
+    _storage: Option<Box<dyn std::any::Any>>,
+}
+
+impl OwnedRenderParam {
+    fn value<T: 'static>(type_: u32, value: T) -> Self {
+        let mut value = Box::new(value);
+        let data = ptr::from_mut(value.as_mut()).cast();
         Self {
-            get_proc_address: Some(gpa_wrapper::<C>),
-            get_proc_address_ctx: Box::into_raw(Box::new(val)) as *mut c_void,
+            raw: libmpv2_sys::mpv_render_param { type_, data },
+            _storage: Some(value),
+        }
+    }
+
+    fn borrowed(type_: u32, data: *mut c_void) -> Self {
+        Self {
+            raw: libmpv2_sys::mpv_render_param { type_, data },
+            _storage: None,
         }
     }
 }
 
-impl<C> From<RenderParam<C>> for libmpv2_sys::mpv_render_param {
-    fn from(val: RenderParam<C>) -> Self {
-        let type_ = u32::from(&val);
-        let data = match val {
-            RenderParam::Invalid => ptr::null_mut(),
-            RenderParam::ApiType(api_type) => match api_type {
-                RenderParamApiType::OpenGl => {
-                    libmpv2_sys::MPV_RENDER_API_TYPE_OPENGL.as_ptr() as *mut c_void
-                }
-            },
+impl<C: 'static> From<RenderParam<C>> for OwnedRenderParam {
+    fn from(param: RenderParam<C>) -> Self {
+        let type_ = u32::from(&param);
+        match param {
+            RenderParam::Invalid => Self::borrowed(type_, ptr::null_mut()),
+            RenderParam::ApiType(RenderParamApiType::OpenGl) => Self::borrowed(
+                type_,
+                libmpv2_sys::MPV_RENDER_API_TYPE_OPENGL.as_ptr() as *mut c_void,
+            ),
             RenderParam::InitParams(params) => {
-                Box::into_raw(Box::new(libmpv2_sys::mpv_opengl_init_params::from(params)))
-                    as *mut c_void
+                let mut resolver = Box::new(params);
+                let mut native = Box::new(libmpv2_sys::mpv_opengl_init_params {
+                    get_proc_address: Some(gpa_wrapper::<C>),
+                    get_proc_address_ctx: ptr::from_mut(resolver.as_mut()).cast(),
+                });
+                let data = ptr::from_mut(native.as_mut()).cast();
+                Self {
+                    raw: libmpv2_sys::mpv_render_param { type_, data },
+                    _storage: Some(Box::new((native, resolver))),
+                }
             }
-            RenderParam::FBO(fbo) => Box::into_raw(Box::new(fbo)) as *mut c_void,
-            RenderParam::FlipY(flip) => Box::into_raw(Box::new(flip as c_int)) as *mut c_void,
-            RenderParam::Depth(depth) => Box::into_raw(Box::new(depth)) as *mut c_void,
-            RenderParam::ICCProfile(bytes) => {
-                Box::into_raw(bytes.into_boxed_slice()) as *mut c_void
+            RenderParam::ICCProfile(mut bytes) => {
+                let mut native = Box::new(libmpv2_sys::mpv_byte_array {
+                    data: bytes.as_mut_ptr().cast(),
+                    size: bytes.len(),
+                });
+                let data = ptr::from_mut(native.as_mut()).cast();
+                Self {
+                    raw: libmpv2_sys::mpv_render_param { type_, data },
+                    _storage: Some(Box::new((native, bytes))),
+                }
             }
-            RenderParam::AmbientLight(lux) => Box::into_raw(Box::new(lux)) as *mut c_void,
-            RenderParam::X11Display(ptr) => ptr as *mut _,
-            RenderParam::WaylandDisplay(ptr) => ptr as *mut _,
-            RenderParam::AdvancedControl(adv_ctrl) => {
-                Box::into_raw(Box::new(adv_ctrl as c_int)) as *mut c_void
+            RenderParam::FBO(fbo) => Self::value(type_, fbo),
+            RenderParam::FlipY(value)
+            | RenderParam::AdvancedControl(value)
+            | RenderParam::BlockForTargetTime(value)
+            | RenderParam::SkipRendering(value) => Self::value(type_, c_int::from(value)),
+            RenderParam::Depth(value) | RenderParam::AmbientLight(value) => {
+                Self::value(type_, value)
             }
-            RenderParam::NextFrameInfo(frame_info) => {
-                Box::into_raw(Box::new(frame_info)) as *mut c_void
+            RenderParam::X11Display(data) | RenderParam::WaylandDisplay(data) => {
+                Self::borrowed(type_, data.cast_mut())
             }
-            RenderParam::BlockForTargetTime(block) => {
-                Box::into_raw(Box::new(block as c_int)) as *mut c_void
-            }
-            RenderParam::SkipRendering(skip_rendering) => {
-                Box::into_raw(Box::new(skip_rendering as c_int)) as *mut c_void
-            }
-        };
-        Self { type_, data }
-    }
-}
-
-unsafe fn free_void_data<T>(ptr: *mut c_void) {
-    drop(unsafe { Box::<T>::from_raw(ptr as *mut T) });
-}
-
-unsafe fn free_init_params<C: 'static>(ptr: *mut c_void) {
-    let params = unsafe { Box::from_raw(ptr as *mut libmpv2_sys::mpv_opengl_init_params) };
-    drop(unsafe { Box::from_raw(params.get_proc_address_ctx as *mut OpenGLInitParams<C>) });
-}
-
-struct RenderParamAllocation {
-    data: *mut c_void,
-    free: DeleterFn,
-}
-
-impl Drop for RenderParamAllocation {
-    fn drop(&mut self) {
-        unsafe { (self.free)(self.data) }
+            RenderParam::NextFrameInfo(info) => Self::value(type_, info),
+        }
     }
 }
 
@@ -255,7 +231,7 @@ impl Mpv {
         params: impl IntoIterator<Item = RenderParam<C>>,
     ) -> Result<(
         *mut libmpv2_sys::mpv_render_context,
-        Vec<RenderParamAllocation>,
+        Vec<OwnedRenderParam>,
     )> {
         let mut raw_params = Vec::new();
         let mut init_params = Vec::new();
@@ -263,32 +239,16 @@ impl Mpv {
 
         for p in params {
             let retain = matches!(p, RenderParam::InitParams(_));
-            // The render params are type-erased after they are passed to mpv. This is where we last
-            // know their real types, so we keep a deleter here.
-            let deleter: Option<DeleterFn> = match p {
-                RenderParam::InitParams(_) => Some(free_init_params::<C>),
-                RenderParam::FBO(_) => Some(free_void_data::<FBO>),
-                RenderParam::FlipY(_) => Some(free_void_data::<i32>),
-                RenderParam::Depth(_) => Some(free_void_data::<i32>),
-                RenderParam::ICCProfile(_) => Some(free_void_data::<Box<[u8]>>),
-                RenderParam::AmbientLight(_) => Some(free_void_data::<i32>),
-                RenderParam::NextFrameInfo(_) => Some(free_void_data::<RenderFrameInfo>),
-                _ => None,
-            };
-            let raw_param: libmpv2_sys::mpv_render_param = p.into();
-            if let Some(free) = deleter {
-                let allocation = RenderParamAllocation {
-                    data: raw_param.data,
-                    free,
-                };
-                if retain {
-                    init_params.push(allocation);
-                } else {
-                    temporary_allocations.push(allocation);
-                }
+            let param = OwnedRenderParam::from(p);
+            raw_params.push(libmpv2_sys::mpv_render_param {
+                type_: param.raw.type_,
+                data: param.raw.data,
+            });
+            if retain {
+                init_params.push(param);
+            } else {
+                temporary_allocations.push(param);
             }
-
-            raw_params.push(raw_param);
         }
         // the raw array must end with type = 0
         raw_params.push(libmpv2_sys::mpv_render_param {
@@ -311,12 +271,13 @@ impl Mpv {
 
 impl<'a> RenderContext<'a> {
     pub fn set_parameter<C: 'static>(&self, param: RenderParam<C>) -> Result<()> {
+        let param = OwnedRenderParam::from(param);
         unsafe {
             mpv_err(
                 (),
                 libmpv2_sys::mpv_render_context_set_parameter(
                     self.ctx,
-                    libmpv2_sys::mpv_render_param::from(param),
+                    param.raw,
                 ),
             )
         }
@@ -324,7 +285,8 @@ impl<'a> RenderContext<'a> {
 
     pub fn get_info<C: 'static>(&self, param: RenderParam<C>) -> Result<RenderParam<C>> {
         let is_next_frame_info = matches!(param, RenderParam::NextFrameInfo(_));
-        let raw_param = libmpv2_sys::mpv_render_param::from(param);
+        let param = OwnedRenderParam::from(param);
+        let raw_param = param.raw;
         let res = unsafe { libmpv2_sys::mpv_render_context_get_info(self.ctx, raw_param) };
         if res == 0 {
             if !is_next_frame_info {
@@ -333,10 +295,7 @@ impl<'a> RenderContext<'a> {
             let raw_frame_info = raw_param.data as *mut libmpv2_sys::mpv_render_frame_info;
             unsafe {
                 let raw_frame_info = *raw_frame_info;
-                return Ok(RenderParam::NextFrameInfo(RenderFrameInfo {
-                    flags: raw_frame_info.flags.into(),
-                    target_time: raw_frame_info.target_time,
-                }));
+                return Ok(RenderParam::NextFrameInfo(raw_frame_info));
             }
         }
         Err(Error::Raw(res))
@@ -550,3 +509,6 @@ mod timing_tests {
         assert_eq!(times, [Some(123), None, Some(0)]);
     }
 }
+
+#[cfg(test)]
+mod allocation_tests;
