@@ -337,6 +337,28 @@ public:
     }
 };
 
+void checkSceneSettings (WallpaperEngine::Render::Wallpapers::CScene& renderer) {
+    using WallpaperEngine::Data::Model::DynamicValue;
+    const auto& scene = renderer.getScene ();
+    scene.colors.ambient->value->update (glm::vec3 (1, 0, 0), DynamicValue::User);
+    scene.colors.skylight->value->update (glm::vec3 (0, 1, 0), DynamicValue::User);
+    const auto& bloom = scene.camera.bloom;
+    bloom.strength->value->update (0.75f, DynamicValue::User);
+    bloom.threshold->value->update (0.25f, DynamicValue::User);
+
+    auto* ctx = renderer.getScriptEngine ().getContext ();
+    for (const bool enabled : { false, true }) {
+	bloom.enabled->value->update (enabled, DynamicValue::User);
+	const char* source = "thisScene.ambientcolor.x === 1 && thisScene.skylightcolor.y === 1 && "
+			     "thisScene.bloomstrength === 0.75 && thisScene.bloomthreshold === 0.25 && "
+			     "thisScene.clearenabled === true";
+	const auto result = JS_Eval (ctx, source, std::strlen (source), "<scene-settings>", JS_EVAL_TYPE_GLOBAL);
+	assert (!JS_IsException (result) && JS_ToBool (ctx, result) == 1);
+	JS_FreeValue (ctx, result);
+    }
+    bloom.enabled->value->update (false, DynamicValue::User);
+}
+
 void checkScriptJobs (
     WallpaperEngine::Render::Wallpapers::CScene& scene, WallpaperEngine::Data::Model::DynamicValue& value
 ) {
@@ -414,6 +436,7 @@ void checkSubscriptionLifetime (
 	Render::Wallpapers::CScene renderer (
 	    *project->wallpaper, context, audio, Render::WallpaperState::TextureUVsScaling::StretchUVs, 0
 	);
+	checkSceneSettings (renderer);
 	checkScriptJobs (renderer, promiseValue);
 	checkScriptModules (renderer.getScriptEngine ());
 	auto* js = renderer.getScriptEngine ().getContext ();
