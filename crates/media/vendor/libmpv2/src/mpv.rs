@@ -97,14 +97,32 @@ unsafe impl SetData for bool {
     }
 }
 
-unsafe impl GetData for String {
-    fn get_from_c_void<T, F: FnMut(*mut ctype::c_void) -> Result<T>>(mut fun: F) -> Result<String> {
-        let ptr = &mut ptr::null();
-        fun(ptr as *mut *const ctype::c_char as _)?;
+struct MpvStringAllocation(NonNull<ctype::c_char>);
 
-        let ret = unsafe { mpv_cstr_to_str!(*ptr) }?.to_owned();
-        unsafe { libmpv2_sys::mpv_free(*ptr as *mut _) };
-        Ok(ret)
+impl MpvStringAllocation {
+    fn get<T>(mut fun: impl FnMut(*mut ctype::c_void) -> Result<T>) -> Result<Self> {
+        let mut pointer = ptr::null_mut::<ctype::c_char>();
+        fun((&mut pointer as *mut *mut ctype::c_char).cast())?;
+        Ok(Self(NonNull::new(pointer).ok_or(Error::Null)?))
+    }
+
+    fn as_str(&self) -> Result<&str> {
+        unsafe { mpv_cstr_to_str!(self.0.as_ptr()) }
+    }
+}
+
+impl Drop for MpvStringAllocation {
+    fn drop(&mut self) {
+        unsafe { libmpv2_sys::mpv_free(self.0.as_ptr().cast()) };
+        #[cfg(test)]
+        string_tests::FREES.with(|frees| frees.set(frees.get() + 1));
+    }
+}
+
+unsafe impl GetData for String {
+    fn get_from_c_void<T, F: FnMut(*mut ctype::c_void) -> Result<T>>(fun: F) -> Result<String> {
+        let allocation = MpvStringAllocation::get(fun)?;
+        Ok(allocation.as_str()?.to_owned())
     }
 
     fn get_format() -> Format {
@@ -123,30 +141,43 @@ unsafe impl SetData for String {
     }
 }
 
-/// Wrapper around an `&str` returned by mpv, that properly deallocates it with mpv's allocator.
-#[derive(Debug, Hash, Eq, PartialEq)]
-pub struct MpvStr<'a>(&'a str);
-impl<'a> Deref for MpvStr<'a> {
+/// An owned UTF-8 string released with mpv's allocator when dropped.
+pub struct MpvStr(MpvStringAllocation);
+
+impl Deref for MpvStr {
     type Target = str;
-
     fn deref(&self) -> &str {
+        // Construction validates UTF-8 before exposing this immutable allocation.
         self.0
-    }
-}
-impl<'a> Drop for MpvStr<'a> {
-    fn drop(&mut self) {
-        unsafe { libmpv2_sys::mpv_free(self.0.as_ptr() as *mut u8 as _) };
+            .as_str()
+            .expect("MpvStr was validated during construction")
     }
 }
 
-unsafe impl<'a> GetData for MpvStr<'a> {
-    fn get_from_c_void<T, F: FnMut(*mut ctype::c_void) -> Result<T>>(
-        mut fun: F,
-    ) -> Result<MpvStr<'a>> {
-        let ptr = &mut ptr::null();
-        let _ = fun(ptr as *mut *const ctype::c_char as _)?;
+impl std::fmt::Debug for MpvStr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("MpvStr").field(&&**self).finish()
+    }
+}
 
-        Ok(MpvStr(unsafe { mpv_cstr_to_str!(*ptr) }?))
+impl std::hash::Hash for MpvStr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        std::hash::Hash::hash(&**self, state);
+    }
+}
+
+impl PartialEq for MpvStr {
+    fn eq(&self, other: &Self) -> bool {
+        **self == **other
+    }
+}
+impl Eq for MpvStr {}
+
+unsafe impl GetData for MpvStr {
+    fn get_from_c_void<T, F: FnMut(*mut ctype::c_void) -> Result<T>>(fun: F) -> Result<Self> {
+        let allocation = MpvStringAllocation::get(fun)?;
+        allocation.as_str()?;
+        Ok(Self(allocation))
     }
 
     fn get_format() -> Format {
@@ -493,5 +524,53 @@ impl Mpv {
     /// Same as get_time_ns but in microseconds.
     pub fn get_time_us(&self) -> i64 {
         unsafe { libmpv2_sys::mpv_get_time_us(self.ctx.as_ptr()) }
+    }
+}
+
+#[cfg(test)]
+mod string_tests {
+    use super::*;
+    use std::cell::Cell;
+    thread_local! { pub(super) static FREES: Cell<usize> = const { Cell::new(0) }; }
+
+    fn native_string(mpv: &Mpv, pointer: *mut ctype::c_void, invalid: bool) -> Result<()> {
+        mpv_err((), unsafe {
+            libmpv2_sys::mpv_get_property(
+                mpv.ctx.as_ptr(),
+                c"mpv-version".as_ptr(),
+                mpv_format::String,
+                pointer,
+            )
+        })?;
+        if invalid {
+            unsafe {
+                **pointer.cast::<*mut u8>() = 0xff;
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_string_getters_release_invalid_utf8_once() {
+        let mpv = Mpv::new().unwrap();
+        FREES.with(|count| count.set(0));
+        assert!(String::get_from_c_void(|pointer| native_string(&mpv, pointer, true)).is_err());
+        FREES.with(|count| assert_eq!(count.get(), 1));
+        assert!(MpvStr::get_from_c_void(|pointer| native_string(&mpv, pointer, true)).is_err());
+        FREES.with(|count| assert_eq!(count.get(), 2));
+    }
+
+    #[test]
+    fn owned_string_releases_after_copy_and_mpv_string_after_drop() {
+        let mpv = Mpv::new().unwrap();
+        FREES.with(|count| count.set(0));
+        let text = String::get_from_c_void(|pointer| native_string(&mpv, pointer, false)).unwrap();
+        assert!(text.starts_with("mpv "));
+        FREES.with(|count| assert_eq!(count.get(), 1));
+        let text = MpvStr::get_from_c_void(|pointer| native_string(&mpv, pointer, false)).unwrap();
+        FREES.with(|count| assert_eq!(count.get(), 1));
+        assert!(text.starts_with("mpv "));
+        drop(text);
+        FREES.with(|count| assert_eq!(count.get(), 2));
     }
 }
