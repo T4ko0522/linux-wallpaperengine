@@ -6,6 +6,7 @@
 #include "WallpaperEngine/Audio/Drivers/SDLAudioDriver.h"
 #include "WallpaperEngine/Data/Parsers/ProjectParser.h"
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
+#include "WallpaperEngine/Logging/Log.h"
 #include "WallpaperEngine/Media/MediaSource.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
 #include <GL/glew.h>
@@ -24,6 +25,7 @@ extern "C" {
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <sstream>
 #include <string>
 #include <unordered_set>
 
@@ -330,6 +332,8 @@ public:
     void emit (const char* label, const std::string& artworkUrl) {
 	MediaInfo info {};
 	info.available = true;
+	info.playbackState = Playing;
+	info.duration = 60;
 	info.title = label;
 	info.album = label;
 	info.url = artworkUrl;
@@ -413,6 +417,39 @@ void checkScriptJobs (
     assert (!JS_IsJobPending (runtime));
 }
 
+void checkMediaErrors (
+    WallpaperEngine::Render::Wallpapers::CScene& renderer, PersistentMediaSource& media, const std::string& artworkUrl,
+    WallpaperEngine::Data::Model::DynamicValue& throwing, WallpaperEngine::Data::Model::DynamicValue& observing
+) {
+    auto& engine = renderer.getScriptEngine ();
+    auto& layer
+	= dynamic_cast<WallpaperEngine::Scripting::ScriptableObject&> (*renderer.getObjectsByRenderOrder ().at (0));
+    throwing.setScriptSource (R"JS(
+        function fail() { throw Error("media fixture"); }
+        export { fail as mediaPropertiesChanged, fail as mediaPlaybackChanged,
+                 fail as mediaTimelineChanged, fail as mediaThumbnailChanged };
+    )JS");
+    observing.setScriptSource (R"JS(
+        let count = 0;
+        function record() { count++; }
+        export { record as mediaPropertiesChanged, record as mediaPlaybackChanged,
+                 record as mediaTimelineChanged, record as mediaThumbnailChanged };
+        export function update() { return count; }
+    )JS");
+    engine.queueScript ("media-a", throwing, layer);
+    engine.queueScript ("media-b", observing, layer);
+    static std::ostringstream errors;
+    sLog.addError (&errors);
+    media.emit ("While the scene is alive", artworkUrl);
+    assert (!JS_HasException (engine.getContext ()));
+    engine.tick ();
+    assert (observing.getInt () == 4);
+    for (const auto* name :
+	 { "mediaPropertiesChanged", "mediaPlaybackChanged", "mediaTimelineChanged", "mediaThumbnailChanged" }) {
+	assert (errors.str ().find (std::string (name) + "]: Error: media fixture") != std::string::npos);
+    }
+}
+
 void checkSubscriptionLifetime (
     const char* projectDirectory, const char* assetsDirectory, const std::string& artworkUrl, bool broken
 ) {
@@ -432,7 +469,7 @@ void checkSubscriptionLifetime (
 	Render::RenderSettings settings;
 	settings.failOnObjectSetupError = true;
 	Render::RenderContext context (settings, media, { project->assetLocator.get () });
-	Data::Model::DynamicValue promiseValue (0);
+	Data::Model::DynamicValue promiseValue (0), throwing (0), observing (0);
 	Render::Wallpapers::CScene renderer (
 	    *project->wallpaper, context, audio, Render::WallpaperState::TextureUVsScaling::StretchUVs, 0
 	);
@@ -452,7 +489,7 @@ void checkSubscriptionLifetime (
 	JS_FreeValue (js, result);
 	JS_RunGC (renderer.getScriptEngine ().getRuntime ());
 	const auto before = subscriptions;
-	media.emit ("While the scene is alive", artworkUrl);
+	checkMediaErrors (renderer, media, artworkUrl, throwing, observing);
 	for (size_t i = 0; i < subscriptions.size (); ++i) {
 	    assert (subscriptions[i].callbacks > before[i].callbacks);
 	}
