@@ -1420,6 +1420,20 @@ void ScriptEngine::tick () {
 	[this] (LoadedModule& module) { callPropertyScript (module, "update"); },
 	[this] (ScriptLayerHandle handle) { this->tickLayer (handle); }
     );
+
+    // Run promise reactions after all synchronous updates. A job can enqueue
+    // itself indefinitely, so defer excess work to the next frame.
+    constexpr int maxJobsPerTick = 256;
+    for (int i = 0; i < maxJobsPerTick; ++i) {
+	JSContext* context = nullptr;
+	const int status = JS_ExecutePendingJob (m_runtime, &context);
+	if (status == 0) {
+	    break;
+	}
+	if (status < 0) {
+	    logJSException (context, "pending job");
+	}
+    }
 }
 
 void ScriptEngine::notifyMediaUpdate (const Media::MediaSource::MediaInfo& media) {

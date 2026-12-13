@@ -1,4 +1,5 @@
 #include "WallpaperEngine/Scripting/ScriptEngine.h"
+#include "WallpaperEngine/Scripting/ScriptableObject.h"
 #include "wallpaperengine/scene.h"
 
 #include "WallpaperEngine/Assets/SceneAssets.h"
@@ -334,6 +335,60 @@ public:
     }
 };
 
+void checkScriptJobs (
+    WallpaperEngine::Render::Wallpapers::CScene& scene, WallpaperEngine::Data::Model::DynamicValue& value
+) {
+    auto& engine = scene.getScriptEngine ();
+    auto* ctx = engine.getContext ();
+    auto* runtime = engine.getRuntime ();
+    auto& layer
+	= dynamic_cast<WallpaperEngine::Scripting::ScriptableObject&> (*scene.getObjectsByRenderOrder ().at (0));
+    value.setScriptSource (R"JS(
+        let completed = 0;
+        export function update(value) {
+            Promise.resolve().then(() => { ++completed; return value; });
+            return completed;
+        }
+    )JS");
+    engine.queueScript ("promise-test", value, layer);
+    const auto runBatch = [&] {
+	for (int i = 0; i < 10000; ++i) {
+	    engine.tick ();
+	    assert (!JS_IsJobPending (runtime));
+	}
+	JS_RunGC (runtime);
+	JSMemoryUsage usage {};
+	JS_ComputeMemoryUsage (runtime, &usage);
+	return usage.malloc_size;
+    };
+    const auto warm = runBatch ();
+    const auto after = runBatch ();
+    assert (value.getInt () == 19999);
+    assert (after <= warm + 4096);
+
+    // A job throwing directly (unlike a rejected promise) leaves a pending exception.
+    assert (
+	JS_EnqueueJob (
+	    ctx, [] (JSContext* context, int, JSValueConst*) { return JS_ThrowInternalError (context, "test job"); }, 0,
+	    nullptr
+	)
+	== 0
+    );
+    engine.tick ();
+    assert (!JS_HasException (ctx) && !JS_IsJobPending (runtime));
+
+    const char* loop = "globalThis.repeat = true;"
+		       "(function again() { if (repeat) Promise.resolve().then(again); })()";
+    auto result = JS_Eval (ctx, loop, std::strlen (loop), "<repeat>", JS_EVAL_TYPE_GLOBAL);
+    assert (!JS_IsException (result));
+    JS_FreeValue (ctx, result);
+    engine.tick ();
+    assert (JS_IsJobPending (runtime));
+    assert (JS_SetPropertyStr (ctx, engine.getGlobalThis (), "repeat", JS_FALSE) >= 0);
+    engine.tick ();
+    assert (!JS_IsJobPending (runtime));
+}
+
 void checkSubscriptionLifetime (
     const char* projectDirectory, const char* assetsDirectory, const std::string& artworkUrl, bool broken
 ) {
@@ -353,9 +408,11 @@ void checkSubscriptionLifetime (
 	Render::RenderSettings settings;
 	settings.failOnObjectSetupError = true;
 	Render::RenderContext context (settings, media, { project->assetLocator.get () });
+	Data::Model::DynamicValue promiseValue (0);
 	Render::Wallpapers::CScene renderer (
 	    *project->wallpaper, context, audio, Render::WallpaperState::TextureUVsScaling::StretchUVs, 0
 	);
+	checkScriptJobs (renderer, promiseValue);
 	auto* js = renderer.getScriptEngine ().getContext ();
 	const char* source
 	    = "(() => { for (let i = 0; i < 16; ++i) {"
