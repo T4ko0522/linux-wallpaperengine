@@ -166,6 +166,7 @@ struct Library {
     playback_load_error: Option<String>,
     theme_load_error: Option<String>,
     catalog_warnings: Vec<String>,
+    catalog_refresh: Option<Arc<()>>,
     properties: Vec<InspectorProperty>,
     edits: Vec<RawProperty>,
     slider_edit: Option<SliderEdit>,
@@ -308,13 +309,38 @@ impl Library {
         self.outputs = outputs;
     }
 
+    fn begin_catalog_refresh(&mut self) -> Arc<()> {
+        let request = Arc::new(());
+        self.catalog_refresh = Some(Arc::clone(&request));
+        request
+    }
+
+    fn finish_catalog_refresh(
+        &mut self,
+        request: &Arc<()>,
+        result: Result<Catalog, String>,
+    ) -> bool {
+        if !self
+            .catalog_refresh
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, request))
+        {
+            return false;
+        }
+        self.catalog_refresh = None;
+        self.load_catalog(result);
+        true
+    }
+
     fn refresh(&mut self, cx: &mut Context<Self>) {
+        let request = self.begin_catalog_refresh();
         let work = cx.background_spawn(async { controller::discover() });
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
-                this.load_catalog(result);
-                cx.notify();
+                if this.finish_catalog_refresh(&request, result) {
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -1384,6 +1410,68 @@ mod tests {
         )
         .unwrap();
         Project::open(folder.path()).unwrap()
+    }
+
+    fn refresh_catalog(output: &str, warning: &str) -> Catalog {
+        Catalog {
+            projects: Vec::new(),
+            outputs: vec![OutputId::new(output).unwrap()],
+            warnings: vec![warning.to_owned()],
+        }
+    }
+
+    #[test]
+    fn catalog_refresh_ignores_older_completion_while_newer_request_is_pending() {
+        let mut library = Library::default();
+        library.load_catalog(Ok(refresh_catalog("DP-2", "existing warning")));
+        let old = library.begin_catalog_refresh();
+        let new = library.begin_catalog_refresh();
+        assert!(
+            !library.finish_catalog_refresh(&old, Ok(refresh_catalog("DP-1", "stale warning")))
+        );
+        assert_eq!(library.output, Some(OutputId::new("DP-2").unwrap()));
+        assert!(
+            library.finish_catalog_refresh(&new, Ok(refresh_catalog("DP-3", "current warning")))
+        );
+        assert_eq!(library.output, Some(OutputId::new("DP-3").unwrap()));
+    }
+
+    #[test]
+    fn catalog_refresh_ignores_older_success_after_newer_success() {
+        let mut library = Library::default();
+        let old = library.begin_catalog_refresh();
+        let new = library.begin_catalog_refresh();
+        library.finish_catalog_refresh(&new, Ok(refresh_catalog("DP-2", "current warning")));
+        library.finish_catalog_refresh(&old, Ok(refresh_catalog("DP-1", "stale warning")));
+        let current = OutputId::new("DP-2").unwrap();
+        assert_eq!(library.outputs.as_slice(), std::slice::from_ref(&current));
+        assert_eq!(library.output, Some(current));
+        assert_eq!(library.catalog_warnings, ["current warning"]);
+    }
+
+    #[test]
+    fn catalog_refresh_ignores_older_error_after_newer_success() {
+        let mut library = Library::default();
+        let old = library.begin_catalog_refresh();
+        let new = library.begin_catalog_refresh();
+        library.finish_catalog_refresh(&new, Ok(refresh_catalog("DP-2", "current warning")));
+        library.finish_catalog_refresh(&old, Err("stale failure".to_owned()));
+        assert!(library.error.is_none());
+        assert_eq!(library.output, Some(OutputId::new("DP-2").unwrap()));
+        assert_eq!(library.catalog_warnings, ["current warning"]);
+    }
+
+    #[test]
+    fn catalog_refresh_ignores_older_success_after_newer_error() {
+        let mut library = Library::default();
+        library.load_catalog(Ok(refresh_catalog("DP-2", "existing warning")));
+        let old = library.begin_catalog_refresh();
+        let new = library.begin_catalog_refresh();
+        library.finish_catalog_refresh(&new, Err("current failure".to_owned()));
+        library.finish_catalog_refresh(&old, Ok(refresh_catalog("DP-1", "stale warning")));
+        assert_eq!(library.error.as_deref(), Some("current failure"));
+        assert_eq!(library.output, Some(OutputId::new("DP-2").unwrap()));
+        assert_eq!(library.catalog_warnings, ["existing warning"]);
     }
 
     #[test]
