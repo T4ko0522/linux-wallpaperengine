@@ -1,6 +1,8 @@
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
+#include "WallpaperEngine/Scripting/Property.h"
 #include "WallpaperEngine/Scripting/ScriptEngine.h"
 
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -21,6 +23,55 @@ void evaluate (JSContext* context, const char* source, int type) {
     }
 }
 
+void checkAccessorAtoms () {
+    auto* runtime = JS_NewRuntime ();
+    auto* context = JS_NewContext (runtime);
+    ScopeGuard release ([&] {
+	JS_FreeContext (context);
+	JS_FreeRuntime (runtime);
+    });
+    JSMemoryUsage before {};
+    JS_ComputeMemoryUsage (runtime, &before);
+    for (unsigned i = 0; i < 64; ++i) {
+	for (const bool extensible : { true, false }) {
+	    char name[64];
+	    std::snprintf (name, sizeof (name), "__scene_accessor_%u_%d", i, extensible);
+	    const auto object = JS_NewObject (context);
+	    ScopeGuard releaseObject ([&] { JS_FreeValue (context, object); });
+	    if (!extensible) {
+		JS_PreventExtensions (context, object);
+	    }
+	    const auto getter = JS_NewCFunction (
+		context, [] (JSContext* ctx, JSValueConst, int, JSValueConst*) { return JS_NewInt32 (ctx, 7); }, "get",
+		0
+	    );
+	    const auto result = WallpaperEngine::Scripting::definePropertyGetSet (
+		context, object, name, getter, JS_UNDEFINED, JS_PROP_ENUMERABLE | JS_PROP_THROW
+	    );
+	    if (extensible) {
+		const auto value = JS_GetPropertyStr (context, object, name);
+		int32_t number = 0;
+		JS_ToInt32 (context, &number, value);
+		JS_FreeValue (context, value);
+		if (result < 0 || number != 7) {
+		    throw std::runtime_error ("SceneScript accessor registration failed");
+		}
+	    } else {
+		if (result >= 0) {
+		    throw std::runtime_error ("Accessor registration on a non-extensible object must fail");
+		}
+		JS_FreeValue (context, JS_GetException (context));
+	    }
+	}
+    }
+    JS_RunGC (runtime);
+    JSMemoryUsage after {};
+    JS_ComputeMemoryUsage (runtime, &after);
+    if (after.atom_count > before.atom_count) {
+	throw std::runtime_error ("SceneScript accessor registration retains atom references");
+    }
+}
+
 int64_t heapSize (JSRuntime* runtime) {
     JS_RunGC (runtime);
     JSMemoryUsage usage {};
@@ -30,7 +81,28 @@ int64_t heapSize (JSRuntime* runtime) {
 }
 
 void checkScriptModules (ScriptEngine& engine) {
+    checkAccessorAtoms ();
+    JS_SetDumpFlags (engine.getRuntime (), JS_DUMP_LEAKS | JS_DUMP_ATOM_LEAKS);
     auto* context = engine.getContext ();
+    evaluate (
+	context, R"JS(
+        for (const [object, names] of [
+            [engine, ['frametime', 'runtime', 'timeOfDay', 'canvasSize']],
+            [input, ['cursorWorldPosition', 'cursorScreenPosition', 'cursorLeftDown']],
+            [thisScene, ['bloom', 'bloomstrength', 'bloomthreshold', 'clearenabled', 'clearcolor',
+                'ambientcolor', 'skylightcolor', 'fov', 'nearz', 'farz', 'camerafade', 'camerashake',
+                'camerashakespeed', 'camerashakeamplitude', 'camerashakeroughness', 'cameraparallax',
+                'cameraparallaxamount', 'cameraparallaxdelay', 'cameraparallaxmouseinfluence']]
+        ]) {
+            for (const name of names) {
+                const descriptor = Object.getOwnPropertyDescriptor(object, name);
+                if (typeof descriptor.get !== 'function' || descriptor.get.call(object) === undefined)
+                    throw Error('SceneScript accessor is unavailable: ' + name);
+            }
+        }
+    )JS",
+	JS_EVAL_TYPE_GLOBAL
+    );
     evaluate (
 	context, R"JS(
         import { rgb2hsv, hsv2rgb, normalizeColor, expandColor } from 'WEColor';
