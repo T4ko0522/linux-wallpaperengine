@@ -182,6 +182,80 @@ ConvertedShader convertWorkshopEffect (const char* name, const char* vertexSourc
     );
 }
 
+void sharedHeaderCanUseLaterUniform () {
+    using namespace WallpaperEngine::Render::Shaders;
+    auto files = std::make_unique<WallpaperEngine::FileSystem::Container> ();
+    files->getVFS ().add ("shaders/blur.h", "vec4 blur() { return texSample2D(g_Texture0, vec2(0.5)); }");
+    const WallpaperEngine::Assets::AssetLocator assets (std::move (files));
+    const ShaderUnit vertex (
+	GLSLContext::UnitType_Vertex, "blur", "void main() { gl_Position = vec4(0.0); }\n", assets, {}, {}, {}, {}, {}
+    );
+    const ShaderUnit fragment (
+	GLSLContext::UnitType_Fragment, "blur", R"glsl(
+#include "blur.h"
+#define BLUR_SOURCE g_Texture1
+uniform sampler2D BLUR_SOURCE;
+uniform sampler2D g_Texture0;
+#if FIRST
+void main() { gl_FragColor = blur() + texSample2D(g_Texture1, vec2(0.5)); }
+#else
+void main() { gl_FragColor = blur().bgra; }
+#endif
+)glsl",
+	assets, {}, {}, {}, {}, {}
+    );
+    for (int first : { 0, 1 }) {
+	const ComboMap combos { { "FIRST", first } };
+	const auto converted = convertShader (
+	    vertex.prepareSource (fragment, combos, {}), fragment.prepareSource (vertex, combos, {}), true
+	);
+	connection (converted, "uniform", "g_Texture0");
+    }
+}
+
+void conditionalShaderIncludes () {
+    using namespace WallpaperEngine::Render::Shaders;
+    auto files = std::make_unique<WallpaperEngine::FileSystem::Container> ();
+    files->getVFS ().add ("shaders/shared.h", "#define SAMPLE_DEPTH texSample2D");
+    files->getVFS ().add ("shaders/blend.h", R"glsl(
+vec4 blend() { return SAMPLE_DEPTH(SOFTBLEND_DEPTH_SAMPLER, vec2(0.5)); }
+)glsl");
+    const WallpaperEngine::Assets::AssetLocator assets (std::move (files));
+    const ShaderUnit vertex (
+	GLSLContext::UnitType_Vertex, "particle", "void main() { gl_Position = vec4(0.0); }\n", assets, {}, {}, {}, {},
+	{}
+    );
+    const ShaderUnit fragment (
+	GLSLContext::UnitType_Fragment, "particle", R"glsl(
+#include "shared.h"
+#if SOFTBLENDING
+#define SOFTBLEND_DEPTH_SAMPLER g_Texture2
+uniform sampler2D g_Texture2;
+#include "blend.h"
+#undef SOFTBLEND_DEPTH_SAMPLER
+#endif
+uniform float opacity;
+void main() {
+#if SOFTBLENDING
+    gl_FragColor = blend() * opacity;
+#else
+    gl_FragColor = vec4(1.0);
+#endif
+}
+)glsl",
+	assets, {}, {}, {}, {}, {}
+    );
+    for (int enabled : { 0, 1 }) {
+	const ComboMap combos { { "SOFTBLENDING", enabled } };
+	const auto converted = convertShader (
+	    vertex.prepareSource (fragment, combos, {}), fragment.prepareSource (vertex, combos, {}), true
+	);
+	if (enabled) {
+	    connection (converted, "uniform", "g_Texture2");
+	}
+    }
+}
+
 void workshopGeometricTransformCanWriteLocalCoordinates () {
     const auto converted = convertWorkshopEffect (
 	"workshop/3157623591/effects/geometric_transform", R"glsl(
@@ -496,6 +570,8 @@ int main (int argc, char** argv) try {
     parallelRoundtrip ();
     simpleAudioBarsChannelMasks ();
     simpleAudioBarsLegacyCoordinates ();
+    conditionalShaderIncludes ();
+    sharedHeaderCanUseLaterUniform ();
     workshopGeometricTransformCanWriteLocalCoordinates ();
     workshopEffectsUseTheAuthoredCoordinateComponents ();
     workshopLensPreservesItsRatio ();

@@ -9,7 +9,6 @@
 #include <iterator>
 #include <regex>
 #include <set>
-#include <stack>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -406,194 +405,94 @@ void ShaderUnit::preprocessVariables (const PreprocessInputs& inputs) {
     }
 }
 
+namespace {
+// Leave macro-dependent declarations, arrays and lines containing other statements in place.
+bool isTextureSamplerDeclaration (std::string_view line) {
+    constexpr std::string_view prefix = "uniform sampler2D g_Texture";
+    if (!line.starts_with (prefix)) {
+	return false;
+    }
+    line.remove_prefix (prefix.size ());
+    const auto digits = line.find_first_not_of ("0123456789");
+    if (digits == 0 || digits == std::string_view::npos || line[digits] != ';') {
+	return false;
+    }
+    line.remove_prefix (digits + 1);
+    const auto extra = line.find_first_not_of (" \t\r");
+    return extra == std::string_view::npos || line.substr (extra).starts_with ("//");
+}
+
+// common_blur.h samples g_Texture0 before blur_k3.frag declares it. Move global
+// sampler declarations ahead of shared headers without reordering the headers.
+void placeGlobalSamplers (std::string& source) {
+    size_t depth = 0;
+    size_t firstInclude = std::string::npos;
+    std::string samplers;
+    std::string body;
+    size_t copied = 0;
+    size_t start = 0;
+    while (start < source.size ()) {
+	const size_t end = source.find ('\n', start);
+	if (end == std::string::npos) {
+	    break;
+	}
+	auto line = std::string_view (source).substr (start, end - start);
+	line.remove_prefix (std::min (line.find_first_not_of (" \t"), line.size ()));
+	if (line.starts_with ("#if")) {
+	    ++depth;
+	} else if (line.starts_with ("#endif") && depth) {
+	    --depth;
+	} else if (depth == 0 && line.starts_with ("#include")) {
+	    firstInclude = std::min (firstInclude, start);
+	} else if (depth == 0 && firstInclude != std::string::npos && isTextureSamplerDeclaration (line)) {
+	    body.append (source, copied, start - copied);
+	    samplers.append (source, start, end + 1 - start);
+	    copied = end + 1;
+	}
+	start = end + 1;
+    }
+    if (!samplers.empty ()) {
+	body.append (source, copied);
+	body.insert (firstInclude, samplers);
+	source = std::move (body);
+    }
+}
+}
+
 void ShaderUnit::preprocessIncludes (const AssetLocator& assetLocator) {
-    std::string includes;
+    placeGlobalSamplers (m_preprocessed);
+    // Expand at the directive so the header sees the same conditionals and macros as its caller.
     size_t expansions = 0;
-    const auto countExpansion = [&] {
-	if (++expansions > MaxIncludeExpansions) {
-	    sLog.exception ("Exceeded shader include expansion limit (", MaxIncludeExpansions, "): ", this->m_file);
-	}
-    };
-
-    size_t start = 0, end = 0;
-    // prepare the include content
-    while ((start = this->m_preprocessed.find ("#include", end)) != std::string::npos) {
-	countExpansion ();
-	// TODO: CHECK FOR ERRORS HERE, MALFORMED INCLUDES WILL NOT BE PROPERLY HANDLED
-	const size_t quoteStart = this->m_preprocessed.find_first_of ('"', start) + 1;
-	const size_t quoteEnd = this->m_preprocessed.find_first_of ('"', quoteStart);
-	const std::string filename = this->m_preprocessed.substr (quoteStart, quoteEnd - quoteStart);
-
-	// some includes might not be present
-	// and that should not be treated as an error mainly because these could come from
-	// commented out content
-	std::string content;
-
-	try {
-	    content += "// begin of include from file ";
-	    content += filename;
-	    content += "\n";
-	    content += assetLocator.includeShader (filename);
-	    content += "\n// end of included from file ";
-	    content += filename;
-	    content += "\n";
-	} catch (AssetLoadException&) {
-	    content += "// tried including file ";
-	    content += filename;
-	    content += " but was not found\n";
-	}
-
-	// replace the first two letters with a comment so the filelength doesn't change
-	this->m_preprocessed = this->m_preprocessed.replace (start, 2, "//");
-
-	checkShaderSourceSize (this->m_preprocessed.size () + includes.size () + content.size () + 1, this->m_file);
-	includes += content;
-
-	// go to the end of the line
-	end = start;
-    }
-
-    // Expand nested includes in place using the same budget as the top-level includes.
-    end = 0;
-    while ((start = includes.find ("#include", end)) != std::string::npos) {
-	countExpansion ();
-	const size_t lineEnd = std::min (includes.find_first_of ('\n', start), includes.size ());
-	// TODO: CHECK FOR ERRORS HERE, MALFORMED INCLUDES WILL NOT BE PROPERLY HANDLED
-	const size_t quoteStart = includes.find_first_of ('"', start) + 1;
-	const size_t quoteEnd = includes.find_first_of ('"', quoteStart);
-	const std::string filename = includes.substr (quoteStart, quoteEnd - quoteStart);
-
-	// some includes might not be present
-	// and that should not be treated as an error mainly because these could come from
-	// commented out content
-	std::string content;
-
-	try {
-	    content = "// begin of include from file ";
-	    content += filename;
-	    content += "\n";
-	    content += assetLocator.includeShader (filename);
-	    content += "\n// end of included from file ";
-	    content += filename;
-	    content += "\n";
-	} catch (AssetLoadException&) {
-	    content = "// tried including file ";
-	    content += filename;
-	    content += " but was not found\n";
-	}
-
-	// file contents ready, replace things
-	const size_t replaced = lineEnd - start;
-	checkShaderSourceSize (
-	    this->m_preprocessed.size () + includes.size () - replaced + content.size () + 1, this->m_file
-	);
-	includes.replace (start, replaced, content);
-
-	// go back to the beginning of the line to properly continue detecting things
-	end = start;
-    }
-
-    // search for the main function and add the includes before that for now
-    end = 0;
-    bool includesAdded = false;
-
-    // finally, try to place the include contents before the main function
-    while ((start = this->m_preprocessed.find (" main", end)) != std::string::npos) {
-	char value = this->m_preprocessed.at (start + 5);
-
-	end = start + 5;
-
-	if (value != ' ' && value != '(') {
+    size_t start = 0;
+    while ((start = m_preprocessed.find ("#include", start)) != std::string::npos) {
+	const size_t lineStart = m_preprocessed.rfind ('\n', start) + 1;
+	const size_t lineEnd = std::min (m_preprocessed.find ('\n', start), m_preprocessed.size ());
+	if (m_preprocessed.find_first_not_of (" \t", lineStart) != start) {
+	    start = lineEnd;
 	    continue;
 	}
-
-	// main located, search for uniforms and find the latest one available
-	size_t lastAttribute = this->m_preprocessed.rfind ("attribute", start);
-	size_t lastVarying = this->m_preprocessed.rfind ("varying", start);
-	size_t lastUniform = this->m_preprocessed.rfind ("uniform", start);
-	size_t latest = lastAttribute;
-
-	if (latest == std::string::npos) {
-	    latest = lastVarying;
-	} else if (latest < lastVarying && lastVarying != std::string::npos) {
-	    latest = lastVarying;
+	if (++expansions > MaxIncludeExpansions) {
+	    sLog.exception ("Exceeded shader include expansion limit (", MaxIncludeExpansions, "): ", m_file);
 	}
 
-	if (latest == std::string::npos) {
-	    latest = lastUniform;
-	} else if (latest < lastUniform && lastUniform != std::string::npos) {
-	    latest = lastUniform;
+	const auto open = m_preprocessed.find ('"', start);
+	const auto close = m_preprocessed.find ('"', open + 1);
+	if (open >= lineEnd || close >= lineEnd) {
+	    sLog.exception ("Malformed shader include in ", m_file);
+	}
+	const auto filename = m_preprocessed.substr (open + 1, close - open - 1);
+	std::string content;
+	try {
+	    content = "// begin of include from file " + filename + "\n" + assetLocator.includeShader (filename)
+		+ "\n// end of included from file " + filename + "\n";
+	} catch (AssetLoadException&) {
+	    content = "// tried including file " + filename + " but was not found\n";
 	}
 
-	if (latest < start) {
-	    // find the end of the current line
-	    latest = this->m_preprocessed.find ('\n', latest);
-	} else {
-	    // find the end of the previous line
-	    latest = this->m_preprocessed.rfind ('\n', start);
-	}
-
-	// update the function start to point to the end of the previous line
-	// as this will be used to determine the position of the includes
-	start = this->m_preprocessed.rfind ('\n', start);
-
-	// keeps track of the start and end of ifdefs to look for the right
-	// place to put the includes in
-	std::stack<size_t> ifdefStack;
-
-	// start looking for #if and #endif results and add to the stack so we find the start of the current chain of
-	// ifdefs and use that as point
-
-	// for this we'll use regex
-	const std::regex ifdef (R"((#if|#endif))");
-	std::smatch match;
-	size_t current = 0;
-
-	while (
-	    std::regex_search (this->m_preprocessed.cbegin () + current, this->m_preprocessed.cend (), match, ifdef)) {
-	    current += match.position ();
-
-	    // if it's opening an #ifdef keep track of the start of the block
-	    // and that's it
-	    if (this->m_preprocessed.substr (current, 3) == "#if") {
-		// go to the next character so the regex doesn't match with the same thing again
-		ifdefStack.push (current++);
-		continue;
-	    }
-
-	    // go to the next character so the regex doesn't match with the same thing again
-	    current++;
-
-	    // most likely a syntax error, but we'll ignore it for now...
-	    if (ifdefStack.empty ()) {
-		continue;
-	    }
-
-	    size_t stackStart = ifdefStack.top ();
-	    ifdefStack.pop ();
-
-	    if (latest > stackStart && latest <= current) {
-		// The insertion point is inside a conditional block.
-		// Move to BEFORE the #if so includes are available to all branches
-		// (e.g. genericropeparticle.vert has #if GS_ENABLED wrapping two main() functions).
-		size_t beforeIfdef = this->m_preprocessed.rfind ('\n', stackStart);
-		latest = (beforeIfdef != std::string::npos) ? beforeIfdef : 0;
-	    }
-	}
-
-	// no more matches, get the one that happens the earliest
-	// TODO: IS THIS GOOD ENOUGH? MAYBE WE SHOULD BE GETTING THE FIRST #IF BLOCK INSTEAD?
-	latest = std::min (latest, start);
-
-	// finally insert it there
-	checkShaderSourceSize (this->m_preprocessed.size () + includes.size () + 1, this->m_file);
-	this->m_preprocessed.insert (latest + 1, includes + '\n');
-	includesAdded = true;
-	break;
-    }
-
-    if (!includesAdded) {
-	sLog.exception ("Could not find where to place includes for shader unit ", this->m_file);
+	const size_t replaced = lineEnd - start;
+	checkShaderSourceSize (m_preprocessed.size () - replaced + content.size (), m_file);
+	m_preprocessed.replace (start, replaced, content);
+	// Resume at the replacement to expand nested directives under the same limit.
     }
 }
 
