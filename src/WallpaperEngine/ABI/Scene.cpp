@@ -87,6 +87,12 @@ void enablePassLog () {
 void dimensions (uint32_t width, uint32_t height) {
     require (width > 0 && height > 0 && width <= INT32_MAX && height <= INT32_MAX, "invalid dimensions");
 }
+void validateRenderSettings (const lwe_scene_options& options) {
+    require (
+	options.disable_particles <= 1 && options.disable_mouse_trails <= 1 && options.disable_parallax <= 1,
+	"invalid render settings"
+    );
+}
 void clockValues (float time, int64_t unixTimeMs) {
     require (
 	std::isfinite (time) && time >= 0 && unixTimeMs >= -8640000000000000LL && unixTimeMs <= 8640000000000000LL,
@@ -286,6 +292,7 @@ struct lwe_scene {
 	    }
 	    settings.failOnObjectSetupError = true;
 	    settings.disableParticles = options.disable_particles != 0;
+	    settings.disableMouseTrails = options.disable_mouse_trails != 0;
 	    settings.disableParallax = options.disable_parallax != 0;
 	    static constexpr std::array decoders { "auto", "nvdec-copy", "no" };
 	    settings.hwdec = decoders.at (options.hardware_decoder);
@@ -405,7 +412,7 @@ extern "C" lwe_status lwe_scene_create (const lwe_scene_options* options, lwe_sc
 	dimensions (options->width, options->height);
 	require (options->get_proc_address, "GL procedure resolver is required");
 	require (options->audio_enabled <= 1 && options->volume <= 128, "invalid audio settings");
-	require (options->disable_particles <= 1 && options->disable_parallax <= 1, "invalid render settings");
+	validateRenderSettings (*options);
 	(void)debugSettings (options->debug);
 	require (options->hardware_decoder <= LWE_HWDEC_NO, "invalid hardware decoder");
 	require (options->scaling <= LWE_SCALING_FILL && options->clamp <= LWE_CLAMP_BORDER, "invalid presentation");
@@ -1491,7 +1498,7 @@ static lwe_status attachScene (
 	    std::isfinite (o.initial_daytime) && o.initial_daytime >= 0 && o.initial_daytime <= 1, "invalid daytime"
 	);
 	require (o.get_proc_address && o.audio_enabled <= 1 && o.volume <= 128, "invalid scene configuration");
-	require (o.disable_particles <= 1 && o.disable_parallax <= 1, "invalid render settings");
+	validateRenderSettings (o);
 	const auto debug = debugSettings (o.debug);
 	const auto& planned = (*plan)->settings.debug;
 	require (

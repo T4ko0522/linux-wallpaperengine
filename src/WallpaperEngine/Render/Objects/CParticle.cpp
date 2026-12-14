@@ -127,6 +127,17 @@ CParticle::CParticle (
     ScriptableObject (scene, particle), m_particle (particle), m_parent (parent), m_prefix (std::move (prefix)),
     m_parentParticleStart (parentParticleStart) {
     this->registerProperty ("parallaxDepth", *particle.parallaxDepth);
+    const auto& settings = scene.getContext ().getSettings ();
+    const bool mouseTrail = settings.disableMouseTrails
+	&& std::ranges::any_of (particle.controlPoints, [] (const ParticleControlPoint& point) {
+				return point.id >= 0 && point.id < 8 && (point.lockToPointer || (point.flags & 1) != 0);
+			    });
+    m_disabledBySettings = settings.disableParticles || mouseTrail;
+    if (settings.disableParticles) {
+	sLog.debug ("Ignoring particle system (disabled in settings): ", particle.name);
+    } else if (mouseTrail) {
+	sLog.debug ("Ignoring mouse trail particle system (disabled in settings): ", particle.name);
+    }
 
     // Initialize random number generator with time-based seed
     std::random_device rd;
@@ -264,7 +275,7 @@ void CParticle::setup () {
 }
 
 void CParticle::render () {
-    if (!m_initialized) {
+    if (!m_initialized || m_disabledBySettings) {
 	return;
     }
     const auto* evaluated = m_parent ? nullptr : getScene ().evaluatedObject (m_particle);

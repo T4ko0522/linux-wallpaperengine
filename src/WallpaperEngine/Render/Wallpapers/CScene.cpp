@@ -404,7 +404,7 @@ std::unique_ptr<Render::CObject> CScene::dispatchObjectType (const Object& objec
     } else if (object.is<Particle> ()) {
 	const auto& particleData = *object.as<Particle> ();
 
-	if (this->getContext ().getSettings ().disableParticles) {
+	if (this->getContext ().getSettings ().disableParticles && !m_programs) {
 	    sLog.debug ("Ignoring particle system (disabled in settings): ", particleData.name);
 	    return nullptr;
 	}

@@ -50,6 +50,11 @@ int main (void) {
     lwe_scene_error (error, sizeof (error));
     assert (strstr (error, "render settings") != NULL);
     options.disable_particles = 0;
+    options.disable_mouse_trails = 2;
+    assert (lwe_scene_create (&options, &scene) == LWE_INVALID_ARGUMENT);
+    lwe_scene_error (error, sizeof (error));
+    assert (strstr (error, "render settings") != NULL);
+    options.disable_mouse_trails = 0;
     options.disable_parallax = 2;
     assert (lwe_scene_create (&options, &scene) == LWE_INVALID_ARGUMENT);
     lwe_scene_error (error, sizeof (error));

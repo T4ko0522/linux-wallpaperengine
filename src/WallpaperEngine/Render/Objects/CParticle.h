@@ -306,5 +306,6 @@ private:
     std::mt19937 m_rng;
 
     bool m_initialized { false };
+    bool m_disabledBySettings { false };
 };
 } // namespace WallpaperEngine::Render::Objects

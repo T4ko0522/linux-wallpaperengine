@@ -116,6 +116,7 @@ pub struct PlaybackOptions {
     pub mouse_enabled: bool,
     pub parallax_enabled: bool,
     pub particles_enabled: bool,
+    pub mouse_trails_enabled: bool,
     pub dump_structure: bool,
     pub render_debug: Vec<RenderDebug>,
     pub properties: BTreeMap<String, String>,
@@ -137,6 +138,7 @@ impl Default for PlaybackOptions {
             mouse_enabled: true,
             parallax_enabled: true,
             particles_enabled: true,
+            mouse_trails_enabled: true,
             dump_structure: false,
             render_debug: vec![],
             properties: BTreeMap::new(),
@@ -328,6 +330,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
                 | "--noautomute"
                 | "--no-audio-processing"
                 | "--disable-particles"
+                | "--disable-mouse-trails"
                 | "--disable-mouse"
                 | "--disable-parallax"
                 | "-l"
@@ -519,6 +522,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
             "--noautomute" => cli.playback.automute = false,
             "--no-audio-processing" => cli.playback.audio_processing = false,
             "--disable-particles" => cli.playback.particles_enabled = false,
+            "--disable-mouse-trails" => cli.playback.mouse_trails_enabled = false,
             "--disable-mouse" => cli.playback.mouse_enabled = false,
             "--disable-parallax" => cli.playback.parallax_enabled = false,
             "-z" | "--dump-structure" => cli.playback.dump_structure = true,
@@ -957,6 +961,7 @@ fn playback_wallpaper(
         mouse_enabled: b.mouse_enabled,
         parallax_enabled: b.parallax_enabled,
         particles_enabled: b.particles_enabled,
+        mouse_trails_enabled: b.mouse_trails_enabled,
         dump_structure: b.dump_structure,
         render_debug: b
             .render_debug

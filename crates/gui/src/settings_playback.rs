@@ -333,6 +333,15 @@ impl PlaybackControls {
                 )),
             PlaybackSection::Input => settings
                 .child(toggle(
+                    "Mouse trails",
+                    playback.mouse_trails_enabled,
+                    true,
+                    cx,
+                    |draft, checked| {
+                        draft.playback.mouse_trails_enabled = checked;
+                    },
+                ))
+                .child(toggle(
                     "Mouse input",
                     playback.mouse_enabled,
                     true,
