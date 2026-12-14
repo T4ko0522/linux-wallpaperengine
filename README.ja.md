@@ -34,6 +34,8 @@ Wallpaper Engine の Scene・Video・Web 壁紙を Linux で再生します。�
 | Scene 壁紙 | Almamu | 本プロジェクト |
 | --- | --- | --- |
 | [庭院中的少女](https://steamcommunity.com/sharedfiles/filedetails/?id=3583954054)<br>白と灰色の矩形に隠れていた庭と人物が見えます。 | [![庭院中的少女 (Almamu)](docs/benchmarks/garden-almamu.png)](docs/benchmarks/garden-almamu.png) | [![庭院中的少女 (T4ko)](docs/benchmarks/garden-t4ko.png)](docs/benchmarks/garden-t4ko.png) |
+| [Stargazing Arona](https://steamcommunity.com/sharedfiles/filedetails/?id=2901582518)<br>Almamu でずれている顔のパーツ、髪、輪の位置がそろいます。画面中央付近には白い四角が残ります。 | [![Stargazing Arona (Almamu)](docs/benchmarks/arona-almamu.png)](docs/benchmarks/arona-almamu.png) | [![Stargazing Arona (T4ko)](docs/benchmarks/arona-t4ko.png)](docs/benchmarks/arona-t4ko.png) |
+| [星浴](https://steamcommunity.com/sharedfiles/filedetails/?id=2932157836)<br>人物を囲む光の筋が Almamu では黒く、本プロジェクトでは水色に光ります。 | [![星浴 (Almamu)](docs/benchmarks/hoshi-yoku-almamu.png)](docs/benchmarks/hoshi-yoku-almamu.png) | [![星浴 (T4ko)](docs/benchmarks/hoshi-yoku-t4ko.png)](docs/benchmarks/hoshi-yoku-t4ko.png) |
 | [若葉睦](https://steamcommunity.com/sharedfiles/filedetails/?id=3558034522)<br>フォーク元では欠けていた目が描画されます。 | [![若葉睦 (Almamu)](docs/benchmarks/mutsumi-almamu.png)](docs/benchmarks/mutsumi-almamu.png) | [![若葉睦 (T4ko)](docs/benchmarks/mutsumi-t4ko.png)](docs/benchmarks/mutsumi-t4ko.png) |
 | [Robin – Flower field](https://steamcommunity.com/sharedfiles/filedetails/?id=3417957645)<br>上端と右端の帯がなくなり、画面全体に絵が広がります。 | [![Robin – Flower field (Almamu)](docs/benchmarks/robin-almamu.png)](docs/benchmarks/robin-almamu.png) | [![Robin – Flower field (T4ko)](docs/benchmarks/robin-t4ko.png)](docs/benchmarks/robin-t4ko.png) |
 
@@ -49,7 +51,7 @@ Wallpaper Engine の Scene・Video・Web 壁紙を Linux で再生します。�
 | [アークナイツ](https://steamcommunity.com/sharedfiles/filedetails/?id=3720432458) | 29.6 → 29.6 | 1,070 → 831 | 773 → 514 |
 | [Lemon Giri](https://steamcommunity.com/sharedfiles/filedetails/?id=3549235003) | 29.8 → 30.0 | 1,102 → 923 | 751 → 507 |
 
-Lonely Cat では本プロジェクトの RSS が 73% 少ないものの、再生は 3.2 FPS にとどまります。計測した 17 件から、本プロジェクトで再生が停滞した 4K・120 FPS 動画を除き、差が大きい例を選びました。
+Lonely Cat では本プロジェクトの RSS が 73% 少ないものの、再生は 3.2 FPS にとどまります。性能表には、別途計測した green グループの 17 件から、本プロジェクトで再生が停滞した 4K・120 FPS 動画を除き、差が大きい例を掲載しました。
 
 [計測データ](docs/benchmarks/green.csv) は Core i7-14700F、headless Sway、Mesa llvmpipe、1280 × 720、ハードウェアデコード無効で取得しました。実行順を入れ替え、毎回 3 秒の準備後に 5 秒間計測した 2 回の平均です。FPS は Wayland へのバッファ送信数から算出し、CPU と RSS は描画プロセス単体を対象としました。CPU 100% は論理コア 1 個分です。
 

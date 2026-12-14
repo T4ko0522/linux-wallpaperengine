@@ -34,6 +34,8 @@ Not all wallpapers are guaranteed to behave identically to Wallpaper Engine on W
 | Scene | Almamu | This fork |
 | --- | --- | --- |
 | [Girl in the courtyard](https://steamcommunity.com/sharedfiles/filedetails/?id=3583954054)<br>The garden and the girl replace the white and gray blocks. | [![Girl in the courtyard (Almamu)](docs/benchmarks/garden-almamu.png)](docs/benchmarks/garden-almamu.png) | [![Girl in the courtyard (T4ko)](docs/benchmarks/garden-t4ko.png)](docs/benchmarks/garden-t4ko.png) |
+| [Stargazing Arona](https://steamcommunity.com/sharedfiles/filedetails/?id=2901582518)<br>Upstream, parts of the face, hair and halo float apart. This fork aligns them, but a white square remains near the center. | [![Stargazing Arona (Almamu)](docs/benchmarks/arona-almamu.png)](docs/benchmarks/arona-almamu.png) | [![Stargazing Arona (T4ko)](docs/benchmarks/arona-t4ko.png)](docs/benchmarks/arona-t4ko.png) |
+| [Hoshi-yoku](https://steamcommunity.com/sharedfiles/filedetails/?id=2932157836)<br>The streaks around the character appear black upstream and glow blue in this fork. | [![Hoshi-yoku (Almamu)](docs/benchmarks/hoshi-yoku-almamu.png)](docs/benchmarks/hoshi-yoku-almamu.png) | [![Hoshi-yoku (T4ko)](docs/benchmarks/hoshi-yoku-t4ko.png)](docs/benchmarks/hoshi-yoku-t4ko.png) |
 | [Wakaba Mutsumi](https://steamcommunity.com/sharedfiles/filedetails/?id=3558034522)<br>This fork draws the eye that is missing in the upstream capture. | [![Wakaba Mutsumi (Almamu)](docs/benchmarks/mutsumi-almamu.png)](docs/benchmarks/mutsumi-almamu.png) | [![Wakaba Mutsumi (T4ko)](docs/benchmarks/mutsumi-t4ko.png)](docs/benchmarks/mutsumi-t4ko.png) |
 | [Robin – Flower field](https://steamcommunity.com/sharedfiles/filedetails/?id=3417957645)<br>The image reaches the top and right edges. | [![Robin – Flower field (Almamu)](docs/benchmarks/robin-almamu.png)](docs/benchmarks/robin-almamu.png) | [![Robin – Flower field (T4ko)](docs/benchmarks/robin-t4ko.png)](docs/benchmarks/robin-t4ko.png) |
 
@@ -49,7 +51,7 @@ Each cell shows **Almamu → this fork**. The benchmark used **default scaling �
 | [Arknights](https://steamcommunity.com/sharedfiles/filedetails/?id=3720432458) | 29.6 → 29.6 | 1,070 → 831 | 773 → 514 |
 | [Lemon Giri](https://steamcommunity.com/sharedfiles/filedetails/?id=3549235003) | 29.8 → 30.0 | 1,102 → 923 | 751 → 507 |
 
-On Lonely Cat, this fork used 73% less resident memory but still ran at only 3.2 FPS. These are selected examples from 17 wallpapers, excluding a 4K 120 FPS video that stalled in this fork.
+On Lonely Cat, this fork used 73% less resident memory but still ran at only 3.2 FPS. The performance table draws on a separate benchmark of 17 wallpapers in the green group, excluding a 4K 120 FPS video that stalled in this fork.
 
 [Measurements](docs/benchmarks/green.csv) used headless Sway and Mesa llvmpipe on a Core i7-14700F at 1280 × 720 with hardware decoding off. Each value averages two 5-second runs in opposite order after a 3-second warm-up. FPS counts buffers submitted to Wayland. CPU and RSS cover the renderer process, with 100% CPU equal to one logical core.
 
