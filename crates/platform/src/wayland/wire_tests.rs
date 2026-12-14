@@ -767,6 +767,7 @@ fn missing_or_finished_fullscreen_protocol_resumes_playback() {
 fn fullscreen_output_membership_changes_only_on_done() {
     let server = Server::new(4, true, true);
     let (_, mut queue, mut client) = Client::from_connection(server.conn.clone(), 60).unwrap();
+    queue.roundtrip(&mut client).unwrap();
     let name = client
         .enumerate()
         .into_iter()
@@ -778,14 +779,14 @@ fn fullscreen_output_membership_changes_only_on_done() {
         .unwrap();
     server.action.send(Action::ToplevelOutput(true)).unwrap();
     queue.roundtrip(&mut client).unwrap();
-    assert!(!client.fullscreen_pause_on_outputs(false, &[], &[name.clone()]));
+    assert!(!client.fullscreen_pause_on_outputs(false, &[], std::slice::from_ref(&name)));
     server.action.send(Action::ToplevelDone).unwrap();
     queue.roundtrip(&mut client).unwrap();
-    assert!(client.fullscreen_pause_on_outputs(false, &[], &[name.clone()]));
+    assert!(client.fullscreen_pause_on_outputs(false, &[], std::slice::from_ref(&name)));
     assert!(!client.fullscreen_pause_on_outputs(false, &[], &["other-output".into()]));
     server.action.send(Action::ToplevelOutput(false)).unwrap();
     queue.roundtrip(&mut client).unwrap();
-    assert!(client.fullscreen_pause_on_outputs(false, &[], &[name.clone()]));
+    assert!(client.fullscreen_pause_on_outputs(false, &[], std::slice::from_ref(&name)));
     server.action.send(Action::ToplevelDone).unwrap();
     queue.roundtrip(&mut client).unwrap();
     assert!(!client.fullscreen_pause_on_outputs(false, &[], &[name]));
