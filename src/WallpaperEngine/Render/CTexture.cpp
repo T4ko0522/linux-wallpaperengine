@@ -317,9 +317,21 @@ void CTexture::decrementUsageCount () const {
     }
 }
 
+void CTexture::releaseUnusedVideo (uint64_t frame) const {
+    if (m_player) {
+	m_player->releaseIfUnused (frame);
+    }
+}
+
 void CTexture::update () const {
-    if (this->m_player) {
+    const auto frame = getContext ().getFrame ().number;
+    if (this->m_player && m_updatedFrame != frame) {
+	GLboolean colorMask[4];
+	glGetBooleanv (GL_COLOR_WRITEMASK, colorMask);
+	ScopeGuard restoreMask ([&] { glColorMask (colorMask[0], colorMask[1], colorMask[2], colorMask[3]); });
+	glColorMask (GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 	this->m_player->render ();
+	m_updatedFrame = frame;
     }
 }
 

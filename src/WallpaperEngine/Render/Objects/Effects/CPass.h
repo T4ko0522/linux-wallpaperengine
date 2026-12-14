@@ -78,6 +78,8 @@ private:
 	std::shared_ptr<TextureChainEntry> next;
     };
 
+    std::shared_ptr<const TextureProvider> resolveOverrideTexture (std::shared_ptr<TextureChainEntry> chain) const;
+
     enum UniformType {
 	Float = 0,
 	Matrix3 = 1,
@@ -150,6 +152,9 @@ private:
     void setupShaderVariables ();
     void setupUniforms ();
     void setupTextureUniforms ();
+    void updateTextures ();
+    bool unusedBlendInput (int index) const;
+    bool m_knownRgbBlend = false;
     void setupAttributes ();
     void addAttribute (const std::string& name, GLint type, GLint elements, const GLuint* value);
     void addUniform (const ShaderVariable* value, const DynamicValue* setting);

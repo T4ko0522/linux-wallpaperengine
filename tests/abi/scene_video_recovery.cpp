@@ -21,6 +21,8 @@ class Media final : public WallpaperEngine::Media::MediaSource {
 };
 std::deque<mpv_event> events;
 mpv_event current {};
+int playerCreations = 0;
+int playerDestructions = 0;
 int fallbackRequests = 0;
 int renderCalls = 0;
 int renderResult = 0;
@@ -74,9 +76,12 @@ int clock_gettime (clockid_t clock, struct timespec* value) noexcept {
     return result;
 }
 
-mpv_handle* mpv_create () { return reinterpret_cast<mpv_handle*> (1); }
+mpv_handle* mpv_create () {
+    ++playerCreations;
+    return reinterpret_cast<mpv_handle*> (1);
+}
 int mpv_initialize (mpv_handle*) { return 0; }
-void mpv_terminate_destroy (mpv_handle*) { }
+void mpv_terminate_destroy (mpv_handle*) { ++playerDestructions; }
 int mpv_set_option_string (mpv_handle*, const char*, const char*) { return 0; }
 int mpv_set_property_string (mpv_handle*, const char*, const char*) { return 0; }
 int mpv_set_property (mpv_handle*, const char*, mpv_format, void*) { return 0; }
@@ -157,6 +162,31 @@ int main () {
 	const auto player = [&] {
 	    return GLPlayer (context, texture, std::make_unique<MemoryStreamProtocol> ("x", 1), Width, Height);
 	};
+	{
+	    reset ();
+	    playerCreations = playerDestructions = 0;
+	    auto video = player ();
+	    video.incrementUsageCount ();
+	    assert (playerCreations == 0);
+	    context.setFrame ({ .number = 10 });
+	    video.render ();
+	    assert (playerCreations == 1);
+	    video.releaseIfUnused (10);
+	    assert (playerDestructions == 0);
+	    video.releaseIfUnused (11);
+	    assert (playerDestructions == 1);
+	    pixel (texture, 255);
+	    context.setFrame ({ .number = 12 });
+	    frameFlags = 0;
+	    video.render ();
+	    assert (playerCreations == 2 && renderCalls == 1);
+	    pixel (texture, 255);
+	    frameFlags = MPV_RENDER_FRAME_INFO_PRESENT;
+	    video.render ();
+	    assert (renderCalls == 2);
+	    pixel (texture, 255);
+	    context.setFrame ({});
+	}
 	{
 	    reset ();
 	    auto video = player ();

@@ -14,7 +14,10 @@ RenderContext::RenderContext (
 
 RenderContext::~RenderContext () = default;
 
-void RenderContext::setFrame (const RenderFrame& frame) { this->m_frame = frame; }
+void RenderContext::setFrame (const RenderFrame& frame) {
+    m_textureCache->releaseUnusedVideos (m_frame.number);
+    this->m_frame = frame;
+}
 
 void RenderContext::setImportedTextures (
     std::map<std::string, Data::Assets::TextureUniquePtr> textures, const Assets::AssetLocator& locator

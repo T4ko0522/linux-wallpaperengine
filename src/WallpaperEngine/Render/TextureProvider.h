@@ -86,8 +86,7 @@ public:
     /**
      * Increments the usage count of the texture
      *
-     * Directly controls playback for video CTextures, only started when at least one thing is using it
-     * Initializes mpv if needed and starts playback
+     * Records ownership. Video decoding starts when an active pass updates the texture.
      */
     virtual void incrementUsageCount () const = 0;
     /**

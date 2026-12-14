@@ -46,13 +46,7 @@ GLPlayer::~GLPlayer () {
     glDeleteFramebuffers (1, &this->m_fbo);
 }
 
-void GLPlayer::incrementUsageCount () {
-    if (this->m_usageCount == 0) {
-	this->play ();
-    }
-
-    this->m_usageCount++;
-}
+void GLPlayer::incrementUsageCount () { this->m_usageCount++; }
 
 void GLPlayer::decrementUsageCount () {
     if (this->m_usageCount == 0) {
@@ -90,13 +84,20 @@ void GLPlayer::setVolume (double volume) {
     }
 }
 
-void GLPlayer::render () const {
-    // rendering should only happen if the texture is in use
+void GLPlayer::releaseIfUnused (uint64_t frame) {
+    if (m_handle && m_lastUsedFrame != frame) {
+	stop ();
+    }
+}
+
+void GLPlayer::render () {
     if (this->m_handle == nullptr) {
-	return;
+	this->play ();
+	m_resuming = m_hasCompletedFrame;
     }
 
     const auto frame = this->getContext ().getFrame ().number;
+    m_lastUsedFrame = frame;
     if (!this->m_firstSceneFrame) {
 	this->m_firstSceneFrame = frame;
     }
@@ -152,7 +153,7 @@ void GLPlayer::render () const {
     }
 
     // Keep the last completed texture while the decoder is being reinitialized.
-    if (this->m_softwareFallbackPending) {
+    if (this->m_softwareFallbackPending || m_resuming) {
 	if (this->m_softwareFallbackAwaitingReply) {
 	    return;
 	}
@@ -211,6 +212,8 @@ void GLPlayer::render () const {
 	sLog.exception ("Cannot render video texture");
     }
     this->m_softwareFallbackPending = false;
+    m_hasCompletedFrame = true;
+    m_resuming = false;
 }
 
 void GLPlayer::prepareGL () {

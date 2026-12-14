@@ -58,6 +58,14 @@ TextureCache::TextureCache (RenderContext& context) : Helpers::ContextAware (con
 
 TextureCache::~TextureCache () = default;
 
+void TextureCache::releaseUnusedVideos (uint64_t frame) const {
+    for (const auto& [name, texture] : m_textureCache) {
+	if (const auto* video = dynamic_cast<const CTexture*> (texture.get ())) {
+	    video->releaseUnusedVideo (frame);
+	}
+    }
+}
+
 void TextureCache::setImported (std::map<std::string, TextureUniquePtr> textures, const Assets::AssetLocator& locator) {
     m_importedLocator = locator;
     m_imported = std::move (textures);

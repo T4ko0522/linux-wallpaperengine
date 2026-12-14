@@ -637,27 +637,6 @@ void CScene::renderFrame (const glm::ivec4& viewport) {
 	m_camera->setLayerProjection (1.0f);
     }
 
-    // update main textures for images
-    for (const auto& cur : this->m_objectsByRenderOrder) {
-	if (!cur->is<Objects::CImage> ()) {
-	    continue;
-	}
-
-	const Objects::CImage* image = cur->as<Objects::CImage> ();
-
-#if !NDEBUG
-	const std::string message = "Updating texture " + image->getImage ().model->filename;
-
-	glPushDebugGroup (GL_DEBUG_SOURCE_APPLICATION, 0, -1, message.c_str ());
-#endif
-
-	image->getTexture ()->update ();
-
-#if !NDEBUG
-	glPopDebugGroup ();
-#endif
-    }
-
     // bind the vertex array
     glBindVertexArray (this->m_vaoBuffer);
     // use the scene's framebuffer by default
