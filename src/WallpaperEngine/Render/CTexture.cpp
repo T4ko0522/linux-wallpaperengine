@@ -2,9 +2,17 @@
 #include "WallpaperEngine/Data/Utils/ScopeGuard.h"
 #include "WallpaperEngine/Logging/Log.h"
 
+#include <array>
 #include <cstdlib>
 #include <lz4.h>
+#include <map>
+#include <optional>
+#include <stdexcept>
 #include <utility>
+extern "C" {
+#include <libavutil/mem.h>
+#include <libavutil/sha.h>
+}
 
 #define STB_IMAGE_IMPLEMENTATION
 #include "RenderContext.h"
@@ -16,6 +24,51 @@ using namespace WallpaperEngine::Render;
 using WallpaperEngine::Data::Utils::ScopeGuard;
 
 namespace {
+// Restrict sharing to the exact EGL context. All outputs of a WaylandHost use
+// this context, and independent hosts cannot accidentally reuse its GL names.
+void* currentEglContext (RenderContext& context) {
+    using Current = void* (*)();
+    const auto current = reinterpret_cast<Current> (context.getProcAddress ("eglGetCurrentContext"));
+    return current ? current () : nullptr;
+}
+using StorageKey = std::pair<void*, std::array<uint8_t, 32>>;
+StorageKey storageKey (void* context, const Texture& texture) {
+    const std::unique_ptr<AVSHA, decltype (&av_free)> digest (av_sha_alloc (), av_free);
+    if (!digest || av_sha_init (digest.get (), 256) != 0) {
+	throw std::runtime_error ("cannot initialize texture digest");
+    }
+    const auto number = [&] (uint32_t value) {
+	// Fixed-width values delimit images and mip levels independently of host ABI.
+	const uint8_t bytes[] = { uint8_t (value), uint8_t (value >> 8), uint8_t (value >> 16), uint8_t (value >> 24) };
+	av_sha_update (digest.get (), bytes, sizeof (bytes));
+    };
+    number (texture.format);
+    number (texture.flags);
+    number (texture.freeImageFormat);
+    number (texture.deferredImageDecode);
+    number (texture.imageCount);
+    number (texture.images.size ());
+    for (const auto& [index, mipmaps] : texture.images) {
+	number (index);
+	number (mipmaps.size ());
+	for (const auto& mip : mipmaps) {
+	    number (mip->width);
+	    number (mip->height);
+	    number (mip->decodedWidth);
+	    number (mip->decodedHeight);
+	    number (mip->uncompressedSize);
+	    if (mip->uncompressedSize < 0 || (mip->uncompressedSize && !mip->uncompressedData)) {
+		throw std::runtime_error ("invalid texture pixel data");
+	    }
+	    av_sha_update (
+		digest.get (), reinterpret_cast<const uint8_t*> (mip->uncompressedData.get ()), mip->uncompressedSize
+	    );
+	}
+    }
+    StorageKey key { context, {} };
+    av_sha_final (digest.get (), key.second.data ());
+    return key;
+}
 struct PixelUpload {
     GLint storage;
     GLenum channels = 0;
@@ -65,6 +118,11 @@ PixelUpload pixelUpload (const Texture& texture) {
 }
 }
 
+struct CTexture::SharedStorage {
+    std::vector<GLuint> textures;
+    ~SharedStorage () { glDeleteTextures (textures.size (), textures.data ()); }
+};
+
 CTexture::CTexture (RenderContext& context, TextureUniquePtr header, std::function<void (Texture&)> loadSpritesheet) :
     Helpers::ContextAware (context), m_header (std::move (header)), m_loadSpritesheet (std::move (loadSpritesheet)) {
     // ensure the header is parsed
@@ -99,6 +157,22 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header, std::functi
 	this->m_player->setUntimed ();
 	releaseTextures.cancel ();
 	return;
+    }
+
+    // Video render targets and mutable media thumbnails never enter this cache.
+    static thread_local std::map<StorageKey, std::weak_ptr<SharedStorage>> storage;
+    std::erase_if (storage, [] (const auto& entry) { return entry.second.expired (); });
+    std::optional<StorageKey> key;
+    if (auto* current = currentEglContext (context)) {
+	key = storageKey (current, *m_header);
+	if (auto found = storage.find (*key); found != storage.end ()) {
+	    if (auto shared = found->second.lock ()) {
+		m_sharedStorage = std::move (shared);
+		m_textureID = m_sharedStorage->textures;
+		releaseTextures.cancel ();
+		return;
+	    }
+	}
     }
 
     const auto upload = pixelUpload (*this->m_header);
@@ -184,14 +258,26 @@ CTexture::CTexture (RenderContext& context, TextureUniquePtr header, std::functi
 	    level++;
 	}
     }
-    releaseTextures.cancel ();
+    if (key) {
+	// Keep the original guard responsible until the allocation is published.
+	auto shared = std::make_shared<SharedStorage> ();
+	storage.insert_or_assign (*key, shared);
+	shared->textures = std::move (m_textureID);
+	m_sharedStorage = std::move (shared);
+	releaseTextures.cancel ();
+	m_textureID = m_sharedStorage->textures;
+    } else {
+	releaseTextures.cancel ();
+    }
 }
 
 CTexture::~CTexture () {
     // first release the player to prevent using null references
     this->m_player.reset ();
 
-    glDeleteTextures (this->m_textureID.size (), this->m_textureID.data ());
+    if (!m_sharedStorage) {
+	glDeleteTextures (this->m_textureID.size (), this->m_textureID.data ());
+    }
 }
 
 void CTexture::setupResolution () {

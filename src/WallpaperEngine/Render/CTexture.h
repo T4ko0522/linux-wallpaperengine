@@ -85,6 +85,9 @@ private:
     mutable std::function<void (Texture&)> m_loadSpritesheet;
     /** OpenGL's texture ID */
     std::vector<GLuint> m_textureID;
+    // Only immutable GPU storage is shared. Headers and context-dependent state stay local.
+    struct SharedStorage;
+    std::shared_ptr<SharedStorage> m_sharedStorage;
     /** Resolution vector of the texture */
     glm::vec4 m_resolution {};
     /** The video player in use */
