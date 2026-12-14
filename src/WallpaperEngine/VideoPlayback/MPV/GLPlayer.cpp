@@ -84,8 +84,8 @@ void GLPlayer::setVolume (double volume) {
     }
 }
 
-void GLPlayer::releaseIfUnused (uint64_t frame) {
-    if (m_handle && m_lastUsedFrame != frame) {
+void GLPlayer::releaseIfUnused (std::optional<uint64_t> frame) {
+    if (m_handle && (!frame || m_lastUsedFrame != frame)) {
 	stop ();
     }
 }

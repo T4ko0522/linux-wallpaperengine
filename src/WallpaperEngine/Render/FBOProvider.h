@@ -18,6 +18,7 @@ public:
 	glm::vec2 textureSize, bool deferred = false
     );
     std::shared_ptr<CFBO> alias (const std::string& newName, const std::string& original);
+    void releaseAllocations () const;
     void share (const std::string& name, std::shared_ptr<CFBO> framebuffer);
     [[nodiscard]] std::shared_ptr<CFBO> find (const std::string& name) const;
 

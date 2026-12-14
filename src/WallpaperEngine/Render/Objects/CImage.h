@@ -37,6 +37,7 @@ public:
     void prepareResources ();
     void setup () override;
     void render () override;
+    void releaseRenderTargets () const override;
 
     [[nodiscard]] const Image& getImage () const;
     [[nodiscard]] bool acceptsEvaluation () const { return m_initialized || (m_passPlan && !m_passPlan->renderable); }

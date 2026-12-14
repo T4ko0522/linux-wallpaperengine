@@ -37,7 +37,7 @@ public:
     void setVolume (double volume);
 
     void render ();
-    void releaseIfUnused (uint64_t frame);
+    void releaseIfUnused (std::optional<uint64_t> frame);
 
 private:
     void prepareGL ();

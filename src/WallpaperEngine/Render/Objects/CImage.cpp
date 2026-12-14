@@ -959,3 +959,12 @@ GLuint CImage::getPassSpacePosition () const { return this->m_passSpacePosition;
 GLuint CImage::getTexCoordCopy () const { return this->m_texcoordCopy; }
 
 GLuint CImage::getTexCoordPass () const { return this->m_texcoordPass; }
+
+void CImage::releaseRenderTargets () const {
+    CRenderable::releaseRenderTargets ();
+    for (const auto& group : m_passGroups) {
+	for (const auto& pass : group.passes) {
+	    pass->getFBOProvider ()->releaseAllocations ();
+	}
+    }
+}

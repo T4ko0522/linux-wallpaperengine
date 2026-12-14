@@ -631,6 +631,9 @@ impl OwnedScene {
         self.resize(proof, size.pixels.0 as u32, size.pixels.1 as u32)?;
         self.call(proof, |s| unsafe { s.render(0, false) })
     }
+    fn trim_render_targets(&mut self, proof: &RenderContext<'_>) -> Result<()> {
+        self.call(proof, |scene| unsafe { scene.trim_render_targets() })
+    }
     fn set_audio_paused(&mut self, proof: &RenderContext<'_>, paused: bool) -> Result<()> {
         let generation = self.generation;
         self.call(proof, |scene| unsafe {
@@ -811,6 +814,7 @@ enum WallpaperSlot {
 }
 struct SceneSlot {
     scene: OwnedScene,
+    targets_trimmed: bool,
     target: super::compositor::Target,
 }
 struct RustSceneSlot {
@@ -1047,6 +1051,7 @@ pub(super) struct SessionAttachError {
 }
 
 pub(super) struct SceneSessionResources<'a> {
+    pub outgoing: Option<wallpaperengine_runtime::session::SessionId>,
     pub audio: Option<&'a super::scene_audio::Bridge>,
     pub evaluation: super::scene_evaluation::PreparedEvaluation,
     pub canvas: BufferSize,
@@ -1682,7 +1687,23 @@ impl SceneHost {
                 }
                 let result = match slot {
                     WallpaperSlot::Scene(slot) => {
-                        slot.render(&proof, size, frame, budget, &mut report)
+                        // Keep the outgoing final image for compositing and rollback.
+                        // Its intermediate targets can be recreated when it runs again.
+                        let outgoing = matches!(frames, [old, new]
+                            if frame.session == old.session
+                                && (slot.targets_trimmed || new.mix.opacity > 0.0));
+                        if outgoing {
+                            if !slot.targets_trimmed {
+                                slot.scene.trim_render_targets(&proof)?;
+                                slot.targets_trimmed = true;
+                            }
+                            // The compositor samples normalized UVs, so the
+                            // retained image remains usable on a resized canvas.
+                            Ok(true)
+                        } else {
+                            slot.targets_trimmed = false;
+                            slot.render(&proof, size, frame, budget, &mut report)
+                        }
                     }
                     WallpaperSlot::RustScene(slot) => {
                         slot.render(&proof, size, budget, frame, &mut report)
@@ -1917,6 +1938,7 @@ impl SceneHost {
                         video.presented(&proof, is_current)?;
                         is_current
                     }
+                    Some(WallpaperSlot::Scene(slot)) if slot.targets_trimmed => true,
                     Some(slot) => slot
                         .texture()
                         .is_some_and(|texture| texture.pixels == size.pixels),
@@ -2039,6 +2061,15 @@ impl SceneHost {
             if collection.slots.contains_key(&id) {
                 return Err("wallpaper slot is already occupied".into());
             }
+            // Trim before allocating the incoming target, including zero-duration
+            // replacements. A failed attach leaves the outgoing target usable.
+            if let Some(outgoing) = resources.outgoing
+                && let Some(WallpaperSlot::Scene(old)) = collection.slots.get_mut(&outgoing)
+                && !old.targets_trimmed
+            {
+                old.scene.trim_render_targets(&proof)?;
+                old.targets_trimmed = true;
+            }
             let size = resources.canvas;
             let target = super::compositor::Target::new(&proof, size, budget)?;
             let options = Options {
@@ -2090,7 +2121,11 @@ impl SceneHost {
             }
             collection.slots.insert(
                 id,
-                WallpaperSlot::Scene(Box::new(SceneSlot { scene, target })),
+                WallpaperSlot::Scene(Box::new(SceneSlot {
+                    scene,
+                    target,
+                    targets_trimmed: false,
+                })),
             );
             Ok(())
         });

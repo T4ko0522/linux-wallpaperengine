@@ -403,7 +403,7 @@ void CTexture::decrementUsageCount () const {
     }
 }
 
-void CTexture::releaseUnusedVideo (uint64_t frame) const {
+void CTexture::releaseUnusedVideo (std::optional<uint64_t> frame) const {
     if (m_player) {
 	m_player->releaseIfUnused (frame);
     }

@@ -31,6 +31,7 @@ namespace Render {
 	);
 	~RenderContext ();
 
+	void releaseVideoDecoders ();
 	void setFrame (const RenderFrame& frame);
 	void setImportedTextures (
 	    std::map<std::string, Data::Assets::TextureUniquePtr> textures, const Assets::AssetLocator& locator

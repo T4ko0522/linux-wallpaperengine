@@ -15,6 +15,7 @@
 #include "WallpaperEngine/Data/Model/Property.h"
 #include "WallpaperEngine/Data/Parsers/ProjectParser.h"
 #include "WallpaperEngine/Logging/Log.h"
+#include "WallpaperEngine/Render/Objects/CRenderable.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
 
 #include <algorithm>
@@ -880,6 +881,21 @@ extern "C" lwe_status lwe_scene_set_properties (lwe_scene* scene, const lwe_plan
 	}
     });
 }
+extern "C" lwe_status lwe_scene_trim_render_targets_v1 (lwe_scene* scene) {
+    return boundary ([&] {
+	require (scene, "null session");
+	scene->check ();
+	currentContext ();
+	scene->context->releaseVideoDecoders ();
+	scene->renderer->releaseAllocations ();
+	for (const auto* object : scene->renderer->getObjectsByRenderOrder ()) {
+	    if (const auto* renderable = dynamic_cast<const Render::Objects::CRenderable*> (object)) {
+		renderable->releaseRenderTargets ();
+	    }
+	}
+    });
+}
+
 extern "C" lwe_status lwe_scene_set_audio_paused (lwe_scene* scene, uint64_t generation, uint32_t paused) {
     return boundary ([&] {
 	require (scene && paused <= 1, "invalid audio pause");

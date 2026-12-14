@@ -120,6 +120,7 @@ public:
 
     void setup () override;
     void render () override;
+    void releaseRenderTargets () const override;
 
     [[nodiscard]] const Particle& getParticle () const;
 

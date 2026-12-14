@@ -56,6 +56,8 @@ void CFBO::allocate () const {
     glBindBuffer (GL_PIXEL_UNPACK_BUFFER, 0);
     ScopeGuard rollback ([this] {
 	glDeleteTextures (1, &this->m_texture);
+	glDeleteRenderbuffers (1, &this->m_depthbuffer);
+	m_depthbuffer = GL_NONE;
 	glDeleteFramebuffers (1, &this->m_framebuffer);
 	m_texture = GL_NONE;
 	m_framebuffer = GL_NONE;
@@ -114,14 +116,20 @@ void CFBO::allocate () const {
     constexpr GLfloat transparent[4] = {};
     glClearBufferfv (GL_COLOR, 0, transparent);
 
+    if (m_requiresDepth) {
+	attachDepthBuffer ();
+    }
     rollback.cancel ();
 }
 
-CFBO::~CFBO () {
-    // free opengl texture and framebuffer
+CFBO::~CFBO () { releaseAllocation (); }
+
+void CFBO::releaseAllocation () const {
+    // Free OpenGL storage without changing metadata or aliases.
     glDeleteTextures (1, &this->m_texture);
     glDeleteRenderbuffers (1, &this->m_depthbuffer);
     glDeleteFramebuffers (1, &this->m_framebuffer);
+    m_texture = m_depthbuffer = m_framebuffer = GL_NONE;
 }
 
 const std::string& CFBO::getName () const { return this->m_name; }
@@ -137,13 +145,22 @@ GLuint CFBO::getFramebuffer () const {
     return this->m_framebuffer;
 }
 
-GLuint CFBO::getDepthbuffer () const { return this->m_depthbuffer; }
+GLuint CFBO::getDepthbuffer () const {
+    if (m_requiresDepth) {
+	allocate ();
+    }
+    return this->m_depthbuffer;
+}
 
 void CFBO::attachDepthBuffer () const {
+    m_requiresDepth = true;
     if (this->m_depthbuffer != GL_NONE) {
 	return;
     }
     const GLuint framebuffer = this->getFramebuffer ();
+    if (m_depthbuffer != GL_NONE) {
+	return;
+    }
     GLint previousDraw = 0, previousRenderbuffer = 0;
     glGetIntegerv (GL_DRAW_FRAMEBUFFER_BINDING, &previousDraw);
     glGetIntegerv (GL_RENDERBUFFER_BINDING, &previousRenderbuffer);
