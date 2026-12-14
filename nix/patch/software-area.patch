@@ -1,0 +1,63 @@
+--- a/video/out/gpu/video.h
++++ b/video/out/gpu/video.h
+@@ -145,6 +145,7 @@
+     int target_gamut;
+     struct gl_tone_map_opts tone_map;
+     bool correct_downscaling;
++    bool lwe_area;
+     bool linear_downscaling;
+     bool linear_upscaling;
+     bool sigmoid_upscaling;
+--- a/video/out/gpu/video.c
++++ b/video/out/gpu/video.c
+@@ -510,6 +510,7 @@
+         SCALER_OPTS("tscale", SCALER_TSCALE),
+         {"scaler-resizes-only", OPT_BOOL(scaler_resizes_only)},
+         {"correct-downscaling", OPT_BOOL(correct_downscaling)},
++        {"lwe-area", OPT_BOOL(lwe_area)},
+         {"linear-downscaling", OPT_BOOL(linear_downscaling)},
+         {"linear-upscaling", OPT_BOOL(linear_upscaling)},
+         {"sigmoid-upscaling", OPT_BOOL(sigmoid_upscaling)},
+@@ -1438,8 +1439,32 @@
+         img.multiplier *= 1.0 / (tex_max - 1);
+     }
+
+-    GLSLF("color.%s = %f * vec4(texture(texture%d, texcoord%d)).%s;\n",
+-          dst, img.multiplier, id, id, src);
++    // For aligned 3x3 and 4x4 reductions, four bilinear reads give an
++    // equal weight to every source pixel. At 3:1 the two reads per axis
++    // each contribute half of the centre pixel's weight. Keep subsampled
++    // chroma on its own bilinear grid and avoid an intermediate FBO.
++    double scale[2];
++    float delta = 0;
++    if (p->opts.lwe_area && p->dumb_mode &&
++        (img.type == PLANE_LUMA || img.type == PLANE_RGB)) {
++        get_scale_factors(p, false, scale);
++        if (scale[0] == scale[1]) {
++            if (scale[0] == 1.0 / 3)
++                delta = 2.0f / 3;
++            if (scale[0] == 1.0 / 4)
++                delta = 1;
++        }
++    }
++    if (delta) {
++        GLSLF("{ vec2 d = pixel_size%d * %f; vec2 t = texcoord%d;\n", id, delta, id);
++        GLSLF("color.%s = %f * (texture(texture%d, t + d) + texture(texture%d, t - d)"
++              " + texture(texture%d, t + vec2(d.x, -d.y))"
++              " + texture(texture%d, t + vec2(-d.x, d.y))).%s; }\n",
++              dst, img.multiplier * 0.25, id, id, id, id, src);
++    } else {
++        GLSLF("color.%s = %f * vec4(texture(texture%d, texcoord%d)).%s;\n",
++              dst, img.multiplier, id, id, src);
++    }
+
+     *offset += count;
+ }
+@@ -4084,6 +4109,7 @@
+                     {WINDOW_PREFERRED, .params = {NAN, NAN}, .functions = filter_windows},
+                 },
+             },
++            .lwe_area = p->opts.lwe_area,
+             .gamma = p->opts.gamma,
+             .gamma_auto = p->opts.gamma_auto,
+             .pbo = p->opts.pbo,

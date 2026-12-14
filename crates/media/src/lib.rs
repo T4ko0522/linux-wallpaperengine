@@ -194,9 +194,27 @@ impl std::fmt::Display for VideoAttachError {
 }
 impl std::error::Error for VideoAttachError {}
 
+#[derive(Clone, Copy, Debug)]
+pub struct VideoPlayback {
+    decoder: VideoDecoder,
+    software_gl: bool,
+}
+
+impl VideoPlayback {
+    pub fn for_renderer(decoder: VideoDecoder, renderer: &str) -> Self {
+        Self {
+            decoder,
+            software_gl: matches!(
+                renderer.split_whitespace().next(),
+                Some("llvmpipe" | "softpipe")
+            ),
+        }
+    }
+}
+
 struct VideoCoreTarget<'a> {
     vo: &'a str,
-    decoder: VideoDecoder,
+    playback: VideoPlayback,
 }
 
 fn prepare_core(
@@ -214,7 +232,7 @@ fn prepare_core(
         audio,
         VideoCoreTarget {
             vo,
-            decoder: VideoDecoder::No,
+            playback: VideoPlayback::for_renderer(VideoDecoder::No, ""),
         },
         permit,
         None,
@@ -240,7 +258,7 @@ fn prepare_core_with_wakeup(
             ("input-vo-keyboard", "no"),
             ("terminal", "no"),
             ("vo", target.vo),
-            ("hwdec", target.decoder.mpv_option()),
+            ("hwdec", target.playback.decoder.mpv_option()),
             ("idle", "yes"),
             ("keep-open", "yes"),
             ("loop-file", "no"),
@@ -262,6 +280,13 @@ fn prepare_core_with_wakeup(
         }
         if !asset.is_comparison() {
             init.set_option("keepaspect", "no")?;
+            if target.playback.software_gl {
+                // Leave CPU time for rasterization. mpv uses hwdec-threads
+                // separately when a hardware decoder is active.
+                init.set_option("profile", "fast")?;
+                init.set_option("vd-lavc-threads", "4")?;
+                init.set_option("lwe-area", "yes")?;
+            }
         }
         Ok(())
     })
@@ -296,7 +321,7 @@ fn prepare_core_with_wakeup(
         mix,
         notifications,
         production_asset: production,
-        decoder: target.decoder,
+        decoder: target.playback.decoder,
         sources,
     })
 }
@@ -1496,6 +1521,44 @@ mod tests {
     }
 
     #[test]
+    fn software_video_profile_follows_renderer_not_decoder() {
+        for (renderer, decoder, fast) in [
+            ("llvmpipe (LLVM 20.1.0, 256 bits)", VideoDecoder::No, true),
+            ("softpipe", VideoDecoder::Auto, true),
+            ("AMD Radeon", VideoDecoder::No, false),
+            ("", VideoDecoder::NvdecCopy, false),
+        ] {
+            let bytes = wav();
+            let budget = wallpaperengine_resources::Budget::new(bytes.len()).unwrap();
+            let asset = VideoAsset::read_accounted(&bytes[..], bytes.len(), &budget).unwrap();
+            let prepared = prepare_core_with_wakeup(
+                asset,
+                1.,
+                true,
+                AudioOutput::Null,
+                VideoCoreTarget {
+                    vo: "null",
+                    playback: VideoPlayback::for_renderer(decoder, renderer),
+                },
+                None,
+                None,
+            )
+            .unwrap();
+            let option = |key: &str| prepared.mpv.get_property::<String>(key).unwrap();
+            assert_eq!(option("options/hwdec"), decoder.mpv_option());
+            assert_eq!(
+                option("options/linear-downscaling"),
+                if fast { "no" } else { "yes" }
+            );
+            assert_eq!(option("options/lwe-area"), if fast { "yes" } else { "no" });
+            assert_eq!(
+                option("options/vd-lavc-threads"),
+                if fast { "4" } else { "0" }
+            );
+        }
+    }
+
+    #[test]
     fn hardware_decoder_memory_error_switches_the_live_core_to_software() {
         let mut session = VideoSession::from_prepared(
             prepare_core_with_wakeup(
@@ -1505,7 +1568,7 @@ mod tests {
                 AudioOutput::Null,
                 VideoCoreTarget {
                     vo: "null",
-                    decoder: VideoDecoder::Auto,
+                    playback: VideoPlayback::for_renderer(VideoDecoder::Auto, ""),
                 },
                 None,
                 None,
@@ -1664,7 +1727,7 @@ mod tests {
             AudioOutput::Null,
             VideoCoreTarget {
                 vo: "null",
-                decoder: VideoDecoder::NvdecCopy,
+                playback: VideoPlayback::for_renderer(VideoDecoder::NvdecCopy, ""),
             },
             None,
             Some(wake),

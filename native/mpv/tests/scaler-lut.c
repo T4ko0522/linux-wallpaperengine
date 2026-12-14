@@ -142,7 +142,6 @@ static void render_video(mpv_render_context *render, mpv_render_param *args,
         if (status == LWE_FRAME_NO_FRAME)
             nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);
     }
-    assert(allocations->lut_requests == 1);
     if (allocations->reject_lut) {
         assert(result < 0 && status == LWE_FRAME_FAILED);
     } else {
@@ -179,7 +178,7 @@ static void slow_playback(mpv_handle *mpv, mpv_render_context *render, mpv_rende
     assert(completed == 3);
 }
 
-enum render_mode { SYNC, ASYNC, ASYNC_REJECT_LUT, ASYNC_SLOW };
+enum render_mode { SYNC, ASYNC, ASYNC_REJECT_LUT, ASYNC_SLOW, ASYNC_AREA };
 
 static void render_clip(const char *clip, mpv_opengl_fbo *target, enum render_mode mode)
 {
@@ -198,6 +197,10 @@ static void render_clip(const char *clip, mpv_opengl_fbo *target, enum render_mo
     assert(mpv_set_option_string(mpv, "scale", "lanczos") == 0);
     assert(mpv_set_option_string(mpv, "cscale", "bilinear") == 0);
     assert(mpv_set_option_string(mpv, "dither-depth", "no") == 0);
+    if (mode == ASYNC_AREA) {
+        assert(mpv_set_option_string(mpv, "profile", "fast") == 0);
+        assert(mpv_set_option_string(mpv, "lwe-area", "yes") == 0);
+    }
     assert(mpv_initialize(mpv) == 0);
 
     mpv_opengl_init_params gl = {.get_proc_address = get_proc};
@@ -222,6 +225,29 @@ static void render_clip(const char *clip, mpv_opengl_fbo *target, enum render_mo
         render_scene_texture(render, args);
     else
         render_video(render, args, &allocations);
+    if (mode == ASYNC_AREA) {
+        // One white column in every three. A centre sample alone gives white.
+        unsigned char pixel[4];
+        const int scales[] = {3, 4, 1};
+        for (unsigned i = 0; i < sizeof(scales) / sizeof(scales[0]); i++) {
+            int scale = scales[i];
+            target->w = 96 / scale;
+            target->h = 60 / scale;
+            render_video(render, args, &allocations);
+            glBindFramebuffer(GL_FRAMEBUFFER, target->fbo);
+            glReadPixels(10, 10, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+            if (scale == 3)
+                assert(pixel[0] >= 82 && pixel[0] <= 88);
+            else if (scale == 4)
+                // Columns 40 and 43 are white, 41 and 42 are black.
+                assert(pixel[0] >= 125 && pixel[0] <= 131);
+            else
+                assert(pixel[0] >= 252);
+        }
+        assert(allocations.lut_requests == 0);
+    } else if (mode != SYNC) {
+        assert(allocations.lut_requests == 1);
+    }
     if (mode == ASYNC_SLOW)
         slow_playback(mpv, render, args);
     assert(fences == 0);
@@ -232,7 +258,7 @@ static void render_clip(const char *clip, mpv_opengl_fbo *target, enum render_mo
 
 int main(int argc, char **argv)
 {
-    assert(argc == 2);
+    assert(argc == 3);
     EGLDisplay display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
     assert(display != EGL_NO_DISPLAY && eglInitialize(display, NULL, NULL));
     assert(eglBindAPI(EGL_OPENGL_API));
@@ -259,6 +285,9 @@ int main(int argc, char **argv)
     render_clip(argv[1], &target, ASYNC_SLOW);
     puts("PASS playback progresses when drawing exceeds frame duration");
 
+    target.h = 60;
+    render_clip(argv[2], &target, ASYNC_AREA);
+    puts("PASS software video averages 3x and 4x reductions and restores native pixels on resize");
     glDeleteFramebuffers(1, &fbo);
     glDeleteTextures(1, &texture);
     assert(eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT));

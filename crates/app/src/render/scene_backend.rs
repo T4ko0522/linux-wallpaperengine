@@ -37,7 +37,7 @@ use std::{
     },
 };
 use wallpaperengine_media::{
-    AudioOutput, VideoDecoder, VideoPreparation, VideoPreparer, VideoWake,
+    AudioOutput, VideoDecoder, VideoPlayback, VideoPreparation, VideoPreparer, VideoWake,
     audio_runtime::AudioClient,
     web::{Extent, PlaybackReceipt, RequestIdentity, SessionConfig, SharedBudget, StopProgress},
 };
@@ -1786,18 +1786,32 @@ impl<'a> SceneBackend<'a> {
                                     } else {
                                         AudioOutput::Null
                                     };
-                                    match self.videos.start_with_wakeup(
-                                        asset,
-                                        f64::from(playback.volume.get()) / 128.,
-                                        !playback.audio_enabled,
-                                        audio,
-                                        match playback.hwdec {
-                                            HardwareDecoder::Auto => VideoDecoder::Auto,
-                                            HardwareDecoder::NvdecCopy => VideoDecoder::NvdecCopy,
-                                            HardwareDecoder::No => VideoDecoder::No,
-                                        },
-                                        shared.0.borrow().wake.clone(),
-                                    ) {
+                                    let decoder = match playback.hwdec {
+                                        HardwareDecoder::Auto => VideoDecoder::Auto,
+                                        HardwareDecoder::NvdecCopy => VideoDecoder::NvdecCopy,
+                                        HardwareDecoder::No => VideoDecoder::No,
+                                    };
+                                    let prepare = || -> Result<_> {
+                                        let key = self.key.ok_or("Video output absent")?;
+                                        let mut state = shared.0.borrow_mut();
+                                        let options =
+                                            state.host.access_resources(key, |proof, _| {
+                                                use glow::HasContext;
+                                                let renderer = unsafe {
+                                                    proof.get_parameter_string(glow::RENDERER)
+                                                };
+                                                Ok(VideoPlayback::for_renderer(decoder, &renderer))
+                                            })?;
+                                        Ok(self.videos.start_with_wakeup(
+                                            asset,
+                                            f64::from(playback.volume.get()) / 128.,
+                                            !playback.audio_enabled,
+                                            audio,
+                                            options,
+                                            state.wake.clone(),
+                                        )?)
+                                    };
+                                    match prepare() {
                                         Ok(ticket) => Phase::VideoPreparing(ticket),
                                         Err(error) => {
                                             self.failed(id, slot, error);

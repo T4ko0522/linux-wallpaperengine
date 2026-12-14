@@ -12,7 +12,9 @@ use std::{
     },
     time::{Duration, Instant},
 };
-use wallpaperengine_media::{AudioOutput, State, VideoAsset, VideoDecoder, VideoPreparer};
+use wallpaperengine_media::{
+    AudioOutput, State, VideoAsset, VideoDecoder, VideoPlayback, VideoPreparer,
+};
 use wallpaperengine_platform::{
     Result,
     wayland::{OutputKey, WaylandHost},
@@ -74,7 +76,11 @@ fn owned_video_wayland() -> Result<()> {
             1.0,
             true,
             AudioOutput::Null,
-            VideoDecoder::No,
+            host.access_resources(keys[0], |proof, _| {
+                Ok(VideoPlayback::for_renderer(VideoDecoder::No, &unsafe {
+                    proof.get_parameter_string(glow::RENDERER)
+                }))
+            })?,
             wake.clone(),
         )?;
         let until = Instant::now() + Duration::from_secs(5);

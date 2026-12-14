@@ -1,5 +1,5 @@
 use crate::{
-    AudioOutput, PreparedVideo, Result, StopReceipt, VideoAsset, VideoCoreTarget, VideoDecoder,
+    AudioOutput, PreparedVideo, Result, StopReceipt, VideoAsset, VideoCoreTarget, VideoPlayback,
     VideoWake, prepare_core, prepare_core_with_wakeup, unit,
 };
 use std::{
@@ -60,7 +60,7 @@ impl VideoPreparer {
         volume: f64,
         muted: bool,
         audio: AudioOutput,
-        decoder: VideoDecoder,
+        playback: VideoPlayback,
         wake: VideoWake,
     ) -> Result<VideoPreparation> {
         unit(volume)?;
@@ -72,7 +72,7 @@ impl VideoPreparer {
                 audio,
                 VideoCoreTarget {
                     vo: "libmpv",
-                    decoder,
+                    playback,
                 },
                 Some(permit),
                 Some(wake),
