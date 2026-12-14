@@ -47,7 +47,7 @@ fn selection_and_saved_assignment_preserve_every_playback_option() {
 }
 
 #[test]
-fn omitted_options_are_legacy_cli_defaults() {
+fn omitted_options_use_cli_defaults() {
     let value: Wallpaper = serde_json::from_value(
         json!({"source":{"kind":"path","path":"/wallpaper"},"properties":[]}),
     )
@@ -56,7 +56,7 @@ fn omitted_options_are_legacy_cli_defaults() {
         serde_json::to_value(value).unwrap(),
         json!({
             "source":{"kind":"path","path":"/wallpaper"}, "properties":[], "raw_properties":[],
-            "assets_override":null, "presentation":{"scaling":"default","clamp":"clamp"},
+            "assets_override":null, "presentation":{"scaling":"fill","clamp":"clamp"},
             "playback":{"fps":30,"web_render_scale":100,"hwdec":"auto","video_decode_size":"original","layer":"bottom", "pause_on_fullscreen":true,
                 "fullscreen_pause_only_active":false,"fullscreen_pause_ignore_app_ids":[],
                 "audio_enabled":true,"volume":15,"automute":true,"audio_processing":true,

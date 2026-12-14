@@ -3,6 +3,7 @@ use std::{
     fmt,
     path::PathBuf,
 };
+pub use wallpaperengine_protocol::Scaling;
 use wallpaperengine_protocol::VideoDecodeSize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,14 +35,6 @@ impl Wallpaper {
             Self::WorkshopId(value.into())
         })
     }
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Scaling {
-    #[default]
-    Default,
-    Stretch,
-    Fit,
-    Fill,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Clamp {
@@ -1022,12 +1015,7 @@ fn playback_wallpaper(
     wallpaper.raw_properties = properties.clone();
     wallpaper.playback = playback;
     wallpaper.presentation = p::PresentationOptions {
-        scaling: match selection.scaling {
-            Scaling::Default => p::Scaling::Default,
-            Scaling::Stretch => p::Scaling::Stretch,
-            Scaling::Fit => p::Scaling::Fit,
-            Scaling::Fill => p::Scaling::Fill,
-        },
+        scaling: selection.scaling,
         clamp: match selection.clamp {
             Clamp::Clamp => p::Clamp::Clamp,
             Clamp::Border => p::Clamp::Border,

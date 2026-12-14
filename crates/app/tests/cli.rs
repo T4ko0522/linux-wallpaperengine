@@ -37,6 +37,18 @@ fn window_request_preserves_signed_position_and_resolves_caller_paths() {
     );
     assert!(!wallpaper.playback.audio_enabled);
 }
+
+#[test]
+fn scaling_defaults_to_fill_and_accepts_explicit_default() {
+    assert_eq!(run(&["./wallpaper"]).default.scaling, Scaling::Fill);
+    assert_eq!(
+        run(&["./wallpaper", "--scaling", "default"])
+            .default
+            .scaling,
+        Scaling::Default
+    );
+}
+
 fn run(args: &[&str]) -> CliOptions {
     match parse_args(args).unwrap() {
         Command::Run(options) => *options,

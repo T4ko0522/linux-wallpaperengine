@@ -9,7 +9,7 @@ use std::{
 use wallpaperengine_app::render::scene_backend::SceneCatalog;
 use wallpaperengine_protocol::{
     Dimensions, FilePath, Layer, MAX_BODY_BYTES, Operation, OutputId, PlaybackOptions,
-    PlaylistName, PresentationOptions, RawProperty, Scaling, SelectionTarget, Targets, Wallpaper,
+    PlaylistName, PresentationOptions, RawProperty, SelectionTarget, Targets, Wallpaper,
     WallpaperSource, WindowGeometry,
 };
 
@@ -49,10 +49,7 @@ impl Default for PlaybackPreferences {
                 mouse_enabled: false,
                 ..Default::default()
             },
-            presentation: PresentationOptions {
-                scaling: Scaling::Stretch,
-                ..Default::default()
-            },
+            presentation: PresentationOptions::default(),
             assets_override: None,
             audio_processing: None,
             mode: DisplayMode::Single,
@@ -240,6 +237,7 @@ impl PlaybackPreferences {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use wallpaperengine_protocol::Scaling;
 
     #[test]
     fn rejects_frame_rates_the_playback_engine_cannot_apply() {
@@ -265,7 +263,7 @@ mod tests {
     fn defaults_preserve_gui_playback_and_auto_position_the_window() {
         let preferences = PlaybackPreferences::default();
         assert_eq!(preferences.playback.layer, Layer::Background);
-        assert_eq!(preferences.presentation.scaling, Scaling::Stretch);
+        assert_eq!(preferences.presentation.scaling, Scaling::Fill);
         assert!(!preferences.playback.pause_on_fullscreen);
         assert!(!preferences.playback.automute);
         assert!(!preferences.playback.mouse_enabled);
