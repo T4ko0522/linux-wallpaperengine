@@ -4392,6 +4392,100 @@ mod tests {
 
     #[test]
     #[ignore = "requires an isolated Wayland display with EGL"]
+    fn native_transition_keeps_the_frozen_image_compositable_after_window_resizes() {
+        use serde_json::{Value, json};
+        use std::fs;
+
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        let project = fixture_support::TempDir::new();
+        fs::copy(assets.join("project.json"), project.0.join("project.json")).unwrap();
+        let mut scene: Value =
+            serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
+        scene["objects"][0]["brightness"] = json!({
+            "value": 1, "script": "export function update(value) { return value; }"
+        });
+        fs::write(project.0.join("scene.json"), scene.to_string()).unwrap();
+
+        with_scene_backend(&project.0, &assets, false, |backend, old| {
+            let frozen = backend
+                .capture_frame(old, Duration::ZERO, Duration::ZERO, true)
+                .unwrap()
+                .unwrap();
+            let old_frame = backend
+                .render_offscreen(old, Duration::ZERO, Duration::ZERO)
+                .unwrap()
+                .unwrap();
+            let lease = wallpaperengine_runtime::session::SessionLease::allocate().unwrap();
+            let new = lease.id();
+            let wallpaper = backend.slots[&old].wallpaper.clone();
+            backend.command(BackendCommand::Prepare {
+                session: new,
+                generation: RequestGeneration(2),
+                wallpaper,
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            'ready: loop {
+                backend.tick();
+                while let Some(event) = backend.poll() {
+                    match event {
+                        BackendEvent::Ready { session } if session == new => break 'ready,
+                        BackendEvent::Failed { .. } => panic!("{:?}", backend.take_diagnostics()),
+                        _ => {}
+                    }
+                }
+                assert!(Instant::now() < deadline);
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            let new_frame = backend
+                .render_offscreen(new, Duration::ZERO, Duration::ZERO)
+                .unwrap()
+                .unwrap();
+            let key = backend.key.unwrap();
+            // Cover a resize while blending and another at the final mix.
+            for (width, height, progress) in [(240, 144, 0.25), (96, 160, 1.0)] {
+                backend
+                    .resize_window(wallpaperengine_platform::Extent::new(width, height).unwrap())
+                    .unwrap();
+                let canvas = backend.canvas().unwrap();
+                let mut frames = [old_frame.clone(), new_frame.clone()];
+                frames[0].mix.opacity = 1.0 - progress;
+                frames[1].mix.opacity = progress;
+                let host = &mut backend.host.0.borrow_mut().host;
+                let report = host
+                    .render_sessions(key, &frames, canvas, &backend.gpu)
+                    .unwrap();
+                assert!(report.failed.is_empty());
+                // Both window publication and its presentation acknowledgement
+                // must accept the frozen source at the resized canvas.
+                assert_eq!(report.current_size, [old, new]);
+                assert_eq!(
+                    host.report_window_videos_presented(key, &[old, new], canvas)
+                        .unwrap(),
+                    [old, new],
+                );
+                let retained = host
+                    .read_capture(key, old, canvas, &backend.cpu, &backend.gpu)
+                    .unwrap();
+                assert_eq!(
+                    (retained.width, retained.height),
+                    (frozen.width, frozen.height)
+                );
+                assert_eq!(retained.rgba, frozen.rgba);
+            }
+            // Rollback renders the old Scene again at the latest canvas size.
+            let restored = backend
+                .capture_frame(old, Duration::ZERO, Duration::ZERO, true)
+                .unwrap()
+                .unwrap();
+            assert_eq!((restored.width, restored.height), (96, 160));
+        });
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
     fn native_effect_receives_the_step_duration_in_seconds() {
         use serde_json::{Value, json};
         use std::fs;

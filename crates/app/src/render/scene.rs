@@ -1697,7 +1697,9 @@ impl SceneHost {
                                 slot.scene.trim_render_targets(&proof)?;
                                 slot.targets_trimmed = true;
                             }
-                            Ok(slot.target.size() == size)
+                            // The compositor samples normalized UVs, so the
+                            // retained image remains usable on a resized canvas.
+                            Ok(true)
                         } else {
                             slot.targets_trimmed = false;
                             slot.render(&proof, size, frame, budget, &mut report)
@@ -1936,6 +1938,7 @@ impl SceneHost {
                         video.presented(&proof, is_current)?;
                         is_current
                     }
+                    Some(WallpaperSlot::Scene(slot)) if slot.targets_trimmed => true,
                     Some(slot) => slot
                         .texture()
                         .is_some_and(|texture| texture.pixels == size.pixels),
