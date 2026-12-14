@@ -96,11 +96,14 @@ pub struct MeshPlanInput {
     debug: scene_ffi::RenderDebug,
 }
 
+pub type PrepareEmbeddedVideo =
+    fn(&[u8], (i32, i32), u32, &AtomicBool) -> std::io::Result<Option<std::fs::File>>;
+
 #[derive(Debug)]
 pub struct VideoTransform {
     pub pixels: (i32, i32),
     pub fps: u32,
-    pub prepare: fn(&[u8], (i32, i32), u32, &AtomicBool) -> std::io::Result<Option<std::fs::File>>,
+    pub prepare: PrepareEmbeddedVideo,
 }
 
 #[derive(Debug)]
