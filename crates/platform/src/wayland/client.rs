@@ -81,6 +81,7 @@ pub(crate) struct Client {
     pointers: Vec<(wl_seat::WlSeat, wl_pointer::WlPointer)>,
     pub events: Vec<Event>,
     pub presentation: Presentation,
+    pub(super) idle: super::idle::Idle,
     pub(super) fullscreen: super::fullscreen::Fullscreen,
     pub advertised: Vec<(String, u32)>,
     fps: u32,
@@ -119,10 +120,12 @@ impl Client {
             input_sequence: 0,
             events: vec![],
             fullscreen: super::fullscreen::Fullscreen::new(&globals, &qh),
+            idle: super::idle::Idle::new(&globals, &qh),
             presentation: Presentation::new(globals),
             advertised,
             fps,
         };
+        client.observe_idle_seats(&qh);
         queue.roundtrip(&mut client)?;
         Ok((conn, queue, client))
     }
@@ -151,6 +154,11 @@ impl Client {
             .outputs()
             .filter_map(|o| self.outputs.info(&o))
             .collect()
+    }
+    pub(super) fn observe_idle_seats(&mut self, qh: &QueueHandle<Self>) {
+        for seat in self.seats.seats() {
+            self.idle.observe(seat, qh);
+        }
     }
     pub fn open(
         &mut self,
@@ -477,7 +485,9 @@ impl SeatHandler for Client {
     fn seat_state(&mut self) -> &mut SeatState {
         &mut self.seats
     }
-    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+    fn new_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.idle.observe(seat, qh);
+    }
     fn new_capability(
         &mut self,
         _: &Connection,
@@ -504,6 +514,7 @@ impl SeatHandler for Client {
         }
     }
     fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        self.idle.remove_seat(&seat);
         self.remove_pointer(&seat);
     }
 }
@@ -568,7 +579,12 @@ impl ProvidesRegistryState for Client {
     fn registry(&mut self) -> &mut RegistryState {
         &mut self.registry
     }
-    registry_handlers![OutputState, SeatState, super::fullscreen::Fullscreen];
+    registry_handlers![
+        OutputState,
+        SeatState,
+        super::fullscreen::Fullscreen,
+        super::idle::Idle
+    ];
 }
 
 #[cfg(test)]

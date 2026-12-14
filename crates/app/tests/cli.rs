@@ -822,6 +822,14 @@ fn presentation_overrides_are_scoped_to_each_desktop_target() {
 }
 
 #[test]
+fn idle_frame_rate_limit_is_opt_in() {
+    assert!(!run(&["./wallpaper"]).playback.idle_fps_limit);
+    let options = run(&["./wallpaper", "--idle-fps-limit"]);
+    assert!(options.playback.idle_fps_limit);
+    assert!(options.playback.explicit_options.contains("idle_fps_limit"));
+}
+
+#[test]
 fn playback_flags_record_their_explicit_configuration_fields() {
     let cases: &[(&[&str], &str)] = &[
         (&["-f", "30"], "fps"),

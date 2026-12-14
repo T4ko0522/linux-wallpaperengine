@@ -9,7 +9,7 @@ fn wallpaper() -> Value {
         "assets_override":"/custom/assets",
         "presentation":{"scaling":"fill", "clamp":"repeat"},
         "playback": {
-            "fps":144, "web_render_scale":100, "hwdec":"nvdec-copy", "video_decode_size":"output", "volume":128, "layer":"overlay",
+            "idle_fps_limit":true, "fps":144, "web_render_scale":100, "hwdec":"nvdec-copy", "video_decode_size":"output", "volume":128, "layer":"overlay",
             "pause_on_fullscreen":false, "fullscreen_pause_only_active":true,
             "fullscreen_pause_per_output":true, "fullscreen_release_resources":true,
             "fullscreen_pause_ignore_app_ids":["firefox"], "audio_enabled":false,
@@ -58,7 +58,7 @@ fn omitted_options_use_cli_defaults() {
         json!({
             "source":{"kind":"path","path":"/wallpaper"}, "properties":[], "raw_properties":[],
             "assets_override":null, "presentation":{"scaling":"fill","clamp":"clamp"},
-            "playback":{"fps":30,"web_render_scale":100,"hwdec":"auto","video_decode_size":"original","layer":"bottom", "pause_on_fullscreen":true,
+            "playback":{"idle_fps_limit":false,"fps":30,"web_render_scale":100,"hwdec":"auto","video_decode_size":"original","layer":"bottom", "pause_on_fullscreen":true,
                 "fullscreen_pause_only_active":false,"fullscreen_pause_ignore_app_ids":[],
                 "fullscreen_pause_per_output":false,"fullscreen_release_resources":false,
                 "audio_enabled":true,"volume":15,"automute":true,"audio_processing":true,

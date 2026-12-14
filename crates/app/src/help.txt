@@ -36,6 +36,7 @@ Wallpaper and outputs:
 Playback:
   -f, --fps N                     Playback limit in FPS (1-60, default 30).
       --disable-mouse             Ignore pointer input.
+      --idle-fps-limit            Limit rendering to 15 FPS after 10 minutes of inactivity.
       --no-fullscreen-pause       Keep playing under fullscreen apps.
       --fullscreen-pause-only-active
                                   Pause only for the active fullscreen app.

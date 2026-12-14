@@ -148,6 +148,7 @@ pub enum RenderDebug {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlaybackOptions {
+    pub idle_fps_limit: bool,
     pub fps: FrameRate,
     pub web_render_scale: WebRenderScale,
     pub hwdec: HardwareDecoder,
@@ -174,6 +175,7 @@ pub struct PlaybackOptions {
 impl Default for PlaybackOptions {
     fn default() -> Self {
         Self {
+            idle_fps_limit: false,
             fps: FrameRate(30),
             web_render_scale: WebRenderScale(100),
             hwdec: HardwareDecoder::Auto,

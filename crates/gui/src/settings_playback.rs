@@ -254,6 +254,15 @@ impl PlaybackControls {
                         .aria_label("Crossfade duration in milliseconds"),
                 )),
             PlaybackSection::Rendering => settings
+                .child(toggle(
+                    "Limit rendering to 15 FPS after 10 minutes of inactivity",
+                    playback.idle_fps_limit,
+                    true,
+                    cx,
+                    |draft, checked| {
+                        draft.playback.idle_fps_limit = checked;
+                    },
+                ))
                 .child(row(
                     "Frame rate limit (FPS)",
                     numeric(&self.fps, "Frame rate limit"),
