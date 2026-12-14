@@ -90,7 +90,8 @@ void dimensions (uint32_t width, uint32_t height) {
 }
 void validateRenderSettings (const lwe_scene_options& options) {
     require (
-	options.disable_particles <= 1 && options.disable_mouse_trails <= 1 && options.disable_parallax <= 1,
+	options.disable_particles <= 1 && options.disable_mouse_trails <= 1 && options.disable_parallax <= 1
+	    && options.limit_scene_buffers <= 1,
 	"invalid render settings"
     );
 }
@@ -295,6 +296,9 @@ struct lwe_scene {
 	    settings.disableParticles = options.disable_particles != 0;
 	    settings.disableMouseTrails = options.disable_mouse_trails != 0;
 	    settings.disableParallax = options.disable_parallax != 0;
+	    if (options.limit_scene_buffers) {
+		settings.bufferLimit = { options.width, options.height };
+	    }
 	    static constexpr std::array decoders { "auto", "nvdec-copy", "no" };
 	    settings.hwdec = decoders.at (options.hardware_decoder);
 	    context = std::make_unique<Render::RenderContext> (

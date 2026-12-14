@@ -271,6 +271,15 @@ impl PlaybackControls {
                     dropdown(&self.video_decode_size, "Video decode size")
                         .disabled(draft.mode == DisplayMode::Window),
                 ))
+                .child(toggle(
+                    "Limit Scene buffers to output size",
+                    playback.limit_scene_buffers,
+                    true,
+                    cx,
+                    |draft, checked| {
+                        draft.playback.limit_scene_buffers = checked;
+                    },
+                ))
                 .child(assets(draft, colors, cx)),
             PlaybackSection::Fullscreen => settings
                 .child(toggle(

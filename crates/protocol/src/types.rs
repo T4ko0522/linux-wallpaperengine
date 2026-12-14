@@ -469,6 +469,7 @@ fn validate_wallpaper(wallpaper: &Wallpaper) -> Result<(), Error> {
                 | "mouse_enabled"
                 | "parallax_enabled"
                 | "particles_enabled"
+                | "limit_scene_buffers"
                 | "mouse_trails_enabled"
                 | "dump_structure"
                 | "render_debug"

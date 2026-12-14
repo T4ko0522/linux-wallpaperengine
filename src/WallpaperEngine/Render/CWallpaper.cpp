@@ -13,8 +13,9 @@ CWallpaper::CWallpaper (
     const Wallpaper& wallpaperData, RenderContext& context, AudioContext& audioContext,
     const WallpaperState::TextureUVsScaling& scalingMode, const uint32_t& clampMode, GLuint borrowedBlit
 ) :
-    ContextAware (context), FBOProvider (nullptr), m_wallpaperData (wallpaperData), m_shader (borrowedBlit),
-    m_borrowedBlit (borrowedBlit != GL_NONE), m_audioContext (audioContext), m_state (scalingMode, clampMode) {
+    ContextAware (context), FBOProvider (nullptr, context.getSettings ().bufferLimit), m_wallpaperData (wallpaperData),
+    m_shader (borrowedBlit), m_borrowedBlit (borrowedBlit != GL_NONE), m_audioContext (audioContext),
+    m_state (scalingMode, clampMode) {
     ScopeGuard rollback ([this] { this->releaseGL (); });
     // generate the VAO to stop opengl from complaining
     glGenVertexArrays (1, &this->m_vaoBuffer);

@@ -119,6 +119,7 @@ pub struct PlaybackOptions {
     pub mouse_enabled: bool,
     pub parallax_enabled: bool,
     pub particles_enabled: bool,
+    pub limit_scene_buffers: bool,
     pub mouse_trails_enabled: bool,
     pub dump_structure: bool,
     pub render_debug: Vec<RenderDebug>,
@@ -145,6 +146,7 @@ impl Default for PlaybackOptions {
             mouse_enabled: true,
             parallax_enabled: true,
             particles_enabled: true,
+            limit_scene_buffers: false,
             mouse_trails_enabled: true,
             dump_structure: false,
             render_debug: vec![],
@@ -325,6 +327,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
             "--noautomute" => Some("automute"),
             "--no-audio-processing" => Some("audio_processing"),
             "--disable-particles" => Some("particles_enabled"),
+            "--limit-scene-buffers" => Some("limit_scene_buffers"),
             "--disable-mouse-trails" => Some("mouse_trails_enabled"),
             "--disable-mouse" => Some("mouse_enabled"),
             "--disable-parallax" => Some("parallax_enabled"),
@@ -379,6 +382,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
                 | "--noautomute"
                 | "--no-audio-processing"
                 | "--disable-particles"
+                | "--limit-scene-buffers"
                 | "--disable-mouse-trails"
                 | "--disable-mouse"
                 | "--disable-parallax"
@@ -574,6 +578,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
             "--noautomute" => cli.playback.automute = false,
             "--no-audio-processing" => cli.playback.audio_processing = false,
             "--disable-particles" => cli.playback.particles_enabled = false,
+            "--limit-scene-buffers" => cli.playback.limit_scene_buffers = true,
             "--disable-mouse-trails" => cli.playback.mouse_trails_enabled = false,
             "--disable-mouse" => cli.playback.mouse_enabled = false,
             "--disable-parallax" => cli.playback.parallax_enabled = false,
@@ -1031,6 +1036,7 @@ fn playback_wallpaper(
         mouse_enabled: b.mouse_enabled,
         parallax_enabled: b.parallax_enabled,
         particles_enabled: b.particles_enabled,
+        limit_scene_buffers: b.limit_scene_buffers,
         mouse_trails_enabled: b.mouse_trails_enabled,
         dump_structure: b.dump_structure,
         render_debug: b

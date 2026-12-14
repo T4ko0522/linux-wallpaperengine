@@ -25,6 +25,15 @@ int main () {
     GLuint releasedTexture = 0;
     {
 	FBOProvider provider (nullptr);
+	FBOProvider limited (nullptr, { 1920, 1080 });
+	FBOProvider child (&limited);
+	FBO effect { .name = "blur", .scale = 1 };
+	auto large = child.create (effect, 0, { 3840, 2160 });
+	assert (large->getTextureWidth (0) == 1920 && large->getRealHeight () == 1080);
+	auto portrait = limited.layerExtent ({ 1200, 2400 });
+	assert (portrait.x == 540 && portrait.y == 1080);
+	assert (limited.layerExtent ({ 320, 180 }) == glm::vec2 (320, 180));
+	assert (provider.layerExtent ({ 3840, 2160 }) == glm::vec2 (3840, 2160));
 	auto unused = provider.create ("unused", TextureFormat_ARGB8888, 0, 1, { 16, 16 }, { 16, 16 }, true);
 	assert (unused->getTextureWidth (0) == 16);
 	assert (!unused->isAllocated ());

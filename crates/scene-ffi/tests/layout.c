@@ -211,6 +211,7 @@ FIELD(lwe_scene_options, volume, uint32_t*);
 FIELD(lwe_scene_options, disable_particles, uint32_t*);
 FIELD(lwe_scene_options, disable_mouse_trails, uint32_t*);
 FIELD(lwe_scene_options, disable_parallax, uint32_t*);
+FIELD(lwe_scene_options, limit_scene_buffers, uint32_t*);
 FIELD(lwe_scene_options, hardware_decoder, uint32_t*);
 FIELD(lwe_scene_options, scaling, uint32_t*);
 FIELD(lwe_scene_options, clamp, uint32_t*);

@@ -68,6 +68,7 @@ playback_patch! {
     mouse_enabled: bool,
     parallax_enabled: bool,
     particles_enabled: bool,
+    limit_scene_buffers: bool,
     mouse_trails_enabled: bool,
     dump_structure: bool,
     render_debug: Vec<RenderDebug>,
