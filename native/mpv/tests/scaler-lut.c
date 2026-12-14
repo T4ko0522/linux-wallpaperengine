@@ -88,6 +88,17 @@ static void release_program(void *opaque, uint64_t lease)
 }
 
 static unsigned fences;
+static bool delay_draw;
+
+static void slow_draw(GLenum mode, GLint first, GLsizei count)
+{
+    if (delay_draw) {
+        delay_draw = false;
+        // Cross a 30 Hz frame deadline while libmpv holds the frame reference.
+        nanosleep(&(struct timespec){.tv_nsec = 80000000}, NULL);
+    }
+    glDrawArrays(mode, first, count);
+}
 
 static GLsync count_fence(GLenum condition, GLbitfield flags)
 {
@@ -98,6 +109,8 @@ static GLsync count_fence(GLenum condition, GLbitfield flags)
 static void *get_proc(void *opaque, const char *name)
 {
     (void)opaque;
+    if (strcmp(name, "glDrawArrays") == 0)
+        return (void *)slow_draw;
     if (strcmp(name, "glFenceSync") == 0)
         return (void *)count_fence;
     return (void *)eglGetProcAddress(name);
@@ -138,7 +151,35 @@ static void render_video(mpv_render_context *render, mpv_render_param *args,
     }
 }
 
-enum render_mode { SYNC, ASYNC, ASYNC_REJECT_LUT };
+static void slow_playback(mpv_handle *mpv, mpv_render_context *render, mpv_render_param *args)
+{
+    assert(mpv_set_property_string(mpv, "pause", "no") == 0);
+    unsigned completed = 0;
+    int64_t last_target = 0;
+    for (unsigned i = 0; i < 500 && completed < 3; i++) {
+        nanosleep(&(struct timespec){.tv_nsec = 2000000}, NULL);
+        if (!(mpv_render_context_update(render) & MPV_RENDER_UPDATE_FRAME))
+            continue;
+        mpv_render_frame_info info;
+        mpv_render_param query = {MPV_RENDER_PARAM_NEXT_FRAME_INFO, &info};
+        assert(mpv_render_context_get_info(render, query) == 0);
+        bool timed = info.target_time > 0 && info.flags == MPV_RENDER_FRAME_INFO_PRESENT;
+        delay_draw = timed;
+        assert(mpv_render_context_render(render, args) == 0);
+        if (mpv_lwe_frame_status_v1() == LWE_FRAME_COMPLETE) {
+            if (timed && !delay_draw) {
+                assert(info.target_time > last_target);
+                last_target = info.target_time;
+                completed++;
+            }
+            mpv_render_context_report_swap(render);
+        }
+        delay_draw = false;
+    }
+    assert(completed == 3);
+}
+
+enum render_mode { SYNC, ASYNC, ASYNC_REJECT_LUT, ASYNC_SLOW };
 
 static void render_clip(const char *clip, mpv_opengl_fbo *target, enum render_mode mode)
 {
@@ -181,6 +222,8 @@ static void render_clip(const char *clip, mpv_opengl_fbo *target, enum render_mo
         render_scene_texture(render, args);
     else
         render_video(render, args, &allocations);
+    if (mode == ASYNC_SLOW)
+        slow_playback(mpv, render, args);
     assert(fences == 0);
     mpv_render_context_free(render);
     mpv_terminate_destroy(mpv);
@@ -212,6 +255,9 @@ int main(int argc, char **argv)
     render_clip(argv[1], &target, ASYNC_REJECT_LUT);
     render_clip(argv[1], &target, ASYNC);
     render_clip(argv[1], &target, SYNC);
+
+    render_clip(argv[1], &target, ASYNC_SLOW);
+    puts("PASS playback progresses when drawing exceeds frame duration");
 
     glDeleteFramebuffers(1, &fbo);
     glDeleteTextures(1, &texture);

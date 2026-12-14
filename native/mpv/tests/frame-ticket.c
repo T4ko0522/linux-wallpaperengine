@@ -44,6 +44,16 @@ int main(void)
     assert(lwe_unconsumed_frame(1000, 850, false) == LWE_DEFER_FRAME);
     assert(lwe_unconsumed_frame(1000, 1000, false) == LWE_DROP_FRAME);
 
+    // The VO can discard a timed frame while GL is still drawing it.
+    // Its completed image is usable, but it no longer owns the queue slot.
+    struct lwe_frame_ticket drawing = current;
+    lwe_advance_frame(&current); // deadline
+    lwe_advance_frame(&current); // newer frame queued
+    assert(!lwe_same_frame(current, drawing));
+    assert(lwe_same_playback(current, drawing));
+    lwe_invalidate_frame(&current); // seek or reconfigure
+    assert(!lwe_same_playback(current, drawing));
+
     struct lwe_swap_credit credit = {0};
     assert(!lwe_report_swap(&credit));
     lwe_offer_swap(&credit, false, true); // retained redraw

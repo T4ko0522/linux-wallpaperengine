@@ -904,7 +904,7 @@
 +}
 --- /dev/null
 +++ b/video/out/lwe_frame_ticket.h
-@@ -0,0 +1,80 @@
+@@ -0,0 +1,93 @@
 +#pragma once
 +
 +#include <stdbool.h>
@@ -912,11 +912,24 @@
 +
 +struct lwe_frame_ticket {
 +    uint64_t sequence;
++    uint64_t playback;
 +};
++
++static inline void lwe_advance_frame(struct lwe_frame_ticket *current)
++{
++    current->sequence++;
++}
 +
 +static inline void lwe_invalidate_frame(struct lwe_frame_ticket *current)
 +{
-+    current->sequence++;
++    lwe_advance_frame(current);
++    current->playback++;
++}
++
++static inline bool lwe_same_playback(struct lwe_frame_ticket current,
++                                     struct lwe_frame_ticket attempt)
++{
++    return current.playback == attempt.playback;
 +}
 +
 +static inline bool lwe_same_frame(struct lwe_frame_ticket current,
@@ -2024,7 +2037,7 @@
 +    ctx->lwe_next_deadline = 0;
 +    ctx->lwe_retry_pending = false;
 +    ctx->redrawing = true;
-+    lwe_invalidate_frame(&ctx->lwe_frame);
++    lwe_advance_frame(&ctx->lwe_frame);
 +    if (ctx->vo)
 +        vo_increment_drop_count(ctx->vo, 1);
 +    mp_cond_broadcast(&ctx->video_wait);
@@ -2097,7 +2110,7 @@
          if (frame)
              frame->redraw = true;
          MP_STATS(ctx, "glcb-noframe");
-@@ -411,9 +515,77 @@
+@@ -411,9 +515,89 @@
      if (do_render)
          err = ctx->renderer->fns->render(ctx->renderer, params, frame);
  
@@ -2119,8 +2132,20 @@
 +            }
 +            current = false;
 +        }
-+        if (err >= 0 && !current)
-+            err = LWE_FRAME_NO_FRAME;
++        if (!current && err >= 0) {
++            // A timed draw that started on time may finish after the VO
++            // moved on. Publish its own image without touching the newer
++            // queue entry, retry state or swap credit. Never cross a reset.
++            if (err == LWE_FRAME_COMPLETE && frame->current &&
++                lwe_frame_expired(frame_deadline, mp_time_ns()) &&
++                lwe_same_playback(ctx->lwe_frame, ticket))
++            {
++                talloc_free(ctx->cur_frame);
++                ctx->cur_frame = vo_frame_ref(frame);
++            } else {
++                err = LWE_FRAME_NO_FRAME;
++            }
++        }
 +        if (current) {
 +            ctx->lwe_retry_pending = err == LWE_FRAME_PENDING;
 +            if (queued && err == LWE_FRAME_COMPLETE) {
@@ -2175,7 +2200,7 @@
      if (GET_MPV_RENDER_PARAM(params, MPV_RENDER_PARAM_BLOCK_FOR_TARGET_TIME,
                               int, 1))
      {
-@@ -431,19 +603,28 @@
+@@ -431,19 +615,28 @@
      MP_STATS(ctx, "glcb-reportflip");
  
      mp_mutex_lock(&ctx->lock);
@@ -2207,7 +2232,7 @@
          res |= MPV_RENDER_UPDATE_FRAME;
      mp_mutex_unlock(&ctx->lock);
      return res;
-@@ -452,6 +633,7 @@
+@@ -452,6 +645,7 @@
  int mpv_render_context_set_parameter(mpv_render_context *ctx,
                                       mpv_render_param param)
  {
@@ -2215,7 +2240,7 @@
      return ctx->renderer->fns->set_parameter(ctx->renderer, param);
  }
  
-@@ -465,7 +647,7 @@
+@@ -465,7 +659,7 @@
      case MPV_RENDER_PARAM_NEXT_FRAME_INFO: {
          mpv_render_frame_info *info = param.data;
          *info = (mpv_render_frame_info){0};
@@ -2224,7 +2249,7 @@
          if (frame) {
              info->flags =
                  MPV_RENDER_FRAME_INFO_PRESENT |
-@@ -492,8 +674,26 @@
+@@ -492,8 +686,26 @@
  
      mp_mutex_lock(&ctx->lock);
      mp_assert(!ctx->next_frame);
@@ -2245,14 +2270,14 @@
 +        ? lwe_frame_deadline(frame->can_drop, frame->still,
 +                             frame->pts, frame->duration)
 +        : 0;
-+    lwe_invalidate_frame(&ctx->lwe_frame);
++    lwe_advance_frame(&ctx->lwe_frame);
 +    ctx->lwe_retry_pending = false;
 +    if (!ctx->renderer->lwe_async)
 +        ctx->expected_flip_count = ctx->flip_count + 1;
      ctx->redrawing = frame->redraw || !frame->current;
      mp_mutex_unlock(&ctx->lock);
  
-@@ -505,14 +705,22 @@
+@@ -505,14 +717,22 @@
  {
      struct vo_priv *p = vo->priv;
      struct mpv_render_context *ctx = p->ctx;
@@ -2277,7 +2302,7 @@
                  MP_VERBOSE(vo, "mpv_render_context_render() not being called "
                             "or stuck.\n");
                  goto done;
-@@ -531,9 +739,14 @@
+@@ -531,9 +751,14 @@
      while (ctx->expected_flip_count > ctx->flip_count) {
          // mpv_render_report_swap() is declared as optional API.
          // Assume the user calls it consistently _if_ it's called at all.
@@ -2293,7 +2318,7 @@
              MP_VERBOSE(vo, "mpv_render_report_swap() not being called.\n");
              goto done;
          }
-@@ -543,15 +756,36 @@
+@@ -543,15 +768,36 @@
  
      // Cleanup after the API user is not reacting, or is being unusually slow.
      if (ctx->next_frame) {
@@ -2314,7 +2339,7 @@
 +            ctx->lwe_deferred_deadline = ctx->lwe_next_deadline;
 +            ctx->next_frame = NULL;
 +            ctx->lwe_next_deadline = 0;
-+            lwe_invalidate_frame(&ctx->lwe_frame);
++            lwe_advance_frame(&ctx->lwe_frame);
 +            wake_owner = true;
 +            break;
 +        case LWE_KEEP_STILL_FRAME:
@@ -2336,7 +2361,7 @@
  }
  
  static int query_format(struct vo *vo, int format)
-@@ -615,12 +849,14 @@
+@@ -615,12 +861,14 @@
          return VO_TRUE;
      case VOCTRL_SET_PANSCAN:
          mp_mutex_lock(&ctx->lock);
@@ -2351,7 +2376,7 @@
          ctx->need_update_external = true;
          mp_mutex_unlock(&ctx->lock);
          vo->want_redraw = true;
-@@ -735,6 +971,8 @@
+@@ -735,6 +983,8 @@
      ctx->need_update_external = true;
      mp_mutex_unlock(&ctx->lock);
  
@@ -2458,7 +2483,7 @@
      }
 
      if (ctx->need_reconfig)
-@@ -908,6 +917,15 @@
+@@ -920,6 +929,15 @@
 
      mp_mutex_lock(&ctx->lock);
      forget_frames(ctx, true);
@@ -2474,7 +2499,7 @@
      ctx->img_params = *params;
      ctx->need_reconfig = true;
      ctx->need_resize = true;
-@@ -934,6 +952,8 @@
+@@ -946,6 +964,8 @@
      ctx->need_update_external = true;
      ctx->need_reset = true;
      ctx->vo = NULL;
