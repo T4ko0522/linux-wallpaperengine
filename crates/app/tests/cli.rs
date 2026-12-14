@@ -859,3 +859,29 @@ fn playback_flags_record_their_explicit_configuration_fields() {
         );
     }
 }
+
+#[test]
+fn fullscreen_resource_policy_is_explicitly_selected() {
+    let defaults = run(&["./wallpaper"]);
+    assert!(!defaults.playback.fullscreen_pause_per_output);
+    assert!(!defaults.playback.fullscreen_release_resources);
+    let options = run(&[
+        "./wallpaper",
+        "--fullscreen-pause-per-output",
+        "--fullscreen-release-resources",
+    ]);
+    assert!(options.playback.fullscreen_pause_per_output);
+    assert!(options.playback.fullscreen_release_resources);
+    assert!(
+        options
+            .playback
+            .explicit_options
+            .contains("fullscreen_pause_per_output")
+    );
+    assert!(
+        options
+            .playback
+            .explicit_options
+            .contains("fullscreen_release_resources")
+    );
+}

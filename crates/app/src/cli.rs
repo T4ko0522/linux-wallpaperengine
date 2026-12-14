@@ -109,6 +109,8 @@ pub struct PlaybackOptions {
     pub layer: Layer,
     pub pause_on_fullscreen: bool,
     pub fullscreen_pause_only_active: bool,
+    pub fullscreen_pause_per_output: bool,
+    pub fullscreen_release_resources: bool,
     pub fullscreen_pause_ignore_app_ids: Vec<String>,
     pub audio_enabled: bool,
     pub volume: u8,
@@ -133,6 +135,8 @@ impl Default for PlaybackOptions {
             layer: Layer::Bottom,
             pause_on_fullscreen: true,
             fullscreen_pause_only_active: false,
+            fullscreen_pause_per_output: false,
+            fullscreen_release_resources: false,
             fullscreen_pause_ignore_app_ids: vec![],
             audio_enabled: true,
             volume: 15,
@@ -311,6 +315,8 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
             "--web-render-scale" => Some("web_render_scale"),
             "--hwdec" => Some("hwdec"),
             "--layer" => Some("layer"),
+            "--fullscreen-pause-per-output" => Some("fullscreen_pause_per_output"),
+            "--fullscreen-release-resources" => Some("fullscreen_release_resources"),
             "--no-fullscreen-pause" => Some("pause_on_fullscreen"),
             "--fullscreen-pause-only-active" => Some("fullscreen_pause_only_active"),
             "--fullscreen-pause-ignore-appid" => Some("fullscreen_pause_ignore_app_ids"),
@@ -364,6 +370,8 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
         let flag = matches!(
             key,
             "-h" | "--help"
+                | "--fullscreen-pause-per-output"
+                | "--fullscreen-release-resources"
                 | "--no-fullscreen-pause"
                 | "--fullscreen-pause-only-active"
                 | "-s"
@@ -544,6 +552,8 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
                     None => cli.default.video_decode_size = size,
                 }
             }
+            "--fullscreen-pause-per-output" => cli.playback.fullscreen_pause_per_output = true,
+            "--fullscreen-release-resources" => cli.playback.fullscreen_release_resources = true,
             "--no-fullscreen-pause" => cli.playback.pause_on_fullscreen = false,
             "--fullscreen-pause-only-active" => cli.playback.fullscreen_pause_only_active = true,
             "--fullscreen-pause-ignore-appid" => cli
@@ -1012,6 +1022,8 @@ fn playback_wallpaper(
         video_decode_size: selection.video_decode_size,
         pause_on_fullscreen: b.pause_on_fullscreen,
         fullscreen_pause_only_active: b.fullscreen_pause_only_active,
+        fullscreen_pause_per_output: b.fullscreen_pause_per_output,
+        fullscreen_release_resources: b.fullscreen_release_resources,
         fullscreen_pause_ignore_app_ids: b.fullscreen_pause_ignore_app_ids.clone(),
         audio_enabled: b.audio_enabled,
         automute: b.automute,

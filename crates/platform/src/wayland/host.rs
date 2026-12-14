@@ -114,6 +114,15 @@ impl<R: GpuResources> WaylandHost<R> {
             .fullscreen
             .should_pause(only_active, ignored_app_ids)
     }
+    pub fn fullscreen_pause_on_outputs(
+        &self,
+        only_active: bool,
+        ignored: &[String],
+        outputs: &[String],
+    ) -> bool {
+        self.client
+            .fullscreen_pause_on_outputs(only_active, ignored, outputs)
+    }
     pub fn advertised_protocols(&self) -> &[(String, u32)] {
         &self.client.advertised
     }

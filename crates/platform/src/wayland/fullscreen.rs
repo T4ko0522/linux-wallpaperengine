@@ -7,7 +7,7 @@ use smithay_client_toolkit::{
     },
     registry::{ProvidesRegistryState, RegistryHandler},
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, globals::GlobalList};
 
 #[derive(Clone, Default)]
@@ -15,9 +15,15 @@ struct WindowState {
     fullscreen: bool,
     active: bool,
     app_id: String,
+    outputs: BTreeSet<u32>,
 }
 
 impl WindowState {
+    fn relevant_on_outputs(&self, only_active: bool, ignored: &[String], outputs: &[u32]) -> bool {
+        self.relevant(only_active, ignored)
+            && outputs.iter().any(|output| self.outputs.contains(output))
+    }
+
     fn relevant(&self, only_active: bool, ignored: &[String]) -> bool {
         self.fullscreen
             && (!only_active || self.active)
@@ -80,6 +86,19 @@ impl Fullscreen {
                 .windows
                 .values()
                 .any(|window| window.committed.relevant(only_active, ignored))
+    }
+    pub(super) fn should_pause_on_outputs(
+        &self,
+        only_active: bool,
+        ignored: &[String],
+        outputs: &[u32],
+    ) -> bool {
+        self.supported()
+            && self.windows.values().any(|window| {
+                window
+                    .committed
+                    .relevant_on_outputs(only_active, ignored, outputs)
+            })
     }
     fn clear(&mut self, reason: &str) {
         for (_, window) in std::mem::take(&mut self.windows) {
@@ -156,6 +175,12 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, ()> for Client {
             return;
         };
         match event {
+            zwlr_foreign_toplevel_handle_v1::Event::OutputEnter { output } => {
+                window.pending.outputs.insert(output.id().protocol_id());
+            }
+            zwlr_foreign_toplevel_handle_v1::Event::OutputLeave { output } => {
+                window.pending.outputs.remove(&output.id().protocol_id());
+            }
             zwlr_foreign_toplevel_handle_v1::Event::AppId { app_id } => {
                 window.pending.app_id = app_id
             }
@@ -225,5 +250,28 @@ impl RegistryHandler<Client> for Fullscreen {
                 .fullscreen
                 .clear("compositor removed the foreign-toplevel global");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn output_membership_follows_committed_window_state() {
+        let mut window = WindowState {
+            fullscreen: true,
+            ..Default::default()
+        };
+        window.outputs.insert(10);
+        assert!(window.relevant_on_outputs(false, &[], &[10]));
+        assert!(!window.relevant_on_outputs(false, &[], &[20]));
+        window.outputs.remove(&10);
+        window.outputs.insert(20);
+        assert!(!window.relevant_on_outputs(false, &[], &[10]));
+        assert!(window.relevant_on_outputs(false, &[], &[20]));
+        assert!(!window.relevant_on_outputs(true, &[], &[20]));
+        window.app_id = "game.player".into();
+        assert!(!window.relevant_on_outputs(false, &["GAME".into()], &[20]));
     }
 }

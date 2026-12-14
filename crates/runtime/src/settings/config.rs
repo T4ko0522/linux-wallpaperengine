@@ -58,6 +58,8 @@ playback_patch! {
     layer: Layer,
     pause_on_fullscreen: bool,
     fullscreen_pause_only_active: bool,
+    fullscreen_pause_per_output: bool,
+    fullscreen_release_resources: bool,
     fullscreen_pause_ignore_app_ids: Vec<String>,
     audio_enabled: bool,
     volume: Volume,
