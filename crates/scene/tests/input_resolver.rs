@@ -10,7 +10,7 @@ use std::{
 use wallpaperengine_scene::input::{
     AssetDocument, AssetName, ErrorKind, InputLimits, MaterialMetadata, MdlLimits,
     ObjectAssetLinks, ObjectKind, ParticleSource, ReadBudget, ResolveLimits, ResolveLocation,
-    SceneAssetGraph, SceneAssetSources, SceneResolveError, load_scene_assets,
+    SceneAssetGraph, SceneAssetSources, SceneResolveError, TextureStaging, load_scene_assets,
 };
 static NEXT: AtomicUsize = AtomicUsize::new(0);
 struct Fixture(PathBuf);
@@ -1617,8 +1617,7 @@ fn prepares_pic_texture_eagerly_and_retains_dimensions_when_deferred() {
         .load_image_textures(
             &mut sources,
             TexLimits::default(),
-            256,
-            usize::MAX,
+            TextureStaging::new(256, usize::MAX),
             &mut budget,
             &mut eager_reservation,
         )
@@ -1633,8 +1632,7 @@ fn prepares_pic_texture_eagerly_and_retains_dimensions_when_deferred() {
         .load_image_textures(
             &mut sources,
             TexLimits::default(),
-            pic.len() as u64,
-            usize::MAX,
+            TextureStaging::new(pic.len() as u64, usize::MAX),
             &mut budget,
             &mut texture_reservation(),
         )
@@ -1686,8 +1684,7 @@ fn image_texture_reservation_keeps_retained_payload_and_rolls_back_on_failure() 
         .load_image_textures(
             &mut sources,
             TexLimits::default(),
-            0,
-            usize::MAX,
+            TextureStaging::new(0, usize::MAX),
             &mut reads,
             &mut working,
         )
@@ -1700,8 +1697,7 @@ fn image_texture_reservation_keeps_retained_payload_and_rolls_back_on_failure() 
         .load_image_textures(
             &mut sources,
             TexLimits::default(),
-            0,
-            usize::MAX,
+            TextureStaging::new(0, usize::MAX),
             &mut reads,
             &mut working,
         )
@@ -1792,8 +1788,7 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
         .load_image_textures(
             &mut sources,
             native_limits,
-            16,
-            usize::MAX,
+            TextureStaging::new(16, usize::MAX),
             &mut budget,
             &mut texture_reservation(),
         )
@@ -1820,8 +1815,7 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
                 max_expanded_bytes: 31,
                 ..native_limits
             },
-            16,
-            usize::MAX,
+            TextureStaging::new(16, usize::MAX),
             &mut budget,
             &mut texture_reservation(),
         )
@@ -1835,8 +1829,7 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
         .load_image_textures(
             &mut sources,
             native_limits,
-            15,
-            usize::MAX,
+            TextureStaging::new(15, usize::MAX),
             &mut budget,
             &mut texture_reservation(),
         )
@@ -1856,8 +1849,7 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
         .load_image_textures(
             &mut sources,
             native_limits,
-            16,
-            158,
+            TextureStaging::new(16, 158),
             &mut budget,
             &mut texture_reservation(),
         )
@@ -1890,8 +1882,7 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
         .load_image_textures(
             &mut sources,
             native_limits,
-            16,
-            usize::MAX,
+            TextureStaging::new(16, usize::MAX),
             &mut budget,
             &mut texture_reservation(),
         )
@@ -1904,8 +1895,7 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
                 max_input_bytes: rgb.len() as u64 - 1,
                 ..native_limits
             },
-            16,
-            usize::MAX,
+            TextureStaging::new(16, usize::MAX),
             &mut budget,
             &mut texture_reservation(),
         )
@@ -1927,8 +1917,7 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
             .load_image_textures(
                 &mut sources,
                 TexLimits::default(),
-                16,
-                usize::MAX,
+                TextureStaging::new(16, usize::MAX),
                 &mut budget,
                 &mut texture_reservation(),
             )
@@ -1937,6 +1926,65 @@ fn resolves_primary_image_tex_once_with_overlay_precedence_and_decode_budget() {
         assert_eq!(texture.format, format);
         assert_eq!(texture.images[0][0].data, pixels);
     }
+}
+
+#[test]
+fn deferring_two_videos_on_one_image_only_registers_the_primary_format() {
+    let fixture = Fixture::new();
+    fixture.put(
+        "scene.json",
+        scene(json!([{"id": 1, "image": "models/video.json"}])),
+    );
+    fixture.put(
+        "models/video.json",
+        json!({"material":"materials/video.json"}),
+    );
+    fixture.put(
+        "materials/video.json",
+        json!({"passes":[{"shader":"passthrough","textures":["base", "overlay"]}]}),
+    );
+    for name in ["base", "overlay"] {
+        fs::write(
+            fixture.0.join(format!("project/materials/{name}.tex")),
+            include_bytes!("fixtures/input_tex/b4-mp4.tex"),
+        )
+        .unwrap();
+    }
+    let cancel = AtomicBool::new(false);
+    let mut budget = ReadBudget::new(1 << 20, &cancel);
+    let mut sources = SceneAssetSources::open(
+        &fixture.0.join("project"),
+        &fixture.0.join("common"),
+        None,
+        limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let graph = load_scene_assets(
+        &mut sources,
+        AssetName::new("scene.json").unwrap(),
+        resolver_limits(),
+        &mut budget,
+    )
+    .unwrap();
+    let textures = graph
+        .load_image_textures(
+            &mut sources,
+            Default::default(),
+            TextureStaging {
+                embedded_bytes: 0,
+                wire_bytes: usize::MAX,
+                defer_video: true,
+            },
+            &mut budget,
+            &mut texture_reservation(),
+        )
+        .unwrap();
+    assert!(textures.textures.is_empty());
+    assert_eq!(textures.native_upload_formats.len(), 1);
+    assert!(textures.native_upload_formats.contains_key("base"));
+    assert_eq!(textures.deferred_textures.get("base"), Some(&true));
+    assert_eq!(textures.deferred_textures.get("overlay"), Some(&false));
 }
 
 #[test]
@@ -1992,8 +2040,7 @@ fn stages_the_encoded_video_tex_payload_without_decoding_it_as_pixels() {
                 max_expanded_bytes: 16,
                 ..TexLimits::default()
             },
-            0,
-            usize::MAX,
+            TextureStaging::new(0, usize::MAX),
             &mut budget,
             &mut texture_reservation(),
         )
@@ -2019,8 +2066,7 @@ fn stages_the_encoded_video_tex_payload_without_decoding_it_as_pixels() {
             .load_image_textures(
                 &mut sources,
                 limits,
-                0,
-                wire_bytes,
+                TextureStaging::new(0, wire_bytes),
                 &mut budget,
                 &mut texture_reservation(),
             )
@@ -2097,8 +2143,7 @@ fn stages_particle_pass_textures_from_root_and_child_materials() {
         .load_image_textures(
             &mut sources,
             TexLimits::default(),
-            0,
-            usize::MAX,
+            TextureStaging::new(0, usize::MAX),
             &mut budget,
             &mut texture_reservation(),
         )
@@ -2175,8 +2220,7 @@ fn compiled_texs_supplies_the_entire_particle_sheet_before_sidecar_sequence_zero
         .load_image_textures(
             &mut sources,
             TexLimits::default(),
-            0,
-            usize::MAX,
+            TextureStaging::new(0, usize::MAX),
             &mut budget,
             &mut texture_reservation(),
         )
@@ -2606,8 +2650,7 @@ fn reads_embedded_particle_animation_from_the_winning_package_without_loading_pi
             .load_image_textures(
                 &mut sources,
                 TexLimits::default(),
-                0,
-                usize::MAX,
+                TextureStaging::new(0, usize::MAX),
                 &mut budget,
                 &mut texture_reservation(),
             )

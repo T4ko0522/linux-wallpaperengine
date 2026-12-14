@@ -1605,6 +1605,7 @@ impl<'a> SceneBackend<'a> {
                 && wallpaper.presentation.clamp == Clamp::Clamp
                 && wallpaper.playback.render_debug.is_empty()
                 && !wallpaper.playback.dump_structure,
+            !self.offscreen && wallpaper.playback.video_decode_size == VideoDecodeSize::Output,
         );
         match submitted {
             Ok(ticket) => {
@@ -1741,6 +1742,20 @@ impl<'a> SceneBackend<'a> {
                                             (property.name.as_str(), property.value.as_str())
                                         })
                                         .collect();
+                                    let mut meshes = evaluation.take_mesh_plan();
+                                    let playback = &slot.wallpaper.playback;
+                                    if !self.offscreen
+                                        && playback.video_decode_size == VideoDecodeSize::Output
+                                        && let Ok(canvas) = self.canvas()
+                                    {
+                                        meshes = meshes.with_video_transform(
+                                            wallpaperengine_scene::VideoTransform {
+                                                pixels: canvas.pixels,
+                                                fps: playback.fps.get(),
+                                                prepare: super::video::proxy::embedded,
+                                            },
+                                        );
+                                    }
                                     let result = self.service.submit_with_meshes(
                                         Request {
                                             project: project
@@ -1754,9 +1769,9 @@ impl<'a> SceneBackend<'a> {
                                             properties: &properties,
                                             generation: &slot.generation,
                                         },
-                                        match evaluation.take_mesh_plan().with_render_debug(
-                                            render_debug(&slot.wallpaper.playback.render_debug),
-                                        ) {
+                                        match meshes.with_render_debug(render_debug(
+                                            &slot.wallpaper.playback.render_debug,
+                                        )) {
                                             Ok(meshes) => meshes,
                                             Err(error) => {
                                                 self.failed(id, slot, error);
