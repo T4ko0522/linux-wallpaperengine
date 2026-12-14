@@ -27,6 +27,32 @@ Wallpaper Engine の Scene・Video・Web 壁紙を Linux で再生します。�
 - **Rust 製の CLI と再生デーモン**。CLI と GUI は同じ常駐プロセスを操作します。GUI を閉じても壁紙の再生は続き、保存した画面ごとの割り当てはログイン時に復元できます。
 - **Nix での配布**。CLI と GUI を一つの flake パッケージにまとめています。
 
+## 描画と性能の比較
+
+[Almamu a0ddce5](https://github.com/Almamu/linux-wallpaperengine/commit/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe) と [本プロジェクト v1.1.11](https://github.com/T4ko0522/linux-wallpaperengine/tree/v1.1.11) の両方に `--scaling fill` を指定して撮影しました。別々に撮影したため、アニメーションのタイミングは異なります。画像をクリックすると原寸で比較できます。
+
+| Scene 壁紙 | Almamu | 本プロジェクト |
+| --- | --- | --- |
+| [庭院中的少女](https://steamcommunity.com/sharedfiles/filedetails/?id=3583954054)<br>白と灰色の矩形に隠れていた庭と人物が見えます。 | [![庭院中的少女 (Almamu)](docs/benchmarks/garden-almamu.png)](docs/benchmarks/garden-almamu.png) | [![庭院中的少女 (T4ko)](docs/benchmarks/garden-t4ko.png)](docs/benchmarks/garden-t4ko.png) |
+| [若葉睦](https://steamcommunity.com/sharedfiles/filedetails/?id=3558034522)<br>フォーク元では欠けていた目が描画されます。 | [![若葉睦 (Almamu)](docs/benchmarks/mutsumi-almamu.png)](docs/benchmarks/mutsumi-almamu.png) | [![若葉睦 (T4ko)](docs/benchmarks/mutsumi-t4ko.png)](docs/benchmarks/mutsumi-t4ko.png) |
+| [Robin – Flower field](https://steamcommunity.com/sharedfiles/filedetails/?id=3417957645)<br>上端と右端の帯がなくなり、画面全体に絵が広がります。 | [![Robin – Flower field (Almamu)](docs/benchmarks/robin-almamu.png)](docs/benchmarks/robin-almamu.png) | [![Robin – Flower field (T4ko)](docs/benchmarks/robin-t4ko.png)](docs/benchmarks/robin-t4ko.png) |
+
+### 性能差が大きかった壁紙
+
+各欄は **Almamu → 本プロジェクト** の順です。性能計測ではスケーリングを **既定値 → `fill`** としたため、設定の違いも結果に含まれます。この条件では、本プロジェクトの FPS はラミアで 24%、The girl under the reed で 18% 高くなりました。4K・60 FPS 動画 2 件では、両版とも上限の 30 FPS 付近を維持し、本プロジェクトの CPU 使用率が 16〜22% 低くなりました。
+
+| 壁紙 | FPS | CPU (%) | RSS (MiB) |
+| --- | ---: | ---: | ---: |
+| [ラミア](https://steamcommunity.com/sharedfiles/filedetails/?id=3415680813) | 21.9 → 27.0 | 1,594 → 1,623 | 1,060 → 997 |
+| [The girl under the reed](https://steamcommunity.com/sharedfiles/filedetails/?id=3671993849) | 23.1 → 27.2 | 1,722 → 1,682 | 977 → 935 |
+| [Lonely Cat](https://steamcommunity.com/sharedfiles/filedetails/?id=3299228616) | 1.1 → 3.2 | 2,164 → 2,166 | 3,133 → 832 |
+| [アークナイツ](https://steamcommunity.com/sharedfiles/filedetails/?id=3720432458) | 29.6 → 29.6 | 1,070 → 831 | 773 → 514 |
+| [Lemon Giri](https://steamcommunity.com/sharedfiles/filedetails/?id=3549235003) | 29.8 → 30.0 | 1,102 → 923 | 751 → 507 |
+
+Lonely Cat では本プロジェクトの RSS が 73% 少ないものの、再生は 3.2 FPS にとどまります。計測した 17 件から、本プロジェクトで再生が停滞した 4K・120 FPS 動画を除き、差が大きい例を選びました。
+
+[計測データ](docs/benchmarks/green.csv) は Core i7-14700F、headless Sway、Mesa llvmpipe、1280 × 720、ハードウェアデコード無効で取得しました。実行順を入れ替え、毎回 3 秒の準備後に 5 秒間計測した 2 回の平均です。FPS は Wayland へのバッファ送信数から算出し、CPU と RSS は描画プロセス単体を対象としました。CPU 100% は論理コア 1 個分です。
+
 ## 📦 動作要件
 
 - このフォークでデスクトップに適用するには layer-shell に対応した Wayland コンポジターが必要です。フォーク元は X11 のデスクトップにも対応しています。[フォーク元の動作要件](https://github.com/Almamu/linux-wallpaperengine/blob/main/README.md#-system-requirements)

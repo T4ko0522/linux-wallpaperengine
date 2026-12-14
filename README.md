@@ -27,6 +27,32 @@ Not all wallpapers are guaranteed to behave identically to Wallpaper Engine on W
 - **Rust CLI and playback daemon.** The CLI and GUI control the same background process. Wallpapers keep playing after you close the GUI, and saved display assignments can be restored at login.
 - **Nix distribution.** The flake packages the CLI and GUI together.
 
+## Rendering and performance comparison
+
+[Almamu a0ddce5](https://github.com/Almamu/linux-wallpaperengine/commit/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe) and [this fork v1.1.11](https://github.com/T4ko0522/linux-wallpaperengine/tree/v1.1.11) ran with `--scaling fill` for these screenshots. Separate captures can show different moments in the animation. Click an image for the full frame.
+
+| Scene | Almamu | This fork |
+| --- | --- | --- |
+| [Girl in the courtyard](https://steamcommunity.com/sharedfiles/filedetails/?id=3583954054)<br>The garden and the girl replace the white and gray blocks. | [![Girl in the courtyard (Almamu)](docs/benchmarks/garden-almamu.png)](docs/benchmarks/garden-almamu.png) | [![Girl in the courtyard (T4ko)](docs/benchmarks/garden-t4ko.png)](docs/benchmarks/garden-t4ko.png) |
+| [Wakaba Mutsumi](https://steamcommunity.com/sharedfiles/filedetails/?id=3558034522)<br>This fork draws the eye that is missing in the upstream capture. | [![Wakaba Mutsumi (Almamu)](docs/benchmarks/mutsumi-almamu.png)](docs/benchmarks/mutsumi-almamu.png) | [![Wakaba Mutsumi (T4ko)](docs/benchmarks/mutsumi-t4ko.png)](docs/benchmarks/mutsumi-t4ko.png) |
+| [Robin – Flower field](https://steamcommunity.com/sharedfiles/filedetails/?id=3417957645)<br>The image reaches the top and right edges. | [![Robin – Flower field (Almamu)](docs/benchmarks/robin-almamu.png)](docs/benchmarks/robin-almamu.png) | [![Robin – Flower field (T4ko)](docs/benchmarks/robin-t4ko.png)](docs/benchmarks/robin-t4ko.png) |
+
+### Selected performance results
+
+Each cell shows **Almamu → this fork**. The benchmark used **default scaling → `fill`**, so the results include the effect of scaling. With these settings, this fork delivered 24% more FPS on Lamia and 18% more on The girl under the reed. Both 4K 60 FPS videos stayed near the 30 FPS cap with 16–22% lower CPU usage in this fork.
+
+| Wallpaper | FPS | CPU (%) | RSS (MiB) |
+| --- | ---: | ---: | ---: |
+| [Lamia](https://steamcommunity.com/sharedfiles/filedetails/?id=3415680813) | 21.9 → 27.0 | 1,594 → 1,623 | 1,060 → 997 |
+| [The girl under the reed](https://steamcommunity.com/sharedfiles/filedetails/?id=3671993849) | 23.1 → 27.2 | 1,722 → 1,682 | 977 → 935 |
+| [Lonely Cat](https://steamcommunity.com/sharedfiles/filedetails/?id=3299228616) | 1.1 → 3.2 | 2,164 → 2,166 | 3,133 → 832 |
+| [Arknights](https://steamcommunity.com/sharedfiles/filedetails/?id=3720432458) | 29.6 → 29.6 | 1,070 → 831 | 773 → 514 |
+| [Lemon Giri](https://steamcommunity.com/sharedfiles/filedetails/?id=3549235003) | 29.8 → 30.0 | 1,102 → 923 | 751 → 507 |
+
+On Lonely Cat, this fork used 73% less resident memory but still ran at only 3.2 FPS. These are selected examples from 17 wallpapers, excluding a 4K 120 FPS video that stalled in this fork.
+
+[Measurements](docs/benchmarks/green.csv) used headless Sway and Mesa llvmpipe on a Core i7-14700F at 1280 × 720 with hardware decoding off. Each value averages two 5-second runs in opposite order after a 3-second warm-up. FPS counts buffers submitted to Wayland. CPU and RSS cover the renderer process, with 100% CPU equal to one logical core.
+
 ## 📦 System requirements
 
 - Desktop playback in this fork requires a Wayland compositor with layer-shell support.
