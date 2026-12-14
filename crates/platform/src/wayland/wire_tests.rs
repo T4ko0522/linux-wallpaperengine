@@ -50,6 +50,8 @@ enum Action {
     ToplevelDone,
     ToplevelClosed,
     ToplevelFinished,
+    Idle(bool),
+    RemoveIdle,
 }
 struct Server {
     conn: Connection,
@@ -70,6 +72,25 @@ impl Server {
         layer_version: u32,
         toplevel_version: u32,
     ) -> Self {
+        Self::with_protocols(
+            output_version,
+            xdg,
+            layer,
+            clock,
+            layer_version,
+            toplevel_version,
+            0,
+        )
+    }
+    fn with_protocols(
+        output_version: u32,
+        xdg: bool,
+        layer: bool,
+        clock: Option<Option<u32>>,
+        layer_version: u32,
+        toplevel_version: u32,
+        idle_version: u32,
+    ) -> Self {
         let (client, mut socket) = UnixStream::pair().unwrap();
         let (action, rx) = mpsc::channel();
         let binds = Arc::new(Mutex::new(vec![]));
@@ -88,6 +109,7 @@ impl Server {
             let mut frame = 0;
             let mut surface = 0;
             let mut pointer = 0;
+            let mut idle_notification = 0;
             let mut pending_feedback = Vec::new();
             let mut committed_feedback = Vec::new();
             loop {
@@ -130,6 +152,15 @@ impl Server {
                                 toplevel_version,
                             );
                         }
+                        if idle_version > 0 {
+                            global(
+                                &mut socket,
+                                registry,
+                                15,
+                                "ext_idle_notifier_v1",
+                                idle_version,
+                            );
+                        }
                         if clock.is_some() {
                             global(&mut socket, registry, 12, "wp_presentation", 2);
                         }
@@ -161,6 +192,13 @@ impl Server {
                                     send(&mut socket, pointer, 1, words(&[4, surface]));
                                     send(&mut socket, pointer, 5, vec![]);
                                 }
+                                Action::Idle(idle) => send(
+                                    &mut socket,
+                                    idle_notification,
+                                    if idle { 0 } else { 1 },
+                                    vec![],
+                                ),
+                                Action::RemoveIdle => send(&mut socket, registry, 1, words(&[15])),
                                 Action::ToplevelState(fullscreen, active) => {
                                     let mut values = Vec::new();
                                     if fullscreen {
@@ -283,6 +321,12 @@ impl Server {
                         send(&mut socket, xdg, 1, words(&[1080, 1920]));
                         send(&mut socket, xdg, 3, string("DP-fixture"));
                         send(&mut socket, output, 2, vec![]);
+                    }
+                    (Some("ext_idle_notifier_v1"), 1 | 2) => {
+                        idle_notification = word(&p, 0);
+                        assert_eq!(word(&p, 4), 60_000);
+                        assert_eq!(opcode, if idle_version >= 2 { 2 } else { 1 });
+                        objects.insert(idle_notification, "ext_idle_notification_v1".into());
                     }
                     (Some("wl_seat"), 0) => {
                         pointer = word(&p, 0);
@@ -681,6 +725,31 @@ fn seat_pointer_input_is_retained_after_global_events_are_drained() {
             .take()
             .is_empty()
     );
+}
+
+#[test]
+fn desktop_idle_observes_global_activity_and_resumes_when_detector_disappears() {
+    for version in [1, 2] {
+        let server = Server::with_protocols(4, true, true, None, 4, 3, version);
+        let (_, mut queue, mut client) = Client::from_connection(server.conn.clone(), 60).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        assert!(!client.idle.idle());
+        server.action.send(Action::Idle(true)).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        assert!(client.idle.idle());
+        server.action.send(Action::Idle(false)).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        assert!(!client.idle.idle());
+        server.action.send(Action::Idle(true)).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        assert!(client.idle.idle());
+        server.action.send(Action::RemoveIdle).unwrap();
+        queue.roundtrip(&mut client).unwrap();
+        assert!(!client.idle.idle());
+    }
+    let server = Server::new(4, true, true);
+    let (_, _, client) = Client::from_connection(server.conn.clone(), 60).unwrap();
+    assert!(!client.idle.idle());
 }
 
 #[test]

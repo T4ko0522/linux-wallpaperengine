@@ -99,6 +99,9 @@ impl<R: GpuResources> WaylandHost<R> {
             _thread: PhantomData,
         })
     }
+    pub fn desktop_idle(&self) -> bool {
+        self.client.idle.idle()
+    }
     pub fn fullscreen_supported(&self) -> bool {
         self.client.fullscreen.supported()
     }

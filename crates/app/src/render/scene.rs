@@ -2131,6 +2131,9 @@ impl SceneHost {
     ) -> Result<()> {
         self.host.set_layer(key, layer)
     }
+    pub(super) fn desktop_idle(&self) -> bool {
+        self.host.desktop_idle()
+    }
     pub(super) fn fullscreen_unavailable_reason(&self) -> Option<&str> {
         self.host.fullscreen_unavailable_reason()
     }

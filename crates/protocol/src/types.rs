@@ -453,6 +453,7 @@ fn validate_wallpaper(wallpaper: &Wallpaper) -> Result<(), Error> {
         !matches!(
             name.as_str(),
             "fps"
+                | "idle_fps_limit"
                 | "web_render_scale"
                 | "hwdec"
                 | "video_decode_size"

@@ -3150,7 +3150,7 @@ impl<'a> SceneBackend<'a> {
                     .as_ref()
                     .and_then(|monitor| monitor.borrow().next_sample());
                 let deadline = self
-                    .submission_deadline(playback.fps.get(), |surface| {
+                    .submission_deadline(self.effective_fps(playback), |surface| {
                         self.needs_unblended_submission(surface, current, false)
                     })
                     .into_iter()
@@ -3186,7 +3186,8 @@ impl<'a> SceneBackend<'a> {
         // A live Scene evaluates its scripts, samples audio and updates any
         // embedded video as part of drawing for a ready output.
         Some(ActivityWait {
-            deadline: self.submission_deadline(slot.wallpaper.playback.fps.get(), |_| true),
+            deadline: self
+                .submission_deadline(self.effective_fps(&slot.wallpaper.playback), |_| true),
             frame_source: None,
         })
     }
@@ -3215,7 +3216,7 @@ impl<'a> SceneBackend<'a> {
         let deadline = next_frame
             .into_iter()
             .chain(
-                self.submission_deadline(slot.wallpaper.playback.fps.get(), |surface| {
+                self.submission_deadline(self.effective_fps(&slot.wallpaper.playback), |surface| {
                     self.needs_unblended_submission(surface, image, *needs_present)
                 }),
             )
@@ -3275,9 +3276,16 @@ impl<'a> SceneBackend<'a> {
             })
     }
 
+    fn effective_fps(&self, playback: &wallpaperengine_protocol::PlaybackOptions) -> u32 {
+        idle_frame_rate(
+            playback.fps.get(),
+            playback.idle_fps_limit,
+            !self.offscreen && self.host.0.borrow().host.desktop_idle(),
+        )
+    }
+
     fn additional_frame_interval(&self, fps: u32) -> Option<Duration> {
-        (self.catalog.product_rates && fps != self.catalog.fps)
-            .then(|| Duration::from_secs_f64(1. / f64::from(fps)))
+        (fps != self.catalog.fps).then(|| Duration::from_secs_f64(1. / f64::from(fps)))
     }
 
     fn tick_inner(&mut self) -> Result<()> {
@@ -3383,12 +3391,12 @@ impl<'a> SceneBackend<'a> {
             });
         }
         let now = Instant::now();
-        if self.catalog.product_rates && !ready.is_empty() {
+        if !ready.is_empty() {
             let fps = self
                 .slots
                 .values()
                 .filter(|slot| !slot.stopping && slot.mix.opacity > 0.)
-                .map(|slot| slot.wallpaper.playback.fps.get())
+                .map(|slot| self.effective_fps(&slot.wallpaper.playback))
                 .max()
                 .unwrap_or(self.catalog.fps);
             if let Some(interval) = self.additional_frame_interval(fps) {
@@ -3803,6 +3811,14 @@ impl<'a> SceneBackend<'a> {
     }
 }
 
+fn idle_frame_rate(configured: u32, enabled: bool, idle: bool) -> u32 {
+    if enabled && idle {
+        configured.min(15)
+    } else {
+        configured
+    }
+}
+
 fn scene_absent() -> ProtocolError {
     ProtocolError {
         code: ErrorCode::NotFound,
@@ -4191,6 +4207,16 @@ mod fixture_support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_limit_preserves_low_rates_and_restores_the_configured_rate() {
+        assert_eq!(idle_frame_rate(60, true, false), 60);
+        assert_eq!(idle_frame_rate(60, true, true), 15);
+        assert_eq!(idle_frame_rate(60, true, false), 60);
+        assert_eq!(idle_frame_rate(10, true, true), 10);
+        assert_eq!(idle_frame_rate(15, true, true), 15);
+        assert_eq!(idle_frame_rate(60, false, true), 60);
+    }
 
     #[test]
     #[ignore = "requires an isolated Wayland display with EGL"]

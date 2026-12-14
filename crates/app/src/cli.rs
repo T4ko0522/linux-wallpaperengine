@@ -103,6 +103,7 @@ pub struct Target {
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaybackOptions {
+    pub idle_fps_limit: bool,
     pub fps: u32,
     pub web_render_scale: u32,
     pub hwdec: HardwareDecoder,
@@ -127,6 +128,7 @@ pub struct PlaybackOptions {
 impl Default for PlaybackOptions {
     fn default() -> Self {
         Self {
+            idle_fps_limit: false,
             fps: 30,
             web_render_scale: 100,
             hwdec: HardwareDecoder::Auto,
@@ -307,6 +309,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
             _ => key,
         };
         let option_name = match canonical {
+            "--idle-fps-limit" => Some("idle_fps_limit"),
             "--fps" => Some("fps"),
             "--web-render-scale" => Some("web_render_scale"),
             "--hwdec" => Some("hwdec"),
@@ -374,6 +377,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
                 | "--disable-mouse-trails"
                 | "--disable-mouse"
                 | "--disable-parallax"
+                | "--idle-fps-limit"
                 | "-l"
                 | "--list-properties"
                 | "-z"
@@ -512,6 +516,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
                     _ => return Err(invalid("invalid layer")),
                 }
             }
+            "--idle-fps-limit" => cli.playback.idle_fps_limit = true,
             "-f" | "--fps" => {
                 cli.playback.fps = unsigned(value()?, key)?;
                 if cli.playback.fps == 0 || cli.playback.fps > i32::MAX as u32 {
@@ -995,6 +1000,7 @@ fn playback_wallpaper(
         .collect::<Result<_, p::Error>>()?;
     let b = &options.playback;
     let playback = p::PlaybackOptions {
+        idle_fps_limit: b.idle_fps_limit,
         fps: p::FrameRate::new(b.fps)?,
         web_render_scale: p::WebRenderScale::new(b.web_render_scale)?,
         volume: p::Volume::new(b.volume)?,

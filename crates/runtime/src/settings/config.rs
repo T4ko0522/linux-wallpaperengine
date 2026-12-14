@@ -51,6 +51,7 @@ macro_rules! playback_patch {
 }
 
 playback_patch! {
+    idle_fps_limit: bool,
     fps: FrameRate,
     web_render_scale: WebRenderScale,
     hwdec: HardwareDecoder,
