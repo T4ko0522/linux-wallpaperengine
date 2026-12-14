@@ -324,7 +324,7 @@ impl Server {
                     }
                     (Some("ext_idle_notifier_v1"), 1 | 2) => {
                         idle_notification = word(&p, 0);
-                        assert_eq!(word(&p, 4), 60_000);
+                        assert_eq!(word(&p, 4), 600_000);
                         assert_eq!(opcode, if idle_version >= 2 { 2 } else { 1 });
                         objects.insert(idle_notification, "ext_idle_notification_v1".into());
                     }

@@ -255,7 +255,7 @@ impl PlaybackControls {
                 )),
             PlaybackSection::Rendering => settings
                 .child(toggle(
-                    "Limit idle rendering to 15 FPS after 60 seconds",
+                    "Limit rendering to 15 FPS after 10 minutes of inactivity",
                     playback.idle_fps_limit,
                     true,
                     cx,

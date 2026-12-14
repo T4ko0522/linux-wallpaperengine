@@ -12,6 +12,8 @@ use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, globals::GlobalList, protocol::wl_seat::WlSeat,
 };
 
+const IDLE_TIMEOUT_MS: u32 = 10 * 60 * 1_000;
+
 fn all_seats_idle(seats: impl Iterator<Item = bool>) -> bool {
     let mut seats = seats.peekable();
     seats.peek().is_some() && seats.all(|idle| idle)
@@ -50,9 +52,9 @@ impl Idle {
             return;
         }
         let notification = if manager.version() >= 2 {
-            manager.get_input_idle_notification(60_000, &seat, qh, id)
+            manager.get_input_idle_notification(IDLE_TIMEOUT_MS, &seat, qh, id)
         } else {
-            manager.get_idle_notification(60_000, &seat, qh, id)
+            manager.get_idle_notification(IDLE_TIMEOUT_MS, &seat, qh, id)
         };
         self.seats.insert(id, (notification, false));
     }
