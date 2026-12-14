@@ -172,6 +172,7 @@ struct Slot<'a> {
     video_proxy: Option<VideoProxy>,
     evaluation: Option<PreparedEvaluation>,
     scene_properties: Vec<wallpaperengine_scene::input::PropertyDefinition>,
+    properties_supported: bool,
     static_rust_scene: bool,
     audio_monitor: Option<Rc<RefCell<SharedAudioMonitor>>>,
     stopping: bool,
@@ -193,6 +194,10 @@ struct Slot<'a> {
     pointer_samples: VecDeque<ScenePointer>,
 }
 impl Slot<'_> {
+    fn can_defer_properties(&self) -> bool {
+        !self.failed && (self.suspending || matches!(self.phase, Phase::Suspended))
+    }
+
     fn watch_video_stop(&mut self, id: NativeId) {
         self.video_stop.get_or_insert_with(|| {
             StopWatchdog::start(VIDEO_STOP_TIMEOUT, move || {
@@ -1597,6 +1602,7 @@ impl<'a> SceneBackend<'a> {
                         video_proxy: None,
                         evaluation: None,
                         scene_properties: Vec::new(),
+                        properties_supported: false,
                         static_rust_scene: false,
                         audio_monitor: None,
                         stopping: false,
@@ -1635,7 +1641,7 @@ impl<'a> SceneBackend<'a> {
         let WallpaperSource::Path { path } = &wallpaper.source else {
             unreachable!()
         };
-        let assets = self.catalog.assets(&wallpaper).expect("supported assets");
+        let assets = self.catalog.assets(wallpaper).expect("supported assets");
         self.projects.submit(
             PathBuf::from(path.as_str()),
             PathBuf::from(assets),
@@ -1742,6 +1748,8 @@ impl<'a> SceneBackend<'a> {
                         }
                         Some(Ok(project)) => {
                             slot.scene_properties = project.scene_properties;
+                            slot.properties_supported =
+                                !matches!(&project.kind, LoadedKind::Video(_));
                             match project.kind {
                                 LoadedKind::RustScene(image) => Phase::RustScene {
                                     leases: Vec::with_capacity(image.artifacts.len()),
@@ -1938,7 +1946,11 @@ impl<'a> SceneBackend<'a> {
                                         )
                                     })();
                                     match result {
-                                        Ok(web) => Phase::Web(Box::new(web)),
+                                        Ok(web) => {
+                                            slot.scene_properties =
+                                                web.property_definitions().to_vec();
+                                            Phase::Web(Box::new(web))
+                                        }
                                         Err(error) => {
                                             self.failed(id, slot, error);
                                             Phase::Cleanup(None)
@@ -2185,14 +2197,11 @@ impl<'a> SceneBackend<'a> {
                 receipt,
                 mut gpu_released,
             } => {
-                if !gpu_released {
-                    match shared.0.borrow_mut().host.stop_session(id) {
-                        Ok(()) => gpu_released = self.lost_group_released,
-                        Err(error) => {
-                            self.diagnostic(error);
-                            self.owner_lost();
-                        }
-                    }
+                if let Err(error) = release_web_gpu(&mut gpu_released, || {
+                    shared.0.borrow_mut().host.stop_session(id)
+                }) {
+                    self.diagnostic(error);
+                    self.owner_lost();
                 }
                 match receipt.poll() {
                     StopProgress::Completed if gpu_released => {
@@ -3792,15 +3801,15 @@ impl<'a> SceneBackend<'a> {
             .ok_or_else(scene_absent)
             .and_then(|slot| {
                 let definitions = match &slot.phase {
+                    _ if slot.can_defer_properties() => {
+                        if !slot.properties_supported {
+                            return Err(properties_unsupported());
+                        }
+                        &slot.scene_properties
+                    }
                     Phase::Web(web) => web.property_definitions(),
                     Phase::Live { .. } => &slot.scene_properties,
-                    Phase::Video { .. } => {
-                        return Err(ProtocolError {
-                            code: ErrorCode::UnsupportedOperation,
-                            message: "live property changes require a Scene or Web wallpaper"
-                                .into(),
-                        });
-                    }
+                    Phase::Video { .. } => return Err(properties_unsupported()),
                     _ => return Err(scene_absent()),
                 };
                 super::project::typed_overrides(properties, definitions).map_err(|error| {
@@ -3825,6 +3834,26 @@ impl<'a> SceneBackend<'a> {
         request: RequestKey,
         properties: &[RawProperty],
     ) {
+        if let Some(slot) = self.slots.get_mut(&session)
+            && slot.can_defer_properties()
+        {
+            let result = if slot.properties_supported {
+                update_saved_properties(
+                    &mut slot.wallpaper,
+                    Some(&slot.scene_properties),
+                    properties,
+                )
+                .map_err(|error| ProtocolError {
+                    code: ErrorCode::InvalidArgument,
+                    message: error.to_string(),
+                })
+            } else {
+                Err(properties_unsupported())
+            };
+            self.events
+                .push_back(BackendEvent::PropertyUpdated { request, result });
+            return;
+        }
         let result = match self.slots.get_mut(&session) {
             Some(slot) if !slot.stopping && !slot.failed => match (self.key, &mut slot.phase) {
                 (Some(key), Phase::Live { .. }) => {
@@ -3881,10 +3910,7 @@ impl<'a> SceneBackend<'a> {
                             message: error.to_string(),
                         })
                 }
-                (_, Phase::Video { .. }) => Err(ProtocolError {
-                    code: ErrorCode::UnsupportedOperation,
-                    message: "live property changes require a Scene or Web wallpaper".into(),
-                }),
+                (_, Phase::Video { .. }) => Err(properties_unsupported()),
                 _ => Err(scene_absent()),
             },
             _ => Err(scene_absent()),
@@ -3892,18 +3918,58 @@ impl<'a> SceneBackend<'a> {
         if result.is_ok()
             && let Some(slot) = self.slots.get_mut(&session)
         {
-            for property in properties {
-                slot.wallpaper
-                    .properties
-                    .retain(|saved| saved.name != property.name);
-                slot.wallpaper
-                    .raw_properties
-                    .retain(|saved| saved.name != property.name);
-                slot.wallpaper.raw_properties.push(property.clone());
-            }
+            update_saved_properties(&mut slot.wallpaper, None, properties)
+                .expect("live property updates were already validated");
         }
         self.events
             .push_back(BackendEvent::PropertyUpdated { request, result });
+    }
+}
+
+fn release_web_gpu(gpu_released: &mut bool, release: impl FnOnce() -> Result<()>) -> Result<()> {
+    if !*gpu_released {
+        release()?;
+        *gpu_released = true;
+    }
+    Ok(())
+}
+
+fn update_saved_properties(
+    wallpaper: &mut Wallpaper,
+    definitions: Option<&[wallpaperengine_scene::input::PropertyDefinition]>,
+    properties: &[RawProperty],
+) -> std::io::Result<()> {
+    if let Some(definitions) = definitions {
+        for property in properties {
+            if let Some(definition) = definitions
+                .iter()
+                .find(|definition| definition.name == property.name.as_str())
+            {
+                definition
+                    .kind
+                    .with_raw_override(&property.value)
+                    .map_err(|error| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidInput, error)
+                    })?;
+            }
+        }
+    }
+    for property in properties {
+        wallpaper
+            .properties
+            .retain(|saved| saved.name != property.name);
+        wallpaper
+            .raw_properties
+            .retain(|saved| saved.name != property.name);
+        wallpaper.raw_properties.push(property.clone());
+    }
+    Ok(())
+}
+
+fn properties_unsupported() -> ProtocolError {
+    ProtocolError {
+        code: ErrorCode::UnsupportedOperation,
+        message: "live property changes require a Scene or Web wallpaper".into(),
     }
 }
 
@@ -4296,6 +4362,79 @@ mod fixture_support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn web_cleanup_completes_after_session_release_without_retiring_the_output() {
+        let mut gpu_released = false;
+        let mut releases = 0;
+        release_web_gpu(&mut gpu_released, || {
+            releases += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert!(gpu_released);
+        release_web_gpu(&mut gpu_released, || {
+            releases += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(releases, 1);
+        let mut failed_release = false;
+        assert!(release_web_gpu(&mut failed_release, || Err("GPU cleanup failed".into())).is_err());
+        assert!(!failed_release);
+    }
+
+    #[test]
+    fn deferred_properties_validate_the_whole_batch_before_saving() {
+        use wallpaperengine_scene::input::{PropertyDefinition, PropertyKind};
+        let definitions = vec![PropertyDefinition {
+            name: "speed".into(),
+            text: "Speed".into(),
+            kind: PropertyKind::Slider {
+                value: 1.,
+                min: 0.,
+                max: 10.,
+                step: 1.,
+            },
+        }];
+        let mut wallpaper = Wallpaper::new(WallpaperSource::Path {
+            path: FilePath::new("/wallpaper").unwrap(),
+        });
+        wallpaper.properties.push(Property {
+            name: wallpaperengine_protocol::PropertyName::new("speed").unwrap(),
+            value: wallpaperengine_protocol::PropertyValue::Number {
+                value: wallpaperengine_protocol::FiniteNumber::new(1.).unwrap(),
+            },
+        });
+        let raw = |value: &str| RawProperty {
+            name: wallpaperengine_protocol::PropertyName::new("speed").unwrap(),
+            value: value.into(),
+        };
+        update_saved_properties(&mut wallpaper, Some(&definitions), &[raw("2")]).unwrap();
+        assert_eq!(wallpaper.raw_properties, vec![raw("2")]);
+        assert!(wallpaper.properties.is_empty());
+        assert!(
+            update_saved_properties(
+                &mut wallpaper,
+                Some(&definitions),
+                &[raw("3"), raw("invalid")]
+            )
+            .is_err()
+        );
+        assert_eq!(wallpaper.raw_properties, vec![raw("2")]);
+        let typed = super::super::project::typed_overrides(
+            vec![Property {
+                name: wallpaperengine_protocol::PropertyName::new("speed").unwrap(),
+                value: wallpaperengine_protocol::PropertyValue::Number {
+                    value: wallpaperengine_protocol::FiniteNumber::new(4.).unwrap(),
+                },
+            }],
+            &definitions,
+        )
+        .unwrap();
+        update_saved_properties(&mut wallpaper, Some(&definitions), &typed).unwrap();
+        assert_eq!(wallpaper.raw_properties, vec![raw("4")]);
+    }
 
     #[test]
     #[ignore = "requires an isolated Wayland display with EGL"]
