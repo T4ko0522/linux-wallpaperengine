@@ -1,0 +1,77 @@
+Usage:
+  wallpaperengine-app [OPTIONS] WALLPAPER
+  wallpaperengine-app [OPTIONS] --playlist NAME
+  wallpaperengine-app --screen-root OUTPUT --bg WALLPAPER [OPTIONS]
+  wallpaperengine-app --screen-span OUTPUT,OUTPUT,... --bg WALLPAPER [OPTIONS]
+  wallpaperengine-app COMMAND
+
+Examples:
+  wallpaperengine-app --screen-root DP-1 --bg 1234567890 --scaling fill
+  wallpaperengine-app --screen-span DP-1,HDMI-A-1 --playlist Night
+  wallpaperengine-app --screen-root DP-1 --set-property speed=2
+
+Commands:
+  -h, --help                      Show this help.
+      --status                    Show the current daemon state.
+      --resync                    Fetch a fresh state snapshot.
+      --acquire-client            Request a client ID.
+      --result REQUEST_KEY_JSON   Look up the result of a previous request.
+
+Wallpaper and outputs:
+  -b, --bg WALLPAPER              Use a Workshop ID or a path such as ./forest.
+  -r, --screen-root OUTPUT        Play on one output. Repeat for more outputs.
+      --screen-span OUTPUT,...    Span two or more outputs. Can be repeated.
+      --playlist NAME             Use a configured playlist in a window or
+                                  after a desktop target.
+      --layer LAYER               background, bottom (default), top or overlay.
+                                  Changing layers requires layer-shell v2.
+  -w, --window XxYxWIDTHxHEIGHT   Set Xwayland geometry (default 1280x720)
+                                  or capture size (default 1920x1080).
+
+Playback:
+  -f, --fps N                     Playback limit in FPS (1-60, default 30).
+      --disable-mouse             Ignore pointer input.
+      --no-fullscreen-pause       Keep playing under fullscreen apps.
+      --fullscreen-pause-only-active
+                                  Pause only for the active fullscreen app.
+      --fullscreen-pause-ignore-appid APP_ID
+                                  Ignore this app when checking fullscreen.
+  -v, --volume N                  Set volume (0-128).
+  -s, --silent                    Mute audio. Cannot be used with --volume.
+      --noautomute                Keep audio on when other apps play sound.
+      --no-audio-processing       Disable audio processing.
+
+Rendering:
+      --scaling MODE              Scene and Video: default, stretch, fit, fill.
+      --clamp MODE                Scene and Video: clamp, border or repeat.
+      --web-render-scale N        Web render size (1-100%, default 100%).
+      --hwdec MODE                Video and embedded Scene video: auto,
+                                  nvdec-copy or no.
+      --video-decode-size MODE    Desktop Video: original or output. Place after
+                                  a target to apply only to that target.
+                                  The output mode limits size and FPS, using
+                                  the generated video when ready.
+      --disable-particles         Turn off Scene particles.
+      --disable-parallax          Turn off Scene parallax.
+
+Properties and capture:
+  -l, --list-properties           List properties for a wallpaper.
+      --set-property NAME=VALUE   Set a Scene or Web property at startup.
+                                  For live changes, specify one output or
+                                  the entire span without a wallpaper.
+      --property NAME=VALUE       Alias for --set-property.
+      --screenshot MS             Capture after a delay in ms. Requires
+                                  --screenshot-output.
+      --screenshot-output PATH    Save the capture as PNG, BMP or JPEG.
+
+Diagnostics:
+  -z, --dump-structure            Print the parsed wallpaper structure.
+      --render-debug MODE         Scene: base-only, no-solid-final, pass-log,
+                                  object=ID, skip-object=ID or skip-effect=ID.
+
+Steam discovery:
+      --assets-dir PATH           Set the Wallpaper Engine assets directory.
+
+  These variables override automatic discovery. Use absolute paths.
+  LWE_STEAM_APP_DIR               Path to the wallpaper_engine directory.
+  LWE_STEAM_WORKSHOP_DIR          Parent directory of Workshop ID folders.

@@ -65,6 +65,23 @@ impl Drop for Fixture {
     }
 }
 #[test]
+fn help_fits_an_80_column_terminal() {
+    let output = Command::new(env!("CARGO_BIN_EXE_wallpaperengine-app"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let help = String::from_utf8(output.stdout).unwrap();
+    for line in help.lines() {
+        assert!(line.chars().count() <= 80, "line wraps: {line}");
+    }
+    assert!(help.contains("Usage:"));
+    for flag in ["--screen-root", "--resync", "--video-decode-size"] {
+        assert!(help.split_whitespace().any(|word| word == flag), "{flag}");
+    }
+}
+
+#[test]
 fn diagnostics_use_correlated_protocol_replies() {
     let fixture = Fixture::new();
     for (flag, kind) in [
