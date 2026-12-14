@@ -213,6 +213,7 @@ fn rust_layout_matches_the_c_header() {
     audio_enabled: u32,
     volume: u32,
     disable_particles: u32,
+    disable_mouse_trails: u32,
     disable_parallax: u32,
     hardware_decoder: u32,
     scaling: u32,

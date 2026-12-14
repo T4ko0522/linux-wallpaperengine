@@ -2,7 +2,7 @@
 #include <assert.h>
 #include <stddef.h>
 
-_Static_assert (LWE_SCENE_ABI_VERSION == 3, "session ABI includes render settings");
+_Static_assert (LWE_SCENE_ABI_VERSION == 4, "session ABI includes mouse trail control");
 _Static_assert (LWE_SCENE_ATTACH_VERSION == 1, "legacy attach version retained");
 _Static_assert (sizeof (lwe_scene_audio_spec) == 20, "fixed-width audio spec");
 _Static_assert (offsetof (lwe_scene_audio_bridge, context) == 8, "bridge prefix");

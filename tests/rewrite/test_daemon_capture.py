@@ -183,6 +183,32 @@ class DaemonCaptureTest(unittest.TestCase):
                 self.assertGreaterEqual(observed / duration, expected_fps - 1)
                 self.assertLessEqual(len(sequences) / duration, expected_fps + 1)
 
+    def test_capture_filters_only_pointer_bound_particles(self):
+        project = self.root / "particles"
+        shutil.copytree(FIXTURES.parents[1] / "abi/fixtures/particle", project)
+        path = project / "scene.json"
+        scene = json.loads(path.read_text())
+        ordinary = scene["objects"][0]
+        ordinary["origin"] = "40 48 0"
+        ordinary["particle"]["initializer"] = [{"name": "lifetimerandom", "min": 10, "max": 10}]
+        cursor = dict(ordinary, id=2, origin="120 48 0",
+                      particle=dict(ordinary["particle"], controlpoint=[{"id": 0, "flags": 1}]))
+        scene["objects"].append(cursor)
+        path.write_text(json.dumps(scene))
+        white = (255, 255, 255)
+        background = (51, 102, 204)
+        for flags, expected in [
+            ([], (white, white)),
+            (["--disable-mouse-trails"], (white, background)),
+            (["--disable-mouse-trails", "--disable-particles"], (background, background)),
+        ]:
+            with self.subTest(flags=flags):
+                self.cli("./particles", "--assets-dir", FIXTURES / "authored-size",
+                         "--disable-mouse", "--silent", "--no-audio-processing", *flags,
+                         "--window", "0x0x160x96", "--screenshot", "200",
+                         "--screenshot-output", "particles.png")
+                self.assertEqual(tuple(self.pixel("particles.png", x) for x in (40, 120)), expected)
+
     def test_scene_saves_and_reclaims_after_errors_and_client_disconnect(self):
         project = self.root / "scene"
         shutil.copytree(FIXTURES / "authored-size", project)

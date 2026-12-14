@@ -52,6 +52,7 @@ Rendering:
                                   The output mode limits size and FPS, using
                                   the generated video when ready.
       --disable-particles         Turn off Scene particles.
+      --disable-mouse-trails      Hide Scene cursor particles and trails.
       --disable-parallax          Turn off Scene parallax.
 
 Properties and capture:

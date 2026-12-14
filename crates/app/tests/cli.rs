@@ -655,3 +655,56 @@ fn video_decode_size_cli_defaults_to_original_and_rejects_unknown_modes() {
 
     assert!(parse_args(["--video-decode-size", "unknown", "--bg", "/wallpaper"]).is_err());
 }
+
+#[test]
+fn disabling_mouse_trails_preserves_other_input_settings_and_reaches_every_target() {
+    use wallpaperengine_protocol as p;
+    let defaults = run(&[
+        "--assets-dir",
+        "/assets",
+        "--screen-root",
+        "DP-1",
+        "--bg",
+        "/wallpaper",
+    ]);
+    let operation = desktop_operation(&defaults, std::path::Path::new("/caller"), None).unwrap();
+    let p::Operation::Select { wallpaper, .. } = operation else {
+        panic!()
+    };
+    assert!(wallpaper.playback.mouse_trails_enabled);
+
+    let options = run(&[
+        "--assets-dir",
+        "/assets",
+        "--disable-mouse-trails",
+        "--screen-root",
+        "DP-1",
+        "--bg",
+        "/first",
+        "--screen-root",
+        "DP-2",
+        "--bg",
+        "/second",
+    ]);
+    let operations = desktop_operations(&options, std::path::Path::new("/caller"), None).unwrap();
+    assert_eq!(operations.len(), 2);
+    for operation in operations {
+        let p::Operation::Select { wallpaper, .. } = operation else {
+            panic!()
+        };
+        assert!(!wallpaper.playback.mouse_trails_enabled);
+        assert!(wallpaper.playback.mouse_enabled);
+        assert!(wallpaper.playback.parallax_enabled);
+        assert!(wallpaper.playback.particles_enabled);
+    }
+    assert!(parse_args(["--disable-mouse-trails=true", "--bg", "/wallpaper"]).is_err());
+    assert!(
+        parse_args([
+            "--disable-mouse-trails",
+            "--disable-mouse-trails",
+            "--bg",
+            "/wallpaper"
+        ])
+        .is_err()
+    );
+}

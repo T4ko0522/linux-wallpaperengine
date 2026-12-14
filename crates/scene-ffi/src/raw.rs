@@ -8,7 +8,7 @@
 //! The `layout` integration test checks every field against the C header.
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 3;
+pub const ABI_VERSION: u32 = 4;
 pub const OK: i32 = 0;
 pub const INVALID_ARGUMENT: i32 = 1;
 pub const UNSUPPORTED_VERSION: i32 = 2;
@@ -146,6 +146,7 @@ pub struct Options {
     pub audio_enabled: u32,
     pub volume: u32,
     pub disable_particles: u32,
+    pub disable_mouse_trails: u32,
     pub disable_parallax: u32,
     pub hardware_decoder: u32,
     pub scaling: u32,

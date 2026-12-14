@@ -267,6 +267,7 @@ mod tests {
         assert!(!preferences.playback.pause_on_fullscreen);
         assert!(!preferences.playback.automute);
         assert!(!preferences.playback.mouse_enabled);
+        assert!(preferences.playback.mouse_trails_enabled);
         assert_eq!(preferences.mode, DisplayMode::Single);
         assert_eq!(preferences.window.position, None);
         assert_eq!(preferences.window.size.width.get(), 1280);
@@ -442,6 +443,28 @@ mod tests {
                 .playback
                 .audio_processing
         );
+    }
+
+    #[test]
+    fn saved_mouse_trails_setting_applies_to_each_wallpaper_selection() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut preferences = PlaybackPreferences::default();
+        preferences.playback.mouse_trails_enabled = false;
+        preferences.save_to(directory.path()).unwrap();
+        let restored = PlaybackPreferences::load_from(directory.path()).unwrap();
+        for path in ["/wallpapers/first", "/wallpapers/second"] {
+            let wallpaper = restored.wallpaper(
+                WallpaperSource::Path {
+                    path: FilePath::new(path).unwrap(),
+                },
+                false,
+                vec![],
+            );
+            assert!(!wallpaper.playback.mouse_trails_enabled);
+            assert!(wallpaper.playback.particles_enabled);
+            assert!(wallpaper.playback.parallax_enabled);
+            assert!(!wallpaper.playback.mouse_enabled);
+        }
     }
 
     #[test]

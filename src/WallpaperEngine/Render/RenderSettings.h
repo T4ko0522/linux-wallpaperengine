@@ -11,6 +11,7 @@
 namespace WallpaperEngine::Render {
 struct RenderSettings {
     bool disableParticles = false;
+    bool disableMouseTrails = false;
     bool disableParallax = false;
     bool failOnObjectSetupError = false;
     struct {

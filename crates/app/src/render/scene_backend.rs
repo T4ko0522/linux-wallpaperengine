@@ -1599,6 +1599,7 @@ impl<'a> SceneBackend<'a> {
                 typed: std::mem::take(&mut wallpaper.properties),
             },
             wallpaper.playback.particles_enabled
+                && wallpaper.playback.mouse_trails_enabled
                 && wallpaper.playback.parallax_enabled
                 && wallpaper.presentation.scaling == Scaling::Stretch
                 && wallpaper.presentation.clamp == Clamp::Clamp
@@ -2276,6 +2277,7 @@ impl<'a> SceneBackend<'a> {
                             audio_enabled: slot.wallpaper.playback.audio_enabled,
                             volume: slot.wallpaper.playback.volume.get() as u32,
                             disable_particles: !slot.wallpaper.playback.particles_enabled,
+                            disable_mouse_trails: !slot.wallpaper.playback.mouse_trails_enabled,
                             disable_parallax: !slot.wallpaper.playback.parallax_enabled,
                             hardware_decoder: match slot.wallpaper.playback.hwdec {
                                 HardwareDecoder::Auto => scene_ffi::HardwareDecoder::Auto,

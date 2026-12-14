@@ -64,7 +64,7 @@ struct Scene {
     lwe_scene* handle = nullptr;
     lwe_scene_update update {};
 
-    explicit Scene (const Fixture& fixture) {
+    explicit Scene (const Fixture& fixture, bool disableMouseTrails = false) {
 	const auto project = fixture.directory.string ();
 	lwe_scene_options options {};
 	options.struct_size = sizeof options;
@@ -75,6 +75,7 @@ struct Scene {
 	options.project_directory = text (project);
 	options.assets_directory = text (fixture.assets);
 	options.get_proc_address = resolveGl;
+	options.disable_mouse_trails = disableMouseTrails;
 	ok (lwe_scene_create (&options, &handle));
 	update.struct_size = sizeof update;
 	update.generation = 42;
@@ -1027,6 +1028,46 @@ void checkOnceSpriteModeWrapsAsSequence (const Fixture& fixture, const lwe_scene
     }
     assert (wrapped);
 }
+void checkMouseTrails (const Fixture& fixture, const lwe_scene_target& target) {
+    const std::array<float, 16> bands {};
+    auto authored = fixture.scene;
+    // Control point flags identify both the cursor sprites and rope trails in authored scenes.
+    for (const auto* renderer : { "sprite", "rope", "spritetrail" }) {
+	for (const auto& point :
+	     { json { { "id", 0 }, { "flags", 1 } }, json { { "id", 3 }, { "locktopointer", true } } }) {
+	    auto& definition = authored["objects"][0]["particle"];
+	    definition["controlpoint"] = json::array ({ point });
+	    definition["renderer"] = json::array ({ { { "name", renderer } } });
+	    definition["emitter"][0]["instantaneous"] = 4;
+	    definition["emitter"][0]["controlpoint"] = 0;
+	    fixture.write (authored);
+	    unsigned enabled;
+	    {
+		Scene scene (fixture, false);
+		scene.draw (target, bands);
+		enabled = scene.draw (target, bands);
+	    }
+	    {
+		Scene scene (fixture, true);
+		const auto disabled = scene.draw (target, bands);
+		assert (pixel (target, width / 2, height / 2) == background);
+		assert (scene.draw (target, bands) < enabled);
+		assert (pixel (target, width / 2, height / 2) == background);
+		assert (scene.draw (target, bands) == disabled);
+	    }
+	}
+    }
+    // The setting preserves particles whose control points have no pointer binding.
+    for (const auto& point : { json { { "id", 0 }, { "flags", 0 } }, json { { "id", 1 }, { "flags", 2 } } }) {
+	auto ordinary = fixture.scene;
+	ordinary["objects"][0]["particle"]["controlpoint"] = json::array ({ point });
+	fixture.write (ordinary);
+	Scene scene (fixture, true);
+	scene.draw (target, bands);
+	scene.draw (target, bands);
+	assert (pixel (target, width / 2, height / 2) == white);
+    }
+}
 } // namespace
 
 int main (int argc, char** argv) {
@@ -1055,6 +1096,7 @@ int main (int argc, char** argv) {
     const Fixture fixture (argv[1]);
     checkAudioEmission (fixture, target);
     checkSpriteAndRopeQuadCounts (fixture, target);
+    checkMouseTrails (fixture, target);
     checkAudioVortex (fixture, target);
     checkExternalParticleEvaluation (fixture, target);
     checkParentControlPoint (fixture, target);

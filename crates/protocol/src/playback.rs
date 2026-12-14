@@ -164,6 +164,7 @@ pub struct PlaybackOptions {
     pub mouse_enabled: bool,
     pub parallax_enabled: bool,
     pub particles_enabled: bool,
+    pub mouse_trails_enabled: bool,
     pub dump_structure: bool,
     pub render_debug: Vec<RenderDebug>,
 }
@@ -185,6 +186,7 @@ impl Default for PlaybackOptions {
             mouse_enabled: true,
             parallax_enabled: true,
             particles_enabled: true,
+            mouse_trails_enabled: true,
             dump_structure: false,
             render_debug: vec![],
         }
