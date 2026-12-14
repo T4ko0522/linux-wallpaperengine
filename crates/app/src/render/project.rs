@@ -302,6 +302,7 @@ impl ProjectPreparer {
         generation: u64,
         properties: impl Into<PropertyOverrides>,
         allow_direct_rendering: bool,
+        defer_video: bool,
     ) -> io::Result<ProjectTicket> {
         validate_root(&root)?;
         let properties = properties.into();
@@ -316,7 +317,14 @@ impl ProjectPreparer {
                     let _ = identity.set(id);
                 },
             )?
-            .prepare(&common, generation, budget, cancel, allow_direct_rendering)
+            .prepare(
+                &common,
+                generation,
+                budget,
+                cancel,
+                allow_direct_rendering,
+                defer_video,
+            )
         })
     }
 
@@ -402,6 +410,7 @@ impl ClassifiedProject {
         budget: &Budget,
         cancel: &AtomicBool,
         allow_direct_rendering: bool,
+        defer_video: bool,
     ) -> io::Result<LoadedProject> {
         let mut scene_properties = Vec::new();
         let kind = match self.kind {
@@ -420,6 +429,7 @@ impl ClassifiedProject {
                         project: &metadata,
                         properties: &properties,
                         allow_direct_rendering,
+                        defer_video,
                     },
                     generation,
                     budget,

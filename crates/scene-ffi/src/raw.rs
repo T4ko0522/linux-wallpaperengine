@@ -8,7 +8,7 @@
 //! The `layout` integration test checks every field against the C header.
 use std::ffi::{c_char, c_void};
 
-pub const ABI_VERSION: u32 = 4;
+pub const ABI_VERSION: u32 = 5;
 pub const OK: i32 = 0;
 pub const INVALID_ARGUMENT: i32 = 1;
 pub const UNSUPPORTED_VERSION: i32 = 2;
@@ -148,6 +148,7 @@ pub struct Options {
     pub disable_particles: u32,
     pub disable_mouse_trails: u32,
     pub disable_parallax: u32,
+    pub limit_scene_buffers: u32,
     pub hardware_decoder: u32,
     pub scaling: u32,
     pub clamp: u32,
@@ -516,6 +517,7 @@ unsafe extern "C" {
         properties: *const PlanProperty,
         count: usize,
     ) -> i32;
+    pub fn lwe_scene_trim_render_targets_v1(scene: *mut Scene) -> i32;
     pub fn lwe_scene_set_audio_paused(scene: *mut Scene, generation: u64, paused: u32) -> i32;
     pub fn lwe_scene_set_audio_gain(
         scene: *mut Scene,

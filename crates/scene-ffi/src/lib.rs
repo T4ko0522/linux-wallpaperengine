@@ -162,13 +162,15 @@ mod tests {
             disable_particles: true,
             disable_mouse_trails: true,
             disable_parallax: true,
+            limit_scene_buffers: true,
             ..Default::default()
         };
         let raw = options.raw(&scene.callback);
         assert_eq!(raw.disable_particles, 1);
         assert_eq!(raw.disable_mouse_trails, 1);
         assert_eq!(raw.disable_parallax, 1);
-        assert_eq!(raw.abi_version, 4);
+        assert_eq!(raw.limit_scene_buffers, 1);
+        assert_eq!(raw.abi_version, 5);
     }
 
     #[test]
@@ -497,6 +499,7 @@ pub struct Options<'a> {
     pub disable_particles: bool,
     pub disable_mouse_trails: bool,
     pub disable_parallax: bool,
+    pub limit_scene_buffers: bool,
     pub hardware_decoder: HardwareDecoder,
     pub scaling: Scaling,
     pub clamp: Clamp,
@@ -520,6 +523,7 @@ impl Options<'_> {
             disable_particles: self.disable_particles.into(),
             disable_mouse_trails: self.disable_mouse_trails.into(),
             disable_parallax: self.disable_parallax.into(),
+            limit_scene_buffers: self.limit_scene_buffers.into(),
             hardware_decoder: self.hardware_decoder as u32,
             scaling: self.scaling as u32,
             clamp: self.clamp as u32,
@@ -545,6 +549,7 @@ impl Default for Options<'_> {
             disable_particles: false,
             disable_mouse_trails: false,
             disable_parallax: false,
+            limit_scene_buffers: false,
             hardware_decoder: HardwareDecoder::Auto,
             scaling: Scaling::Stretch,
             clamp: Clamp::Repeat,
@@ -942,6 +947,13 @@ impl OwnedScene {
     pub unsafe fn set_properties(&mut self, updates: &[(Text<'_>, Text<'_>)]) -> Result<(), Error> {
         self.0.set_properties(updates)
     }
+    /// # Safety
+    /// The original render context must be current on this thread.
+    pub unsafe fn trim_render_targets(&mut self) -> Result<(), Error> {
+        self.0
+            .result(unsafe { raw::lwe_scene_trim_render_targets_v1(self.0.active()?) })
+    }
+
     /// # Safety
     /// The original render context must be current on this thread.
     pub unsafe fn set_audio_paused(&mut self, generation: u64, paused: bool) -> Result<(), Error> {

@@ -33,7 +33,7 @@ impl Fixture {
     }
 
     fn submit(&self, service: &mut ProjectPreparer) -> io::Result<ProjectTicket> {
-        service.submit(self.0.clone(), self.0.clone(), 3, vec![], true)
+        service.submit(self.0.clone(), self.0.clone(), 3, vec![], true, false)
     }
 }
 impl Drop for Fixture {
@@ -51,7 +51,7 @@ fn small_textured_scene_prepares_with_a_256_mib_budget() {
     let budget = Budget::new(256 << 20).unwrap();
     let mut service = ProjectPreparer::new(budget.clone());
     let mut ticket = service
-        .submit(root.clone(), root, 3, vec![], false)
+        .submit(root.clone(), root, 3, vec![], false, false)
         .unwrap();
     let project = wait_for(|| ticket.poll()).unwrap();
     assert!(matches!(project.kind, LoadedKind::Scene { .. }));
@@ -173,6 +173,7 @@ fn scene_preparation_forwards_known_raw_properties_to_the_native_plan() {
                 override_position.clone(),
             ],
             true,
+            false,
         )
         .unwrap();
     let project = wait_for(|| ticket.poll()).unwrap();
@@ -193,6 +194,7 @@ fn video_preparation_rejects_raw_property_overrides() {
             3,
             vec![raw_property("position", "100")],
             true,
+            false,
         )
         .unwrap();
     let error = wait_for(|| ticket.poll()).unwrap_err();
@@ -220,7 +222,7 @@ fn scene_callback_retains_its_budget_and_evaluates_after_worker_and_sources_exit
     let budget = Budget::default();
     let mut service = ProjectPreparer::new(budget.clone());
     let mut ticket = service
-        .submit(fixture.0.clone(), common.0.clone(), 73, vec![], true)
+        .submit(fixture.0.clone(), common.0.clone(), 73, vec![], true, false)
         .unwrap();
     let result = wait_for(|| ticket.poll()).unwrap();
     let LoadedKind::Scene { evaluation, .. } = result.kind else {
@@ -423,7 +425,7 @@ fn scene_preparation_releases_reservation_on_failure_or_cancellation() {
             classified_send.send(()).unwrap();
             resume_recv.recv_timeout(Duration::from_secs(3)).unwrap();
             let error = classified
-                .prepare(&root, 1, budget, cancel, true)
+                .prepare(&root, 1, budget, cancel, true, false)
                 .unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::Interrupted);
             Err(error)
@@ -454,13 +456,18 @@ fn web_uses_the_declared_nested_entry_and_preserves_literal_url_characters() {
     let budget = Budget::new(PARSE_RESERVATION).unwrap();
     let mut service = ProjectPreparer::new(budget.clone());
     let root = fixture.0.clone();
-    let mut ticket =
-        service
-            .submit_job(move |budget, cancel, _| {
-                classify_with_host(root, vec![], budget, cancel, Some("/trusted/web-host"))?
-                    .prepare(Path::new("/unused/common-assets"), 3, budget, cancel, true)
-            })
-            .unwrap();
+    let mut ticket = service
+        .submit_job(move |budget, cancel, _| {
+            classify_with_host(root, vec![], budget, cancel, Some("/trusted/web-host"))?.prepare(
+                Path::new("/unused/common-assets"),
+                3,
+                budget,
+                cancel,
+                true,
+                false,
+            )
+        })
+        .unwrap();
     let result = wait_for(|| ticket.poll()).unwrap();
     assert_eq!(result.root, fixture.0.canonicalize().unwrap());
     let LoadedKind::Web { entry, host, .. } = result.kind else {
@@ -539,7 +546,7 @@ fn canonical_root_must_be_representable_in_the_native_path_contract() {
     symlink(target, &alias).unwrap();
     let mut service = ProjectPreparer::new(Budget::default());
     let mut ticket = service
-        .submit(alias, fixture.0.clone(), 3, vec![], true)
+        .submit(alias, fixture.0.clone(), 3, vec![], true, false)
         .unwrap();
     assert_eq!(
         wait_for(|| ticket.poll()).unwrap_err().kind(),
@@ -716,6 +723,7 @@ fn web_preparation_transports_defaults_and_typed_overrides() {
         &budget,
         &AtomicBool::new(false),
         true,
+        false,
     )
     .unwrap();
     let LoadedKind::Web { properties, .. } = result.kind else {
@@ -737,7 +745,7 @@ fn disabled_scene_features_use_native_render_settings() {
         .unwrap();
     let mut service = ProjectPreparer::new(Budget::default());
     let mut ticket = service
-        .submit(root.clone(), root, 4, vec![], false)
+        .submit(root.clone(), root, 4, vec![], false, false)
         .unwrap();
     let project = wait_for(|| ticket.poll()).unwrap();
     assert!(matches!(project.kind, LoadedKind::Scene { .. }));
@@ -777,7 +785,7 @@ fn scene_preset_prepares_inherited_properties_and_preserves_explicit_override() 
     )
     .unwrap();
     let project = classified
-        .prepare(&base, 3, &budget, &cancel, false)
+        .prepare(&base, 3, &budget, &cancel, false, false)
         .unwrap();
     assert_eq!(project.root, base.canonicalize().unwrap());
     assert_eq!(

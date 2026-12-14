@@ -24,6 +24,7 @@ public:
 
     TextureAnimationClock& textureAnimation () { return m_textureAnimation; }
     const TextureAnimationClock& textureAnimation () const { return m_textureAnimation; }
+    virtual void releaseRenderTargets () const { releaseAllocations (); }
     void setup () override;
 
     [[nodiscard]] virtual const float& getBrightness () const = 0;

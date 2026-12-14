@@ -26,6 +26,7 @@ class TextureCache final : Helpers::ContextAware {
 public:
     explicit TextureCache (RenderContext& context);
     ~TextureCache () override;
+    void releaseUnusedVideos (std::optional<uint64_t> frame) const;
 
     /**
      * Checks if the given texture was already loaded and returns it

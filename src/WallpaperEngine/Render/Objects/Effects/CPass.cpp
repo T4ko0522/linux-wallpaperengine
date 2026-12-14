@@ -1,7 +1,9 @@
 #include "CPass.h"
+#include "WallpaperEngine/Render/Planning/BlendVideoInputs.h"
 #include "WallpaperEngine/Render/Planning/BorrowedPrograms.h"
 #include "WallpaperEngine/Render/Planning/PassInputs.h"
 #include "WallpaperEngine/Render/Planning/ScenePlan.h"
+#include "WallpaperEngine/Render/Planning/VariantId.h"
 #include <algorithm>
 #include <climits>
 #include <sstream>
@@ -323,42 +325,70 @@ void CPass::bindTextureUnit (int index, const std::shared_ptr<const TextureProvi
     glBindTexture (GL_TEXTURE_2D, texture->getTextureID (frame));
 }
 
-void CPass::bindTextureOverrides (uint32_t currentTexture, std::shared_ptr<const TextureProvider>& texture0) const {
-    for (auto [index, chain] : this->m_textures) {
-	// find the expected texture
-	auto expectedTexture = chain->texture;
+std::shared_ptr<const TextureProvider> CPass::resolveOverrideTexture (std::shared_ptr<TextureChainEntry> chain) const {
+    auto expectedTexture = chain->texture;
 
-	do {
-	    if (expectedTexture == nullptr) {
-		if (this->m_previousInput != nullptr && this->m_previousInput->isReady ()) {
-		    expectedTexture = this->m_previousInput;
-		    break;
-		}
-
-		if (this->m_input != nullptr && this->m_input->isReady ()) {
-		    expectedTexture = this->m_input;
-		    break;
-		}
-	    } else if (expectedTexture->isReady ()) {
+    do {
+	if (expectedTexture == nullptr) {
+	    if (this->m_previousInput != nullptr && this->m_previousInput->isReady ()) {
+		expectedTexture = this->m_previousInput;
 		break;
 	    }
 
-	    chain = chain->next;
-	    expectedTexture = chain == nullptr ? nullptr : chain->texture;
-	} while (chain != nullptr);
-
-	if (expectedTexture == nullptr && this->m_previousInput != nullptr && this->m_previousInput->isReady ()) {
-	    expectedTexture = this->m_previousInput;
+	    if (this->m_input != nullptr && this->m_input->isReady ()) {
+		expectedTexture = this->m_input;
+		break;
+	    }
+	} else if (expectedTexture->isReady ()) {
+	    break;
 	}
 
-	if (expectedTexture == nullptr) {
-	    expectedTexture = this->m_input;
-	}
+	chain = chain->next;
+	expectedTexture = chain == nullptr ? nullptr : chain->texture;
+    } while (chain != nullptr);
 
-	this->bindTextureUnit (index, expectedTexture, index == 0 ? currentTexture : 0);
+    if (expectedTexture == nullptr && this->m_previousInput != nullptr && this->m_previousInput->isReady ()) {
+	expectedTexture = this->m_previousInput;
+    }
 
+    if (expectedTexture == nullptr) {
+	expectedTexture = this->m_input;
+    }
+
+    return expectedTexture;
+}
+
+void CPass::bindTextureOverrides (uint32_t currentTexture, std::shared_ptr<const TextureProvider>& texture0) const {
+    for (const auto& [index, chain] : this->m_textures) {
+	auto texture = resolveOverrideTexture (chain);
+	this->bindTextureUnit (index, texture, index == 0 ? currentTexture : 0);
 	if (index == 0) {
-	    texture0 = expectedTexture;
+	    texture0 = texture;
+	}
+    }
+}
+
+bool CPass::unusedBlendInput (int index) const {
+    if (!m_knownRgbBlend || index < 1 || index > 6) {
+	return false;
+    }
+    const auto name = index == 1 ? std::string ("g_Multiply") : "g_Multiply" + std::to_string (index);
+    const auto location = glGetUniformLocation (m_programID, name.c_str ());
+    if (location < 0) {
+	return false;
+    }
+    float multiply;
+    glGetUniformfv (m_programID, location, &multiply);
+    return Planning::blendVideoInputUnused (m_knownRgbBlend, index, multiply);
+}
+
+void CPass::updateTextures () {
+    if (const auto texture = resolveTexture0 ()) {
+	texture->update ();
+    }
+    for (const auto& [index, chain] : m_textures) {
+	if (const auto texture = resolveOverrideTexture (chain); texture && !unusedBlendInput (index)) {
+	    texture->update ();
 	}
     }
 }
@@ -677,7 +707,14 @@ void CPass::render (bool sourceImagePass) {
 	    m_imageTintWithOpacity->a *= m_renderable.getUserAlpha ();
 	}
     }
+    if (m_knownRgbBlend) {
+	glUseProgram (m_programID);
+	this->setupRenderUniforms ();
+	this->setupRenderReferenceUniforms ();
+    }
+    this->updateTextures ();
     this->setupRenderFramebuffer ();
+    glBindVertexArray (this->m_vao);
     ScopeGuard restoreUniforms ([this] { this->restoreUniformDefaults (); });
     this->setupRenderTexture ();
     this->setupRenderUniforms ();
@@ -810,6 +847,31 @@ void CPass::setupProgram (std::string_view plannedPass) {
     this->setupAttributes ();
     this->g_Texture0Rotation = glGetUniformLocation (this->m_programID, "g_Texture0Rotation");
     this->g_Texture0Translation = glGetUniformLocation (this->m_programID, "g_Texture0Translation");
+    const auto& shaderName = this->m_override.shaderOverride.value_or (this->m_pass.shader);
+    if (shaderName == "effects/blend") {
+	auto effective = combos;
+	for (const auto& [name, value] : m_override.combos) {
+	    effective.insert_or_assign (name, value);
+	}
+	if (effective.contains ("BLENDMODE") && effective.at ("BLENDMODE") == 0
+	    && (!effective.contains ("WRITEALPHA") || effective.at ("WRITEALPHA") == 0)) {
+	    try {
+		const auto& locator = m_renderable.getAssetLocator ();
+		// Reviewed standard blend source from Workshop 3002510409, including both shared headers.
+		const auto stages = Planning::variantId (
+		    locator.vertexShader (shaderName), locator.fragmentShader (shaderName), false
+		);
+		const auto includes = Planning::variantId (
+		    locator.includeShader ("common"), locator.includeShader ("common_blending"), false
+		);
+		m_knownRgbBlend = Planning::variantId (stages, includes, false)
+		    == "sha256:828d356bab025b0de9e2c16ac7b80df4de9bfc3149e229a0d37c08e7446ecb33";
+	    } catch (const std::exception&) {
+		// A modified shader or unavailable source keeps every video dependency active.
+		m_knownRgbBlend = false;
+	    }
+	}
+    }
     rollback.cancel ();
 }
 

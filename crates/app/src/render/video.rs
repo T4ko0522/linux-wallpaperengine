@@ -2,7 +2,7 @@
 #[path = "video/programs.rs"]
 mod programs;
 #[path = "video/proxy.rs"]
-mod proxy;
+pub(super) mod proxy;
 #[path = "video/proxy_job.rs"]
 pub(super) mod proxy_job;
 #[path = "video/shutdown.rs"]

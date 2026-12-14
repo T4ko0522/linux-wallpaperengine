@@ -158,6 +158,13 @@ target_compile_options(scene-framebuffer-memory PRIVATE -UNDEBUG)
 add_test(NAME scene-framebuffer-memory COMMAND scene-framebuffer-memory)
 set_tests_properties(scene-framebuffer-memory PROPERTIES TIMEOUT 20)
 
+# Native static texture sharing uses no desktop window.
+add_executable(scene-texture-sharing ${PROJECT_SOURCE_DIR}/tests/abi/scene_texture_sharing.cpp)
+target_link_libraries(scene-texture-sharing PRIVATE scene-native OpenGL::OpenGL OpenGL::EGL)
+target_compile_options(scene-texture-sharing PRIVATE -UNDEBUG)
+add_test(NAME scene-texture-sharing COMMAND scene-texture-sharing)
+set_tests_properties(scene-texture-sharing PROPERTIES TIMEOUT 20)
+
 add_executable(scene-video-recovery
     ${PROJECT_SOURCE_DIR}/tests/abi/scene_video_recovery.cpp
     ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/VideoPlayback/MPV/GLPlayer.cpp)
@@ -272,3 +279,8 @@ find_program(HOTPLUG_TEST_BASH bash REQUIRED)
 add_test(NAME scene-hotplug-log-write COMMAND ${HOTPLUG_TEST_BASH}
     ${PROJECT_SOURCE_DIR}/tests/abi/hotplug_log_test.sh)
 set_tests_properties(scene-hotplug-state scene-hotplug-log-write PROPERTIES TIMEOUT 30)
+
+add_executable(scene-video-dependencies ${PROJECT_SOURCE_DIR}/tests/abi/scene_video_dependencies.cpp)
+target_include_directories(scene-video-dependencies PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(scene-video-dependencies PRIVATE -UNDEBUG)
+add_test(NAME scene-video-dependencies COMMAND scene-video-dependencies)

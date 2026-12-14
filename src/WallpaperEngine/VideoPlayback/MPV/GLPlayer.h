@@ -21,8 +21,7 @@ public:
     /**
      * Increments the usage count of the player
      *
-     * Directly controls playback, only started when at least one thing is using it
-     * Initializes mpv if needed and starts playback
+     * Records ownership of the video. Decoding starts when render() first needs it.
      */
     void incrementUsageCount ();
     /**
@@ -37,7 +36,8 @@ public:
     void setMuted ();
     void setVolume (double volume);
 
-    void render () const;
+    void render ();
+    void releaseIfUnused (std::optional<uint64_t> frame);
 
 private:
     void prepareGL ();
@@ -63,6 +63,9 @@ private:
     bool m_untimed = false;
     MemoryStreamProtocolUniquePtr m_stream;
     uint32_t m_usageCount = 0;
+    std::optional<uint64_t> m_lastUsedFrame;
+    bool m_hasCompletedFrame = false;
+    bool m_resuming = false;
 };
 
 using GLPlayerUniquePtr = std::unique_ptr<GLPlayer>;

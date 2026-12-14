@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define LWE_SCENE_ABI_VERSION 4u
+#define LWE_SCENE_ABI_VERSION 5u
 
 typedef struct lwe_scene lwe_scene;
 typedef int32_t lwe_status;
@@ -67,6 +67,7 @@ typedef struct lwe_scene_options {
     uint32_t disable_particles; /* Boolean, preserves scripts on other objects. */
     uint32_t disable_mouse_trails; /* Boolean. */
     uint32_t disable_parallax; /* Boolean. */
+    uint32_t limit_scene_buffers; /* Boolean. */
     uint32_t hardware_decoder; /* LWE_HWDEC_* for embedded video. */
     uint32_t scaling; /* LWE_SCALING_* for the final scene blit. */
     uint32_t clamp; /* LWE_CLAMP_* for the scene framebuffer. */
@@ -745,6 +746,10 @@ lwe_status lwe_scene_render (lwe_scene* scene, const lwe_scene_target* target);
 lwe_status lwe_scene_resize (lwe_scene* scene, uint32_t width, uint32_t height);
 lwe_status lwe_scene_set_property (lwe_scene* scene, lwe_string name, lwe_string value);
 lwe_status lwe_scene_set_properties (lwe_scene* scene, const lwe_plan_property* properties, size_t count);
+/* Release embedded video decoders and intermediate framebuffers, preserving Scene state.
+ * Requires the original GL context. The host must retain its own final image.
+ * The next render lazily recreates storage, including transparent history. */
+lwe_status lwe_scene_trim_render_targets_v1 (lwe_scene* scene);
 lwe_status lwe_scene_set_audio_paused (lwe_scene* scene, uint64_t generation, uint32_t paused);
 /* Owner-thread operation; finite gain 0..1, mute 0/1. Generation must match.
  * Applies on the next SDL callback, multiplying the original volume. Muted/zero

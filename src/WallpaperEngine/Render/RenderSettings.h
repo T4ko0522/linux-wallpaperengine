@@ -10,6 +10,7 @@
 
 namespace WallpaperEngine::Render {
 struct RenderSettings {
+    glm::uvec2 bufferLimit { 0, 0 };
     bool disableParticles = false;
     bool disableMouseTrails = false;
     bool disableParallax = false;

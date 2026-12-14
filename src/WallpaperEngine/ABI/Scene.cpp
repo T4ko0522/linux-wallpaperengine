@@ -15,6 +15,7 @@
 #include "WallpaperEngine/Data/Model/Property.h"
 #include "WallpaperEngine/Data/Parsers/ProjectParser.h"
 #include "WallpaperEngine/Logging/Log.h"
+#include "WallpaperEngine/Render/Objects/CRenderable.h"
 #include "WallpaperEngine/Render/Wallpapers/CScene.h"
 
 #include <algorithm>
@@ -89,7 +90,8 @@ void dimensions (uint32_t width, uint32_t height) {
 }
 void validateRenderSettings (const lwe_scene_options& options) {
     require (
-	options.disable_particles <= 1 && options.disable_mouse_trails <= 1 && options.disable_parallax <= 1,
+	options.disable_particles <= 1 && options.disable_mouse_trails <= 1 && options.disable_parallax <= 1
+	    && options.limit_scene_buffers <= 1,
 	"invalid render settings"
     );
 }
@@ -294,6 +296,9 @@ struct lwe_scene {
 	    settings.disableParticles = options.disable_particles != 0;
 	    settings.disableMouseTrails = options.disable_mouse_trails != 0;
 	    settings.disableParallax = options.disable_parallax != 0;
+	    if (options.limit_scene_buffers) {
+		settings.bufferLimit = { options.width, options.height };
+	    }
 	    static constexpr std::array decoders { "auto", "nvdec-copy", "no" };
 	    settings.hwdec = decoders.at (options.hardware_decoder);
 	    context = std::make_unique<Render::RenderContext> (
@@ -880,6 +885,21 @@ extern "C" lwe_status lwe_scene_set_properties (lwe_scene* scene, const lwe_plan
 	}
     });
 }
+extern "C" lwe_status lwe_scene_trim_render_targets_v1 (lwe_scene* scene) {
+    return boundary ([&] {
+	require (scene, "null session");
+	scene->check ();
+	currentContext ();
+	scene->context->releaseVideoDecoders ();
+	scene->renderer->releaseAllocations ();
+	for (const auto* object : scene->renderer->getObjectsByRenderOrder ()) {
+	    if (const auto* renderable = dynamic_cast<const Render::Objects::CRenderable*> (object)) {
+		renderable->releaseRenderTargets ();
+	    }
+	}
+    });
+}
+
 extern "C" lwe_status lwe_scene_set_audio_paused (lwe_scene* scene, uint64_t generation, uint32_t paused) {
     return boundary ([&] {
 	require (scene && paused <= 1, "invalid audio pause");

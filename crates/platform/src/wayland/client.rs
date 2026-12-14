@@ -129,6 +129,26 @@ impl Client {
         queue.roundtrip(&mut client)?;
         Ok((conn, queue, client))
     }
+    pub(super) fn fullscreen_pause_on_outputs(
+        &self,
+        only_active: bool,
+        ignored: &[String],
+        names: &[String],
+    ) -> bool {
+        let outputs: Vec<_> = self
+            .outputs
+            .outputs()
+            .filter(|output| {
+                self.outputs
+                    .info(output)
+                    .and_then(|info| info.name)
+                    .is_some_and(|name| names.contains(&name))
+            })
+            .map(|output| output.id().protocol_id())
+            .collect();
+        self.fullscreen
+            .should_pause_on_outputs(only_active, ignored, &outputs)
+    }
     pub fn enumerate(&self) -> Vec<OutputInfo> {
         self.outputs
             .outputs()

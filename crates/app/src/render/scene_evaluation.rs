@@ -20,7 +20,8 @@ use wallpaperengine_scene::{
     image_plan::{ShaderTimeline, plan_image_passes, prepare_image_shader_timelines},
     input::{
         AssetName, InputLimits, Mdl, MdlFrame, MdlLimits, ObjectAssetLinks, ReadBudget,
-        ResolveLimits, SceneAssetGraph, SceneAssetSources, TexLimits, load_scene_assets,
+        ResolveLimits, SceneAssetGraph, SceneAssetSources, TexLimits, TextureStaging,
+        load_scene_assets,
     },
 };
 
@@ -102,6 +103,7 @@ pub(super) struct SceneLoadInput<'a> {
     pub project: &'a wallpaperengine_scene::input::ProjectMetadata,
     pub properties: &'a [wallpaperengine_protocol::RawProperty],
     pub allow_direct_rendering: bool,
+    pub defer_video: bool,
 }
 
 pub(super) enum PreparedSceneInput {
@@ -144,6 +146,7 @@ impl PreparedEvaluation {
             project,
             properties,
             allow_direct_rendering,
+            defer_video,
         } = input;
         static NEXT_SCENE: AtomicU64 = AtomicU64::new(1);
         let mut read = ReadBudget::new(MAX_READ_BYTES as u64, cancel);
@@ -244,8 +247,11 @@ impl PreparedEvaluation {
             .load_image_textures(
                 &mut sources,
                 tex_limits,
-                MAX_EMBEDDED_TEXTURE_PAYLOAD as u64,
-                texture_capacity,
+                TextureStaging {
+                    embedded_bytes: MAX_EMBEDDED_TEXTURE_PAYLOAD as u64,
+                    wire_bytes: texture_capacity,
+                    defer_video,
+                },
                 &mut read,
                 &mut reservation,
             )

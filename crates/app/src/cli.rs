@@ -110,6 +110,8 @@ pub struct PlaybackOptions {
     pub layer: Layer,
     pub pause_on_fullscreen: bool,
     pub fullscreen_pause_only_active: bool,
+    pub fullscreen_pause_per_output: bool,
+    pub fullscreen_release_resources: bool,
     pub fullscreen_pause_ignore_app_ids: Vec<String>,
     pub audio_enabled: bool,
     pub volume: u8,
@@ -118,6 +120,7 @@ pub struct PlaybackOptions {
     pub mouse_enabled: bool,
     pub parallax_enabled: bool,
     pub particles_enabled: bool,
+    pub limit_scene_buffers: bool,
     pub mouse_trails_enabled: bool,
     pub dump_structure: bool,
     pub render_debug: Vec<RenderDebug>,
@@ -135,6 +138,8 @@ impl Default for PlaybackOptions {
             layer: Layer::Bottom,
             pause_on_fullscreen: true,
             fullscreen_pause_only_active: false,
+            fullscreen_pause_per_output: false,
+            fullscreen_release_resources: false,
             fullscreen_pause_ignore_app_ids: vec![],
             audio_enabled: true,
             volume: 15,
@@ -143,6 +148,7 @@ impl Default for PlaybackOptions {
             mouse_enabled: true,
             parallax_enabled: true,
             particles_enabled: true,
+            limit_scene_buffers: false,
             mouse_trails_enabled: true,
             dump_structure: false,
             render_debug: vec![],
@@ -314,6 +320,8 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
             "--web-render-scale" => Some("web_render_scale"),
             "--hwdec" => Some("hwdec"),
             "--layer" => Some("layer"),
+            "--fullscreen-pause-per-output" => Some("fullscreen_pause_per_output"),
+            "--fullscreen-release-resources" => Some("fullscreen_release_resources"),
             "--no-fullscreen-pause" => Some("pause_on_fullscreen"),
             "--fullscreen-pause-only-active" => Some("fullscreen_pause_only_active"),
             "--fullscreen-pause-ignore-appid" => Some("fullscreen_pause_ignore_app_ids"),
@@ -322,6 +330,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
             "--noautomute" => Some("automute"),
             "--no-audio-processing" => Some("audio_processing"),
             "--disable-particles" => Some("particles_enabled"),
+            "--limit-scene-buffers" => Some("limit_scene_buffers"),
             "--disable-mouse-trails" => Some("mouse_trails_enabled"),
             "--disable-mouse" => Some("mouse_enabled"),
             "--disable-parallax" => Some("parallax_enabled"),
@@ -367,6 +376,8 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
         let flag = matches!(
             key,
             "-h" | "--help"
+                | "--fullscreen-pause-per-output"
+                | "--fullscreen-release-resources"
                 | "--no-fullscreen-pause"
                 | "--fullscreen-pause-only-active"
                 | "-s"
@@ -374,6 +385,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
                 | "--noautomute"
                 | "--no-audio-processing"
                 | "--disable-particles"
+                | "--limit-scene-buffers"
                 | "--disable-mouse-trails"
                 | "--disable-mouse"
                 | "--disable-parallax"
@@ -549,6 +561,8 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
                     None => cli.default.video_decode_size = size,
                 }
             }
+            "--fullscreen-pause-per-output" => cli.playback.fullscreen_pause_per_output = true,
+            "--fullscreen-release-resources" => cli.playback.fullscreen_release_resources = true,
             "--no-fullscreen-pause" => cli.playback.pause_on_fullscreen = false,
             "--fullscreen-pause-only-active" => cli.playback.fullscreen_pause_only_active = true,
             "--fullscreen-pause-ignore-appid" => cli
@@ -569,6 +583,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
             "--noautomute" => cli.playback.automute = false,
             "--no-audio-processing" => cli.playback.audio_processing = false,
             "--disable-particles" => cli.playback.particles_enabled = false,
+            "--limit-scene-buffers" => cli.playback.limit_scene_buffers = true,
             "--disable-mouse-trails" => cli.playback.mouse_trails_enabled = false,
             "--disable-mouse" => cli.playback.mouse_enabled = false,
             "--disable-parallax" => cli.playback.parallax_enabled = false,
@@ -1018,6 +1033,8 @@ fn playback_wallpaper(
         video_decode_size: selection.video_decode_size,
         pause_on_fullscreen: b.pause_on_fullscreen,
         fullscreen_pause_only_active: b.fullscreen_pause_only_active,
+        fullscreen_pause_per_output: b.fullscreen_pause_per_output,
+        fullscreen_release_resources: b.fullscreen_release_resources,
         fullscreen_pause_ignore_app_ids: b.fullscreen_pause_ignore_app_ids.clone(),
         audio_enabled: b.audio_enabled,
         automute: b.automute,
@@ -1025,6 +1042,7 @@ fn playback_wallpaper(
         mouse_enabled: b.mouse_enabled,
         parallax_enabled: b.parallax_enabled,
         particles_enabled: b.particles_enabled,
+        limit_scene_buffers: b.limit_scene_buffers,
         mouse_trails_enabled: b.mouse_trails_enabled,
         dump_structure: b.dump_structure,
         render_debug: b

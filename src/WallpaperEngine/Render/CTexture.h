@@ -44,8 +44,7 @@ public:
     /**
      * Increments the usage count of the texture
      *
-     * Directly controls playback for video CTextures, only started when at least one thing is using it
-     * Initializes mpv if needed and starts playback
+     * Records ownership. Video decoding starts when an active pass updates the texture.
      */
     void incrementUsageCount () const override;
     /**
@@ -59,6 +58,7 @@ public:
      * Some textures need to be updated
      */
     void update () const override;
+    void releaseUnusedVideo (std::optional<uint64_t> frame) const;
     bool isReady () const override;
 
 private:
@@ -85,9 +85,13 @@ private:
     mutable std::function<void (Texture&)> m_loadSpritesheet;
     /** OpenGL's texture ID */
     std::vector<GLuint> m_textureID;
+    // Only immutable GPU storage is shared. Headers and context-dependent state stay local.
+    struct SharedStorage;
+    std::shared_ptr<SharedStorage> m_sharedStorage;
     /** Resolution vector of the texture */
     glm::vec4 m_resolution {};
     /** The video player in use */
     GLPlayerUniquePtr m_player;
+    mutable std::optional<uint64_t> m_updatedFrame;
 };
 } // namespace WallpaperEngine::Assets
