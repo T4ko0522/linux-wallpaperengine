@@ -4,6 +4,8 @@
 
 このプロジェクトは [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine) のフォークです。
 
+Wallpaper Engine の壁紙を Linux で楽しめるようにし、このフォークの土台を築いてくださった [Almamu](https://github.com/Almamu) さんと貢献者の皆さんに、心から感謝します。
+
 Wallpaper Engine の Scene・Video・Web 壁紙を Linux で再生します。フォーク元をベースに、壁紙の描画互換性の向上、Rust による再実装、GUI の統合を進めています。
 
 ## フォーク元との違い
@@ -31,7 +33,7 @@ Wallpaper Engine の Scene・Video・Web 壁紙を Linux で再生します。�
 
 [Almamu a0ddce5](https://github.com/Almamu/linux-wallpaperengine/commit/a0ddce586e9ff12e9d31ca6b103f6036cc1b68fe) と [本プロジェクト v1.1.11](https://github.com/T4ko0522/linux-wallpaperengine/tree/v1.1.11) の両方に `--scaling fill` を指定して撮影しました。別々に撮影したため、アニメーションのタイミングは異なります。画像をクリックすると原寸で比較できます。
 
-| Scene 壁紙 | Almamu | 本プロジェクト |
+| Scene 壁紙 | Almamu/linux-wallpaperengine | 本プロジェクト |
 | --- | --- | --- |
 | [庭院中的少女](https://steamcommunity.com/sharedfiles/filedetails/?id=3583954054)<br>白と灰色の矩形に隠れていた庭と人物が見えます。 | [![庭院中的少女 (Almamu)](docs/benchmarks/garden-almamu.png)](docs/benchmarks/garden-almamu.png) | [![庭院中的少女 (T4ko)](docs/benchmarks/garden-t4ko.png)](docs/benchmarks/garden-t4ko.png) |
 | [Stargazing Arona](https://steamcommunity.com/sharedfiles/filedetails/?id=2901582518)<br>Almamu でずれている顔のパーツ、髪、輪の位置がそろいます。画面中央付近には白い四角が残ります。 | [![Stargazing Arona (Almamu)](docs/benchmarks/arona-almamu.png)](docs/benchmarks/arona-almamu.png) | [![Stargazing Arona (T4ko)](docs/benchmarks/arona-t4ko.png)](docs/benchmarks/arona-t4ko.png) |

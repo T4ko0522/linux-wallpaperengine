@@ -4,13 +4,15 @@
 
 This project is a fork of [Almamu/linux-wallpaperengine](https://github.com/Almamu/linux-wallpaperengine).
 
+Thank you to [Almamu](https://github.com/Almamu) and everyone who contributed to the original project for bringing Wallpaper Engine wallpapers to Linux and laying the groundwork for this fork.
+
 Play Wallpaper Engine Scene, Video, and Web wallpapers on Linux. This fork focuses on improving wallpaper rendering compatibility, reimplementing components in Rust, and integrating a GUI.
 
 ## What this fork changes
 
 ### Supported wallpaper types
 
-| Wallpaper type | Upstream | This project |
+| Wallpaper type |  Almamu/linux-wallpaperengine| This project |
 | --- | --- | --- |
 | Scene (2D / 3D) | Supported (some rendering and feature limitations) | Supported, with rendering compatibility improvements |
 | Video | Supported | Supported |
