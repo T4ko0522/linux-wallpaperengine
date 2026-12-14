@@ -126,6 +126,7 @@ impl SceneMonitor {
     }
 }
 enum Phase<'a> {
+    Suspended,
     Project(ProjectTicket),
     ProjectCleanup(ProjectReceipt),
     VideoPreparing(VideoPreparation),
@@ -174,6 +175,7 @@ struct Slot<'a> {
     static_rust_scene: bool,
     audio_monitor: Option<Rc<RefCell<SharedAudioMonitor>>>,
     stopping: bool,
+    suspending: bool,
     failed: bool,
     resize_deferred: bool,
     mix: Mix,
@@ -1495,12 +1497,7 @@ impl<'a> SceneBackend<'a> {
         self.events
             .push_back(BackendEvent::Released { session: id });
     }
-    fn prepare(
-        &mut self,
-        id: NativeId,
-        generation: RequestGeneration,
-        mut wallpaper: Box<Wallpaper>,
-    ) {
+    fn prepare(&mut self, id: NativeId, generation: RequestGeneration, wallpaper: Box<Wallpaper>) {
         if self.slots.contains_key(&id) {
             return;
         }
@@ -1585,28 +1582,8 @@ impl<'a> SceneBackend<'a> {
             self.reject_prepare(id, reason);
             return;
         }
-        let WallpaperSource::Path { path } = &wallpaper.source else {
-            unreachable!()
-        };
         let generation = Generation::new(generation.0.max(1));
-        let assets = self.catalog.assets(&wallpaper).expect("supported assets");
-        let submitted = self.projects.submit(
-            PathBuf::from(path.as_str()),
-            PathBuf::from(assets),
-            generation.current(),
-            super::project::PropertyOverrides {
-                raw: std::mem::take(&mut wallpaper.raw_properties),
-                typed: std::mem::take(&mut wallpaper.properties),
-            },
-            wallpaper.playback.particles_enabled
-                && wallpaper.playback.mouse_trails_enabled
-                && wallpaper.playback.parallax_enabled
-                && wallpaper.presentation.scaling == Scaling::Stretch
-                && wallpaper.presentation.clamp == Clamp::Clamp
-                && wallpaper.playback.render_debug.is_empty()
-                && !wallpaper.playback.dump_structure,
-            !self.offscreen && wallpaper.playback.video_decode_size == VideoDecodeSize::Output,
-        );
+        let submitted = self.submit_project(&wallpaper, generation.current());
         match submitted {
             Ok(ticket) => {
                 let now = Instant::now();
@@ -1623,6 +1600,7 @@ impl<'a> SceneBackend<'a> {
                         static_rust_scene: false,
                         audio_monitor: None,
                         stopping: false,
+                        suspending: false,
                         failed: false,
                         resize_deferred: false,
                         mix: Mix {
@@ -1649,6 +1627,34 @@ impl<'a> SceneBackend<'a> {
             }
         }
     }
+    fn submit_project(
+        &mut self,
+        wallpaper: &Wallpaper,
+        generation: u64,
+    ) -> std::io::Result<ProjectTicket> {
+        let WallpaperSource::Path { path } = &wallpaper.source else {
+            unreachable!()
+        };
+        let assets = self.catalog.assets(&wallpaper).expect("supported assets");
+        self.projects.submit(
+            PathBuf::from(path.as_str()),
+            PathBuf::from(assets),
+            generation,
+            super::project::PropertyOverrides {
+                raw: wallpaper.raw_properties.clone(),
+                typed: wallpaper.properties.clone(),
+            },
+            wallpaper.playback.particles_enabled
+                && wallpaper.playback.mouse_trails_enabled
+                && wallpaper.playback.parallax_enabled
+                && wallpaper.presentation.scaling == Scaling::Stretch
+                && wallpaper.presentation.clamp == Clamp::Clamp
+                && wallpaper.playback.render_debug.is_empty()
+                && !wallpaper.playback.dump_structure,
+            !self.offscreen && wallpaper.playback.video_decode_size == VideoDecodeSize::Output,
+        )
+    }
+
     fn progress_video_proxy(&self, id: NativeId, slot: &mut Slot<'a>, shared: &SharedSceneHost) {
         let (Some(proxy), Some(key), Ok(canvas)) =
             (slot.video_proxy.as_mut(), self.key, self.canvas())
@@ -1684,6 +1690,28 @@ impl<'a> SceneBackend<'a> {
         let shared = self.host.clone();
         let phase = std::mem::replace(&mut slot.phase, Phase::Cleanup(None));
         slot.phase = match phase {
+            Phase::Suspended => {
+                if slot.stopping {
+                    return true;
+                }
+                if self.fullscreen_paused {
+                    Phase::Suspended
+                } else {
+                    match self.submit_project(&slot.wallpaper, slot.generation.current()) {
+                        Ok(ticket) => {
+                            let now = Instant::now();
+                            slot.started = now;
+                            slot.last = now;
+                            slot.present = Some(BTreeSet::new());
+                            Phase::Project(ticket)
+                        }
+                        Err(error) => {
+                            self.failed(id, slot, error);
+                            Phase::Cleanup(None)
+                        }
+                    }
+                }
+            }
             Phase::Project(mut ticket) => {
                 if slot.stopping {
                     Phase::ProjectCleanup(ticket.cancel())
@@ -2916,7 +2944,7 @@ impl<'a> SceneBackend<'a> {
             .slots
             .values()
             .rev()
-            .find(|slot| !slot.stopping && !slot.failed)
+            .find(|slot| (!slot.stopping || slot.suspending) && !slot.failed)
             .map(|slot| &slot.wallpaper.playback);
         let (requested, unavailable, report_unavailable) = {
             let shared = self.host.0.borrow();
@@ -2924,10 +2952,23 @@ impl<'a> SceneBackend<'a> {
             let requested = playback
                 .filter(|playback| playback.pause_on_fullscreen)
                 .is_some_and(|playback| {
-                    shared.host.fullscreen_pause_requested(
-                        playback.fullscreen_pause_only_active,
-                        &playback.fullscreen_pause_ignore_app_ids,
-                    )
+                    if playback.fullscreen_pause_per_output {
+                        let outputs = self
+                            .outputs
+                            .iter()
+                            .map(|output| output.as_str().to_owned())
+                            .collect::<Vec<_>>();
+                        shared.host.fullscreen_pause_on_outputs(
+                            playback.fullscreen_pause_only_active,
+                            &playback.fullscreen_pause_ignore_app_ids,
+                            &outputs,
+                        )
+                    } else {
+                        shared.host.fullscreen_pause_requested(
+                            playback.fullscreen_pause_only_active,
+                            &playback.fullscreen_pause_ignore_app_ids,
+                        )
+                    }
                 });
             let unavailable = if enabled {
                 shared.host.fullscreen_unavailable_reason()
@@ -3333,6 +3374,21 @@ impl<'a> SceneBackend<'a> {
         }
         self.update_pointer();
         self.update_fullscreen_pause();
+        // Suspend only an established assignment so a candidate or fade is never
+        // mistaken for a displayed wallpaper that can be recreated in place.
+        if self.fullscreen_paused && self.slots.len() == 1 {
+            for (id, slot) in &mut self.slots {
+                if slot.displayed
+                    && !slot.stopping
+                    && !slot.failed
+                    && !matches!(slot.phase, Phase::Suspended)
+                    && slot.wallpaper.playback.fullscreen_release_resources
+                {
+                    slot.begin_stop(*id);
+                    slot.suspending = true;
+                }
+            }
+        }
         self.update_output_gain()?;
         self.update_automute()?;
         let mut released = Vec::new();
@@ -3346,10 +3402,22 @@ impl<'a> SceneBackend<'a> {
                     self.slots.insert(id, slot);
                     continue;
                 }
-                if !self.progress(id, &mut slot, wall) {
+                let complete = self.progress(id, &mut slot, wall);
+                if complete && slot.suspending {
+                    slot.suspending = false;
+                    slot.stopping = false;
+                    slot.video_stop = None;
+                    slot.cpu_receipt = None;
+                    slot.evaluation = None;
+                    slot.audio_monitor = None;
+                    slot.window_scene_gain = None;
+                    slot.phase = Phase::Suspended;
+                    self.last_unblended_presentations.clear();
                     self.slots.insert(id, slot);
-                } else {
+                } else if complete {
                     released.push(id);
+                } else {
+                    self.slots.insert(id, slot);
                 }
                 if self.transport_failed {
                     return Ok(());
@@ -3374,7 +3442,12 @@ impl<'a> SceneBackend<'a> {
             self.events.push_back(BackendEvent::Released { session });
         }
         let read_pixels = self.monitor.0.borrow().read_pixels;
-        let mut ready = if self.compositing {
+        let suspended = !self.slots.is_empty()
+            && self
+                .slots
+                .values()
+                .all(|slot| matches!(slot.phase, Phase::Suspended));
+        let mut ready = if self.compositing && !suspended {
             self.host.0.borrow().host.ready_outputs()
         } else {
             Vec::new()
@@ -3813,6 +3886,19 @@ impl<'a> SceneBackend<'a> {
             },
             _ => Err(scene_absent()),
         };
+        if result.is_ok()
+            && let Some(slot) = self.slots.get_mut(&session)
+        {
+            for property in properties {
+                slot.wallpaper
+                    .properties
+                    .retain(|saved| saved.name != property.name);
+                slot.wallpaper
+                    .raw_properties
+                    .retain(|saved| saved.name != property.name);
+                slot.wallpaper.raw_properties.push(property.clone());
+            }
+        }
         self.events
             .push_back(BackendEvent::PropertyUpdated { request, result });
     }
@@ -3866,6 +3952,7 @@ impl Backend for SceneBackend<'_> {
             } => self.prepare(session, generation, wallpaper),
             BackendCommand::Stop { session } => {
                 if let Some(slot) = self.slots.get_mut(&session) {
+                    slot.suspending = false;
                     slot.begin_stop(session);
                     self.reset_candidate_mix();
                 }
@@ -5856,6 +5943,58 @@ void main() {
         assert_eq!(cpu.used(), 0);
         assert_eq!(gpu.used(), 0);
         result
+    }
+
+    #[test]
+    #[ignore = "requires an isolated Wayland display with EGL"]
+    fn fullscreen_release_recreates_the_same_assignment_and_honors_stop() {
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/rewrite/fixtures/authored-size")
+            .canonicalize()
+            .unwrap();
+        with_rust_scene(&assets, &assets, |backend, id| {
+            let original = read_rust_scene(backend, id);
+            {
+                let slot = backend.slots.get_mut(&id).unwrap();
+                slot.wallpaper.playback.fullscreen_release_resources = true;
+                slot.displayed = true;
+            }
+            // The offscreen harness preserves this injected detector state.
+            backend.fullscreen_paused = true;
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !matches!(backend.slots[&id].phase, Phase::Suspended) {
+                backend.tick();
+                assert!(Instant::now() < deadline);
+                while let Some(event) = backend.poll() {
+                    assert!(!matches!(
+                        event,
+                        BackendEvent::Released { .. } | BackendEvent::Failed { .. }
+                    ));
+                }
+            }
+            // A resumed Video gets a fresh first-frame timeout even when the
+            // original assignment was created more than thirty seconds ago.
+            backend.slots.get_mut(&id).unwrap().started = Instant::now() - Duration::from_secs(120);
+            let resumed_at = Instant::now();
+            backend.fullscreen_paused = false;
+            backend.tick();
+            assert!(backend.slots[&id].started >= resumed_at);
+            assert!(backend.slots[&id].last >= resumed_at);
+            while !matches!(backend.slots[&id].phase, Phase::Live { .. }) {
+                backend.tick();
+                assert!(Instant::now() < deadline);
+            }
+            assert_eq!(read_rust_scene(backend, id), original);
+            backend.fullscreen_paused = true;
+            while !matches!(backend.slots[&id].phase, Phase::Suspended) {
+                backend.tick();
+                assert!(Instant::now() < deadline);
+            }
+            backend.command(BackendCommand::Stop { session: id });
+            backend.fullscreen_paused = false;
+            backend.tick();
+            assert!(!backend.slots.contains_key(&id));
+        });
     }
 
     fn read_rust_scene(backend: &mut SceneBackend<'_>, id: NativeId) -> Vec<u8> {

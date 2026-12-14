@@ -291,6 +291,24 @@ impl PlaybackControls {
                         draft.playback.fullscreen_pause_only_active = checked;
                     },
                 ))
+                .child(toggle(
+                    "Pause only on affected outputs",
+                    playback.fullscreen_pause_per_output,
+                    playback.pause_on_fullscreen,
+                    cx,
+                    |draft, checked| {
+                        draft.playback.fullscreen_pause_per_output = checked;
+                    },
+                ))
+                .child(toggle(
+                    "Release resources while fullscreen",
+                    playback.fullscreen_release_resources,
+                    playback.pause_on_fullscreen,
+                    cx,
+                    |draft, checked| {
+                        draft.playback.fullscreen_release_resources = checked;
+                    },
+                ))
                 .child(
                     div()
                         .flex()

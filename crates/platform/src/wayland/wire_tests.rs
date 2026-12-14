@@ -48,6 +48,7 @@ enum Action {
     ToplevelState(bool, bool),
     ToplevelAppId(&'static str),
     ToplevelDone,
+    ToplevelOutput(bool),
     ToplevelClosed,
     ToplevelFinished,
 }
@@ -176,6 +177,12 @@ impl Server {
                                 Action::ToplevelAppId(app) => {
                                     send(&mut socket, toplevel, 1, string(app))
                                 }
+                                Action::ToplevelOutput(enter) => send(
+                                    &mut socket,
+                                    toplevel,
+                                    if enter { 2 } else { 3 },
+                                    words(&[output]),
+                                ),
                                 Action::ToplevelDone => send(&mut socket, toplevel, 5, vec![]),
                                 Action::ToplevelClosed => send(&mut socket, toplevel, 6, vec![]),
                                 Action::ToplevelFinished => {
@@ -754,4 +761,32 @@ fn missing_or_finished_fullscreen_protocol_resumes_playback() {
     queue.roundtrip(&mut client).unwrap();
     assert!(!client.fullscreen.supported());
     assert!(!client.fullscreen.should_pause(false, &[]));
+}
+
+#[test]
+fn fullscreen_output_membership_changes_only_on_done() {
+    let server = Server::new(4, true, true);
+    let (_, mut queue, mut client) = Client::from_connection(server.conn.clone(), 60).unwrap();
+    let name = client
+        .enumerate()
+        .into_iter()
+        .find_map(|info| info.name)
+        .unwrap();
+    server
+        .action
+        .send(Action::ToplevelState(true, true))
+        .unwrap();
+    server.action.send(Action::ToplevelOutput(true)).unwrap();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(!client.fullscreen_pause_on_outputs(false, &[], &[name.clone()]));
+    server.action.send(Action::ToplevelDone).unwrap();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(client.fullscreen_pause_on_outputs(false, &[], &[name.clone()]));
+    assert!(!client.fullscreen_pause_on_outputs(false, &[], &["other-output".into()]));
+    server.action.send(Action::ToplevelOutput(false)).unwrap();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(client.fullscreen_pause_on_outputs(false, &[], &[name.clone()]));
+    server.action.send(Action::ToplevelDone).unwrap();
+    queue.roundtrip(&mut client).unwrap();
+    assert!(!client.fullscreen_pause_on_outputs(false, &[], &[name]));
 }

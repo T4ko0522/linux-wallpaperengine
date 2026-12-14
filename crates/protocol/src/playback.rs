@@ -155,6 +155,8 @@ pub struct PlaybackOptions {
     pub layer: Layer,
     pub pause_on_fullscreen: bool,
     pub fullscreen_pause_only_active: bool,
+    pub fullscreen_pause_per_output: bool,
+    pub fullscreen_release_resources: bool,
     /// Case-insensitive substring matches against Wayland app_id; empty patterns have no effect.
     pub fullscreen_pause_ignore_app_ids: Vec<String>,
     pub audio_enabled: bool,
@@ -178,6 +180,8 @@ impl Default for PlaybackOptions {
             layer: Layer::Bottom,
             pause_on_fullscreen: true,
             fullscreen_pause_only_active: false,
+            fullscreen_pause_per_output: false,
+            fullscreen_release_resources: false,
             fullscreen_pause_ignore_app_ids: vec![],
             audio_enabled: true,
             volume: Volume(15),

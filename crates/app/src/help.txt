@@ -39,6 +39,10 @@ Playback:
       --no-fullscreen-pause       Keep playing under fullscreen apps.
       --fullscreen-pause-only-active
                                   Pause only for the active fullscreen app.
+      --fullscreen-pause-per-output
+                                  Pause only outputs containing fullscreen apps.
+      --fullscreen-release-resources
+                                  Release rendering resources while paused.
       --fullscreen-pause-ignore-appid APP_ID
                                   Ignore this app when checking fullscreen.
   -v, --volume N                  Set volume (0-128).

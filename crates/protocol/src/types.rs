@@ -459,6 +459,8 @@ fn validate_wallpaper(wallpaper: &Wallpaper) -> Result<(), Error> {
                 | "layer"
                 | "pause_on_fullscreen"
                 | "fullscreen_pause_only_active"
+                | "fullscreen_pause_per_output"
+                | "fullscreen_release_resources"
                 | "fullscreen_pause_ignore_app_ids"
                 | "audio_enabled"
                 | "volume"

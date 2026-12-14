@@ -2137,6 +2137,15 @@ impl SceneHost {
     pub(super) fn fullscreen_pause_requested(&self, only_active: bool, ignored: &[String]) -> bool {
         self.host.fullscreen_pause_requested(only_active, ignored)
     }
+    pub(super) fn fullscreen_pause_on_outputs(
+        &self,
+        only_active: bool,
+        ignored: &[String],
+        outputs: &[String],
+    ) -> bool {
+        self.host
+            .fullscreen_pause_on_outputs(only_active, ignored, outputs)
+    }
     pub fn open_output(&mut self, name: &str) -> Result<OutputKey> {
         self.host.open_output(name)
     }
