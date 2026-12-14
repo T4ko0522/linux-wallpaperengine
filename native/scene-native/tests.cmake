@@ -158,6 +158,13 @@ target_compile_options(scene-framebuffer-memory PRIVATE -UNDEBUG)
 add_test(NAME scene-framebuffer-memory COMMAND scene-framebuffer-memory)
 set_tests_properties(scene-framebuffer-memory PROPERTIES TIMEOUT 20)
 
+# Native static texture sharing uses no desktop window.
+add_executable(scene-texture-sharing ${PROJECT_SOURCE_DIR}/tests/abi/scene_texture_sharing.cpp)
+target_link_libraries(scene-texture-sharing PRIVATE scene-native OpenGL::OpenGL OpenGL::EGL)
+target_compile_options(scene-texture-sharing PRIVATE -UNDEBUG)
+add_test(NAME scene-texture-sharing COMMAND scene-texture-sharing)
+set_tests_properties(scene-texture-sharing PROPERTIES TIMEOUT 20)
+
 add_executable(scene-video-recovery
     ${PROJECT_SOURCE_DIR}/tests/abi/scene_video_recovery.cpp
     ${PROJECT_SOURCE_DIR}/src/WallpaperEngine/VideoPlayback/MPV/GLPlayer.cpp)
