@@ -190,6 +190,21 @@ fn program<'a>(path: Option<&'a str>, name: &str) -> io::Result<&'a str> {
         })
 }
 
+pub(in crate::render) fn embedded(
+    bytes: &[u8],
+    pixels: (i32, i32),
+    fps: u32,
+    cancel: &AtomicBool,
+) -> io::Result<Option<File>> {
+    use std::io::Write;
+    let mut input = temporary_file()?;
+    for chunk in bytes.chunks(1 << 20) {
+        check_cancelled(cancel)?;
+        input.write_all(chunk)?;
+    }
+    Ok(prepare(&input, pixels.0 as u32, pixels.1 as u32, fps, cancel)?.map(|(file, _)| file))
+}
+
 fn temporary_file() -> io::Result<File> {
     OpenOptions::new()
         .read(true)
@@ -326,7 +341,28 @@ mod tests {
         process::{Command, Stdio},
     };
 
+    #[test]
+    fn embedded_portrait_keeps_orientation_and_caps_frame_rate() {
+        let (Some(ffmpeg), Some(ffprobe)) = (option_env!("LWE_FFMPEG"), option_env!("LWE_FFPROBE"))
+        else {
+            return;
+        };
+        let mut source = fixture(ffmpeg, "testsrc2=size=72x128:rate=60");
+        let mut bytes = Vec::new();
+        source.read_to_end(&mut bytes).unwrap();
+        let cancel = AtomicBool::new(false);
+        let output = embedded(&bytes, (64, 40), 24, &cancel).unwrap().unwrap();
+        let stream = &probe(ffprobe, &output, &cancel).unwrap()["streams"][0];
+        assert_eq!(stream["width"], 36);
+        assert_eq!(stream["height"], 64);
+        assert_eq!(stream["avg_frame_rate"], "24/1");
+    }
+
     fn video_fixture(ffmpeg: &str) -> File {
+        fixture(ffmpeg, "testsrc2=size=128x72:rate=60")
+    }
+
+    fn fixture(ffmpeg: &str, pattern: &str) -> File {
         let mut file = temporary_file().unwrap();
         let status = Command::new(ffmpeg)
             .args([
@@ -335,7 +371,7 @@ mod tests {
                 "-f",
                 "lavfi",
                 "-i",
-                "testsrc2=size=128x72:rate=60",
+                pattern,
                 "-f",
                 "lavfi",
                 "-i",

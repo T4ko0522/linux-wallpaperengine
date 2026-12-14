@@ -97,7 +97,15 @@ pub struct MeshPlanInput {
 }
 
 #[derive(Debug)]
+pub struct VideoTransform {
+    pub pixels: (i32, i32),
+    pub fps: u32,
+    pub prepare: fn(&[u8], (i32, i32), u32, &AtomicBool) -> std::io::Result<Option<std::fs::File>>,
+}
+
+#[derive(Debug)]
 struct PlanSources {
+    video: Option<VideoTransform>,
     assets: SceneAssetSources,
     packages: PreparedPackages,
     deferred_textures: BTreeMap<String, bool>,
@@ -121,6 +129,13 @@ impl MeshPlanInput {
             sources: None,
             debug: scene_ffi::RenderDebug::default(),
         })
+    }
+
+    pub fn with_video_transform(mut self, transform: VideoTransform) -> Self {
+        if let Some(sources) = &mut self.sources {
+            sources.video = Some(transform);
+        }
+        self
     }
 
     pub fn with_render_debug(mut self, debug: scene_ffi::RenderDebug) -> Result<Self, Error> {
@@ -159,6 +174,7 @@ impl MeshPlanInput {
             .sum::<usize>();
         let storage = preparation.split_off(sources.preparation_bytes() + deferred_bytes)?;
         self.sources = Some(PlanSources {
+            video: None,
             assets: sources,
             packages: PreparedPackages {
                 packages,
@@ -1420,11 +1436,13 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
         .map(|meshes| std::mem::take(&mut meshes.debug))
         .unwrap_or_default();
     let mut asset_storage = None;
+    let mut video_transform = None;
     let mut asset_sources = None;
     let mut deferred_textures = BTreeMap::new();
     let input = meshes.as_mut().map(|meshes| {
         let packages = meshes.sources.take().map(
             |PlanSources {
+                 video,
                  assets,
                  packages,
                  deferred_textures: textures,
@@ -1432,6 +1450,7 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
              }| {
                 asset_storage = Some(storage);
                 asset_sources = Some(assets);
+                video_transform = video;
                 deferred_textures = textures;
                 packages
             },
@@ -1599,6 +1618,7 @@ fn prepare(core: &Arc<Core>, job: &mut Job) -> Result<PreparedScene, Error> {
             &mut plan,
             deferred_textures,
             asset_sources.take(),
+            video_transform,
         )?;
     }
     drop(asset_sources);
@@ -1637,6 +1657,7 @@ fn prepare_deferred_textures(
     plan: &mut NativePlan,
     names: BTreeMap<String, bool>,
     sources: Option<SceneAssetSources>,
+    transform: Option<VideoTransform>,
 ) -> Result<(), Error> {
     use crate::{
         evaluation::{encode_texture_metadata, measure_textures},
@@ -1704,7 +1725,7 @@ fn prepare_deferred_textures(
         if let Some(error) = job.slot.obsolete() {
             return Err(error);
         }
-        let texture = match loaded {
+        let mut texture = match loaded {
             Ok(Some(texture)) => texture,
             // Shader defaults can be absent, and the uploader still handles
             // encodings outside the Rust upload parser's supported set.
@@ -1720,6 +1741,38 @@ fn prepare_deferred_textures(
             }
             Err(error) => return Err(Error::Native(error.to_string())),
         };
+        if texture.is_video()
+            && let Some(transform) = &transform
+            && let Some(mip) = texture
+                .images
+                .first_mut()
+                .and_then(|image| image.first_mut())
+        {
+            use std::io::Read;
+            // Keep the logical TEX dimensions and animation metadata. Only the
+            // first mip carries the encoded movie, including for animated TEX.
+            match (transform.prepare)(&mip.data, transform.pixels, transform.fps, cancel) {
+                Ok(Some(mut file)) => {
+                    let bytes = file
+                        .metadata()
+                        .map_err(|e| Error::Native(e.to_string()))?
+                        .len();
+                    if (1..=TexLimits::MAX_UPLOAD_BYTES as u64).contains(&bytes)
+                        && working.resize(working.bytes() + bytes as usize).is_ok()
+                    {
+                        let mut encoded = vec![0; bytes as usize];
+                        if file.read_exact(&mut encoded).is_ok() {
+                            mip.data = encoded;
+                        }
+                    }
+                }
+                Err(error) => eprintln!("Scene video {name}: {error}"),
+                Ok(None) => {}
+            }
+            if let Some(error) = job.slot.obsolete() {
+                return Err(error);
+            }
+        }
         let textures = BTreeMap::from([(name, texture)]);
         let packet_error = |error: crate::evaluation::MeshPacketError| {
             job.slot

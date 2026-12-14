@@ -102,6 +102,7 @@ pub(super) struct SceneLoadInput<'a> {
     pub project: &'a wallpaperengine_scene::input::ProjectMetadata,
     pub properties: &'a [wallpaperengine_protocol::RawProperty],
     pub allow_direct_rendering: bool,
+    pub defer_video: bool,
 }
 
 pub(super) enum PreparedSceneInput {
@@ -144,6 +145,7 @@ impl PreparedEvaluation {
             project,
             properties,
             allow_direct_rendering,
+            defer_video,
         } = input;
         static NEXT_SCENE: AtomicU64 = AtomicU64::new(1);
         let mut read = ReadBudget::new(MAX_READ_BYTES as u64, cancel);
@@ -283,6 +285,20 @@ impl PreparedEvaluation {
                 &mut read,
             )
             .map_err(|error| io::Error::new(project_error(error.cause.clone()).kind(), error))?;
+        // Wait for the configured canvas before converting video. Use the
+        // same worker as oversized TEX and shader-default textures.
+        if defer_video {
+            textures.textures.retain(|name, tex| {
+                if !tex.is_video() {
+                    return true;
+                }
+                textures
+                    .native_upload_formats
+                    .insert(name.clone(), tex.format);
+                textures.deferred_textures.insert(name.clone(), true);
+                false
+            });
+        }
         let mesh_plan = mesh_plan
             .with_native_upload_formats(&textures.native_upload_formats, cancel)
             .and_then(|plan| plan.with_particle_sheets(&sheets, cancel))
