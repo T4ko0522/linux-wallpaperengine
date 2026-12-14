@@ -44,8 +44,7 @@ public:
     /**
      * Increments the usage count of the texture
      *
-     * Directly controls playback for video CTextures, only started when at least one thing is using it
-     * Initializes mpv if needed and starts playback
+     * Records ownership. Video decoding starts when an active pass updates the texture.
      */
     void incrementUsageCount () const override;
     /**
@@ -59,6 +58,7 @@ public:
      * Some textures need to be updated
      */
     void update () const override;
+    void releaseUnusedVideo (uint64_t frame) const;
     bool isReady () const override;
 
 private:
@@ -89,5 +89,6 @@ private:
     glm::vec4 m_resolution {};
     /** The video player in use */
     GLPlayerUniquePtr m_player;
+    mutable std::optional<uint64_t> m_updatedFrame;
 };
 } // namespace WallpaperEngine::Assets

@@ -272,3 +272,8 @@ find_program(HOTPLUG_TEST_BASH bash REQUIRED)
 add_test(NAME scene-hotplug-log-write COMMAND ${HOTPLUG_TEST_BASH}
     ${PROJECT_SOURCE_DIR}/tests/abi/hotplug_log_test.sh)
 set_tests_properties(scene-hotplug-state scene-hotplug-log-write PROPERTIES TIMEOUT 30)
+
+add_executable(scene-video-dependencies ${PROJECT_SOURCE_DIR}/tests/abi/scene_video_dependencies.cpp)
+target_include_directories(scene-video-dependencies PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_compile_options(scene-video-dependencies PRIVATE -UNDEBUG)
+add_test(NAME scene-video-dependencies COMMAND scene-video-dependencies)
