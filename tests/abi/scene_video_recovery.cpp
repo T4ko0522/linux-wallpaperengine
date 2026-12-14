@@ -185,6 +185,9 @@ int main () {
 	    video.render ();
 	    assert (renderCalls == 2);
 	    pixel (texture, 255);
+	    video.releaseIfUnused (std::nullopt);
+	    assert (playerDestructions == 2);
+	    pixel (texture, 255);
 	    context.setFrame ({});
 	}
 	{

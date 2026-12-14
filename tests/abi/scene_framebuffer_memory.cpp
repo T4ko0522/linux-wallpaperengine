@@ -70,6 +70,17 @@ int main () {
 	__glewCheckFramebufferStatus = check;
 	assert (threw && !failed->isAllocated ());
 	assert (failed->getFramebuffer () && failed->isAllocated ());
+	// Transition trimming retains metadata and aliases, then allocates lazily.
+	unused->attachDepthBuffer ();
+	assert (unused->getDepthbuffer () != GL_NONE);
+	provider.releaseAllocations ();
+	assert (!unused->isAllocated ());
+	assert (!glIsTexture (texture));
+	assert (unused->getTextureWidth (0) == 16);
+	assert (alias->getTextureID (0) == unused->getTextureID (0));
+	assert (unused->isAllocated ());
+	assert (unused->getDepthbuffer () != GL_NONE);
+	releasedTexture = unused->getTextureID (0);
 	glDeleteFramebuffers (1, &host);
     }
     assert (released.expired () && !glIsTexture (releasedTexture));

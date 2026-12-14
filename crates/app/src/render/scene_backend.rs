@@ -2312,6 +2312,12 @@ impl<'a> SceneBackend<'a> {
                             &options,
                             &self.gpu,
                             scene::SceneSessionResources {
+                                outgoing: self.slots.iter().find_map(|(other, current)| {
+                                    (current.displayed
+                                        && !current.stopping
+                                        && matches!(current.phase, Phase::Live { .. }))
+                                    .then_some(*other)
+                                }),
                                 audio: audio.as_ref(),
                                 evaluation: slot.evaluation.take().expect("prepared Scene"),
                                 canvas: self

@@ -14,6 +14,8 @@ RenderContext::RenderContext (
 
 RenderContext::~RenderContext () = default;
 
+void RenderContext::releaseVideoDecoders () { m_textureCache->releaseUnusedVideos (std::nullopt); }
+
 void RenderContext::setFrame (const RenderFrame& frame) {
     // Resize also sets the frame, before its passes have sampled any texture.
     if (frame.number != m_frame.number) {

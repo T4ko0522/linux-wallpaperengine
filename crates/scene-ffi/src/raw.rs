@@ -516,6 +516,7 @@ unsafe extern "C" {
         properties: *const PlanProperty,
         count: usize,
     ) -> i32;
+    pub fn lwe_scene_trim_render_targets_v1(scene: *mut Scene) -> i32;
     pub fn lwe_scene_set_audio_paused(scene: *mut Scene, generation: u64, paused: u32) -> i32;
     pub fn lwe_scene_set_audio_gain(
         scene: *mut Scene,

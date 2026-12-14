@@ -944,6 +944,13 @@ impl OwnedScene {
     }
     /// # Safety
     /// The original render context must be current on this thread.
+    pub unsafe fn trim_render_targets(&mut self) -> Result<(), Error> {
+        self.0
+            .result(unsafe { raw::lwe_scene_trim_render_targets_v1(self.0.active()?) })
+    }
+
+    /// # Safety
+    /// The original render context must be current on this thread.
     pub unsafe fn set_audio_paused(&mut self, generation: u64, paused: bool) -> Result<(), Error> {
         self.0.result(unsafe {
             raw::lwe_scene_set_audio_paused(self.0.active()?, generation, paused.into())

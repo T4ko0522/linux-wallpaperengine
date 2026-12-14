@@ -64,6 +64,14 @@ std::shared_ptr<CFBO> FBOProvider::find (const std::string& name) const {
     return this->m_parent->find (name);
 }
 
+void FBOProvider::releaseAllocations () const {
+    for (const auto& [name, framebuffer] : m_fbos) {
+	if (framebuffer) {
+	    framebuffer->releaseAllocation ();
+	}
+    }
+}
+
 void FBOProvider::share (const std::string& name, std::shared_ptr<CFBO> framebuffer) {
     m_fbos[name] = std::move (framebuffer);
 }

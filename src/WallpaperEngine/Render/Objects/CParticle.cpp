@@ -2942,3 +2942,10 @@ void CParticle::renderRope () {
     glPopDebugGroup ();
 #endif
 }
+
+void CParticle::releaseRenderTargets () const {
+    CRenderable::releaseRenderTargets ();
+    if (m_passFBOProvider) {
+	m_passFBOProvider->releaseAllocations ();
+    }
+}

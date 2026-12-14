@@ -41,10 +41,14 @@ public:
     void update () const override;
     bool isReady () const override;
 
+    // Retain dimensions and routes while dropping recreatable GPU storage.
+    void releaseAllocation () const;
+
     [[nodiscard]] bool isAllocated () const { return m_texture != GL_NONE; }
 
 private:
     void allocate () const;
+    mutable bool m_requiresDepth = false;
     mutable GLuint m_framebuffer = GL_NONE;
     mutable GLuint m_depthbuffer = GL_NONE;
     mutable GLuint m_texture = GL_NONE;

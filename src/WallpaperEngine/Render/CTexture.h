@@ -58,7 +58,7 @@ public:
      * Some textures need to be updated
      */
     void update () const override;
-    void releaseUnusedVideo (uint64_t frame) const;
+    void releaseUnusedVideo (std::optional<uint64_t> frame) const;
     bool isReady () const override;
 
 private:
