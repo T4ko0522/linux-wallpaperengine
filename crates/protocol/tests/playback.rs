@@ -13,7 +13,7 @@ fn wallpaper() -> Value {
             "pause_on_fullscreen":false, "fullscreen_pause_only_active":true,
             "fullscreen_pause_ignore_app_ids":["firefox"], "audio_enabled":false,
             "automute":false, "audio_processing":false, "mouse_enabled":false,
-            "parallax_enabled":false, "particles_enabled":false, "mouse_trails_enabled":false,
+            "parallax_enabled":false, "particles_enabled":false, "limit_scene_buffers":true, "mouse_trails_enabled":false,
             "dump_structure":true,
             "render_debug":[{"kind":"base_only"},{"kind":"no_solid_final"},{"kind":"pass_log"},
                 {"kind":"object","id":-1},{"kind":"skip_object","id":2},{"kind":"skip_effect","id":3}]
@@ -60,7 +60,7 @@ fn omitted_options_use_cli_defaults() {
             "playback":{"fps":30,"web_render_scale":100,"hwdec":"auto","video_decode_size":"original","layer":"bottom", "pause_on_fullscreen":true,
                 "fullscreen_pause_only_active":false,"fullscreen_pause_ignore_app_ids":[],
                 "audio_enabled":true,"volume":15,"automute":true,"audio_processing":true,
-                "mouse_enabled":true,"parallax_enabled":true,"particles_enabled":true,"mouse_trails_enabled":true,
+                "mouse_enabled":true,"parallax_enabled":true,"particles_enabled":true, "limit_scene_buffers":false,"mouse_trails_enabled":true,
                 "dump_structure":false,"render_debug":[]}
         })
     );

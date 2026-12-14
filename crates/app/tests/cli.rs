@@ -842,6 +842,7 @@ fn playback_flags_record_their_explicit_configuration_fields() {
         (&["--noautomute"], "automute"),
         (&["--no-audio-processing"], "audio_processing"),
         (&["--disable-particles"], "particles_enabled"),
+        (&["--limit-scene-buffers"], "limit_scene_buffers"),
         (&["--disable-mouse-trails"], "mouse_trails_enabled"),
         (&["--disable-mouse"], "mouse_enabled"),
         (&["--disable-parallax"], "parallax_enabled"),

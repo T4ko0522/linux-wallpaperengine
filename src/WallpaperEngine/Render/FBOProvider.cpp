@@ -7,7 +7,19 @@
 using namespace WallpaperEngine::Render;
 using namespace WallpaperEngine::Data::Model;
 
-FBOProvider::FBOProvider (const FBOProvider* parent) : m_parent (parent) { }
+FBOProvider::FBOProvider (const FBOProvider* parent, glm::uvec2 limit) :
+    m_parent (parent), m_limit (parent ? parent->m_limit : limit) { }
+
+glm::vec2 FBOProvider::layerExtent (glm::vec2 size) const {
+    if (!m_limit.x || !m_limit.y || size.x <= 0 || size.y <= 0) {
+	return size;
+    }
+    const double scale = std::min (double (m_limit.x) / size.x, double (m_limit.y) / size.y);
+    if (scale >= 1.0) {
+	return size;
+    }
+    return glm::vec2 (glm::max (glm::round (glm::dvec2 (size) * scale), glm::dvec2 (1.0)));
+}
 
 namespace {
 std::array<uint32_t, 2> scaledExtent (const FBO& base, glm::vec2 size) {
@@ -30,7 +42,9 @@ std::array<uint32_t, 2> scaledExtent (const FBO& base, glm::vec2 size) {
 }
 
 std::shared_ptr<CFBO> FBOProvider::create (const FBO& base, uint32_t flags, const glm::vec2 size) {
-    const auto [width, height] = base.extent ? *base.extent : scaledExtent (base, size);
+    const auto extent = base.extent ? *base.extent : scaledExtent (base, size);
+    const auto limited = layerExtent (glm::vec2 (extent[0], extent[1]));
+    const uint32_t width = limited.x, height = limited.y;
     return this->m_fbos[base.name] = std::make_shared<CFBO> (
 	       base.name,
 	       // TODO: PROPERLY DETERMINE FBO FORMAT BASED ON THE STRING

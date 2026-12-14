@@ -1,4 +1,4 @@
-# シーン C ABI v4
+# シーン C ABI v5
 
 `include/wallpaperengine/scene.h` を C または Rust FFI から利用する。シンボルは `libscene-native.so`（CMake target `scene-native`）が提供する。Rust の `scene-ffi` クレートがこの共有ライブラリをリンクする。対象は Scene。
 
@@ -23,7 +23,7 @@
 
 ## ホスト管理の音声bridge
 
-`lwe_scene_attach_managed_audio_v1(plan, options, bridge, out)` はdevice操作をホストへ委譲する追加入口。scene options は ABI 4 で `disable_particles`、`disable_mouse_trails`、`disable_parallax` を受け取る。各値は 0 または 1 とする。`hardware_decoder` は組み込み動画の hwdec、`scaling` と `clamp` は最終描画の拡縮とテクスチャの境界処理を選ぶ。attach options の版は 1。bridgeは `LWE_SCENE_AUDIO_BRIDGE_VERSION`（1）、完全一致のstruct_size、非NULL contextと全関数ポインターを要求する。検証失敗時はplanを保持し、構築開始後は消費する。bridgeをコピーしてcontextをretainし、音声無効時も検証・保持は行うがdeviceは開かない。
+`lwe_scene_attach_managed_audio_v1(plan, options, bridge, out)` はdevice操作をホストへ委譲する追加入口。scene options は ABI 5 で `disable_particles`、`disable_mouse_trails`、`disable_parallax`、`limit_scene_buffers` を受け取る。各値は 0 または 1 とする。`hardware_decoder` は組み込み動画の hwdec、`scaling` と `clamp` は最終描画の拡縮とテクスチャの境界処理を選ぶ。attach options の版は 1。bridgeは `LWE_SCENE_AUDIO_BRIDGE_VERSION`（1）、完全一致のstruct_size、非NULL contextと全関数ポインターを要求する。検証失敗時はplanを保持し、構築開始後は消費する。bridgeをコピーしてcontextをretainし、音声無効時も検証・保持は行うがdeviceは開かない。
 
 システム音の入力は `lwe_scene_audio_monitor_create`、`poll`、`destroy` を同じ描画スレッドで呼ぶ。GL コンテキストは不要。poll は PulseAudio の既定出力のモニターを進め、モノラルの16・32・64帯域をコピーする。通常CLIは対象 Scene 間でモニターを共有し、各 Scene のフレーム更新に帯域を渡す。
 

@@ -215,6 +215,7 @@ fn rust_layout_matches_the_c_header() {
     disable_particles: u32,
     disable_mouse_trails: u32,
     disable_parallax: u32,
+    limit_scene_buffers: u32,
     hardware_decoder: u32,
     scaling: u32,
     clamp: u32,

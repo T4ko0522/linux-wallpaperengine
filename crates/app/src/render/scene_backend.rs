@@ -2279,6 +2279,7 @@ impl<'a> SceneBackend<'a> {
                             disable_particles: !slot.wallpaper.playback.particles_enabled,
                             disable_mouse_trails: !slot.wallpaper.playback.mouse_trails_enabled,
                             disable_parallax: !slot.wallpaper.playback.parallax_enabled,
+                            limit_scene_buffers: slot.wallpaper.playback.limit_scene_buffers,
                             hardware_decoder: match slot.wallpaper.playback.hwdec {
                                 HardwareDecoder::Auto => scene_ffi::HardwareDecoder::Auto,
                                 HardwareDecoder::NvdecCopy => scene_ffi::HardwareDecoder::NvdecCopy,

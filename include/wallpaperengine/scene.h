@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define LWE_SCENE_ABI_VERSION 4u
+#define LWE_SCENE_ABI_VERSION 5u
 
 typedef struct lwe_scene lwe_scene;
 typedef int32_t lwe_status;
@@ -67,6 +67,7 @@ typedef struct lwe_scene_options {
     uint32_t disable_particles; /* Boolean, preserves scripts on other objects. */
     uint32_t disable_mouse_trails; /* Boolean. */
     uint32_t disable_parallax; /* Boolean. */
+    uint32_t limit_scene_buffers; /* Boolean. */
     uint32_t hardware_decoder; /* LWE_HWDEC_* for embedded video. */
     uint32_t scaling; /* LWE_SCALING_* for the final scene blit. */
     uint32_t clamp; /* LWE_CLAMP_* for the scene framebuffer. */
