@@ -2680,6 +2680,14 @@ impl<'a> SceneBackend<'a> {
         }
     }
 
+    fn all_suspended(&self) -> bool {
+        !self.slots.is_empty()
+            && self
+                .slots
+                .values()
+                .all(|slot| !slot.stopping && matches!(slot.phase, Phase::Suspended))
+    }
+
     fn watching_idle_outputs(&self) -> bool {
         self.catalog.dynamic
             && !self.offscreen
@@ -3167,7 +3175,7 @@ impl<'a> SceneBackend<'a> {
         {
             return None;
         }
-        if self.watching_idle_outputs() {
+        if self.watching_idle_outputs() || (self.fullscreen_paused && self.all_suspended()) {
             return Some(ActivityWait::default());
         }
         if !self.compositing {
@@ -3442,12 +3450,7 @@ impl<'a> SceneBackend<'a> {
             self.events.push_back(BackendEvent::Released { session });
         }
         let read_pixels = self.monitor.0.borrow().read_pixels;
-        let suspended = !self.slots.is_empty()
-            && self
-                .slots
-                .values()
-                .all(|slot| matches!(slot.phase, Phase::Suspended));
-        let mut ready = if self.compositing && !suspended {
+        let mut ready = if self.compositing && !self.all_suspended() {
             self.host.0.borrow().host.ready_outputs()
         } else {
             Vec::new()
@@ -5972,6 +5975,7 @@ void main() {
                     ));
                 }
             }
+            assert!(backend.activity_wait().is_some());
             // A resumed Video gets a fresh first-frame timeout even when the
             // original assignment was created more than thirty seconds ago.
             backend.slots.get_mut(&id).unwrap().started = Instant::now() - Duration::from_secs(120);
