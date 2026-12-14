@@ -38,12 +38,30 @@ pub struct ResolvedTexture {
     sidecar_grid: Option<TexSpritesheet>,
 }
 
+/// Limits and video policy for the first Scene texture packet.
+#[derive(Debug, Clone, Copy)]
+pub struct TextureStaging {
+    pub embedded_bytes: u64,
+    pub wire_bytes: usize,
+    pub defer_video: bool,
+}
+
+impl TextureStaging {
+    pub fn new(embedded_bytes: u64, wire_bytes: usize) -> Self {
+        Self {
+            embedded_bytes,
+            wire_bytes,
+            defer_video: false,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct PreparedImageTextures {
     pub textures: BTreeMap<String, Tex>,
     /// Image primaries with format metadata but no pixels in the first packet.
     pub native_upload_formats: BTreeMap<String, TextureFormat>,
-    /// Textures that exceed first-packet capacity. The value marks a required Image primary.
+    /// Textures loaded after the first packet. The value marks a required Image primary.
     pub deferred_textures: BTreeMap<String, bool>,
 }
 
@@ -122,8 +140,7 @@ impl SceneAssetGraph {
         &self,
         sources: &mut SceneAssetSources,
         limits: TexLimits,
-        embedded_bytes: u64,
-        wire_bytes: usize,
+        staging: TextureStaging,
         budget: &mut ReadBudget<'_>,
         working: &mut crate::Reservation,
     ) -> Result<PreparedImageTextures, SceneResolveError> {
@@ -243,8 +260,7 @@ impl SceneAssetGraph {
             sources,
             primary.into_iter().chain(optional),
             limits,
-            embedded_bytes,
-            wire_bytes,
+            staging,
             budget,
             working,
         );
@@ -415,11 +431,15 @@ fn load_texture_candidates<'a>(
     sources: &mut SceneAssetSources,
     candidates: impl IntoIterator<Item = (usize, &'a str, bool)>,
     mut limits: TexLimits,
-    mut embedded_bytes: u64,
-    mut wire_bytes: usize,
+    staging: TextureStaging,
     budget: &mut ReadBudget<'_>,
     working: &mut crate::Reservation,
 ) -> Result<PreparedImageTextures, SceneResolveError> {
+    let TextureStaging {
+        mut embedded_bytes,
+        mut wire_bytes,
+        defer_video,
+    } = staging;
     let mut seen = BTreeSet::new();
     let mut textures = BTreeMap::new();
     let mut native_upload_formats = BTreeMap::new();
@@ -473,7 +493,7 @@ fn load_texture_candidates<'a>(
                 Err(cause) if !required && skip_optional_texture_error(&cause) => continue,
                 result => result.map_err(&error)?,
             };
-            if texture.is_static_webp() {
+            if texture.is_static_webp() || (defer_video && texture.is_video()) {
                 deferred_textures.insert(name.to_owned(), required);
                 keep_format();
                 continue;

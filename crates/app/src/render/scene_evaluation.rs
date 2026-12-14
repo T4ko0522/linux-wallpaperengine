@@ -20,7 +20,8 @@ use wallpaperengine_scene::{
     image_plan::{ShaderTimeline, plan_image_passes, prepare_image_shader_timelines},
     input::{
         AssetName, InputLimits, Mdl, MdlFrame, MdlLimits, ObjectAssetLinks, ReadBudget,
-        ResolveLimits, SceneAssetGraph, SceneAssetSources, TexLimits, load_scene_assets,
+        ResolveLimits, SceneAssetGraph, SceneAssetSources, TexLimits, TextureStaging,
+        load_scene_assets,
     },
 };
 
@@ -246,8 +247,11 @@ impl PreparedEvaluation {
             .load_image_textures(
                 &mut sources,
                 tex_limits,
-                MAX_EMBEDDED_TEXTURE_PAYLOAD as u64,
-                texture_capacity,
+                TextureStaging {
+                    embedded_bytes: MAX_EMBEDDED_TEXTURE_PAYLOAD as u64,
+                    wire_bytes: texture_capacity,
+                    defer_video,
+                },
                 &mut read,
                 &mut reservation,
             )
@@ -285,20 +289,6 @@ impl PreparedEvaluation {
                 &mut read,
             )
             .map_err(|error| io::Error::new(project_error(error.cause.clone()).kind(), error))?;
-        // Wait for the configured canvas before converting video. Use the
-        // same worker as oversized TEX and shader-default textures.
-        if defer_video {
-            textures.textures.retain(|name, tex| {
-                if !tex.is_video() {
-                    return true;
-                }
-                textures
-                    .native_upload_formats
-                    .insert(name.clone(), tex.format);
-                textures.deferred_textures.insert(name.clone(), true);
-                false
-            });
-        }
         let mesh_plan = mesh_plan
             .with_native_upload_formats(&textures.native_upload_formats, cancel)
             .and_then(|plan| plan.with_particle_sheets(&sheets, cancel))
