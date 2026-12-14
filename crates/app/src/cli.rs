@@ -94,6 +94,7 @@ pub struct Selection {
     pub scaling: Scaling,
     pub clamp: Clamp,
     pub video_decode_size: VideoDecodeSize,
+    pub explicit_options: BTreeSet<String>,
 }
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
@@ -120,6 +121,8 @@ pub struct PlaybackOptions {
     pub dump_structure: bool,
     pub render_debug: Vec<RenderDebug>,
     pub properties: BTreeMap<String, String>,
+    pub reset_properties: BTreeSet<String>,
+    pub explicit_options: BTreeSet<String>,
 }
 impl Default for PlaybackOptions {
     fn default() -> Self {
@@ -142,6 +145,8 @@ impl Default for PlaybackOptions {
             dump_structure: false,
             render_debug: vec![],
             properties: BTreeMap::new(),
+            reset_properties: BTreeSet::new(),
+            explicit_options: BTreeSet::new(),
         }
     }
 }
@@ -301,6 +306,41 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
             "-z" => "--dump-structure",
             _ => key,
         };
+        let option_name = match canonical {
+            "--fps" => Some("fps"),
+            "--web-render-scale" => Some("web_render_scale"),
+            "--hwdec" => Some("hwdec"),
+            "--layer" => Some("layer"),
+            "--no-fullscreen-pause" => Some("pause_on_fullscreen"),
+            "--fullscreen-pause-only-active" => Some("fullscreen_pause_only_active"),
+            "--fullscreen-pause-ignore-appid" => Some("fullscreen_pause_ignore_app_ids"),
+            "--volume" => Some("volume"),
+            "--silent" => Some("audio_enabled"),
+            "--noautomute" => Some("automute"),
+            "--no-audio-processing" => Some("audio_processing"),
+            "--disable-particles" => Some("particles_enabled"),
+            "--disable-mouse-trails" => Some("mouse_trails_enabled"),
+            "--disable-mouse" => Some("mouse_enabled"),
+            "--disable-parallax" => Some("parallax_enabled"),
+            "--dump-structure" => Some("dump_structure"),
+            "--render-debug" => Some("render_debug"),
+            _ => None,
+        };
+        if let Some(name) = option_name {
+            cli.playback.explicit_options.insert(name.into());
+        }
+        if let Some(name) = match canonical {
+            "--scaling" => Some("scaling"),
+            "--clamp" => Some("clamp"),
+            "--video-decode-size" => Some("video_decode_size"),
+            _ => None,
+        } {
+            let selection = match cli.targets.last_mut() {
+                Some(target) => &mut target.selection,
+                None => &mut cli.default,
+            };
+            selection.explicit_options.insert(name.into());
+        }
         let repeatable = matches!(
             key,
             "-w" | "--window"
@@ -314,6 +354,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
                 | "--clamp"
                 | "--fullscreen-pause-ignore-appid"
                 | "--set-property"
+                | "--reset-property"
                 | "--property"
                 | "--render-debug"
         );
@@ -408,6 +449,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
                         scaling: cli.default.scaling,
                         clamp: cli.default.clamp,
                         video_decode_size: cli.default.video_decode_size,
+                        explicit_options: cli.default.explicit_options.clone(),
                         ..Selection::default()
                     },
                 });
@@ -532,6 +574,14 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
                 }
                 list = true;
             }
+            "--reset-property" => {
+                let name = value()?;
+                wallpaperengine_protocol::PropertyName::new(name.to_owned())
+                    .map_err(|error| invalid(error.to_string()))?;
+                if !cli.playback.reset_properties.insert(name.to_owned()) {
+                    return Err(invalid("duplicate reset property"));
+                }
+            }
             "--assets-dir" => cli.assets_dir = Some(value()?.into()),
             "--screenshot" => {
                 if screenshot_ms.is_some() {
@@ -582,6 +632,14 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
             }
             _ => return Err(invalid(format!("unknown option: {key}"))),
         }
+    }
+    if cli
+        .playback
+        .reset_properties
+        .iter()
+        .any(|name| cli.playback.properties.contains_key(name))
+    {
+        return Err(invalid("a property cannot be changed and reset together"));
     }
     if volume_set && silent_set {
         return Err(invalid("--volume and --silent are mutually exclusive"));
@@ -1016,8 +1074,23 @@ fn playback_wallpaper(
         }
     };
     let mut wallpaper = p::Wallpaper::new(source);
+    if let Wallpaper::WorkshopId(id) = selected {
+        wallpaper.workshop_id = Some(p::WorkshopId::new(id.clone())?);
+    }
     wallpaper.assets_override = Some(assets);
     wallpaper.raw_properties = properties.clone();
+    wallpaper.overrides.explicit_options = options
+        .playback
+        .explicit_options
+        .union(&selection.explicit_options)
+        .cloned()
+        .collect();
+    wallpaper.overrides.reset_properties = options
+        .playback
+        .reset_properties
+        .iter()
+        .map(|name| p::PropertyName::new(name.clone()))
+        .collect::<Result<_, _>>()?;
     wallpaper.playback = playback;
     wallpaper.presentation = p::PresentationOptions {
         scaling: selection.scaling,

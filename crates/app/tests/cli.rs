@@ -708,3 +708,154 @@ fn disabling_mouse_trails_preserves_other_input_settings_and_reaches_every_targe
         .is_err()
     );
 }
+
+#[test]
+fn selection_distinguishes_explicit_defaults_from_omitted_options() {
+    use std::path::Path;
+    use wallpaperengine_protocol as p;
+    let options = run(&[
+        "./wallpaper",
+        "--assets-dir",
+        "assets",
+        "--fps",
+        "30",
+        "--scaling",
+        "fill",
+    ]);
+    let p::Operation::Window { wallpaper, .. } =
+        window_operation(&options, Path::new("/caller"), None).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        wallpaper.overrides.explicit_options,
+        ["fps".to_owned(), "scaling".to_owned()].into()
+    );
+    let options = run(&["./wallpaper", "--assets-dir", "assets"]);
+    let p::Operation::Window { wallpaper, .. } =
+        window_operation(&options, Path::new("/caller"), None).unwrap()
+    else {
+        panic!()
+    };
+    assert!(wallpaper.overrides.explicit_options.is_empty());
+}
+
+#[test]
+fn selection_can_reset_saved_properties_without_supplying_a_value() {
+    use std::path::Path;
+    use wallpaperengine_protocol as p;
+    let options = run(&[
+        "./wallpaper",
+        "--assets-dir",
+        "assets",
+        "--reset-property",
+        "color",
+    ]);
+    let p::Operation::Window { wallpaper, .. } =
+        window_operation(&options, Path::new("/caller"), None).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(
+        wallpaper.overrides.reset_properties,
+        vec![p::PropertyName::new("color").unwrap()]
+    );
+    assert!(
+        parse_args([
+            "./wallpaper",
+            "--reset-property",
+            "color",
+            "--set-property",
+            "color=1 0 0"
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn presentation_overrides_are_scoped_to_each_desktop_target() {
+    use std::path::Path;
+    use wallpaperengine_protocol as p;
+    let options = run(&[
+        "./wallpaper",
+        "--assets-dir",
+        "assets",
+        "--fps",
+        "30",
+        "--screen-root",
+        "DP-1",
+        "--scaling",
+        "fit",
+        "--video-decode-size",
+        "original",
+        "--screen-root",
+        "DP-2",
+        "--clamp",
+        "repeat",
+    ]);
+    let operations = desktop_operations(&options, Path::new("/caller"), None).unwrap();
+    let p::Operation::Select {
+        wallpaper: first, ..
+    } = &operations[0]
+    else {
+        panic!()
+    };
+    let p::Operation::Select {
+        wallpaper: second, ..
+    } = &operations[1]
+    else {
+        panic!()
+    };
+    assert_eq!(
+        first.overrides.explicit_options,
+        [
+            "fps".to_owned(),
+            "scaling".to_owned(),
+            "video_decode_size".to_owned()
+        ]
+        .into()
+    );
+    assert_eq!(
+        second.overrides.explicit_options,
+        ["fps".to_owned(), "clamp".to_owned()].into()
+    );
+}
+
+#[test]
+fn playback_flags_record_their_explicit_configuration_fields() {
+    let cases: &[(&[&str], &str)] = &[
+        (&["-f", "30"], "fps"),
+        (&["--web-render-scale", "100"], "web_render_scale"),
+        (&["--hwdec", "auto"], "hwdec"),
+        (&["--layer", "bottom"], "layer"),
+        (&["--no-fullscreen-pause"], "pause_on_fullscreen"),
+        (
+            &["--fullscreen-pause-only-active"],
+            "fullscreen_pause_only_active",
+        ),
+        (
+            &["--fullscreen-pause-ignore-appid", "firefox"],
+            "fullscreen_pause_ignore_app_ids",
+        ),
+        (&["-v", "15"], "volume"),
+        (&["-s"], "audio_enabled"),
+        (&["--noautomute"], "automute"),
+        (&["--no-audio-processing"], "audio_processing"),
+        (&["--disable-particles"], "particles_enabled"),
+        (&["--disable-mouse-trails"], "mouse_trails_enabled"),
+        (&["--disable-mouse"], "mouse_enabled"),
+        (&["--disable-parallax"], "parallax_enabled"),
+        (&["-z"], "dump_structure"),
+        (&["--render-debug", "base-only"], "render_debug"),
+    ];
+    for (arguments, expected) in cases {
+        let mut command = vec!["./wallpaper"];
+        command.extend_from_slice(arguments);
+        let options = run(&command);
+        assert_eq!(
+            options.playback.explicit_options,
+            [(*expected).to_owned()].into(),
+            "{arguments:?}"
+        );
+    }
+}

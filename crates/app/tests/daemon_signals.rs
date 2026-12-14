@@ -24,6 +24,7 @@ fn disabled_autostart_exits_without_a_display() {
     let temp = support::TempDir::new();
     let child = Command::new(env!("CARGO_BIN_EXE_wallpaperengine-app"))
         .arg("--autostart")
+        .env("XDG_STATE_HOME", temp.dir("state"))
         .env("XDG_CONFIG_HOME", temp.dir("config"))
         .env_remove("XDG_RUNTIME_DIR")
         .env_remove("WAYLAND_DISPLAY")
@@ -59,6 +60,7 @@ fn enabled_autostart_starts_the_desktop_daemon() {
             .arg("--autostart")
             .env("XDG_RUNTIME_DIR", &temp.0)
             .env("WAYLAND_DISPLAY", &display)
+            .env("XDG_STATE_HOME", temp.dir("state"))
             .env("XDG_CONFIG_HOME", settings)
             .env_remove("DISPLAY")
             .spawn()
@@ -89,6 +91,7 @@ fn daemon_signals_exit_through_normal_cleanup_before_audio_initialization() {
                 .env("WAYLAND_DISPLAY", &display)
                 .env_remove("DISPLAY")
                 .env_remove("DBUS_SESSION_BUS_ADDRESS")
+                .env("XDG_STATE_HOME", temp.dir("state"))
                 .env("XDG_CONFIG_HOME", temp.dir("config"))
                 .spawn()
                 .unwrap(),
@@ -187,4 +190,78 @@ fn threaded_execution_drains_before_unlock_and_reports_cleanup_failure() {
         );
         drop(Server::bind(&endpoint).unwrap());
     }
+}
+
+#[test]
+fn custom_daemon_config_controls_client_writes_and_reload() {
+    use std::fs;
+    let temp = support::TempDir::new();
+    fs::set_permissions(&temp.0, fs::Permissions::from_mode(0o700)).unwrap();
+    let display = temp.0.join("config-display");
+    let _display = UnixListener::bind(&display).unwrap();
+    let path = temp.0.join("custom.json");
+    fs::write(&path, r#"{"playback":{"fps":55}}"#).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_wallpaperengine-app"));
+        cmd.env("XDG_STATE_HOME", temp.dir("state"))
+            .env("XDG_CONFIG_HOME", temp.dir("config"))
+            .env("XDG_RUNTIME_DIR", &temp.0)
+            .env("WAYLAND_DISPLAY", &display)
+            .env_remove("DISPLAY");
+        cmd
+    };
+    assert!(
+        command()
+            .arg("--check-config")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut child = Reap(
+        command()
+            .args(["--daemon", "--config"])
+            .arg(&path)
+            .spawn()
+            .unwrap(),
+    );
+    let endpoint = Endpoint::for_wayland(&temp.0, &display).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while UnixStream::connect(endpoint.socket()).is_err() {
+        assert!(child.0.try_wait().unwrap().is_none());
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let dump = command().arg("--dump-config").output().unwrap();
+    assert!(
+        dump.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dump.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&dump.stdout).unwrap()["playback"]["fps"],
+        55
+    );
+    let change = || {
+        command()
+            .args(["--set-config", r#"{"playback":{"fps":33}}"#])
+            .output()
+            .unwrap()
+    };
+    assert!(!change().status.success());
+    assert!(command().arg("--reload").status().unwrap().success());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(change().status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap()["playback"]
+            ["fps"],
+        33
+    );
+    assert!(
+        !temp
+            .0
+            .join("config/linux-wallpaperengine/config.json")
+            .exists()
+    );
 }

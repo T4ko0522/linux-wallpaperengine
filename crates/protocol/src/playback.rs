@@ -193,7 +193,7 @@ impl Default for PlaybackOptions {
     }
 }
 impl PlaybackOptions {
-    pub(crate) fn validate(&self) -> Result<(), Error> {
+    pub fn validate(&self) -> Result<(), Error> {
         // A wire body cannot contain more entries than bytes. Use the existing
         // protocol budget rather than inventing a smaller product-specific cap.
         if self.fullscreen_pause_ignore_app_ids.len() > MAX_BODY_BYTES

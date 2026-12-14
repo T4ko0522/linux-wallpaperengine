@@ -37,6 +37,7 @@ fn reassigning_one_span_member_prepares_without_changing_saved_assignments() {
             path: FilePath::new("/old").unwrap(),
         },
         properties: vec![],
+        overrides: Default::default(),
         raw_properties: vec![],
         playback: Default::default(),
         presentation: Default::default(),
@@ -193,7 +194,7 @@ fn drop_waits_for_started_accept_and_does_not_run_queued_accepts() {
     // in-flight write before the Red test removes this private directory.
     let snapshot = store.read().unwrap();
     let document: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(path.join("settings.json")).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(path.join("state.json")).unwrap()).unwrap();
     std::fs::remove_dir_all(path).unwrap();
     assert!(!early, "worker lifetime escaped its owner");
     assert_eq!(document["next_request"], 1);

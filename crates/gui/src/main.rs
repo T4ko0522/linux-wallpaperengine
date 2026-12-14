@@ -169,6 +169,7 @@ struct Library {
     catalog_refresh: Option<Arc<()>>,
     properties: Vec<InspectorProperty>,
     edits: Vec<RawProperty>,
+    reset_properties: Vec<PropertyName>,
     slider_edit: Option<SliderEdit>,
     preferred_inspector_width: Option<f32>,
     gallery_scroll: UniformListScrollHandle,
@@ -207,6 +208,7 @@ impl Library {
         }
         let selected = self.selected.clone();
         let properties = self.edits.clone();
+        let reset_properties = self.reset_properties.clone();
         let output = self.output.clone();
         self.action(cx, move || {
             let project = if let Some(name) = &preferences.playlist {
@@ -214,8 +216,14 @@ impl Library {
             } else {
                 selected.clone().ok_or("Choose a wallpaper first.")?
             };
-            let properties = if selected.is_some_and(|selected| selected.path == project.path) {
+            let selected_matches = selected.is_some_and(|selected| selected.path == project.path);
+            let properties = if selected_matches {
                 properties
+            } else {
+                Vec::new()
+            };
+            let reset_properties = if selected_matches {
+                reset_properties
             } else {
                 Vec::new()
             };
@@ -233,6 +241,13 @@ impl Library {
                 properties,
             );
             wallpaper.workshop_id = workshop_id;
+            wallpaper.overrides.reset_properties = reset_properties;
+            if scaling.is_some() {
+                wallpaper
+                    .overrides
+                    .explicit_options
+                    .insert("scaling".into());
+            }
             if let Some(name) = &preferences.playlist {
                 wallpaper = controller::playlist_wallpaper(
                     wallpaper,
@@ -256,20 +271,47 @@ impl Library {
         &mut self,
         preferences: PlaybackPreferences,
         directory: &std::path::Path,
+        store: &wallpaperengine_runtime::settings::SettingsStore,
     ) -> std::io::Result<preferences_file::SavedValue<()>> {
+        let config = store.config().map_err(std::io::Error::other)?;
+        let (playback, presentation) = config.resolve(None);
+        if playback != preferences.playback || presentation != preferences.presentation {
+            store
+                .save_playback(&preferences.playback, &preferences.presentation)
+                .map_err(std::io::Error::other)?;
+        }
         let saved = preferences.save_to(directory)?;
         self.playback_preferences = preferences;
         self.playback_load_error = None;
         Ok(saved)
     }
 
-    fn load_preferences(&mut self, directory: &std::path::Path) -> ThemePreferences {
+    fn load_preferences(
+        &mut self,
+        directory: &std::path::Path,
+        store: &wallpaperengine_runtime::settings::SettingsStore,
+    ) -> ThemePreferences {
+        let config = store.config();
         self.playback_load_error = None;
         self.theme_load_error = None;
-        self.playback_preferences = PlaybackPreferences::load_from(directory).unwrap_or_else(|error| {
-            self.playback_load_error = Some(format!("Could not load playback preferences. Repair gui-playback.json before saving. {error}"));
-            PlaybackPreferences::default()
-        });
+        self.playback_preferences =
+            PlaybackPreferences::load_from(directory).unwrap_or_else(|error| {
+                self.playback_load_error = Some(format!(
+                    "Could not load playback preferences. Repair gui.json before saving. {error}"
+                ));
+                PlaybackPreferences::default()
+            });
+        match config {
+            Ok(config) => {
+                let (playback, presentation) = config.resolve(None);
+                self.playback_preferences.audio_processing = Some(playback.audio_processing);
+                self.playback_preferences.playback = playback;
+                self.playback_preferences.presentation = presentation;
+            }
+            Err(error) => {
+                self.playback_load_error = Some(format!("Could not load config.json. {error}"))
+            }
+        }
         ThemePreferences::load_from(directory).unwrap_or_else(|error| {
             self.theme_load_error = Some(format!(
                 "Could not load the theme. Repair gui-theme.json before saving. {error}"
@@ -397,6 +439,7 @@ impl Library {
         self.preview_scaling = None;
         self.slider_edit = None;
         self.edits.clear();
+        self.reset_properties.clear();
         self.properties.clear();
         self.preview(window, cx);
     }
@@ -417,6 +460,7 @@ impl Library {
 
     fn edit(&mut self, name: PropertyName, value: String, window: &Window, cx: &mut Context<Self>) {
         self.slider_edit = None;
+        self.reset_properties.retain(|property| property != &name);
         self.edits.retain(|property| property.name != name);
         self.edits.push(RawProperty { name, value });
         self.preview(window, cx);
@@ -427,23 +471,52 @@ impl Library {
             return;
         };
         self.error = None;
-        let raw = self.edits.clone();
-        let wallpaper = self.playback_preferences.wallpaper(
+        let mut wallpaper = self.playback_preferences.wallpaper(
             WallpaperSource::Path {
                 path: project.path.clone(),
             },
             project.web,
-            raw.clone(),
+            self.edits.clone(),
         );
-        let assets_override = wallpaper.assets_override.clone();
+        wallpaper.workshop_id = project
+            .workshop_id()
+            .and_then(|id| WorkshopId::new(id.to_string()).ok());
+        wallpaper.overrides.reset_properties = self.reset_properties.clone();
         let size = preview_size(self.inspector_width(window));
         let executor = cx.background_executor().clone();
         self.preview = Some(cx.spawn_in(window, async move |this, cx| {
+            let restored = executor
+                .spawn(async move {
+                    controller::restore_properties(&mut wallpaper)?;
+                    Ok::<_, String>(wallpaper)
+                })
+                .await;
+            let wallpaper = match restored {
+                Ok(wallpaper) => wallpaper,
+                Err(error) => {
+                    let _ = this.update_in(cx, |this, _, cx| {
+                        this.error =
+                            Some(format!("Could not restore wallpaper properties. {error}"));
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+            let raw = wallpaper.raw_properties.clone();
+            let typed = wallpaper.properties.clone();
+            let assets_override = wallpaper.assets_override.clone();
             let properties = executor
                 .spawn(async move {
                     project
                         .properties_with_assets(raw, assets_override)
-                        .map(|properties| {
+                        .map(|mut properties| {
+                            for property in &mut properties {
+                                if let Some(saved) =
+                                    typed.iter().find(|saved| saved.name == property.name)
+                                {
+                                    property.current = Some(saved.value.clone());
+                                }
+                            }
                             properties
                                 .into_iter()
                                 .map(InspectorProperty::from)
@@ -778,7 +851,18 @@ impl Library {
                     }
                     _ => {}
                 }
-                row
+                let name = property.name.clone();
+                row.child(
+                    button(("property-reset", index), "Reset")
+                        .disabled(property.default.is_none())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.edits.retain(|property| property.name != name);
+                            if !this.reset_properties.contains(&name) {
+                                this.reset_properties.push(name.clone());
+                            }
+                            this.preview(window, cx);
+                        })),
+                )
             }))
     }
 }
@@ -1349,8 +1433,10 @@ impl Render for Library {
 fn main() {
     let mut library = Library::default();
     library.load_catalog(controller::discover());
-    let preferences = match settings_directory() {
-        Ok(directory) => library.load_preferences(&directory),
+    let preferences = match settings_directory().and_then(|directory| {
+        wallpaperengine_app::daemon::playback::settings_store().map(|store| (directory, store))
+    }) {
+        Ok((directory, store)) => library.load_preferences(&directory, &store),
         Err(error) => {
             library.playback_load_error =
                 Some(format!("Could not open the settings directory. {error}"));
@@ -1396,6 +1482,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn preferences_store(
+        directory: &std::path::Path,
+    ) -> wallpaperengine_runtime::settings::SettingsStore {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        wallpaperengine_runtime::settings::SettingsStore::open(directory).unwrap()
+    }
 
     fn search_project(title: &str, workshop_id: Option<u64>) -> Project {
         let folder = tempfile::tempdir().unwrap();
@@ -1498,6 +1592,41 @@ mod tests {
     }
 
     #[test]
+    fn read_only_config_allows_gui_state_changes_and_rejects_playback_changes() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let store = preferences_store(directory.path());
+        let (playback, presentation) = store.config().unwrap().resolve(None);
+        store.save_playback(&playback, &presentation).unwrap();
+        let path = directory.path().join("config.json");
+        let original = std::fs::read(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let mut preferences = PlaybackPreferences {
+            playback,
+            presentation,
+            output: Some(OutputId::new("DP-2").unwrap()),
+            ..Default::default()
+        };
+        let mut library = Library::default();
+        library
+            .save_playback_preferences(preferences.clone(), directory.path(), &store)
+            .unwrap();
+        assert_eq!(
+            PlaybackPreferences::load_from(directory.path())
+                .unwrap()
+                .output,
+            preferences.output
+        );
+        preferences.playback.volume = wallpaperengine_protocol::Volume::new(42).unwrap();
+        assert!(
+            library
+                .save_playback_preferences(preferences, directory.path(), &store)
+                .is_err()
+        );
+        assert_eq!(std::fs::read(path).unwrap(), original);
+    }
+
+    #[test]
     fn playback_state_matches_the_file_when_a_later_general_settings_save_fails() {
         use wallpaperengine_runtime::settings::{GeneralPatch, SettingsStore};
         let directory = tempfile::tempdir().unwrap();
@@ -1507,10 +1636,14 @@ mod tests {
         let mut next = PlaybackPreferences::default();
         next.playback.volume = wallpaperengine_protocol::Volume::new(42).unwrap();
         library
-            .save_playback_preferences(next.clone(), directory.path())
+            .save_playback_preferences(
+                next.clone(),
+                directory.path(),
+                &preferences_store(directory.path()),
+            )
             .unwrap();
         let store = SettingsStore::open(directory.path()).unwrap();
-        std::fs::write(directory.path().join("settings.json"), b"{broken").unwrap();
+        std::fs::write(directory.path().join("state.json"), b"{broken").unwrap();
         assert!(
             store
                 .update_general(GeneralPatch {
@@ -1521,8 +1654,14 @@ mod tests {
         );
         assert_eq!(library.playback_preferences, next);
         assert_eq!(
-            PlaybackPreferences::load_from(directory.path()).unwrap(),
-            next
+            store.config().unwrap().resolve(None).0.volume,
+            next.playback.volume
+        );
+        assert_eq!(
+            PlaybackPreferences::load_from(directory.path())
+                .unwrap()
+                .mode,
+            next.mode
         );
     }
 
@@ -1532,9 +1671,13 @@ mod tests {
         let theme = directory.path().join("gui-theme.json");
         std::fs::write(&theme, b"{broken").unwrap();
         let mut library = Library::default();
-        library.load_preferences(directory.path());
+        library.load_preferences(directory.path(), &preferences_store(directory.path()));
         library
-            .save_playback_preferences(PlaybackPreferences::default(), directory.path())
+            .save_playback_preferences(
+                PlaybackPreferences::default(),
+                directory.path(),
+                &preferences_store(directory.path()),
+            )
             .unwrap();
         assert!(library.playback_load_error.is_none());
         assert!(library.theme_load_error.is_some());
@@ -1544,12 +1687,12 @@ mod tests {
     #[test]
     fn failed_preference_loading_remains_visible_and_preserves_the_files() {
         let directory = tempfile::tempdir().unwrap();
-        for name in ["gui-playback.json", "gui-theme.json"] {
+        for name in ["gui.json", "gui-theme.json"] {
             std::fs::write(directory.path().join(name), b"{broken").unwrap();
         }
         let mut library = Library::default();
         assert_eq!(
-            library.load_preferences(directory.path()),
+            library.load_preferences(directory.path(), &preferences_store(directory.path())),
             ThemePreferences::default()
         );
         assert!(
@@ -1557,7 +1700,7 @@ mod tests {
                 .playback_load_error
                 .as_ref()
                 .unwrap()
-                .contains("gui-playback.json")
+                .contains("gui.json")
         );
         assert!(
             library
@@ -1566,7 +1709,7 @@ mod tests {
                 .unwrap()
                 .contains("gui-theme.json")
         );
-        for name in ["gui-playback.json", "gui-theme.json"] {
+        for name in ["gui.json", "gui-theme.json"] {
             assert_eq!(
                 std::fs::read(directory.path().join(name)).unwrap(),
                 b"{broken"

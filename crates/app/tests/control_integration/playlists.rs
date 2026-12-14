@@ -463,3 +463,64 @@ fn fullscreen_pause_keeps_update_on_pause_playlist_timers_running() {
     let (next, _) = prepared_project(&mut f);
     assert_ne!(first, next);
 }
+
+#[test]
+fn playlist_restores_each_projects_saved_properties_on_initial_load_and_advance() {
+    let clock = FixtureClock::manual();
+    let mut f = Fixture::with_clock(None, None, clock.clone());
+    let (selection, items) = playlist(&f, "seconds");
+    let changes: Vec<_> = ["1 0 0", "0 0 1"]
+        .into_iter()
+        .map(|value| RawProperty {
+            name: PropertyName::new("tint").unwrap(),
+            value: value.into(),
+        })
+        .collect();
+    for (path, property) in items.iter().zip(&changes) {
+        let wallpaper = Wallpaper::new(WallpaperSource::Path {
+            path: FilePath::new(path.to_str().unwrap()).unwrap(),
+        });
+        f.store
+            .save_properties(&wallpaper, std::slice::from_ref(property), &[])
+            .unwrap();
+    }
+    let key = f.submit("playlist", selection);
+    let (first, concrete) = prepared_project(&mut f);
+    assert_eq!(concrete.raw_properties, vec![changes[0].clone()]);
+    f.finish(first);
+    assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
+    let changed = RawProperty {
+        name: changes[0].name.clone(),
+        value: "0 1 0".into(),
+    };
+    let change = f.submit(
+        "live-playlist-property",
+        Operation::SetProperty {
+            targets: Targets::Outputs {
+                outputs: vec![output()],
+            },
+            property: changed.clone(),
+        },
+    );
+    f.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::SetProperty { request, .. } if request == &change))
+    });
+    f.event(BackendEvent::PropertyUpdated {
+        request: change.clone(),
+        result: Ok(()),
+    });
+    assert!(matches!(
+        f.terminal(&change),
+        TerminalOutcome::Success { .. }
+    ));
+    let mut first_project = Wallpaper::new(WallpaperSource::Path {
+        path: FilePath::new(items[0].to_str().unwrap()).unwrap(),
+    });
+    f.store.restore_properties(&mut first_project).unwrap();
+    assert_eq!(first_project.raw_properties, vec![changed]);
+    clock.advance(1000);
+    let (_, next) = prepared_project(&mut f);
+    assert_eq!(next.raw_properties, vec![changes[1].clone()]);
+}

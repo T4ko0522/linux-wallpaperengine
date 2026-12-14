@@ -3,11 +3,12 @@ use wallpaperengine_app::{
     cli, cli_client,
     daemon::{
         Endpoint, PropertyQueries, Server, format_properties,
-        playback::{Playback, settings_directory},
+        playback::{Playback, config_path, settings_directory, settings_store},
     },
     discovery::SteamDiscovery,
 };
 use wallpaperengine_protocol::*;
+use wallpaperengine_runtime::settings::{Config, SettingsStore};
 fn discovery() -> io::Result<Option<SteamDiscovery>> {
     match SteamDiscovery::from_environment() {
         Ok(discovery) => Ok(Some(discovery)),
@@ -17,8 +18,28 @@ fn discovery() -> io::Result<Option<SteamDiscovery>> {
 }
 fn run() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.as_slice() {
+        [flag, path] if flag == "--check-config" => {
+            Config::read(std::path::Path::new(path))?;
+            return Ok(());
+        }
+        [flag] if flag == "--reload" => return Ok(settings_store()?.reload()?),
+        [flag] if flag == "--dump-config" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&settings_store()?.config()?.effective())?
+            );
+            return Ok(());
+        }
+        [flag, patch] if flag == "--set-config" => {
+            return Ok(settings_store()?.patch_config(patch)?);
+        }
+        _ => {}
+    }
+    let custom = args.len() == 3 && args[0] == "--daemon" && args[1] == "--config";
     let autostart = args == ["--autostart"];
     if autostart
+        || custom
         || args == ["--daemon"]
         || (args.len() == 3 && args[0] == "--daemon" && args[1] == "--expected-socket")
     {
@@ -27,26 +48,34 @@ fn run() -> Result<(), Box<dyn Error>> {
             == Some(std::ffi::OsStr::new("1")))
         .then(Instant::now);
         let settings = settings_directory()?;
-        if autostart
-            && !wallpaperengine_runtime::settings::SettingsStore::open(&settings)?
-                .read()?
-                .general
-                .autostart
-        {
+        let default = config_path()?;
+        let path = if custom {
+            let p = std::env::current_dir()?.join(&args[2]);
+            Config::read(&p)?;
+            p
+        } else {
+            default.clone()
+        };
+        let active_path = path.clone();
+        let open_store = move || {
+            SettingsStore::open_at(&settings, &path, default.parent().unwrap())
+                .map_err(io::Error::other)
+        };
+        if autostart && !open_store()?.read()?.general.autostart {
             return Ok(());
         }
         // Keep the guard through worker destruction and the final SDL drain.
         let _signals = unsafe { wallpaperengine_app::daemon::signal::Signals::install()? };
         let endpoint = Endpoint::from_environment()?;
-        if args.len() == 3 && endpoint.socket() != std::path::Path::new(&args[2]) {
+        if !custom && args.len() == 3 && endpoint.socket() != std::path::Path::new(&args[2]) {
             return Err(io::Error::other("desktop identity changed during startup").into());
         }
         // This branch is the only SDL owner in this process. Every enabled
         // Scene and Web use this managed service; CLI clients never claim SDL.
         return unsafe {
             wallpaperengine_app::daemon::audio_service::run(move |audio| {
-                match Server::with_execution_factory(&endpoint, || {
-                    let playback = Playback::open(&settings, args.len() == 1)?
+                match Server::with_config_factory(&endpoint, Some(&active_path), || {
+                    let playback = Playback::from_store(open_store()?, custom || args.len() == 1)?
                         .with_audio_client(audio)
                         .with_screenshot_timer_start(screenshot_timer_start);
                     PropertyQueries::new(playback, discovery()?)

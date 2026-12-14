@@ -1,4 +1,9 @@
 //! Shared durable intent only; renderer state and operation results live elsewhere.
+mod config;
+mod migration;
+mod properties;
+pub use config::Config;
+pub use properties::{installed_workshop_id, same_project};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -69,7 +74,7 @@ type Result<T> = std::result::Result<T, StoreError>;
 macro_rules! settings {
     ($($(#[$attribute:meta])* $name:ident: $ty:ty = $default:expr),* $(,)?) => {
         #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(deny_unknown_fields)]
+        #[serde(default, deny_unknown_fields)]
         pub struct GeneralSettings { $($(#[$attribute])* pub $name: $ty),* }
         impl Default for GeneralSettings { fn default() -> Self { Self { $($name: $default),* } } }
         #[derive(Debug, Clone, Default)]
@@ -163,6 +168,7 @@ impl GeneralSettings {
 #[serde(deny_unknown_fields)]
 pub struct Snapshot {
     pub generation: ConfigGeneration,
+    #[serde(default, skip_serializing)]
     pub general: GeneralSettings,
     #[serde(deserialize_with = "unique_map")]
     pub assignments: BTreeMap<OutputId, SavedAssignment>,
@@ -213,10 +219,23 @@ impl Default for Document {
 #[derive(Clone)]
 pub struct SettingsStore {
     directory: PathBuf,
+    config_path: PathBuf,
+    last_valid: Arc<std::sync::Mutex<Option<Config>>>,
     owner: Arc<()>,
 }
 impl SettingsStore {
     pub fn open(directory: impl AsRef<Path>) -> Result<Self> {
+        Self::open_with_config(&directory, directory.as_ref().join("config.json"))
+    }
+    pub fn open_with_config(directory: impl AsRef<Path>, path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        Self::open_at(directory, path, path.parent().unwrap_or(Path::new(".")))
+    }
+    pub fn open_at(
+        directory: impl AsRef<Path>,
+        path: impl AsRef<Path>,
+        legacy: &Path,
+    ) -> Result<Self> {
         let directory = directory.as_ref();
         match fs::DirBuilder::new().mode(0o700).create(directory) {
             Ok(()) => {}
@@ -239,8 +258,13 @@ impl SettingsStore {
         File::open(parent)?.sync_all()?;
         let store = Self {
             directory: fs::canonicalize(directory)?,
+            config_path: path.as_ref().to_owned(),
+            last_valid: Default::default(),
             owner: Arc::new(()),
         };
+        if legacy != directory {
+            store.migrate(legacy)?;
+        }
         store.read()?;
         Ok(store)
     }
@@ -268,12 +292,29 @@ impl SettingsStore {
         Ok(file)
     }
     fn load(&self) -> Result<Document> {
+        let mut doc = self.load_document(&self.directory.join("state.json"))?;
+        let config = self.active_config()?;
+        let mut spans = BTreeMap::new();
+        for (id, a) in &mut doc.saved.assignments {
+            let options = match a.ownership {
+                Ownership::Independent => config.resolve(Some(id)),
+                Ownership::Span { id: span } => spans
+                    .entry(span)
+                    .or_insert_with(|| config.resolve(Some(id)))
+                    .clone(),
+            };
+            (a.wallpaper.playback, a.wallpaper.presentation) = options;
+        }
+        doc.saved.general = config.general;
+        Ok(doc)
+    }
+    fn load_document(&self, path: &Path) -> Result<Document> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(
                 (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
             )
-            .open(self.directory.join("settings.json"));
+            .open(path);
         let mut file = match file {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Document::default()),
@@ -303,6 +344,14 @@ impl SettingsStore {
         Ok(doc)
     }
     fn save(&self, doc: &Document) -> Result<()> {
+        self.commit(doc, None, None)
+    }
+    fn commit(
+        &self,
+        doc: &Document,
+        edits: Option<(&Wallpaper, &properties::Edits)>,
+        config: Option<&Config>,
+    ) -> Result<()> {
         doc.validate()?;
         let directory = File::open(&self.directory)?;
         let mut buffer = BoundedBuffer(Vec::new());
@@ -329,7 +378,13 @@ impl SettingsStore {
                 .open(&staging)?;
             file.write_all(&bytes)?;
             file.sync_all()?;
-            fs::rename(&staging, self.directory.join("settings.json"))?;
+            if let Some(config) = config {
+                self.write_config(config)?;
+            }
+            if let Some((w, edits)) = edits {
+                self.save_edits(w, edits)?;
+            }
+            fs::rename(&staging, self.directory.join("state.json"))?;
             directory
                 .sync_all()
                 .map_err(StoreError::DurabilityUnknown)?;
@@ -345,6 +400,7 @@ impl SettingsStore {
     pub fn update_general(&self, patch: GeneralPatch) -> Result<Snapshot> {
         let _lock = self.lock()?;
         let mut doc = self.load()?;
+        let mut config = self.config()?;
         patch.apply(&mut doc.saved.general);
         doc.saved.general.validate()?;
         doc.saved.generation.0 = doc
@@ -353,7 +409,8 @@ impl SettingsStore {
             .0
             .checked_add(1)
             .ok_or_else(|| StoreError::Invalid("generation exhausted".into()))?;
-        self.save(&doc)?;
+        config.general = doc.saved.general.clone();
+        self.commit(&doc, None, Some(&config))?;
         Ok(doc.saved)
     }
 }
@@ -376,9 +433,26 @@ pub enum Ownership {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SavedAssignment {
+    #[serde(serialize_with = "save_assignment_source")]
     pub wallpaper: Wallpaper,
     pub ownership: Ownership,
 }
+// Playback and presentation are resolved from the current config on every restore.
+// Keep a copy of applied edits for atomic cross-output snapshot notifications.
+fn save_assignment_source<S: serde::Serializer>(
+    w: &Wallpaper,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::SerializeStruct;
+    let mut record = serializer.serialize_struct("Wallpaper", 5)?;
+    record.serialize_field("source", &w.source)?;
+    record.serialize_field("workshop_id", &w.workshop_id)?;
+    record.serialize_field("properties", &w.properties)?;
+    record.serialize_field("raw_properties", &w.raw_properties)?;
+    record.serialize_field("assets_override", &w.assets_override)?;
+    record.end()
+}
+
 #[derive(Debug, Clone)]
 pub enum Change {
     /// Resolve all saved and pending outputs atomically at acceptance.
@@ -490,20 +564,6 @@ impl Document {
                 None => serialized_size(output)? + 22, // key, colon, 20 digits, comma
             };
         }
-        let mut largest_general = serde_json::to_value(&self.saved.general)
-            .map_err(|e| StoreError::Invalid(e.to_string()))?;
-        for value in largest_general
-            .as_object_mut()
-            .expect("settings object")
-            .values_mut()
-        {
-            *value = if value.is_boolean() {
-                serde_json::Value::Bool(false)
-            } else {
-                serde_json::Value::from(u64::MAX)
-            };
-        }
-        reserve += serialized_size(&largest_general)? - serialized_size(&self.saved.general)?;
         if serialized_size(self)?.saturating_add(reserve) > MAX_DOCUMENT_BYTES {
             return Err(StoreError::CapacityExceeded);
         }
@@ -661,6 +721,7 @@ impl SettingsStore {
             }
             return Ok(doc.saved);
         }
+        let mut property_update = None;
         match &token.change {
             Change::Switch { target, wallpaper } => {
                 // Bound fan-out before cloning a large wallpaper per output.
@@ -670,6 +731,25 @@ impl SettingsStore {
                 {
                     return Err(StoreError::CapacityExceeded.into());
                 }
+                let edits = self.merged(wallpaper)?;
+                let mut saved = wallpaper.as_ref().clone();
+                edits.apply(&mut saved);
+                saved.overrides.explicit_options.clear();
+                if !wallpaper.properties.is_empty()
+                    || !wallpaper.raw_properties.is_empty()
+                    || !wallpaper.overrides.reset_properties.is_empty()
+                {
+                    for a in doc
+                        .saved
+                        .assignments
+                        .values_mut()
+                        .filter(|a| same_project(&a.wallpaper, wallpaper))
+                    {
+                        edits.apply(&mut a.wallpaper);
+                    }
+                    property_update = Some((wallpaper.as_ref(), edits));
+                }
+                let config = self.active_config()?;
                 // Replaced members leave an existing span; untouched siblings retain
                 // their shared ownership and saved assignment, including offline ones.
                 for output in target.outputs() {
@@ -679,10 +759,15 @@ impl SettingsStore {
                             id: token.generation,
                         },
                     };
+                    let id = match ownership {
+                        Ownership::Span { .. } => target.outputs().iter().min(),
+                        Ownership::Independent => Some(output),
+                    };
+                    (saved.playback, saved.presentation) = config.resolve(id);
                     doc.saved.assignments.insert(
                         output.clone(),
                         SavedAssignment {
-                            wallpaper: wallpaper.as_ref().clone(),
+                            wallpaper: saved.clone(),
                             ownership,
                         },
                     );
@@ -714,7 +799,7 @@ impl SettingsStore {
             .0
             .checked_add(1)
             .ok_or_else(|| StoreError::Invalid("config generation exhausted".into()))?;
-        match self.save(&doc) {
+        match self.commit(&doc, property_update.as_ref().map(|(w, e)| (*w, e)), None) {
             Ok(()) => {
                 token.committed.store(2, Ordering::Relaxed);
                 Ok(doc.saved)

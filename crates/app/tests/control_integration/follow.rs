@@ -353,7 +353,7 @@ fn watch_read_failure_invalidates_state_until_a_successful_reread() {
     let mut f = Fixture::with_clock(None, None, FixtureClock::manual());
     let _ = first_selection(&mut f, "/visible");
     let previous = f.store.read().unwrap();
-    let path = f.temp.0.join("settings/settings.json");
+    let path = f.temp.0.join("settings/state.json");
     let original = std::fs::read(&path).unwrap();
     std::fs::write(&path, b"invalid settings").unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -866,7 +866,7 @@ fn accepted_local_reservation_fences_older_follow_ready_in_same_drain() {
     assert_eq!(follower.result(&local), ResultState::Pending {});
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) }, 0);
     let deadline = Instant::now() + Duration::from_secs(3);
-    let settings_path = writer.temp.0.join("settings/settings.json");
+    let settings_path = writer.temp.0.join("settings/state.json");
     loop {
         let value: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&settings_path).unwrap()).unwrap();
@@ -906,4 +906,134 @@ fn accepted_local_reservation_fences_older_follow_ready_in_same_drain() {
         TerminalOutcome::Success { .. }
     ));
     assert_eq!(displayed_path(&follower.snapshot()), Some("/local-newer"));
+}
+
+#[test]
+fn shared_property_changes_update_other_display_without_restarting_wallpaper() {
+    let mut writer = Fixture::new();
+    let other_output = OutputId::new("other-screen").unwrap();
+    let mut follower = Fixture::with_clock_output(
+        None,
+        Some(&writer.temp.0.join("settings")),
+        FixtureClock::Realtime(Instant::now()),
+        other_output.clone(),
+    );
+    let writer_session = first_selection(&mut writer, "/shared-project");
+    let Operation::Select { wallpaper, .. } = select_path("/shared-project") else {
+        unreachable!()
+    };
+    let selected = follower.submit(
+        "select-other",
+        Operation::Select {
+            target: SelectionTarget::Independent {
+                outputs: vec![other_output],
+            },
+            wallpaper,
+        },
+    );
+    let follower_session = follower.prepared();
+    follower.finish(follower_session);
+    assert!(matches!(
+        follower.terminal(&selected),
+        TerminalOutcome::Success { .. }
+    ));
+    wait_displayed(&mut follower, "/shared-project");
+    let property = RawProperty {
+        name: PropertyName::new("tint").unwrap(),
+        value: "1 0 0".into(),
+    };
+    let key = writer.submit(
+        "property",
+        Operation::SetProperty {
+            targets: Targets::Outputs {
+                outputs: vec![output()],
+            },
+            property: property.clone(),
+        },
+    );
+    writer.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::SetProperty { request, .. } if request == &key))
+    });
+    writer.event(BackendEvent::PropertyUpdated {
+        request: key.clone(),
+        result: Ok(()),
+    });
+    assert!(matches!(
+        writer.terminal(&key),
+        TerminalOutcome::Success { .. }
+    ));
+    follower.until(|n| n.commands.iter().any(|c| matches!(c, BackendCommand::SetProperty { session, property: actual, .. } if *session == follower_session && actual == &property)));
+    let request = follower
+        .native
+        .lock()
+        .unwrap()
+        .commands
+        .iter()
+        .find_map(|c| match c {
+            BackendCommand::SetProperty { request, .. } => Some(request.clone()),
+            _ => None,
+        })
+        .unwrap();
+    follower.event(BackendEvent::PropertyUpdated {
+        request,
+        result: Ok(()),
+    });
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        let snapshot = follower.snapshot();
+        if snapshot.outputs[0]
+            .displayed
+            .as_ref()
+            .unwrap()
+            .wallpaper
+            .raw_properties
+            == vec![property.clone()]
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let next_property = RawProperty {
+        name: property.name.clone(),
+        value: "0 0 1".into(),
+    };
+    let Operation::Select {
+        target,
+        mut wallpaper,
+    } = select_path("/shared-project")
+    else {
+        unreachable!()
+    };
+    wallpaper.raw_properties.push(next_property.clone());
+    let next = writer.submit(
+        "apply-with-property",
+        Operation::Select { target, wallpaper },
+    );
+    let replacement = writer.prepared();
+    writer.finish(replacement);
+    writer.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Stop { session } if *session == writer_session))
+    });
+    writer.event(BackendEvent::Released {
+        session: writer_session,
+    });
+    assert!(matches!(
+        writer.terminal(&next),
+        TerminalOutcome::Success { .. }
+    ));
+    follower.until(|n| n.commands.iter().any(|c| matches!(c, BackendCommand::SetProperty { session, property: actual, .. } if *session == follower_session && actual == &next_property)));
+    assert!(
+        !follower
+            .native
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Prepare { .. }))
+    );
 }

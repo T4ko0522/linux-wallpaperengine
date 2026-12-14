@@ -11,7 +11,12 @@ Examples:
   wallpaperengine-app --screen-root DP-1 --set-property speed=2
 
 Commands:
+      --daemon [--config PATH]    Run the daemon with an optional config file.
+      --check-config PATH         Validate configuration without starting the daemon.
   -h, --help                      Show this help.
+      --reload                    Validate and reload the active configuration.
+      --dump-config               Print effective settings, excluding temporary options.
+      --set-config JSON           Persist a partial JSON configuration.
       --status                    Show the current daemon state.
       --resync                    Fetch a fresh state snapshot.
       --acquire-client            Request a client ID.
@@ -60,6 +65,7 @@ Properties and capture:
       --set-property NAME=VALUE   Set a Scene or Web property at startup.
                                   For live changes, specify one output or
                                   the entire span without a wallpaper.
+      --reset-property NAME       Restore the author default when selecting a wallpaper.
       --property NAME=VALUE       Alias for --set-property.
       --screenshot MS             Capture after a delay in ms. Requires
                                   --screenshot-output.

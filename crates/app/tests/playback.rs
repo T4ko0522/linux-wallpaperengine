@@ -421,6 +421,10 @@ fn dormant_saved_stopped_assignment_supports_resume_without_pinning_a_stopped_re
     let temp = support::TempDir::new();
     let dir = temp.0.join("settings");
     let store = SettingsStore::open(&dir).unwrap();
+    // This fixture resumes without an audio service, including after restart.
+    store
+        .save_playback(&wallpaper().playback, &wallpaper().presentation)
+        .unwrap();
     let accepted = store
         .accept(Change::Switch {
             target: SelectionTarget::Independent {

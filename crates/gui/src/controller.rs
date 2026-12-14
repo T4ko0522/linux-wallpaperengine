@@ -12,7 +12,7 @@ use std::{
 };
 use wallpaperengine_app::{
     cli_client,
-    daemon::{Endpoint, playback::settings_directory},
+    daemon::{Endpoint, playback::settings_store},
     discovery::{SteamDiscovery, installed_workshop_id},
     playlist::PlaylistCatalog,
     project_source,
@@ -399,7 +399,19 @@ pub struct Catalog {
 }
 
 fn store() -> Result<SettingsStore> {
-    Ok(SettingsStore::open(settings_directory()?)?)
+    Ok(settings_store()?)
+}
+
+pub(crate) fn config() -> std::result::Result<wallpaperengine_runtime::settings::Config, String> {
+    store()
+        .and_then(|store| Ok(store.config()?))
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) fn restore_properties(wallpaper: &mut Wallpaper) -> std::result::Result<(), String> {
+    store()
+        .and_then(|store| Ok(store.restore_properties(wallpaper)?))
+        .map_err(|error| error.to_string())
 }
 
 fn steam_discovery() -> Result<SteamDiscovery> {

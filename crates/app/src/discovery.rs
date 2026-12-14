@@ -3,7 +3,6 @@ use crate::playlist::PlaylistCatalog;
 use std::{
     collections::HashSet,
     io::{self, Read},
-    num::NonZeroU64,
     path::{Path, PathBuf},
 };
 
@@ -20,19 +19,7 @@ const WORKSHOP_ROOTS: [&str; 4] = [
     "snap/steam/common/.local/share/Steam/steamapps/workshop/content",
 ];
 
-pub fn installed_workshop_id(path: &Path) -> Option<NonZeroU64> {
-    if !path
-        .parent()?
-        .ends_with("steamapps/workshop/content/431960")
-    {
-        return None;
-    }
-    let id = path.file_name()?.to_str()?;
-    if !id.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    id.parse().ok()
-}
+pub use wallpaperengine_runtime::settings::installed_workshop_id;
 
 fn existing_directory(path: PathBuf) -> io::Result<PathBuf> {
     if path.is_dir() {

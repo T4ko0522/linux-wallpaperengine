@@ -157,6 +157,25 @@ wallpaperengine-app --screen-span DP-1,HDMI-A-1 --bg /path/to/wallpaper
 
 ほかのオプションは `wallpaperengine-app --help` で確認できます。
 
+### 設定と復元
+
+一般設定と再生設定は `$XDG_CONFIG_HOME/linux-wallpaperengine/config.json`（既定は `~/.config/linux-wallpaperengine/config.json`）で管理します。`--daemon --config PATH` で別のファイルも指定できます。
+
+```json
+{
+  "version": 1,
+  "general": { "fade_ms": 200 },
+  "playback": { "fps": 60, "audio_enabled": false },
+  "outputs": { "DP-2": { "scaling": "fit", "playback": { "fps": 30 } } }
+}
+```
+
+項目ごとに出力別設定、共通設定、組み込み既定値の順で適用します。複数画面にまたがる表示では、出力名を辞書順に並べた先頭の画面の設定を全体に使います。壁紙選択時の `--fps` などは一時指定が優先され、再起動・再選択時に消えます。ファイルが読み取り専用の場合は設定の保存を拒否し、ファイルで未指定の項目だけ一時指定を受け付けます。
+
+`--check-config PATH` で検証し、編集後は `--reload` で再読み込みします。`--dump-config` で一時指定を除く有効値を確認できます。書き込み可能なら `--set-config '{"playback":{"fps":45}}'` で一部の設定を保存できます。
+
+画面ごとの壁紙と再生状態、GUI の操作状態、作品ごとの編集値は `$XDG_STATE_HOME/linux-wallpaperengine/`（既定は `~/.local/state/linux-wallpaperengine/`）に保存します。同じ作品の編集値は全画面で共有されます。壁紙選択時に `--reset-property NAME` を付けると、指定項目が作者の既定値に戻ります。
+
 ## 🛠️ 開発
 
 [開発手順](docs/DEVELOPMENT.md)にビルドとテストの実行方法をまとめています。本プロジェクトのライセンスは [GPL-3.0-only](LICENSE) です。

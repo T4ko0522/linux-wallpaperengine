@@ -223,6 +223,9 @@ impl PlaybackControls {
         }
         if let Some(audio_processing) = self.audio_processing.read(cx).selected_value() {
             draft.audio_processing = *audio_processing;
+            if let Some(enabled) = audio_processing {
+                draft.playback.audio_processing = *enabled;
+            }
         }
         Ok(())
     }

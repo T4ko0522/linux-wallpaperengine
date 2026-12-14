@@ -27,7 +27,10 @@ fn owner_record(meta: &fs::Metadata) -> String {
         meta.ino()
     )
 }
-pub(super) fn bind(endpoint: &Endpoint) -> io::Result<(UnixListener, File)> {
+pub(super) fn bind(
+    endpoint: &Endpoint,
+    config: Option<&std::path::Path>,
+) -> io::Result<(UnixListener, File)> {
     let directory = endpoint.socket().parent().expect("endpoint directory");
     let meta = fs::symlink_metadata(directory)?;
     if !meta.is_dir()
@@ -51,6 +54,10 @@ pub(super) fn bind(endpoint: &Endpoint) -> io::Result<(UnixListener, File)> {
     }
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } < 0 {
         return Err(io::Error::last_os_error());
+    }
+    lock.set_len(0)?;
+    if let Some(path) = config {
+        (&lock).write_all(path.as_os_str().as_encoded_bytes())?;
     }
     let owner_path = directory.join("socket.owner");
     let marker = match OpenOptions::new()
@@ -198,4 +205,39 @@ pub(super) fn authenticate(socket: &UnixStream) -> io::Result<()> {
         return Err(invalid("peer UID differs"));
     }
     Ok(())
+}
+
+/// A stale lock inode survives daemon exit. Only use its path while locked.
+pub(super) fn active_config(endpoint: &Endpoint) -> io::Result<Option<std::path::PathBuf>> {
+    use std::os::unix::ffi::OsStringExt;
+    let path = endpoint.socket().with_file_name("daemon.lock");
+    let file = match OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let meta = file.metadata()?;
+    if !meta.is_file() || meta.uid() != uid() || meta.nlink() != 1 || meta.mode() & 0o077 != 0 {
+        return Err(invalid("unsafe daemon lock"));
+    }
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        return Ok(None);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() != io::ErrorKind::WouldBlock {
+        return Err(error);
+    }
+    let mut bytes = Vec::new();
+    file.take(4096).read_to_end(&mut bytes)?;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    let config = std::path::PathBuf::from(std::ffi::OsString::from_vec(bytes));
+    if !config.is_absolute() {
+        return Err(invalid("invalid daemon config path"));
+    }
+    Ok(Some(config))
 }

@@ -157,6 +157,25 @@ wallpaperengine-app --screen-span DP-1,HDMI-A-1 --bg /path/to/wallpaper
 
 Run `wallpaperengine-app --help` to see more options.
 
+### Configuration and restore
+
+General and playback settings live in `$XDG_CONFIG_HOME/linux-wallpaperengine/config.json` (by default `~/.config/linux-wallpaperengine/config.json`). Use `--daemon --config PATH` to select another file.
+
+```json
+{
+  "version": 1,
+  "general": { "fade_ms": 200 },
+  "playback": { "fps": 60, "audio_enabled": false },
+  "outputs": { "DP-2": { "scaling": "fit", "playback": { "fps": 30 } } }
+}
+```
+
+Per-output values override common settings, which override built-in defaults. A span uses the settings of the first output in lexicographic order for the whole surface. Selection flags such as `--fps` take precedence until restart or reselection. A read-only file blocks settings writes and allows temporary overrides only for fields omitted from the file.
+
+Use `--check-config PATH` to validate a file, `--reload` to reload edits, and `--dump-config` to inspect effective settings without temporary overrides. For writable files, `--set-config '{"playback":{"fps":45}}'` updates just the specified fields.
+
+Output assignments, playback state, GUI state and per-project edits live in `$XDG_STATE_HOME/linux-wallpaperengine/` (by default `~/.local/state/linux-wallpaperengine/`). Outputs showing the same project share its edits. Add `--reset-property NAME` when selecting a wallpaper to restore the author's default for that property.
+
 ## 🛠️ Development
 
 See the [development guide](docs/DEVELOPMENT.md) (in Japanese) for build and test instructions. The project is licensed under [GPL-3.0-only](LICENSE).

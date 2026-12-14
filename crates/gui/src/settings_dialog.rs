@@ -98,6 +98,7 @@ pub(crate) struct SettingsDialog {
     pub(crate) error: Option<String>,
     controls: PlaybackControls,
     saved_fade_ms: Option<u64>,
+    config_read_only: bool,
     saved_gpu_active_bytes: Option<u64>,
     gpu_limit_enabled: bool,
     gpu_limit_mib: Entity<InputState>,
@@ -229,7 +230,15 @@ impl SettingsDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let draft = library.read(cx).playback_preferences.clone();
+        let mut draft = library.read(cx).playback_preferences.clone();
+        let config = controller::config();
+        if let Ok(config) = &config {
+            let (playback, presentation) = config.resolve(None);
+            draft.audio_processing = Some(playback.audio_processing);
+            draft.playback = playback;
+            draft.presentation = presentation;
+        }
+        let config_read_only = config.as_ref().map_or(true, |config| config.read_only);
         let fade_ms = controller::crossfade_ms();
         let saved_fade_ms = fade_ms.as_ref().ok().copied();
         let gpu_active_bytes = controller::gpu_active_bytes();
@@ -243,6 +252,11 @@ impl SettingsDialog {
                     .err()
                     .map(|error| format!("Could not load GPU memory limit. {error}")),
             )
+            .chain(
+                config
+                    .err()
+                    .map(|error| format!("Could not load config.json. {error}")),
+            )
             .collect();
         let error = (!errors.is_empty()).then(|| errors.join("\n"));
         let picker = cx.new(|cx| ColorPickerState::new(window, cx).default_value(rgb(theme.seed)));
@@ -252,6 +266,7 @@ impl SettingsDialog {
             geometry: GeometryFields::new(draft.window, window, cx),
             controls: PlaybackControls::new(&draft, saved_fade_ms, window, cx),
             saved_fade_ms,
+            config_read_only,
             saved_gpu_active_bytes,
             gpu_limit_enabled: saved_gpu_active_bytes.is_some_and(|bytes| bytes != 0),
             gpu_limit_mib: field(
@@ -390,6 +405,8 @@ impl SettingsDialog {
             preferences.window = self.geometry.read(cx)?;
         }
         let directory = settings_directory().map_err(|error| error.to_string())?;
+        let store = wallpaperengine_app::daemon::playback::settings_store()
+            .map_err(|error| error.to_string())?;
         let current_theme = cx.global::<MaterialTheme>().preferences;
         let theme = ThemePreferences {
             seed: self
@@ -403,7 +420,7 @@ impl SettingsDialog {
         let saved = self
             .library
             .update(cx, |library, cx| {
-                let saved = library.save_playback_preferences(preferences, &directory)?;
+                let saved = library.save_playback_preferences(preferences, &directory, &store)?;
                 if changed {
                     library.preview(window, cx);
                 }
@@ -495,7 +512,7 @@ impl SettingsDialog {
         let toggle = Switch::new("autostart")
             .accessibility_label("Start at login")
             .checked(login.value.unwrap_or_default())
-            .disabled(login.pending || login.value.is_none());
+            .disabled(self.config_read_only || login.pending || login.value.is_none());
         let error = login.error.clone();
         div()
             .flex()
@@ -991,6 +1008,22 @@ impl Render for SettingsDialog {
             Section::Input => self
                 .controls
                 .render(PlaybackSection::Input, &self.draft, cx),
+        };
+        let panel = if self.config_read_only
+            && matches!(
+                section,
+                Section::Presentation
+                    | Section::Rendering
+                    | Section::Fullscreen
+                    | Section::Audio
+                    | Section::Input
+            ) {
+            div()
+                .text_sm()
+                .text_color(colors.on_surface_variant)
+                .child("These settings are managed by read-only config.json.")
+        } else {
+            panel
         };
         let library = self.library.read(cx);
         let can_apply =

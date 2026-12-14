@@ -115,7 +115,14 @@ impl<E: Execution> Server<E> {
         endpoint: &Endpoint,
         factory: impl FnOnce() -> io::Result<E>,
     ) -> io::Result<Self> {
-        let (listener, lock) = endpoint::bind(endpoint)?;
+        Self::with_config_factory(endpoint, None, factory)
+    }
+    pub fn with_config_factory(
+        endpoint: &Endpoint,
+        config: Option<&std::path::Path>,
+        factory: impl FnOnce() -> io::Result<E>,
+    ) -> io::Result<Self> {
+        let (listener, lock) = endpoint::bind(endpoint, config)?;
         let execution = factory()?;
         let mut random = [0u8; 16];
         File::open("/dev/urandom")?.read_exact(&mut random)?;

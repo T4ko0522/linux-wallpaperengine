@@ -50,7 +50,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
     pub(super) fn playlist_loaded(
         &mut self,
         session: NativeId,
-        result: io::Result<Cursor>,
+        result: io::Result<(Cursor, Box<Wallpaper>)>,
         ledger: &mut Ledger<Clock>,
     ) {
         let Some(lease) = self.leases.get(&session).filter(|l| l.playlist_pending) else {
@@ -66,8 +66,8 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             return;
         }
         match result {
-            Ok(cursor) => {
-                let wallpaper = cursor.wallpaper();
+            Ok((cursor, wallpaper)) => {
+                let wallpaper = *wallpaper;
                 let lease = self.leases.get_mut(&session).unwrap();
                 lease.playlist_pending = false;
                 lease.source = wallpaper.source.clone();

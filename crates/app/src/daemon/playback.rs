@@ -235,21 +235,40 @@ fn reassignment_stop_error(code: ErrorCode, effect: FailureEffect) -> TerminalOu
     }
 }
 
-/// Configuration-directory selection does not inspect playback or display devices.
-pub fn settings_directory() -> io::Result<PathBuf> {
-    let base = match std::env::var_os("XDG_CONFIG_HOME") {
-        Some(path) if Path::new(&path).is_absolute() => PathBuf::from(path),
-        _ => PathBuf::from(
+fn xdg_directory(variable: &str, fallback: &str) -> io::Result<PathBuf> {
+    let base = std::env::var_os(variable)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(|| {
             std::env::var_os("HOME")
-                .ok_or_else(|| io::Error::other("HOME or absolute XDG_CONFIG_HOME is required"))?,
-        )
-        .join(".config"),
-    };
-    if !base.is_absolute() {
-        return Err(io::Error::other("configuration directory must be absolute"));
-    }
-    std::fs::create_dir_all(&base)?;
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|home| home.join(fallback))
+        })
+        .ok_or_else(|| io::Error::other(format!("HOME or absolute {variable} is required")))?;
     Ok(base.join("linux-wallpaperengine"))
+}
+
+pub fn settings_directory() -> io::Result<PathBuf> {
+    let directory = xdg_directory("XDG_STATE_HOME", ".local/state")?;
+    std::fs::create_dir_all(directory.parent().unwrap())?;
+    Ok(directory)
+}
+pub fn config_path() -> io::Result<PathBuf> {
+    Ok(xdg_directory("XDG_CONFIG_HOME", ".config")?.join("config.json"))
+}
+pub fn settings_store() -> io::Result<SettingsStore> {
+    let default = config_path()?;
+    let active = match super::Endpoint::from_environment() {
+        Ok(endpoint) => super::endpoint::active_config(&endpoint)?,
+        Err(_) => None,
+    };
+    SettingsStore::open_at(
+        settings_directory()?,
+        active.as_deref().unwrap_or(&default),
+        default.parent().unwrap(),
+    )
+    .map_err(io::Error::other)
 }
 
 pub struct Playback {
@@ -298,6 +317,8 @@ struct WindowWork {
     session: Option<SessionId>,
     stop: Arc<AtomicBool>,
     replies: mpsc::Receiver<WindowEvent>,
+    presented: Option<mpsc::Sender<()>>,
+    settings: Option<std::thread::JoinHandle<io::Result<()>>>,
 }
 
 enum CaptureStage {
@@ -310,8 +331,10 @@ impl Playback {
     /// Called only after the socket lock, before the control loop.
     pub fn open(directory: impl AsRef<Path>, restore: bool) -> io::Result<Self> {
         let store = SettingsStore::open(directory.as_ref()).map_err(io::Error::other)?;
-        let metadata =
-            Metadata::new(SettingsStore::open(directory.as_ref()).map_err(io::Error::other)?)?;
+        Self::from_store(store, restore)
+    }
+    pub fn from_store(store: SettingsStore, restore: bool) -> io::Result<Self> {
+        let metadata = Metadata::new(store.clone())?;
         let snapshot = store.read().map_err(io::Error::other)?;
         let restore = restore || snapshot.general.autostart;
         Ok(Self {
@@ -560,32 +583,68 @@ impl Playback {
         };
         let (reply, replies) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let (presented, confirmation) = mpsc::channel();
         let result = self.ensure_renderer().and_then(|()| {
             let registration = self.renderer.as_ref().unwrap().registration();
-            standalone_options(&mut wallpaper);
-            let job = WindowJob {
-                wallpaper,
-                geometry,
-                audio: self.audio.clone(),
-                stop: stop.clone(),
-                reply: reply.clone(),
-            };
-            registration
-                .windows
-                .try_send((job, self.snapshot.general.clone()))
-                .map_err(|_| io::Error::other("window renderer unavailable"))?;
-            (registration.wake)();
-            Ok(())
+            let store = self.store.clone();
+            let general = self.snapshot.general.clone();
+            let audio = self.audio.clone();
+            let stop = stop.clone();
+            let reply = reply.clone();
+            std::thread::Builder::new()
+                .name("window-settings".into())
+                .spawn(move || {
+                    let changes = wallpaper.clone();
+                    if let Err(error) = store.resolve_selection(&mut wallpaper, None) {
+                        let _ =
+                            reply.send(WindowEvent::Released(Err(io::Error::other(error).into())));
+                        return Ok(());
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    standalone_options(&mut wallpaper);
+                    let job = WindowJob {
+                        wallpaper,
+                        geometry,
+                        audio,
+                        stop,
+                        reply: reply.clone(),
+                        store: store.clone(),
+                    };
+                    if registration.windows.try_send((job, general)).is_err() {
+                        let _ = reply.send(WindowEvent::Released(Err(
+                            "window renderer unavailable".into(),
+                        )));
+                        return Ok(());
+                    }
+                    (registration.wake)();
+                    drop(registration);
+                    drop(reply);
+                    // Only the first presented frame, accepted by the ledger, can commit edits.
+                    if confirmation.recv().is_ok() {
+                        store
+                            .save_selection_properties(&changes)
+                            .map_err(io::Error::other)?;
+                    }
+                    Ok(())
+                })
         });
-        if let Err(error) = result {
-            let _ = reply.send(WindowEvent::Released(Err(error.into())));
-        }
+        let settings = match result {
+            Ok(worker) => Some(worker),
+            Err(error) => {
+                let _ = reply.send(WindowEvent::Released(Err(error.into())));
+                None
+            }
+        };
         let (_, work) = self
             .windows
             .iter_mut()
             .find(|(key, _)| *key == dispatch.key)
             .expect("admitted window");
         *work = Some(WindowWork {
+            settings,
+            presented: Some(presented),
             token: Some(dispatch.token),
             session: None,
             stop,
@@ -609,22 +668,41 @@ impl Playback {
             if cancelled {
                 work.stop.store(true, Ordering::Release);
             }
+            if let (Some(session_id), Some(worker)) = (&work.session, &work.settings) {
+                if !worker.is_finished() {
+                    return true;
+                }
+                let result = work
+                    .settings
+                    .take()
+                    .unwrap()
+                    .join()
+                    .unwrap_or_else(|_| Err(io::Error::other("window settings worker failed")));
+                let outcome = match result {
+                    Ok(()) => TerminalOutcome::Success {
+                        result: SuccessResult::SessionOpened {
+                            session_id: session_id.clone(),
+                        },
+                    },
+                    Err(error) => TerminalOutcome::Failed {
+                        error: ProtocolError {
+                            code: ErrorCode::SaveFailed,
+                            message: error.to_string(),
+                        },
+                        effect: FailureEffect::AppliedNotSaved,
+                    },
+                };
+                completions.extend(ledger.complete(&work.token.take().unwrap(), outcome));
+            }
             let result = loop {
                 match work.replies.try_recv() {
                     Ok(WindowEvent::Opened(session_id)) => {
                         if let Some(token) = &work.token
                             && ledger.begin_apply(token)
                         {
-                            completions.extend(ledger.complete(
-                                token,
-                                TerminalOutcome::Success {
-                                    result: SuccessResult::SessionOpened {
-                                        session_id: session_id.clone(),
-                                    },
-                                },
-                            ));
-                            work.token = None;
                             work.session = Some(session_id);
+                            let _ = work.presented.take().unwrap().send(());
+                            return true;
                         } else {
                             work.stop.store(true, Ordering::Release);
                         }
@@ -1473,9 +1551,15 @@ impl Execution for Playback {
         let metadata = self.metadata.as_mut().and_then(Metadata::stop);
         let mut result = Ok(());
         self.previews.shutdown();
-        for (_, work) in &self.windows {
+        for (_, work) in &mut self.windows {
             if let Some(work) = work {
                 work.stop.store(true, Ordering::Release);
+                work.presented.take();
+                if let Some(worker) = work.settings.take() {
+                    if worker.join().is_err() {
+                        result = Err(io::Error::other("window settings worker failed"));
+                    }
+                }
             }
         }
         if let Some(capture) = self.capture.take() {
@@ -2102,6 +2186,19 @@ impl RenderLimits {
             web_shutdown: Duration::from_millis(settings.cef_shutdown_ms),
             span_scale: settings.span_scale,
         })
+    }
+
+    fn preparation_config(&self) -> wallpaperengine_scene::Config {
+        wallpaperengine_scene::Config {
+            queue_capacity: self.queue_capacity,
+            queue_bytes: self.queue_bytes,
+            unused_cache_bytes: self.cpu_cache,
+            disk_bytes: self.disk,
+            disk_directory: xdg_directory("XDG_CACHE_HOME", ".cache")
+                .ok()
+                .map(|directory| directory.join("scene")),
+            ..Default::default()
+        }
     }
 
     fn apply_cpu(
@@ -2752,14 +2849,7 @@ fn render_configuration<'a>(
         let limits = RenderLimits::from_settings(settings)?;
         let cpu = Budget::new(limits.cpu_active)?;
         let gpu = Budget::gpu(limits.gpu_active)?;
-        let config = wallpaperengine_scene::Config {
-            queue_capacity: limits.queue_capacity,
-            queue_bytes: limits.queue_bytes,
-            unused_cache_bytes: limits.cpu_cache,
-            disk_bytes: limits.disk,
-            ..Default::default()
-        };
-        let service = Preparation::new(config, cpu.clone())?;
+        let service = Preparation::new(limits.preparation_config(), cpu.clone())?;
         let host = SharedSceneHost::connect(60, gpu.clone(), limits.program_cache())?;
         host.set_wakeup(wake.clone());
         host.configure_span_scale(limits.span_scale);
@@ -3109,6 +3199,20 @@ mod tests {
     }
 
     #[test]
+    fn scene_conversions_use_the_xdg_cache_directory() {
+        let limits = RenderLimits::from_settings(&Default::default()).unwrap();
+        let config = limits.preparation_config();
+        let root = std::env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".cache"));
+        assert_eq!(
+            config.disk_directory,
+            Some(root.join("linux-wallpaperengine/scene"))
+        );
+    }
+
+    #[test]
     fn live_resource_limits_preserve_charges_and_limit_future_reservations() {
         let cpu = Budget::new(4096).unwrap();
         let gpu = Budget::new(4096).unwrap();
@@ -3265,7 +3369,9 @@ mod tests {
         let mut healthy_wallpaper = Wallpaper::new(WallpaperSource::Path {
             path: FilePath::new("/healthy-fixture").unwrap(),
         });
-        healthy_wallpaper.playback.audio_enabled = false;
+        store
+            .patch_config(r#"{"outputs":{"already-active":{"playback":{"audio_enabled":false}}}}"#)
+            .unwrap();
         healthy_wallpaper.assets_override = Some(FilePath::new("/restore-assets").unwrap());
         let healthy_target = SelectionTarget::Independent {
             outputs: vec![healthy.clone()],
@@ -3380,7 +3486,9 @@ mod tests {
         let mut wallpaper = Wallpaper::new(WallpaperSource::Path {
             path: FilePath::new("/restore-fixture").unwrap(),
         });
-        wallpaper.playback.audio_enabled = false;
+        store
+            .patch_config(r#"{"playback":{"audio_enabled":false}}"#)
+            .unwrap();
         wallpaper.assets_override = Some(FilePath::new("/restore-assets").unwrap());
         let accepted = store
             .accept(settings::Change::Switch {

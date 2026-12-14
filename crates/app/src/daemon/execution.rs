@@ -150,6 +150,7 @@ enum Ticket {
 }
 enum Job {
     Playlist(NativeId, Box<Wallpaper>),
+    PlaylistItem(NativeId, Cursor),
     Read,
     Latest(RequestKey),
     Reconnect(u64),
@@ -159,9 +160,10 @@ enum Job {
     CheckFollow(AttemptGeneration, SavedPlayback, Vec<OutputId>),
     CheckStop(RequestKey, Arc<AcceptedChange>),
     Save(SaveToken, Arc<AcceptedChange>),
+    SaveProperties(RequestKey, Box<Wallpaper>, Vec<RawProperty>, Vec<Property>),
 }
 enum Reply {
-    Playlist(NativeId, io::Result<Cursor>),
+    Playlist(NativeId, io::Result<(Cursor, Box<Wallpaper>)>),
     Initial(Result<settings::Snapshot, StoreError>),
     Latest(RequestKey, Result<settings::Snapshot, StoreError>),
     Reconnect(u64, Result<settings::Snapshot, StoreError>),
@@ -174,7 +176,17 @@ enum Reply {
     ),
     Checked(AttemptGeneration, Result<Option<u64>, StoreError>),
     Saved(Box<SaveReply>),
+    Resolved(RequestKey, Box<Wallpaper>),
+    PropertiesSaved(RequestKey, Result<settings::Snapshot, StoreError>),
 }
+fn prepare_playlist_item(
+    store: &SettingsStore,
+    cursor: Cursor,
+) -> io::Result<(Cursor, Box<Wallpaper>)> {
+    let wallpaper = cursor.wallpaper_with_properties(store)?;
+    Ok((cursor, Box::new(wallpaper)))
+}
+
 struct SaveReply {
     token: SaveToken,
     result: Result<settings::Snapshot, StoreError>,
@@ -209,8 +221,13 @@ impl Worker {
                         break;
                     }
                     let reply = match job {
-                        Job::Playlist(session, wallpaper) => {
-                            Reply::Playlist(session, Cursor::load(*wallpaper))
+                        Job::Playlist(session, wallpaper) => Reply::Playlist(
+                            session,
+                            Cursor::load(*wallpaper)
+                                .and_then(|cursor| prepare_playlist_item(&store, cursor)),
+                        ),
+                        Job::PlaylistItem(session, cursor) => {
+                            Reply::Playlist(session, prepare_playlist_item(&store, cursor))
                         }
                         Job::FollowGate(key, g, token) => {
                             Reply::FollowGate(key, g, store.is_current(&token))
@@ -218,7 +235,33 @@ impl Worker {
                         Job::Reconnect(epoch) => Reply::Reconnect(epoch, store.read()),
                         Job::Latest(key) => Reply::Latest(key, store.read()),
                         Job::Read => Reply::Initial(store.read()),
+                        Job::SaveProperties(key, wallpaper, raw, typed) => Reply::PropertiesSaved(
+                            key,
+                            store
+                                .save_properties(&wallpaper, &raw, &typed)
+                                .and_then(|()| store.read()),
+                        ),
                         Job::Accept(key, change, allowed_outputs) => {
+                            if let Change::Switch { target, wallpaper } = &change {
+                                let mut resolved = wallpaper.as_ref().clone();
+                                if let Err(error) = store
+                                    .resolve_selection(&mut resolved, target.outputs().iter().min())
+                                {
+                                    if results
+                                        .send(Reply::Accepted(key, Err(error), None))
+                                        .is_err()
+                                    {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                if results
+                                    .send(Reply::Resolved(key.clone(), Box::new(resolved)))
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
                             let resume = matches!(change, Change::Resume { .. });
                             let result =
                                 store.accept_within(change, &allowed_outputs).map(Arc::new);
@@ -352,6 +395,12 @@ struct Work {
     durability_unknown: bool,
     playback: Option<SavedPlayback>,
 }
+struct PropertySync {
+    request: RequestKey,
+    session: NativeId,
+    wallpaper: Wallpaper,
+    remaining: usize,
+}
 struct RetrySave {
     key: RequestKey,
     attempt: AttemptGeneration,
@@ -450,6 +499,7 @@ pub struct SettingsExecution<B, C = Clock> {
     clock: C,
     work: Vec<Work>,
     property_update: Option<(RequestKey, SessionId)>,
+    property_sync: Option<PropertySync>,
     leases: BTreeMap<NativeId, Lease>,
     latest: Option<RequestKey>,
     completions: Vec<ValidatedMessage>,
@@ -572,6 +622,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             clock,
             work: vec![],
             property_update: None,
+            property_sync: None,
             leases: BTreeMap::new(),
             latest: None,
             completions: vec![],
@@ -639,6 +690,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             && !self.reassignment_pending
             && self.work.is_empty()
             && self.property_update.is_none()
+            && self.property_sync.is_none()
             && !self.saving
             && self.following.is_empty()
             && self.pending_follow.is_none()
@@ -1033,7 +1085,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                     let playlist_pending = matches!(
                         assignment.wallpaper.source,
                         WallpaperSource::Playlist { .. }
-                    ) && cursor.is_none();
+                    );
                     let wallpaper = cursor
                         .as_ref()
                         .map_or_else(|| assignment.wallpaper.clone(), Cursor::wallpaper);
@@ -1062,6 +1114,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                             workshop_id,
                             error: None,
                             playlist: cursor
+                                .clone()
                                 .map(|cursor| PlaylistState::new(cursor, self.clock.now())),
                             playlist_pending,
                             request_generation,
@@ -1072,11 +1125,11 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                         let BackendCommand::Prepare { wallpaper, .. } = command else {
                             unreachable!()
                         };
-                        if self
-                            .worker
-                            .submit(Job::Playlist(session, wallpaper))
-                            .is_err()
-                        {
+                        let job = match cursor {
+                            Some(cursor) => Job::PlaylistItem(session, cursor),
+                            None => Job::Playlist(session, wallpaper),
+                        };
+                        if self.worker.submit(job).is_err() {
                             self.playlist_loaded(
                                 session,
                                 Err(io::Error::other("playlist worker capacity exhausted")),
@@ -1217,7 +1270,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 self.work[i].operation,
                 Operation::SetProperty { .. } | Operation::SetProperties { .. }
             ) {
-                if self.property_update.is_some() {
+                if self.property_update.is_some() || self.property_sync.is_some() {
                     continue;
                 }
                 let Some(lease) = self.displayed_lease() else {
@@ -1583,6 +1636,38 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
 
     fn reply(&mut self, reply: Reply, ledger: &mut Ledger<Clock>) {
         match reply {
+            Reply::Resolved(key, wallpaper) => {
+                if let Some(i) = self.index(&key) {
+                    if let Operation::Select {
+                        wallpaper: current, ..
+                    } = &mut self.work[i].operation
+                    {
+                        *current = *wallpaper;
+                    }
+                }
+            }
+            Reply::PropertiesSaved(key, result) => {
+                if self
+                    .property_update
+                    .as_ref()
+                    .is_some_and(|(pending, _)| pending == &key)
+                {
+                    let (_, session_id) = self.property_update.take().unwrap();
+                    let outcome = match result {
+                        Ok(snapshot) => {
+                            self.observe_external(snapshot, ledger);
+                            TerminalOutcome::Success {
+                                result: SuccessResult::PropertyUpdated { session_id },
+                            }
+                        }
+                        Err(error) => TerminalOutcome::Failed {
+                            error: settings_failure("could not save wallpaper properties", &error),
+                            effect: FailureEffect::AppliedNotSaved,
+                        },
+                    };
+                    self.finish(&key, outcome, ledger);
+                }
+            }
             Reply::Playlist(session, result) => self.playlist_loaded(session, result, ledger),
             Reply::FollowGate(key, g, result) => {
                 if self.follow_gate.as_ref() == Some(&(key.clone(), g)) {
@@ -1898,7 +1983,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         if snapshot.generation < self.visible.generation {
             return;
         }
-        if self.saving {
+        if self.saving || self.property_sync.is_some() {
             if self
                 .deferred_snapshot
                 .as_ref()
@@ -1910,6 +1995,92 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             return;
         }
         let saved = playback(&snapshot, &self.output);
+        let property_only = self.observed.as_ref().is_some_and(|old| {
+            let mut old = old.clone();
+            if let (Some(previous), Some(next)) = (&mut old.assignment, &saved.assignment) {
+                previous.wallpaper.properties = next.wallpaper.properties.clone();
+                previous.wallpaper.raw_properties = next.wallpaper.raw_properties.clone();
+            }
+            same_saved_target(&old, &saved)
+        });
+        let properties_changed = self
+            .observed
+            .as_ref()
+            .and_then(|old| old.assignment.as_ref())
+            .zip(saved.assignment.as_ref())
+            .is_some_and(|(old, next)| {
+                old.wallpaper.properties != next.wallpaper.properties
+                    || old.wallpaper.raw_properties != next.wallpaper.raw_properties
+            });
+        if property_only && properties_changed && !explicit && self.property_sync.is_none() {
+            if let Some(next) = saved.assignment.as_ref().map(|a| &a.wallpaper) {
+                if let Some(lease) = self.displayed_lease() {
+                    let previous = &lease.assignment.wallpaper;
+                    let removed = previous
+                        .properties
+                        .iter()
+                        .map(|p| &p.name)
+                        .chain(previous.raw_properties.iter().map(|p| &p.name))
+                        .any(|name| {
+                            !next.properties.iter().any(|p| &p.name == name)
+                                && !next.raw_properties.iter().any(|p| &p.name == name)
+                        });
+                    if settings::same_project(previous, next) && !removed {
+                        let raw: Vec<_> = next
+                            .raw_properties
+                            .iter()
+                            .filter(|p| !previous.raw_properties.contains(p))
+                            .cloned()
+                            .collect();
+                        let typed: Vec<_> = next
+                            .properties
+                            .iter()
+                            .filter(|p| !previous.properties.contains(p))
+                            .cloned()
+                            .collect();
+                        let remaining = raw.len() + usize::from(!typed.is_empty());
+                        if remaining > 0 {
+                            let session = lease.lease.id();
+                            let request = RequestKey {
+                                scope: ClientScope {
+                                    boot_id: BootId::new("property-sync").unwrap(),
+                                    client_id: ClientId::new(format!("session-{}", session.get()))
+                                        .unwrap(),
+                                },
+                                request_id: RequestId::new(format!(
+                                    "generation-{}",
+                                    snapshot.generation.0
+                                ))
+                                .unwrap(),
+                            };
+                            self.property_sync = Some(PropertySync {
+                                request: request.clone(),
+                                session,
+                                wallpaper: next.clone(),
+                                remaining,
+                            });
+                            for property in raw {
+                                self.backend.command(BackendCommand::SetProperty {
+                                    session,
+                                    request: request.clone(),
+                                    property,
+                                });
+                            }
+                            if !typed.is_empty() {
+                                self.backend.command(BackendCommand::SetProperties {
+                                    session,
+                                    request,
+                                    properties: typed,
+                                });
+                            }
+                        }
+                        self.update_visible(snapshot);
+                        self.observed = Some(saved);
+                        return;
+                    }
+                }
+            }
+        }
         self.update_visible(snapshot);
         let changed = self
             .observed
@@ -2057,21 +2228,130 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         }
         if let BackendEvent::PropertyUpdated { request, result } = event {
             if self
+                .property_sync
+                .as_ref()
+                .is_some_and(|sync| sync.request == request)
+            {
+                if let Err(error) = result {
+                    self.error = Some(error);
+                    self.property_sync = None;
+                } else {
+                    let sync = self.property_sync.as_mut().unwrap();
+                    sync.remaining -= 1;
+                    if sync.remaining == 0 {
+                        let sync = self.property_sync.take().unwrap();
+                        if let Some(lease) = self.leases.get_mut(&sync.session) {
+                            lease.assignment.wallpaper.properties = sync.wallpaper.properties;
+                            lease.assignment.wallpaper.raw_properties =
+                                sync.wallpaper.raw_properties;
+                            self.published = None;
+                        }
+                    }
+                }
+                if self.property_sync.is_none() {
+                    if let Some((snapshot, explicit)) = self.deferred_snapshot.take() {
+                        self.observe_external_with(snapshot, ledger, explicit);
+                    }
+                }
+                return;
+            }
+            if self
                 .property_update
                 .as_ref()
                 .is_some_and(|(key, _)| key == &request)
             {
-                let (_, session_id) = self.property_update.take().unwrap();
-                let outcome = match result {
-                    Ok(()) => TerminalOutcome::Success {
-                        result: SuccessResult::PropertyUpdated { session_id },
-                    },
-                    Err(error) => TerminalOutcome::Failed {
-                        error,
-                        effect: FailureEffect::Unchanged,
-                    },
-                };
-                self.finish(&request, outcome, ledger);
+                match result {
+                    Ok(()) => {
+                        let work = self.index(&request).expect("active property request");
+                        let (raw, typed) = match &self.work[work].operation {
+                            Operation::SetProperty { property, .. } => {
+                                (vec![property.clone()], vec![])
+                            }
+                            Operation::SetProperties { properties, .. } => {
+                                (vec![], properties.clone())
+                            }
+                            _ => unreachable!(),
+                        };
+                        let Some(lease) =
+                            self.leases.get(&self.work[work].property_target.unwrap())
+                        else {
+                            self.property_update = None;
+                            self.finish(
+                                &request,
+                                failure(ErrorCode::StaleGeneration, FailureEffect::AppliedNotSaved),
+                                ledger,
+                            );
+                            return;
+                        };
+                        let mut wallpaper = Box::new(lease.assignment.wallpaper.clone());
+                        wallpaper.source = lease.source.clone();
+                        wallpaper.workshop_id = lease.workshop_id.clone();
+                        let lease = self
+                            .leases
+                            .get_mut(&self.work[work].property_target.unwrap())
+                            .unwrap();
+                        // Playlist assignment remains the durable template used by its timer.
+                        if !matches!(
+                            lease.assignment.wallpaper.source,
+                            WallpaperSource::Playlist { .. }
+                        ) {
+                            for property in &raw {
+                                lease
+                                    .assignment
+                                    .wallpaper
+                                    .properties
+                                    .retain(|p| p.name != property.name);
+                                lease
+                                    .assignment
+                                    .wallpaper
+                                    .raw_properties
+                                    .retain(|p| p.name != property.name);
+                                lease
+                                    .assignment
+                                    .wallpaper
+                                    .raw_properties
+                                    .push(property.clone());
+                            }
+                            for property in &typed {
+                                lease
+                                    .assignment
+                                    .wallpaper
+                                    .raw_properties
+                                    .retain(|p| p.name != property.name);
+                                lease
+                                    .assignment
+                                    .wallpaper
+                                    .properties
+                                    .retain(|p| p.name != property.name);
+                                lease.assignment.wallpaper.properties.push(property.clone());
+                            }
+                        }
+                        self.published = None;
+                        if self
+                            .worker
+                            .submit(Job::SaveProperties(request.clone(), wallpaper, raw, typed))
+                            .is_err()
+                        {
+                            self.property_update = None;
+                            self.finish(
+                                &request,
+                                failure(ErrorCode::SaveFailed, FailureEffect::AppliedNotSaved),
+                                ledger,
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        self.property_update = None;
+                        self.finish(
+                            &request,
+                            TerminalOutcome::Failed {
+                                error,
+                                effect: FailureEffect::Unchanged,
+                            },
+                            ledger,
+                        );
+                    }
+                }
             }
             return;
         }

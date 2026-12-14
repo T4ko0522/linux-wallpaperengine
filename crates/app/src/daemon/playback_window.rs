@@ -29,6 +29,7 @@ use wallpaperengine_runtime::{
         Action, AttemptGeneration, Outcome, Persistence, Request, SessionId as NativeId,
         SessionLease, Transition,
     },
+    settings::SettingsStore,
 };
 
 pub(super) enum WindowEvent {
@@ -37,6 +38,7 @@ pub(super) enum WindowEvent {
 }
 
 pub(super) struct WindowJob {
+    pub(super) store: SettingsStore,
     pub(super) wallpaper: Wallpaper,
     pub(super) geometry: WindowGeometry,
     pub(super) audio: Option<AudioClient>,
@@ -169,6 +171,11 @@ impl PlaylistTimer {
     }
 }
 
+fn load_item(cursor: Cursor, store: &SettingsStore) -> std::io::Result<(Cursor, Wallpaper)> {
+    let wallpaper = cursor.wallpaper_with_properties(store)?;
+    Ok((cursor, wallpaper))
+}
+
 struct Content {
     lease: SessionLease,
     source: WallpaperSource,
@@ -186,7 +193,8 @@ pub(super) struct ActiveWindow<'a> {
     writer: SessionLease,
     contents: Vec<Content>,
     transition: Transition<(), WindowClock>,
-    loader: Option<JoinHandle<Result<Cursor>>>,
+    store: SettingsStore,
+    loader: Option<JoinHandle<Result<(Cursor, Wallpaper)>>>,
     initial: Option<Wallpaper>,
     candidate: Option<Wallpaper>,
     cursor: Option<Cursor>,
@@ -217,10 +225,13 @@ impl<'a> ActiveWindow<'a> {
         let (loader, initial) = if matches!(job.wallpaper.source, WallpaperSource::Playlist { .. })
         {
             let renderer = thread::current();
+            let store = job.store.clone();
             let loader = thread::Builder::new()
                 .name("window-playlist".into())
                 .spawn(move || {
-                    let result = Cursor::load(job.wallpaper).map_err(Into::into);
+                    let result = Cursor::load(job.wallpaper)
+                        .and_then(|cursor| load_item(cursor, &store))
+                        .map_err(Into::into);
                     renderer.unpark();
                     result
                 })?;
@@ -231,6 +242,7 @@ impl<'a> ActiveWindow<'a> {
         Ok(Self {
             backend,
             geometry: Some(job.geometry),
+            store: job.store,
             presenter: None,
             writer,
             contents: Vec::new(),
@@ -418,15 +430,17 @@ impl<'a> ActiveWindow<'a> {
             .as_ref()
             .is_some_and(|loader| loader.is_finished())
         {
-            let cursor = self
+            let (cursor, wallpaper) = self
                 .loader
                 .take()
                 .unwrap()
                 .join()
                 .map_err(|_| "window playlist loader failed")??;
             if self.closing.is_none() {
-                self.initial = Some(cursor.wallpaper());
-                self.timer = cursor.interval().map(PlaylistTimer::new);
+                self.initial = Some(wallpaper);
+                if self.cursor.is_none() {
+                    self.timer = cursor.interval().map(PlaylistTimer::new);
+                }
                 self.cursor = Some(cursor);
             }
         }
@@ -436,6 +450,7 @@ impl<'a> ActiveWindow<'a> {
         if let Some(wallpaper) = self.initial.take() {
             self.replace(wallpaper)?;
         } else if self.opened
+            && self.loader.is_none()
             && self.transition.live_count() == 1
             && self
                 .timer
@@ -444,9 +459,17 @@ impl<'a> ActiveWindow<'a> {
         {
             self.trace("prefetch", || serde_json::json!({}));
             let cursor = self.cursor.as_ref().ok_or("window playlist absent")?.next();
-            let wallpaper = cursor.wallpaper();
-            self.cursor = Some(cursor);
-            self.replace(wallpaper)?;
+            let store = self.store.clone();
+            let renderer = thread::current();
+            self.loader = Some(
+                thread::Builder::new()
+                    .name("window-playlist".into())
+                    .spawn(move || {
+                        let result = load_item(cursor, &store).map_err(Into::into);
+                        renderer.unpark();
+                        result
+                    })?,
+            );
         }
         Ok(())
     }

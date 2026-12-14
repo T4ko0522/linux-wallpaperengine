@@ -1251,6 +1251,7 @@ fn changed_saved_assignment_can_enable_reconnect_even_when_intent_stays_playing(
             },
             properties: vec![],
             raw_properties: vec![],
+            overrides: Default::default(),
             playback: Default::default(),
             presentation: Default::default(),
             assets_override: None,

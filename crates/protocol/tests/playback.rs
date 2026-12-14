@@ -301,3 +301,38 @@ fn saved_playback_without_mouse_trails_setting_keeps_trails_enabled() {
     let restored: Wallpaper = serde_json::from_value(input).unwrap();
     assert!(restored.playback.mouse_trails_enabled);
 }
+
+#[test]
+fn explicit_options_preserve_default_valued_overrides_and_reject_unknown_keys() {
+    let mut input = wallpaper();
+    input["playback"]["fps"] = json!(30);
+    input["explicit_options"] = json!(["fps", "scaling"]);
+    let value: Wallpaper = serde_json::from_value(input.clone()).unwrap();
+    assert_eq!(
+        value.overrides.explicit_options,
+        ["fps".to_owned(), "scaling".to_owned()].into()
+    );
+    assert_eq!(serde_json::to_value(value).unwrap(), input);
+    input["explicit_options"] = json!(["unknown"]);
+    assert!(serde_json::from_value::<Wallpaper>(input).is_err());
+}
+
+#[test]
+fn property_reset_round_trips_and_rejects_conflicting_edits() {
+    let mut input = wallpaper();
+    input["reset_properties"] = json!(["other"]);
+    let value: Wallpaper = serde_json::from_value(input.clone()).unwrap();
+    assert_eq!(
+        value.overrides.reset_properties,
+        vec![PropertyName::new("other").unwrap()]
+    );
+    assert_eq!(serde_json::to_value(value).unwrap(), input);
+    for names in [
+        json!(["speed"]),
+        json!(["color"]),
+        json!(["other", "other"]),
+    ] {
+        input["reset_properties"] = names;
+        assert!(serde_json::from_value::<Wallpaper>(input.clone()).is_err());
+    }
+}

@@ -132,6 +132,18 @@ impl Cursor {
         wallpaper
     }
 
+    /// Read saved edits for the current project on a preparation/settings worker.
+    pub fn wallpaper_with_properties(
+        &self,
+        store: &wallpaperengine_runtime::settings::SettingsStore,
+    ) -> io::Result<Wallpaper> {
+        let mut wallpaper = self.wallpaper();
+        store
+            .restore_properties(&mut wallpaper)
+            .map_err(io::Error::other)?;
+        Ok(wallpaper)
+    }
+
     pub fn next(&self) -> Self {
         let mut next = self.clone();
         if next.initial.take().is_some() {

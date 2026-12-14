@@ -13,7 +13,7 @@ use wallpaperengine_protocol::{
     WallpaperSource, WindowGeometry,
 };
 
-const FILE_NAME: &str = "gui-playback.json";
+const FILE_NAME: &str = "gui.json";
 const MAX_SPAN_OUTPUTS: usize = 16;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -28,9 +28,12 @@ pub(crate) enum DisplayMode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct PlaybackPreferences {
+    #[serde(skip_serializing)]
     pub(crate) playback: PlaybackOptions,
+    #[serde(skip_serializing)]
     pub(crate) presentation: PresentationOptions,
     pub(crate) assets_override: Option<FilePath>,
+    #[serde(skip_serializing)]
     pub(crate) audio_processing: Option<bool>,
     pub(crate) mode: DisplayMode,
     pub(crate) output: Option<OutputId>,
@@ -240,6 +243,21 @@ mod tests {
     use wallpaperengine_protocol::Scaling;
 
     #[test]
+    fn gui_state_does_not_persist_engine_playback_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut preferences = PlaybackPreferences::default();
+        preferences.playback.fps = wallpaperengine_protocol::FrameRate::new(48).unwrap();
+        preferences.save_to(directory.path()).unwrap();
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.path().join("gui.json")).unwrap())
+                .unwrap();
+        assert!(state.get("playback").is_none());
+        assert!(state.get("presentation").is_none());
+        assert!(state.get("audio_processing").is_none());
+        assert_eq!(state["mode"], "single");
+    }
+
+    #[test]
     fn rejects_frame_rates_the_playback_engine_cannot_apply() {
         let directory = tempfile::tempdir().unwrap();
         let mut preferences = PlaybackPreferences::default();
@@ -255,7 +273,7 @@ mod tests {
                 .playback
                 .fps
                 .get(),
-            maximum
+            PlaybackPreferences::default().playback.fps.get()
         );
     }
 
@@ -450,8 +468,16 @@ mod tests {
         let directory = tempfile::tempdir().unwrap();
         let mut preferences = PlaybackPreferences::default();
         preferences.playback.mouse_trails_enabled = false;
-        preferences.save_to(directory.path()).unwrap();
-        let restored = PlaybackPreferences::load_from(directory.path()).unwrap();
+        let store = wallpaperengine_runtime::settings::SettingsStore::open(
+            directory.path().join("settings"),
+        )
+        .unwrap();
+        crate::Library::default()
+            .save_playback_preferences(preferences, directory.path(), &store)
+            .unwrap();
+        let mut library = crate::Library::default();
+        library.load_preferences(directory.path(), &store);
+        let restored = library.playback_preferences;
         for path in ["/wallpapers/first", "/wallpapers/second"] {
             let wallpaper = restored.wallpaper(
                 WallpaperSource::Path {
@@ -498,10 +524,12 @@ mod tests {
         };
         preferences.save_to(directory.path()).unwrap();
 
-        assert_eq!(
-            PlaybackPreferences::load_from(directory.path()).unwrap(),
-            preferences
-        );
+        let restored = PlaybackPreferences::load_from(directory.path()).unwrap();
+        assert_eq!(restored.mode, preferences.mode);
+        assert_eq!(restored.window, preferences.window);
+        assert_eq!(restored.playlist, preferences.playlist);
+        assert_eq!(restored.assets_override, preferences.assets_override);
+        assert_eq!(restored.playback, PlaybackPreferences::default().playback);
         assert_eq!(
             std::fs::read(directory.path().join("settings.json")).unwrap(),
             b"assignments"

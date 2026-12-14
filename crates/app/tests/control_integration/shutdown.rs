@@ -75,7 +75,12 @@ fn shutdown_case(explicit: bool) {
         client.receive().is_err(),
         "shutdown must not synthesize a terminal operation result"
     );
-    let bytes = std::fs::read(temp.0.join("settings/settings.json")).unwrap();
+    let read_state = || match std::fs::read(temp.0.join("settings/state.json")) {
+        Ok(bytes) => Some(bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => panic!("could not read saved state: {error}"),
+    };
+    let bytes = read_state();
     let mut replacement = Server::bind(&endpoint).unwrap();
     let mut client = endpoint.connect().unwrap();
     client
@@ -100,8 +105,5 @@ fn shutdown_case(explicit: bool) {
             ..
         }
     ));
-    assert_eq!(
-        std::fs::read(temp.0.join("settings/settings.json")).unwrap(),
-        bytes
-    );
+    assert_eq!(read_state(), bytes);
 }

@@ -189,10 +189,10 @@ fn simultaneous_cli_start_is_singleton_separate_desktop_is_distinct_and_stale_re
     );
     let _recovered = OwnedDaemon::for_desktop(&temp, "wayland-a");
     assert_ne!(recovered, boots[0]);
-    let config = temp.0.join("config/linux-wallpaperengine");
+    let config = temp.0.join("state/linux-wallpaperengine");
     assert!(config.is_dir());
     assert!(
-        !config.join("settings.json").exists(),
+        !config.join("state.json").exists(),
         "query-only startup must not save playback"
     );
 }
@@ -890,8 +890,8 @@ fn losing_daemon_does_not_construct_execution() {
 fn product_autostart_with_saved_playing_remains_native_free() {
     use wallpaperengine_runtime::settings::{Change, SettingsStore};
     let temp = private_temp();
-    std::fs::create_dir_all(temp.0.join("config")).unwrap();
-    let store = SettingsStore::open(temp.0.join("config/linux-wallpaperengine")).unwrap();
+    std::fs::create_dir_all(temp.0.join("state")).unwrap();
+    let store = SettingsStore::open(temp.0.join("state/linux-wallpaperengine")).unwrap();
     let output = OutputId::new("fixture-only").unwrap();
     let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../tests/rewrite/fixtures/authored-size");
@@ -1113,7 +1113,7 @@ fn product_cli_audio_select_reaches_execution_and_reports_open_failure() {
             ..
         }
     ));
-    let saved = SettingsStore::open(temp.0.join("config/linux-wallpaperengine"))
+    let saved = SettingsStore::open(temp.0.join("state/linux-wallpaperengine"))
         .unwrap()
         .read()
         .unwrap();

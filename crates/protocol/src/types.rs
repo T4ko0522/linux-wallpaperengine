@@ -157,6 +157,14 @@ pub struct ProjectQuery {
     pub raw_properties: Vec<RawProperty>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SelectionOverrides {
+    /// Names of playback and presentation options explicitly supplied for this selection.
+    pub explicit_options: std::collections::BTreeSet<String>,
+    /// Remove saved overrides for these properties and use the author's defaults.
+    pub reset_properties: Vec<PropertyName>,
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(try_from = "WallpaperInput")]
 pub struct Wallpaper {
@@ -165,6 +173,7 @@ pub struct Wallpaper {
     pub workshop_id: Option<WorkshopId>,
     pub properties: Vec<Property>,
     pub raw_properties: Vec<RawProperty>,
+    pub overrides: Box<SelectionOverrides>,
     pub playback: crate::PlaybackOptions,
     pub presentation: crate::PresentationOptions,
     pub assets_override: Option<FilePath>,
@@ -181,6 +190,10 @@ struct WallpaperInput {
     #[serde(default)]
     playback: crate::PlaybackOptions,
     #[serde(default)]
+    explicit_options: std::collections::BTreeSet<String>,
+    #[serde(default)]
+    reset_properties: Vec<PropertyName>,
+    #[serde(default)]
     presentation: crate::PresentationOptions,
     #[serde(default)]
     assets_override: Option<FilePath>,
@@ -193,6 +206,10 @@ impl TryFrom<WallpaperInput> for Wallpaper {
             workshop_id: input.workshop_id,
             properties: input.properties,
             raw_properties: input.raw_properties,
+            overrides: Box::new(SelectionOverrides {
+                explicit_options: input.explicit_options,
+                reset_properties: input.reset_properties,
+            }),
             playback: input.playback,
             presentation: input.presentation,
             assets_override: input.assets_override,
@@ -213,6 +230,7 @@ impl Wallpaper {
             workshop_id: None,
             properties: vec![],
             raw_properties: vec![],
+            overrides: Default::default(),
             playback: Default::default(),
             presentation: Default::default(),
             assets_override: None,
@@ -223,14 +241,24 @@ impl Serialize for Wallpaper {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::{Error as _, SerializeStruct};
         validate_wallpaper(self).map_err(S::Error::custom)?;
-        let mut state = serializer
-            .serialize_struct("Wallpaper", 6 + usize::from(self.workshop_id.is_some()))?;
+        let mut state = serializer.serialize_struct(
+            "Wallpaper",
+            6 + usize::from(self.workshop_id.is_some())
+                + usize::from(!self.overrides.explicit_options.is_empty())
+                + usize::from(!self.overrides.reset_properties.is_empty()),
+        )?;
         state.serialize_field("source", &self.source)?;
         if let Some(id) = &self.workshop_id {
             state.serialize_field("workshop_id", id)?;
         }
         state.serialize_field("properties", &self.properties)?;
         state.serialize_field("raw_properties", &self.raw_properties)?;
+        if !self.overrides.explicit_options.is_empty() {
+            state.serialize_field("explicit_options", &self.overrides.explicit_options)?;
+        }
+        if !self.overrides.reset_properties.is_empty() {
+            state.serialize_field("reset_properties", &self.overrides.reset_properties)?;
+        }
         state.serialize_field("playback", &self.playback)?;
         state.serialize_field("presentation", &self.presentation)?;
         state.serialize_field("assets_override", &self.assets_override)?;
@@ -420,6 +448,44 @@ fn validate_wallpaper(wallpaper: &Wallpaper) -> Result<(), Error> {
         return Err(Error::Invalid(
             "workshop_id must be a positive Steam Workshop ID",
         ));
+    }
+    if wallpaper.overrides.explicit_options.iter().any(|name| {
+        !matches!(
+            name.as_str(),
+            "fps"
+                | "web_render_scale"
+                | "hwdec"
+                | "video_decode_size"
+                | "layer"
+                | "pause_on_fullscreen"
+                | "fullscreen_pause_only_active"
+                | "fullscreen_pause_ignore_app_ids"
+                | "audio_enabled"
+                | "volume"
+                | "automute"
+                | "audio_processing"
+                | "mouse_enabled"
+                | "parallax_enabled"
+                | "particles_enabled"
+                | "mouse_trails_enabled"
+                | "dump_structure"
+                | "render_debug"
+                | "scaling"
+                | "clamp"
+        )
+    }) {
+        return Err(Error::Invalid(
+            "unknown explicit playback or presentation option",
+        ));
+    }
+    let mut reset_names = std::collections::BTreeSet::new();
+    for name in &wallpaper.overrides.reset_properties {
+        if !reset_names.insert(name)
+            || wallpaper.properties.iter().any(|p| &p.name == name)
+            || wallpaper.raw_properties.iter().any(|p| &p.name == name)
+        {
+            return Err(Error::Invalid("duplicate reset or changed property"));
+        }
     }
     validate_properties(&wallpaper.properties)?;
     wallpaper.playback.validate()?;

@@ -85,6 +85,14 @@ impl Fixture {
         shared: Option<&std::path::Path>,
         clock: FixtureClock,
     ) -> Self {
+        Self::with_clock_output(initial, shared, clock, output())
+    }
+    fn with_clock_output(
+        initial: Option<Wallpaper>,
+        shared: Option<&std::path::Path>,
+        clock: FixtureClock,
+        output_id: OutputId,
+    ) -> Self {
         use std::os::unix::fs::PermissionsExt;
         let temp = TempDir::new();
         std::fs::set_permissions(&temp.0, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -105,7 +113,7 @@ impl Fixture {
         }
         let native = Arc::new(Mutex::new(Native::default()));
         let execution = SettingsExecution::with_clock(
-            output(),
+            output_id,
             SettingsStore::open(&path).unwrap(),
             Delayed(native.clone()),
             clock.clone(),
@@ -264,7 +272,7 @@ impl Fixture {
             if let ResultState::Terminal { outcome } = self.result(key) {
                 return outcome;
             }
-            assert!(Instant::now() < deadline, "result timed out");
+            assert!(Instant::now() < deadline, "result timed out for {key:?}");
             std::thread::sleep(Duration::from_millis(1));
         }
     }
@@ -309,6 +317,7 @@ fn select() -> Operation {
                 path: FilePath::new("/fixture").unwrap(),
             },
             properties: vec![],
+            overrides: Default::default(),
             raw_properties: vec![],
             playback: Default::default(),
             presentation: Default::default(),
@@ -814,7 +823,7 @@ fn cancelling_waiting_ledger_work_delivers_target_completion() {
     let mut progress_deadline = Instant::now() + Duration::from_secs(3);
     while frontier < keys.len() as u64 {
         f.server.tick().unwrap();
-        let current = std::fs::read(f.temp.0.join("settings/settings.json"))
+        let current = std::fs::read(f.temp.0.join("settings/state.json"))
             .ok()
             .map(|bytes| {
                 serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["next_request"]
@@ -999,7 +1008,7 @@ fn unsupported_saved_span_does_not_change_sibling_request_generation() {
     let span = f.store.accept(change.clone()).unwrap();
     f.store.persist(&span).unwrap();
     let pending = f.store.accept(change).unwrap();
-    let before = std::fs::read(f.temp.0.join("settings/settings.json")).unwrap();
+    let before = std::fs::read(f.temp.0.join("settings/state.json")).unwrap();
     let selected = f.submit("unsupported", select());
     assert!(matches!(
         f.terminal(&selected),
@@ -1013,7 +1022,7 @@ fn unsupported_saved_span_does_not_change_sibling_request_generation() {
     ));
     assert!(f.store.is_current(&pending).unwrap());
     assert_eq!(
-        std::fs::read(f.temp.0.join("settings/settings.json")).unwrap(),
+        std::fs::read(f.temp.0.join("settings/state.json")).unwrap(),
         before
     );
     assert!(
@@ -1250,7 +1259,7 @@ fn legal_large_selection_is_refused_before_reservation() {
     )
     .unwrap();
     assert!(frame.len() < MAX_BODY_BYTES);
-    let before = std::fs::read(f.temp.0.join("settings/settings.json")).ok();
+    let before = std::fs::read(f.temp.0.join("settings/state.json")).ok();
     let reply = f.exchange(op, Some(f.scope.clone()));
     assert!(matches!(
         reply,
@@ -1263,7 +1272,7 @@ fn legal_large_selection_is_refused_before_reservation() {
         }
     ));
     assert_eq!(
-        std::fs::read(f.temp.0.join("settings/settings.json")).ok(),
+        std::fs::read(f.temp.0.join("settings/state.json")).ok(),
         before
     );
     assert!(
@@ -1285,7 +1294,7 @@ fn legal_large_selection_is_refused_before_reservation() {
 #[test]
 fn oversized_initial_settings_report_capacity_without_ending_daemon() {
     let mut f = Fixture::with_initial(Some(wallpaper_with_text(1200 * 1024)));
-    let before = std::fs::read(f.temp.0.join("settings/settings.json")).unwrap();
+    let before = std::fs::read(f.temp.0.join("settings/state.json")).unwrap();
     for op in [Operation::Status {}, Operation::Resync {}] {
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
@@ -1313,7 +1322,7 @@ fn oversized_initial_settings_report_capacity_without_ending_daemon() {
         }
     ));
     assert_eq!(
-        std::fs::read(f.temp.0.join("settings/settings.json")).unwrap(),
+        std::fs::read(f.temp.0.join("settings/state.json")).unwrap(),
         before
     );
 }
@@ -1473,7 +1482,7 @@ fn initial_state_is_unavailable_until_successful_read_and_recovers_after_read_fa
         })
         .unwrap();
     let saved = store.persist(&token).unwrap();
-    let path = temp.0.join("settings/settings.json");
+    let path = temp.0.join("settings/state.json");
     let original = std::fs::read(&path).unwrap();
     let lock = std::fs::File::open(temp.0.join("settings/settings.lock")).unwrap();
     assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
@@ -1529,7 +1538,7 @@ fn initial_state_is_unavailable_until_successful_read_and_recovers_after_read_fa
 fn retry_reports_the_settings_read_error_in_its_terminal_result() {
     use std::os::unix::fs::PermissionsExt;
     let mut fixture = Fixture::with_clock(None, None, FixtureClock::manual());
-    let path = fixture.temp.0.join("settings/settings.json");
+    let path = fixture.temp.0.join("settings/state.json");
     std::fs::write(&path, b"broken-json").unwrap();
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let key = fixture.submit(
@@ -1876,10 +1885,10 @@ fn postrename_readback_recovery_does_not_reapply_own_commit() {
         f.exchange(Operation::Status {}, None),
         Message::Rejected { .. }
     ));
-    std::fs::remove_file(f.temp.0.join("settings/settings.json")).unwrap();
+    std::fs::remove_file(f.temp.0.join("settings/state.json")).unwrap();
     std::fs::rename(
         f.temp.0.join("settings/settings.committed"),
-        f.temp.0.join("settings/settings.json"),
+        f.temp.0.join("settings/state.json"),
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -1934,10 +1943,10 @@ fn postrename_stop_readback_recovery_allows_external_resume_on_reconnect() {
             ..
         }
     ));
-    std::fs::remove_file(f.temp.0.join("settings/settings.json")).unwrap();
+    std::fs::remove_file(f.temp.0.join("settings/state.json")).unwrap();
     std::fs::rename(
         f.temp.0.join("settings/settings.committed"),
-        f.temp.0.join("settings/settings.json"),
+        f.temp.0.join("settings/state.json"),
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -2155,4 +2164,194 @@ fn fullscreen_pause_freezes_an_in_progress_fade_and_restores_gain() {
         f.terminal(&second),
         TerminalOutcome::Success { .. }
     ));
+}
+
+#[test]
+fn live_property_is_saved_only_after_backend_success() {
+    let mut f = Fixture::new();
+    let selected = f.submit("select", select());
+    let id = f.prepared();
+    f.finish(id);
+    assert!(matches!(
+        f.terminal(&selected),
+        TerminalOutcome::Success { .. }
+    ));
+    let property = RawProperty {
+        name: PropertyName::new("tint").unwrap(),
+        value: "1 0 0".into(),
+    };
+    let key = f.submit(
+        "property",
+        Operation::SetProperty {
+            targets: Targets::Outputs {
+                outputs: vec![output()],
+            },
+            property: property.clone(),
+        },
+    );
+    f.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::SetProperty { request, .. } if request == &key))
+    });
+    assert!(
+        f.store.read().unwrap().assignments[&output()]
+            .wallpaper
+            .raw_properties
+            .is_empty()
+    );
+    f.event(BackendEvent::PropertyUpdated {
+        request: key.clone(),
+        result: Ok(()),
+    });
+    assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
+    assert_eq!(
+        f.store.read().unwrap().assignments[&output()]
+            .wallpaper
+            .raw_properties,
+        vec![property]
+    );
+}
+
+#[test]
+fn failed_live_property_does_not_change_saved_properties() {
+    let mut f = Fixture::new();
+    let selected = f.submit("select", select());
+    let id = f.prepared();
+    f.finish(id);
+    assert!(matches!(
+        f.terminal(&selected),
+        TerminalOutcome::Success { .. }
+    ));
+    let key = f.submit(
+        "property",
+        Operation::SetProperty {
+            targets: Targets::Outputs {
+                outputs: vec![output()],
+            },
+            property: RawProperty {
+                name: PropertyName::new("tint").unwrap(),
+                value: "invalid".into(),
+            },
+        },
+    );
+    f.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::SetProperty { request, .. } if request == &key))
+    });
+    f.event(BackendEvent::PropertyUpdated {
+        request: key.clone(),
+        result: Err(ProtocolError {
+            code: ErrorCode::InvalidArgument,
+            message: "invalid property".into(),
+        }),
+    });
+    assert!(matches!(
+        f.terminal(&key),
+        TerminalOutcome::Failed {
+            effect: FailureEffect::Unchanged,
+            ..
+        }
+    ));
+    assert!(
+        f.store.read().unwrap().assignments[&output()]
+            .wallpaper
+            .raw_properties
+            .is_empty()
+    );
+}
+
+#[test]
+fn typed_live_properties_preserve_their_values_when_saved() {
+    let mut f = Fixture::new();
+    let selected = f.submit("select", select());
+    let id = f.prepared();
+    f.finish(id);
+    assert!(matches!(
+        f.terminal(&selected),
+        TerminalOutcome::Success { .. }
+    ));
+    let properties = vec![Property {
+        name: PropertyName::new("enabled").unwrap(),
+        value: PropertyValue::Bool { value: false },
+    }];
+    let key = f.submit(
+        "properties",
+        Operation::SetProperties {
+            targets: Targets::Outputs {
+                outputs: vec![output()],
+            },
+            properties: properties.clone(),
+        },
+    );
+    f.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::SetProperties { request, .. } if request == &key))
+    });
+    f.event(BackendEvent::PropertyUpdated {
+        request: key.clone(),
+        result: Ok(()),
+    });
+    assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
+    assert_eq!(
+        f.store.read().unwrap().assignments[&output()]
+            .wallpaper
+            .properties,
+        properties
+    );
+}
+
+#[test]
+fn temporary_playback_options_remain_displayed_without_being_saved_or_reloaded() {
+    let mut f = Fixture::new();
+    let Operation::Select {
+        target,
+        mut wallpaper,
+    } = select()
+    else {
+        unreachable!()
+    };
+    wallpaper.playback.fps = FrameRate::new(17).unwrap();
+    wallpaper.overrides.explicit_options.insert("fps".into());
+    let selected = f.submit("temporary", Operation::Select { target, wallpaper });
+    let id = f.prepared();
+    f.finish(id);
+    assert!(matches!(
+        f.terminal(&selected),
+        TerminalOutcome::Success { .. }
+    ));
+    assert_eq!(
+        f.store.read().unwrap().assignments[&output()]
+            .wallpaper
+            .playback
+            .fps
+            .get(),
+        30
+    );
+    let deadline = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < deadline {
+        let snapshot = f.snapshot();
+        assert_eq!(
+            snapshot.outputs[0]
+                .displayed
+                .as_ref()
+                .unwrap()
+                .wallpaper
+                .playback
+                .fps
+                .get(),
+            17
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    assert!(
+        !f.native
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::Prepare { .. }))
+    );
 }
