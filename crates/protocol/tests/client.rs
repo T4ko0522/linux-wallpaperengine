@@ -13,13 +13,11 @@ fn client_round_trip_over_unix_socket() {
     let server = thread::spawn(move || {
         let (mut socket, _) = listener.accept().unwrap();
         let request = read_message(&mut socket).unwrap().unwrap();
-        let Message::Request {
-            id,
-            operation: Operation::Status {},
-            ..
-        } = request.into_message()
-        else {
+        let Message::Request { id, operation, .. } = request.into_message() else {
             panic!()
+        };
+        let Operation::Status {} = *operation else {
+            panic!("unexpected operation")
         };
         FrameWriter::new(
             &validate(Message::Rejected {
@@ -156,7 +154,7 @@ fn publication_failure_requires_successful_explicit_resync_after_status_and_reje
             .unwrap();
         assert!(
             matches!(read_message(server).unwrap().unwrap().into_message(),
-            Message::Request { operation: received, .. } if received == operation)
+            Message::Request { operation: received, .. } if *received == operation)
         );
     }
     fn reply(server: &mut UnixStream, message: Message) {
@@ -446,7 +444,7 @@ fn request_from_server_invalidates_the_connection() {
         Message::Request {
             id: RequestId::new("unexpected").unwrap(),
             scope: None,
-            operation: Operation::Status {},
+            operation: Box::new(Operation::Status {}),
         },
     );
     assert!(matches!(client.receive(), Err(Error::Invalid(_))));

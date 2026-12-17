@@ -54,7 +54,7 @@ impl Client {
         let message = validate(Message::Request {
             id,
             scope,
-            operation,
+            operation: Box::new(operation),
         })?;
         let result = FrameWriter::new(&message)?.write_to(&mut self.socket);
         if result.is_err() {

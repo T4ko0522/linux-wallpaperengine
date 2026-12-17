@@ -64,10 +64,7 @@ fn endpoint_reuses_an_authenticated_listener() {
         .unwrap();
     assert!(matches!(
         read_message(&mut peer).unwrap().unwrap().into_message(),
-        Message::Request {
-            operation: Operation::Status {},
-            ..
-        }
+        Message::Request { operation, .. } if matches!(*operation, Operation::Status {})
     ));
 }
 
@@ -196,13 +193,13 @@ fn endpoint_connects_to_the_spawned_daemon() {
         permissions(&socket, 0o600);
         let (mut peer, _) = listener.accept().unwrap();
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let Message::Request {
-            id,
-            operation: Operation::Status {},
-            ..
-        } = read_message(&mut peer).unwrap().unwrap().into_message()
+        let Message::Request { id, operation, .. } =
+            read_message(&mut peer).unwrap().unwrap().into_message()
         else {
             panic!("expected a status request");
+        };
+        let Operation::Status {} = *operation else {
+            panic!("unexpected operation")
         };
         let reply = validate(Message::Rejected {
             id: Some(id),

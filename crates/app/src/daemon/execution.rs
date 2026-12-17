@@ -157,7 +157,7 @@ enum Job {
     FollowGate(RequestKey, ConfigGeneration, Arc<AcceptedChange>),
     Accept(RequestKey, Change, BTreeSet<OutputId>),
     Check(AttemptGeneration, Arc<AcceptedChange>),
-    CheckFollow(AttemptGeneration, SavedPlayback, Vec<OutputId>),
+    CheckFollow(AttemptGeneration, Box<SavedPlayback>, Vec<OutputId>),
     CheckStop(RequestKey, Arc<AcceptedChange>),
     Save(SaveToken, Arc<AcceptedChange>),
     SaveProperties(RequestKey, Box<Wallpaper>, Vec<RawProperty>, Vec<Property>),
@@ -2413,7 +2413,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                                 .filter(|_| self.work[i].accepted.is_none())
                         })
                     }) {
-                    Job::CheckFollow(g, saved.clone(), self.outputs.clone())
+                    Job::CheckFollow(g, Box::new(saved.clone()), self.outputs.clone())
                 } else {
                     let i = self.attempt_index(g).expect("ready ticket");
                     Job::Check(g, self.work[i].accepted.as_ref().unwrap().clone())

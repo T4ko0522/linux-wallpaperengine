@@ -176,9 +176,6 @@ fn preview_is_muted_when_client_omits_audio_preference() {
     let decoded = decode(&request(r#"{"op":"open_preview","wallpaper":{"source":{"kind":"path","path":"/preview"},"properties":[]},"size":{"width":640,"height":360}}"#)).unwrap();
     assert!(matches!(
         decoded.message(),
-        Message::Request {
-            operation: Operation::OpenPreview { muted: true, .. },
-            ..
-        }
+        Message::Request { operation, .. } if matches!(operation.as_ref(), Operation::OpenPreview { muted: true, .. })
     ));
 }

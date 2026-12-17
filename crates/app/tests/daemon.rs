@@ -1336,7 +1336,7 @@ fn dynamic_control_limit_keeps_partial_requests_and_accepted_completions() {
             &validate(Message::Request {
                 id: RequestId::new(id).unwrap(),
                 scope,
-                operation,
+                operation: Box::new(operation),
             })
             .unwrap(),
         )

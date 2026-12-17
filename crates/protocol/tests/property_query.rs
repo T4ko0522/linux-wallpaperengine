@@ -46,7 +46,7 @@ fn raw_query_values_share_nul_and_escaped_aggregate_limits_with_wallpaper() {
             boot_id: BootId::new("b").unwrap(),
             client_id: ClientId::new("c").unwrap(),
         }),
-        operation: Operation::ListProperties {
+        operation: Box::new(Operation::ListProperties {
             query: ProjectQuery {
                 caller_directory: FilePath::new("/caller").unwrap(),
                 source: ProjectSource::Path {
@@ -55,7 +55,7 @@ fn raw_query_values_share_nul_and_escaped_aggregate_limits_with_wallpaper() {
                 assets_override: None,
                 raw_properties: values,
             },
-        },
+        }),
     };
     let raw = |name: &str, count| RawProperty {
         name: PropertyName::new(name).unwrap(),

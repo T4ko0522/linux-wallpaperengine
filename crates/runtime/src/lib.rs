@@ -279,6 +279,7 @@ impl<C: MonotonicClock> Ledger<C> {
         else {
             return Err(ErrorCode::InvalidMessage);
         };
+        let operation = *operation;
         if !operation.requires_scope() {
             return Err(ErrorCode::UnsupportedOperation);
         }

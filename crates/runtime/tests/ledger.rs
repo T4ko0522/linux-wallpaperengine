@@ -24,7 +24,7 @@ fn request(lease: &ClientLease, id: &str, operation: Operation) -> ValidatedMess
     validate(Message::Request {
         id: RequestId::new(id).unwrap(),
         scope: Some(lease.scope.clone()),
-        operation,
+        operation: Box::new(operation),
     })
     .unwrap()
 }

@@ -784,7 +784,7 @@ mod tests {
                 validate(Message::Request {
                     id: RequestId::new("open").unwrap(),
                     scope: Some(scope.clone()),
-                    operation: open.clone(),
+                    operation: Box::new(open.clone()),
                 })
                 .unwrap(),
             )
@@ -815,7 +815,7 @@ mod tests {
                 validate(Message::Request {
                     id: RequestId::new("resize").unwrap(),
                     scope: Some(scope),
-                    operation: resize.clone(),
+                    operation: Box::new(resize.clone()),
                 })
                 .unwrap(),
             )
@@ -858,7 +858,7 @@ mod tests {
             let message = validate(Message::Request {
                 id: RequestId::new(request).unwrap(),
                 scope: Some(scope.clone()),
-                operation: operation.clone(),
+                operation: Box::new(operation.clone()),
             })
             .unwrap();
             let key = ledger.submit(message).unwrap();
@@ -894,7 +894,7 @@ mod tests {
         let message = validate(Message::Request {
             id: RequestId::new("resize").unwrap(),
             scope: Some(scope),
-            operation: resize.clone(),
+            operation: Box::new(resize.clone()),
         })
         .unwrap();
         let key = ledger.submit(message).unwrap();

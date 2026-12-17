@@ -14,7 +14,7 @@ fn request(peer: &mut UnixStream) -> (RequestId, Option<ClientScope>, Operation)
             id,
             scope,
             operation,
-        } => (id, scope, operation),
+        } => (id, scope, *operation),
         _ => panic!("expected request"),
     }
 }

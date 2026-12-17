@@ -53,7 +53,7 @@ pub enum Message {
     Request {
         id: RequestId,
         scope: Option<ClientScope>,
-        operation: Operation,
+        operation: Box<Operation>,
     },
     Accepted {
         key: RequestKey,

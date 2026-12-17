@@ -33,12 +33,11 @@ fn selection_and_saved_assignment_preserve_every_playback_option() {
     let input = wallpaper();
     let decoded = decode(&request(input.clone())).unwrap();
     assert_eq!(decode(&encode(&decoded).unwrap()[4..]).unwrap(), decoded);
-    let Message::Request {
-        operation: Operation::Select { target, wallpaper },
-        ..
-    } = decoded.into_message()
-    else {
+    let Message::Request { operation, .. } = decoded.into_message() else {
         panic!()
+    };
+    let Operation::Select { target, wallpaper } = *operation else {
+        panic!("unexpected operation")
     };
     let assignment = Assignment { target, wallpaper };
     let saved = serde_json::to_vec(&assignment).unwrap();
@@ -200,12 +199,12 @@ fn local_construction_cannot_save_or_send_conflicting_or_oversized_raw_options()
                     boot_id: BootId::new("b").unwrap(),
                     client_id: ClientId::new("c").unwrap()
                 }),
-                operation: Operation::Select {
+                operation: Box::new(Operation::Select {
                     target: SelectionTarget::Independent {
                         outputs: vec![OutputId::new("A").unwrap()]
                     },
                     wallpaper: w
-                }
+                })
             })
             .is_err()
         );
@@ -234,12 +233,11 @@ fn explicit_initial_project_preserves_the_continuing_playlist() {
         input["source"]["initial_project"] = initial.clone();
         let decoded = decode(&request(input.clone())).unwrap();
         assert_eq!(decode(&encode(&decoded).unwrap()[4..]).unwrap(), decoded);
-        let Message::Request {
-            operation: Operation::Select { target, wallpaper },
-            ..
-        } = decoded.into_message()
-        else {
+        let Message::Request { operation, .. } = decoded.into_message() else {
             panic!()
+        };
+        let Operation::Select { target, wallpaper } = *operation else {
+            panic!("unexpected operation")
         };
         let assignment = Assignment { target, wallpaper };
         let restored: Assignment =
@@ -270,14 +268,14 @@ fn web_render_scale_round_trips_and_rejects_out_of_range_values() {
     let mut input = wallpaper();
     input["playback"]["web_render_scale"] = json!(50);
     let decoded = decode(&request(input)).unwrap();
-    let Message::Request {
-        operation: Operation::Select {
-            wallpaper: result, ..
-        },
-        ..
-    } = decoded.into_message()
-    else {
+    let Message::Request { operation, .. } = decoded.into_message() else {
         panic!()
+    };
+    let Operation::Select {
+        wallpaper: result, ..
+    } = *operation
+    else {
+        panic!("unexpected operation")
     };
     assert_eq!(result.playback.web_render_scale.get(), 50);
     assert_eq!(result.playback.web_render_scale.scale_dimension(1919), 960);

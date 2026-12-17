@@ -81,7 +81,7 @@ fn reassigning_one_span_member_prepares_without_changing_saved_assignments() {
             validate(Message::Request {
                 id: RequestId::new("new").unwrap(),
                 scope: Some(scope),
-                operation: operation.clone(),
+                operation: Box::new(operation.clone()),
             })
             .unwrap(),
         )
@@ -297,9 +297,9 @@ fn unexpected_settings_worker_exit_requires_restart_without_completing_pending_w
             validate(Message::Request {
                 id: RequestId::new("pending").unwrap(),
                 scope: Some(scope),
-                operation: Operation::Resume {
+                operation: Box::new(Operation::Resume {
                     targets: Targets::All {},
-                },
+                }),
             })
             .unwrap(),
         )

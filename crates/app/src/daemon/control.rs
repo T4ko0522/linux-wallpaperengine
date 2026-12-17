@@ -109,13 +109,15 @@ impl<E: Execution> Control<E> {
         message: ValidatedMessage,
         subscription: &mut Option<Subscription>,
     ) -> Message {
-        let Message::Request { id, operation, .. } = message.message().clone() else {
+        let Message::Request { id, operation, .. } = message.message() else {
             return rejection(
                 None,
                 ErrorCode::InvalidMessage,
                 "clients may only send requests",
             );
         };
+        let id = id.clone();
+        let operation = operation.as_ref().clone();
         if let Some(result) = self.execution.query_connection(connection, &operation) {
             return match result {
                 Ok(result) => Message::Reply { id, result },

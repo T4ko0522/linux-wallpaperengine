@@ -966,7 +966,7 @@ mod tests {
                 validate(Message::Request {
                     id: RequestId::new("q").unwrap(),
                     scope: Some(scope),
-                    operation: operation.clone(),
+                    operation: Box::new(operation.clone()),
                 })
                 .unwrap(),
             )
@@ -1059,7 +1059,7 @@ mod tests {
                 validate(Message::Request {
                     id: RequestId::new("cancel").unwrap(),
                     scope: Some(scope),
-                    operation: operation.clone(),
+                    operation: Box::new(operation.clone()),
                 })
                 .unwrap(),
             )
@@ -1093,7 +1093,7 @@ mod tests {
                     validate(Message::Request {
                         id: request.request_id.clone(),
                         scope: Some(scope.clone()),
-                        operation: operation.clone(),
+                        operation: Box::new(operation.clone()),
                     })
                     .unwrap(),
                 )
@@ -1168,7 +1168,7 @@ mod tests {
                     validate(Message::Request {
                         id: key.request_id.clone(),
                         scope: Some(scope.clone()),
-                        operation: operation.clone(),
+                        operation: Box::new(operation.clone()),
                     })
                     .unwrap(),
                 )
@@ -1262,7 +1262,7 @@ mod tests {
                 validate(Message::Request {
                     id: RequestId::new("q").unwrap(),
                     scope: Some(scope),
-                    operation: operation.clone(),
+                    operation: Box::new(operation.clone()),
                 })
                 .unwrap(),
             )

@@ -3023,7 +3023,7 @@ mod tests {
                 validate(Message::Request {
                     id: RequestId::new("capture").unwrap(),
                     scope: Some(scope),
-                    operation: Operation::Screenshot {
+                    operation: Box::new(Operation::Screenshot {
                         wallpaper: Wallpaper::new(WallpaperSource::Path {
                             path: FilePath::new("/fixture").unwrap(),
                         }),
@@ -3033,7 +3033,7 @@ mod tests {
                             width: 1.try_into().unwrap(),
                             height: 1.try_into().unwrap(),
                         },
-                    },
+                    }),
                 })
                 .unwrap(),
             )
@@ -3140,9 +3140,9 @@ mod tests {
             validate(Message::Request {
                 id: RequestId::new(id).unwrap(),
                 scope: Some(original.scope.clone()),
-                operation: Operation::Resume {
+                operation: Box::new(Operation::Resume {
                     targets: Targets::All {},
-                },
+                }),
             })
             .unwrap()
         };

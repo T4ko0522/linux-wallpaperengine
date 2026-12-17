@@ -1253,7 +1253,7 @@ fn legal_large_selection_is_refused_before_reservation() {
         &validate(Message::Request {
             id: RequestId::new("exchange").unwrap(),
             scope: Some(f.scope.clone()),
-            operation: op.clone(),
+            operation: Box::new(op.clone()),
         })
         .unwrap(),
     )
