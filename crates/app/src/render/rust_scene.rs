@@ -1305,8 +1305,8 @@ impl RustScene {
                         gl.tex_parameter_f32(glow::TEXTURE_2D, glow::TEXTURE_MAX_ANISOTROPY, 8.0);
                     }
                 }
-                // The staged Scene uses the same repeat wrap for its full-frame FBO.
-                for target in image.layers.iter().chain(image.canvas.iter()) {
+                // Keep the full-frame canvas clamped like _rt_FullFrameBuffer. Only layer targets repeat.
+                for target in &image.layers {
                     gl.bind_texture(glow::TEXTURE_2D, target.texture().name());
                     gl.tex_parameter_i32(
                         glow::TEXTURE_2D,
