@@ -2,7 +2,7 @@ use crate::preferences_file::SavedValue;
 use crate::property_presentation::{PropertyPresentation, Translations, application_translations};
 use gpui_kit::{App, Asset, ImageCacheError, ImageSource, RenderImage};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{self, Cursor, Read},
     num::NonZeroU64,
@@ -185,6 +185,7 @@ pub struct Project {
     pub title: String,
     pub path: FilePath,
     pub web: bool,
+    pub outputs: Vec<OutputId>,
     example: bool,
     thumbnail: Option<Arc<Thumbnail>>,
     workshop_id: Option<NonZeroU64>,
@@ -287,6 +288,7 @@ impl Project {
             )?,
             web,
             example: false,
+            outputs: Vec::new(),
             thumbnail: Thumbnail::resolve(&path, metadata["preview"].as_str()),
             workshop_id,
             property_presentation: Arc::new(PropertyPresentation::from_project(document)),
@@ -343,18 +345,20 @@ impl Project {
 
 pub fn sort_projects(projects: &mut [Project]) {
     projects.sort_by(|a, b| {
-        b.example
-            .cmp(&a.example)
+        a.outputs
+            .is_empty()
+            .cmp(&b.outputs.is_empty())
+            .then_with(|| b.example.cmp(&a.example))
             .then_with(|| a.title.cmp(&b.title))
     });
 }
 
 fn discover_projects(
     discovery: Option<&SteamDiscovery>,
-    saved: impl IntoIterator<Item = PathBuf>,
+    mut saved: BTreeMap<PathBuf, Vec<OutputId>>,
 ) -> (Vec<Project>, Vec<String>) {
     let mut warnings = Vec::new();
-    let mut paths: BTreeSet<_> = saved.into_iter().collect();
+    let mut paths: BTreeSet<_> = saved.keys().cloned().collect();
     let mut examples = BTreeSet::new();
     if let Some(discovery) = discovery {
         for project in discovery.workshop_projects() {
@@ -384,6 +388,9 @@ fn discover_projects(
         })
         .filter(|project| seen.insert(project.path.clone()))
         .map(|mut project| {
+            project.outputs = saved
+                .remove(Path::new(project.path.as_str()))
+                .unwrap_or_default();
             project.example = examples.contains(Path::new(project.path.as_str()));
             project
         })
@@ -395,6 +402,7 @@ fn discover_projects(
 pub struct Catalog {
     pub projects: Vec<Project>,
     pub outputs: Vec<OutputId>,
+    pub playlist_outputs: Vec<OutputId>,
     pub warnings: Vec<String>,
 }
 
@@ -645,12 +653,36 @@ pub fn discover() -> std::result::Result<Catalog, String> {
                 None
             }
         };
-        let saved = snapshot.assignments.values().filter_map(|assignment| {
-            match &assignment.wallpaper.source {
-                WallpaperSource::Path { path } => Some(PathBuf::from(path.as_str())),
-                _ => None,
-            }
-        });
+        let mut playlist_outputs = Vec::new();
+        let mut saved = BTreeMap::<PathBuf, Vec<OutputId>>::new();
+        for (output, assignment) in &snapshot.assignments {
+            let path = match &assignment.wallpaper.source {
+                WallpaperSource::Path { path } => PathBuf::from(path.as_str()),
+                WallpaperSource::Workshop { id } => {
+                    let Some(discovery) = &discovery else {
+                        continue;
+                    };
+                    match discovery.workshop_directory(id.as_str()) {
+                        Ok(path) => path,
+                        Err(error) => {
+                            warnings.push(format!(
+                                "Could not find Workshop item {}. {error}",
+                                id.as_str()
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                WallpaperSource::Playlist { .. } => {
+                    playlist_outputs.push(output.clone());
+                    continue;
+                }
+            };
+            saved
+                .entry(path.canonicalize().unwrap_or(path))
+                .or_default()
+                .push(output.clone());
+        }
         let (projects, project_warnings) = discover_projects(discovery.as_ref(), saved);
         warnings.extend(project_warnings);
         let mut outputs: BTreeSet<_> = snapshot.assignments.keys().cloned().collect();
@@ -667,10 +699,36 @@ pub fn discover() -> std::result::Result<Catalog, String> {
         Ok(Catalog {
             projects,
             outputs: outputs.into_iter().collect(),
+            playlist_outputs,
             warnings,
         })
     })()
     .map_err(|error| error.to_string())
+}
+
+pub(crate) fn playlist_paths(outputs: &[OutputId]) -> Result<BTreeMap<OutputId, FilePath>> {
+    let endpoint = Endpoint::from_environment()?;
+    let mut client = endpoint.connect()?;
+    let Message::Reply {
+        result: QueryResult::Status { snapshot },
+        ..
+    } = cli_client::execute(&mut client, Operation::Status {}, || endpoint.connect())?
+    else {
+        return Err(io::Error::other("Expected wallpaper status").into());
+    };
+    Ok(snapshot
+        .outputs
+        .into_iter()
+        .filter_map(|state| {
+            if !outputs.contains(&state.output_id) {
+                return None;
+            }
+            let WallpaperSource::Path { path } = state.displayed?.wallpaper.source else {
+                return None;
+            };
+            Some((state.output_id, path))
+        })
+        .collect())
 }
 
 fn endpoint() -> Result<(Endpoint, PathBuf)> {
@@ -1281,7 +1339,7 @@ mod tests {
         }
         let discovery = SteamDiscovery::new(&home.0, home.0.join("wallpaperengine-gui")).unwrap();
 
-        let (projects, _) = discover_projects(Some(&discovery), []);
+        let (projects, _) = discover_projects(Some(&discovery), BTreeMap::new());
         let selected = projects
             .iter()
             .find(|project| project.title == "Preset")
@@ -1292,6 +1350,31 @@ mod tests {
             selected.workshop_url().as_deref(),
             Some("https://steamcommunity.com/sharedfiles/filedetails/?id=2")
         );
+    }
+
+    #[test]
+    fn configured_wallpaper_is_first_and_lists_all_its_outputs() {
+        let root = Fixture::new("configured");
+        let mut saved = BTreeMap::new();
+        for title in ["Autumn", "Winter"] {
+            let path = root.0.join(title);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(
+                path.join("project.json"),
+                serde_json::json!({"title": title, "type": "scene"}).to_string(),
+            )
+            .unwrap();
+            saved.insert(path, Vec::new());
+        }
+        let outputs = vec![
+            OutputId::new("DP-1").unwrap(),
+            OutputId::new("DP-2").unwrap(),
+        ];
+        saved.insert(root.0.join("Winter"), outputs.clone());
+        let (projects, _) = discover_projects(None, saved);
+        assert_eq!(projects[0].title, "Winter");
+        assert_eq!(projects[0].outputs, outputs);
+        assert!(projects[1].outputs.is_empty());
     }
 
     #[test]
@@ -1314,7 +1397,7 @@ mod tests {
             .unwrap();
         }
         let discovery = SteamDiscovery::new(&home.0, home.0.join("wallpaperengine-gui")).unwrap();
-        let (projects, _) = discover_projects(Some(&discovery), std::iter::empty::<PathBuf>());
+        let (projects, _) = discover_projects(Some(&discovery), BTreeMap::new());
         assert_eq!(
             projects
                 .iter()
@@ -1450,7 +1533,10 @@ mod discovery_recovery_tests {
         )
         .unwrap();
         std::fs::write(broken.join("project.json"), b"{broken").unwrap();
-        let (projects, warnings) = discover_projects(None, [good, broken.clone()]);
+        let (projects, warnings) = discover_projects(
+            None,
+            BTreeMap::from([(good, vec![]), (broken.clone(), vec![])]),
+        );
         assert_eq!(projects.len(), 1);
         assert_eq!(projects[0].title, "Good");
         assert!(

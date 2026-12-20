@@ -157,6 +157,8 @@ struct Library {
     search_input: Option<Entity<InputState>>,
     selected: Option<Project>,
     outputs: Vec<OutputId>,
+    playlist_outputs: Vec<OutputId>,
+    playlist_watch: Option<Task<()>>,
     output: Option<OutputId>,
     playback_preferences: PlaybackPreferences,
     preview_scaling: Option<Scaling>,
@@ -198,6 +200,7 @@ impl Library {
         })
         .detach();
         self.search_input = Some(input);
+        self.watch_playlist(cx);
         self
     }
 
@@ -324,6 +327,7 @@ impl Library {
         let Catalog {
             mut projects,
             outputs,
+            playlist_outputs,
             warnings,
         } = match result {
             Ok(catalog) => catalog,
@@ -333,11 +337,12 @@ impl Library {
             }
         };
         self.catalog_warnings = warnings;
-        for project in self.projects.drain(..) {
+        for mut project in self.projects.drain(..) {
             if !projects
                 .iter()
                 .any(|candidate| candidate.path == project.path)
             {
+                project.outputs.clear();
                 projects.push(project);
             }
         }
@@ -349,6 +354,68 @@ impl Library {
             .filter(|id| outputs.contains(id))
             .or_else(|| outputs.first().cloned());
         self.outputs = outputs;
+        self.playlist_outputs = playlist_outputs;
+    }
+
+    fn show_playlist_items(&mut self, items: Vec<(OutputId, Project)>) {
+        for project in &mut self.projects {
+            project
+                .outputs
+                .retain(|output| !self.playlist_outputs.contains(output));
+        }
+        for (output, mut item) in items {
+            if let Some(project) = self.projects.iter_mut().find(|p| p.path == item.path) {
+                project.outputs.push(output);
+                project.outputs.sort();
+            } else {
+                item.outputs = vec![output];
+                self.projects.push(item);
+            }
+        }
+        controller::sort_projects(&mut self.projects);
+    }
+
+    fn watch_playlist(&mut self, cx: &mut Context<Self>) {
+        self.playlist_watch.take();
+        if self.playlist_outputs.is_empty() {
+            return;
+        }
+        let outputs = self.playlist_outputs.clone();
+        let executor = cx.background_executor().clone();
+        self.playlist_watch = Some(cx.spawn(async move |this, cx| {
+            let mut previous = std::collections::BTreeMap::new();
+            loop {
+                let watched = outputs.clone();
+                let paths = executor
+                    .spawn(async move { controller::playlist_paths(&watched).unwrap_or_default() })
+                    .await;
+                if paths != previous {
+                    previous = paths.clone();
+                    let items = executor
+                        .spawn(async move {
+                            paths
+                                .into_iter()
+                                .filter_map(|(output, path)| {
+                                    let project =
+                                        Project::open(std::path::Path::new(path.as_str())).ok()?;
+                                    Some((output, project))
+                                })
+                                .collect()
+                        })
+                        .await;
+                    if this
+                        .update(cx, |this, cx| {
+                            this.show_playlist_items(items);
+                            cx.notify();
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+                executor.timer(Duration::from_secs(1)).await;
+            }
+        }));
     }
 
     fn begin_catalog_refresh(&mut self) -> Arc<()> {
@@ -380,7 +447,11 @@ impl Library {
         cx.spawn(async move |this, cx| {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
+                let loaded = result.is_ok();
                 if this.finish_catalog_refresh(&request, result) {
+                    if loaded {
+                        this.watch_playlist(cx);
+                    }
                     cx.notify();
                 }
             });
@@ -639,8 +710,9 @@ impl Library {
             let result = work.await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
-                if let Err(error) = result {
-                    this.error = Some(error);
+                match result {
+                    Ok(()) => this.refresh(cx),
+                    Err(error) => this.error = Some(error),
                 }
                 cx.notify();
             });
@@ -927,6 +999,7 @@ impl Library {
             .child(
                 div()
                     .w_full()
+                    .relative()
                     .h(px(thumbnail_height))
                     .rounded(card_radius)
                     .overflow_hidden()
@@ -949,6 +1022,30 @@ impl Library {
                     } else {
                         image_placeholder("No thumbnail", colors.on_surface_variant)
                             .into_any_element()
+                    })
+                    .when(!project.outputs.is_empty(), |thumbnail| {
+                        let outputs = project
+                            .outputs
+                            .iter()
+                            .map(OutputId::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        thumbnail.child(
+                            div()
+                                .absolute()
+                                .top_2()
+                                .left_2()
+                                .max_w(px(width - 18.))
+                                .rounded_full()
+                                .px_2()
+                                .py_1()
+                                .bg(colors.primary_container)
+                                .text_color(colors.on_primary_container)
+                                .text_xs()
+                                .font_weight(FontWeight::MEDIUM)
+                                .truncate()
+                                .child(format!("Set on {outputs}")),
+                        )
                     }),
             )
             .child(
@@ -1510,8 +1607,54 @@ mod tests {
         Catalog {
             projects: Vec::new(),
             outputs: vec![OutputId::new(output).unwrap()],
+            playlist_outputs: Vec::new(),
             warnings: vec![warning.to_owned()],
         }
+    }
+
+    #[test]
+    fn playlist_moves_between_cards_without_removing_a_fixed_output() {
+        let fixed = OutputId::new("DP-1").unwrap();
+        let rotating = OutputId::new("DP-2").unwrap();
+        let mut first = search_project("Autumn", None);
+        first.outputs.push(fixed.clone());
+        let next = search_project("Winter", None);
+        let mut library = Library {
+            projects: vec![first.clone()],
+            playlist_outputs: vec![rotating.clone()],
+            ..Default::default()
+        };
+
+        library.show_playlist_items(vec![(rotating.clone(), first)]);
+        assert_eq!(library.projects.len(), 1);
+        assert_eq!(
+            library.projects[0].outputs,
+            [fixed.clone(), rotating.clone()]
+        );
+        library.show_playlist_items(vec![(rotating.clone(), next)]);
+        assert_eq!(library.projects[0].outputs, [fixed]);
+        assert_eq!(library.projects[1].outputs, [rotating]);
+        library.show_playlist_items(vec![]);
+        assert!(library.projects[1].outputs.is_empty());
+    }
+
+    #[test]
+    fn catalog_refresh_moves_the_output_to_the_new_wallpaper_and_preserves_selection() {
+        let mut library = Library::default();
+        let mut previous = search_project("Autumn", None);
+        previous.outputs.push(OutputId::new("DP-1").unwrap());
+        library.selected = Some(previous.clone());
+        library.projects.push(previous);
+        let mut catalog = refresh_catalog("DP-1", "");
+        let mut current = search_project("Winter", None);
+        current.outputs = catalog.outputs.clone();
+        catalog.projects.push(current);
+
+        library.load_catalog(Ok(catalog));
+
+        assert_eq!(library.projects[0].title, "Winter");
+        assert!(library.projects[1].outputs.is_empty());
+        assert_eq!(library.selected.unwrap().title, "Autumn");
     }
 
     #[test]
