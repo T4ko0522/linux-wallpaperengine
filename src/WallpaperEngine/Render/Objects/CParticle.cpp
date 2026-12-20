@@ -155,13 +155,11 @@ CParticle::CParticle (
 	    m_ropeUVSmoothing = renderer.uvSmoothing;
 
 	    if (renderer.name == "ropetrail") {
-		m_useTrailRenderer = true;
-		m_trailLength = renderer.length;
-		m_ropeSegments = std::max (2, static_cast<int> (renderer.segments));
+		m_trailLength = std::max (0.001f, renderer.length);
+		m_ropeSegments = static_cast<size_t> (std::clamp (renderer.segments, 2.0f, 32.0f));
 	    }
 	} else if (renderer.name == "spritetrail") {
 	    // spritetrail uses genericparticle with TRAILRENDERER combo
-	    m_useTrailRenderer = true;
 	    m_trailLength = renderer.length;
 	    m_trailMaxLength = renderer.maxLength;
 	    m_trailMinLength = renderer.minLength;
@@ -178,7 +176,9 @@ CParticle::CParticle (
     m_particles.resize (m_maxParticles);
 
     // Each sprite or rope sub-segment contributes one quad.
-    if (m_useRopeRenderer) {
+    if (m_ropeSegments) {
+	m_trails.resize (m_maxParticles);
+    } else if (m_useRopeRenderer) {
 	// Rope: connects N particles with (N-1) segments, each subdivided into sub-segments
 	const size_t subdivision = std::max (1, m_ropeSubdivision);
 	const size_t maxSubSegments = std::max (1u, m_maxParticles - 1) * subdivision;
@@ -579,6 +579,12 @@ void CParticle::update (float dt) {
 	}
     }
 
+    if (m_ropeSegments) {
+	for (uint32_t i = previouslyAlive; i < m_particleCount; ++i) {
+	    m_trails[i].assign (2, m_particles[i].position);
+	}
+    }
+
     // Age the particles before operators, but keep expiry separate until compaction.
     if (const auto& evaluator = getScene ().particleEvaluator (); evaluator && m_particleCount != 0) {
 	m_stepRows.resize (m_particleCount);
@@ -616,6 +622,9 @@ void CParticle::update (float dt) {
 	updateFollowingChildren ();
     }
 
+    if (m_ropeSegments) {
+	updateTrails (dt);
+    }
     updateAnimationFrames ();
 
     // Remove dead particles with order-preserving compaction.
@@ -627,6 +636,9 @@ void CParticle::update (float dt) {
 	if (m_particles[readIdx].isAlive ()) {
 	    if (writeIdx != readIdx) {
 		m_particles[writeIdx] = m_particles[readIdx];
+		if (m_ropeSegments) {
+		    m_trails[writeIdx].swap (m_trails[readIdx]);
+		}
 	    }
 	    writeIdx++;
 	} else {
@@ -712,10 +724,67 @@ void CParticle::setupEmitters () {
 	    continue;
 	}
 
-	if (func) {
-	    m_emitters.push_back (std::move (func));
+	if (emitter.delay > 0 || emitter.duration > 0 || (emitter.flags & 4)) {
+	    func = scheduleEmitter (emitter, std::move (func));
 	}
+	m_emitters.push_back (std::move (func));
     }
+}
+
+EmitterFunc CParticle::scheduleEmitter (const ParticleEmitter& emitter, EmitterFunc emit) {
+    // Both shapes use the same clock. Only active time contributes to the rate accumulator.
+    return [this, emitter, emit = std::move (emit), delay = emitter.delay, remaining = emitter.duration, burst = 0.0f,
+	    pause = 0.0f] (std::vector<ParticleInstance>& particles, uint32_t& count, float dt) mutable {
+	if (delay > 0) {
+	    const float wait = std::min (dt, delay);
+	    delay -= wait;
+	    dt -= wait;
+	    if (dt <= 0) {
+		return true;
+	    }
+	}
+	if (emitter.duration > 0) {
+	    dt = std::min (dt, remaining);
+	    remaining -= dt;
+	}
+	float active = dt;
+	if (emitter.flags & 4) {
+	    active = 0;
+	    while (dt > 0) {
+		const float before = dt;
+		const float wait = std::min (dt, pause);
+		pause -= wait;
+		dt -= wait;
+		if (dt <= 0) {
+		    break;
+		}
+		if (burst <= 0) {
+		    burst = Maths::randomFloat (
+			m_rng, std::min (emitter.minPeriodicDuration, emitter.maxPeriodicDuration),
+			emitter.maxPeriodicDuration
+		    );
+		}
+		const float tick = std::clamp (burst, 0.0f, dt);
+		active += tick;
+		dt -= tick;
+		burst -= tick;
+		if (burst <= 0) {
+		    pause = std::max (
+			0.0f,
+			Maths::randomFloat (
+			    m_rng, std::min (emitter.minPeriodicDelay, emitter.maxPeriodicDelay),
+			    emitter.maxPeriodicDelay
+			)
+		    );
+		}
+		if (before == dt) {
+		    break;
+		}
+	    }
+	}
+	const bool keep = active <= 0 || emit (particles, count, active);
+	return keep && (emitter.duration <= 0 || remaining > 0);
+    };
 }
 
 EmitterFunc CParticle::createBoxEmitter (const ParticleEmitter& emitter) {
@@ -736,55 +805,12 @@ EmitterFunc CParticle::createBoxEmitter (const ParticleEmitter& emitter) {
     flippedDirections.y = -flippedDirections.y;
 
     bool limitOnePerFrame = (emitter.flags & 2) != 0;
-    bool randomPeriodicEmission = (emitter.flags & 4) != 0;
-
     return
 	[this, emitter, transformedEmitterOrigin, controlPointIndex, rate, flippedDirections, limitOnePerFrame,
-	 randomPeriodicEmission, emissionTimer = 0.0, delayTimer = emitter.delay, durationTimer = 0.0f,
-	 periodicTimer = 0.0f, periodicDuration = 0.0f, periodicDelay = 0.0f, emitting = false,
+	 emissionTimer = 0.0,
 	 instantaneousEmitted = false] (std::vector<ParticleInstance>& particles, uint32_t& count, float dt) mutable {
 	    if (count >= particles.size ()) {
 		return true;
-	    }
-
-	    // Handle delay
-	    if (delayTimer > 0.0f) {
-		delayTimer -= dt;
-		return true;
-	    }
-
-	    // Handle duration
-	    if (emitter.duration > 0.0f) {
-		durationTimer += dt;
-		if (durationTimer >= emitter.duration) {
-		    return false;
-		}
-	    }
-
-	    // Handle random periodic emission
-	    if (randomPeriodicEmission) {
-		periodicTimer += dt;
-
-		if (!emitting) {
-		    if (periodicTimer >= periodicDelay) {
-			emitting = true;
-			periodicTimer = 0.0f;
-			periodicDuration = WallpaperEngine::Maths::randomFloat (
-			    m_rng, emitter.minPeriodicDuration, emitter.maxPeriodicDuration
-			);
-		    } else {
-			return true;
-		    }
-		} else {
-		    if (periodicTimer >= periodicDuration) {
-			emitting = false;
-			periodicTimer = 0.0f;
-			periodicDelay = WallpaperEngine::Maths::randomFloat (
-			    m_rng, emitter.minPeriodicDelay, emitter.maxPeriodicDelay
-			);
-			return true;
-		    }
-		}
 	    }
 
 	    const auto capacity = static_cast<uint32_t> (particles.size () - count);
@@ -2195,7 +2221,7 @@ OperatorFunc CParticle::createScalarOscillateOperator (
 	    const float scaleMin = scaleMinValue->getFloat ();
 	    const float scaleMax = scaleMaxValue->getFloat ();
 	    const glm::vec3 min { freqMin, scaleMin, phaseMinValue->getFloat () };
-	    const glm::vec3 max { freqMax, scaleMax, phaseMaxValue->getFloat () + glm::two_pi<float> () };
+	    const glm::vec3 max { freqMax, scaleMax, phaseMaxValue->getFloat () };
 	    const auto& evaluator = getScene ().particleEvaluator ();
 	    if (evaluator) {
 		m_oscillationRows.resize (count);
@@ -2252,7 +2278,7 @@ OperatorFunc CParticle::createOscillatePositionOperator (const OscillatePosition
 	const glm::vec3 max {
 	    freqMaxValue->getFloat (),
 	    scaleMaxValue->getFloat (),
-	    phaseMaxValue->getFloat () + glm::two_pi<float> (),
+	    phaseMaxValue->getFloat (),
 	};
 	const auto mask = maskValue->getVec3 ();
 	const auto speed = speedOverride->getFloat ();
@@ -2580,7 +2606,9 @@ void CParticle::updateParticleViewProjection () {
 }
 
 void CParticle::updateParticleRenderVars () {
-    m_renderVar0 = glm::vec4 (m_trailLength, m_trailMaxLength, m_trailMinLength, 0.0f);
+    m_renderVar0 = m_ropeSegments
+	? glm::vec4 (0.0f, 0.0f, m_trailFraction, static_cast<float> (m_ropeSegments + 1))
+	: glm::vec4 (m_trailLength, m_trailMaxLength, m_trailMinLength, 0.0f);
 
     if (m_spritesheetFrames > 0 && m_spritesheetCols > 0 && m_spritesheetRows > 0) {
 	float frameWidth = 1.0f / static_cast<float> (m_spritesheetCols);
@@ -2735,11 +2763,52 @@ void CParticle::renderSprites () {
 #endif
 }
 
-void CParticle::renderRope () {
-    if (m_particleCount < 2 || m_pass == nullptr) {
-	return;
+void CParticle::updateTrails (float dt) {
+    // The renderer shares one history clock. Keep the head separate so it moves between samples.
+    const float step = m_trailLength / static_cast<float> (m_ropeSegments);
+    const float elapsed = m_trailFraction + dt / step;
+    // Keep the fraction in (0, 1] so an exact boundary never produces a zero-length head.
+    const float crossed = std::max (0.0f, std::ceil (elapsed) - 1.0f);
+    m_trailFraction = elapsed - crossed;
+    // One extra sample brackets the moving tail between history ticks.
+    const size_t samples = std::min (m_ropeSegments + 1, static_cast<size_t> (crossed));
+    for (uint32_t i = 0; i < m_particleCount; ++i) {
+	auto& points = m_trails[i];
+	const auto& head = m_particles[i].position;
+	if (samples) {
+	    const auto previous = points.front ();
+	    points.resize (std::min (points.size () + samples, m_ropeSegments + 2));
+	    std::move_backward (points.begin () + 1, points.end () - samples, points.end ());
+	    for (size_t j = 0; j < samples; ++j) {
+		const float age = (m_trailFraction + static_cast<float> (j)) * step;
+		points[j + 1] = glm::mix (head, previous, age / dt);
+	    }
+	}
+	points.front () = head;
     }
+}
 
+void CParticle::buildTrails () {
+    for (uint32_t i = 0; i < m_particleCount; ++i) {
+	const auto& points = m_trails[i];
+	const auto& particle = m_particles[i];
+	const glm::vec4 color (particle.color, particle.alpha);
+	const auto segments = points.size () - 1;
+	for (size_t j = 0; j < segments; ++j) {
+	    // The shader interpolates both position and UV with a_TexCoordC4.y.
+	    const float end = j == m_ropeSegments ? 1.0f - m_trailFraction : 1.0f;
+	    if (end == 0.0f || points[j] == points[j + 1]) {
+		continue;
+	    }
+	    appendRopeQuad (
+		points[j ? j - 1 : 0], points[j], points[j + 1], points[std::min (j + 2, segments)], particle.size,
+		particle.size, color, color, static_cast<float> (segments), static_cast<float> (j), end
+	    );
+	}
+    }
+}
+
+void CParticle::buildRope () {
     // Array is already in spawn order (oldest at index 0) thanks to order-preserving
     // compaction in update(). All particles in [0, m_particleCount) are alive.
     const uint32_t aliveCount = m_particleCount;
@@ -2804,7 +2873,6 @@ void CParticle::renderRope () {
     // 1/(trailLength-1) of UV space per quad. Express trailLength and trailPosition
     // in sub-segment units so each sub-segment quad gets the correct UV slice.
     // UV scale divides the effective length, making UVs exceed [0,1] → texture repeats.
-    uint32_t vertexIndex = 0;
     const uint32_t totalSubSegments = totalPoints - 1;
     const float uvScale = (m_ropeUVScale > 0.0f) ? m_ropeUVScale : 1.0f;
     const float trailLength = static_cast<float> (totalSubSegments) / uvScale + 1.0f;
@@ -2852,60 +2920,90 @@ void CParticle::renderRope () {
 	}
 	trailPosition += scrollOffset;
 
-	auto addRopeVertex = [&] (float uvX, float uvY) {
-	    const uint32_t base = vertexIndex * ROPE_FLOATS_PER_VERTEX;
-
-	    // a_PositionVec4: startPos.xyz, sizeStart
-	    m_vertices[base + 0] = posStart.x;
-	    m_vertices[base + 1] = posStart.y;
-	    m_vertices[base + 2] = posStart.z;
-	    m_vertices[base + 3] = sizeStart;
-
-	    // a_TexCoordVec4: endPos.xyz, trailLength
-	    m_vertices[base + 4] = posEnd.x;
-	    m_vertices[base + 5] = posEnd.y;
-	    m_vertices[base + 6] = posEnd.z;
-	    m_vertices[base + 7] = trailLength;
-
-	    // a_TexCoordVec4C1: CP0.xyz (neighbor before start), trailPosition
-	    m_vertices[base + 8] = posPrev.x;
-	    m_vertices[base + 9] = posPrev.y;
-	    m_vertices[base + 10] = posPrev.z;
-	    m_vertices[base + 11] = trailPosition;
-
-	    // a_TexCoordVec4C2: CP1.xyz (neighbor after end), sizeEnd
-	    m_vertices[base + 12] = posAfter.x;
-	    m_vertices[base + 13] = posAfter.y;
-	    m_vertices[base + 14] = posAfter.z;
-	    m_vertices[base + 15] = sizeEnd;
-
-	    // a_TexCoordVec4C3: colorEnd.rgba
-	    m_vertices[base + 16] = colorEnd.r;
-	    m_vertices[base + 17] = colorEnd.g;
-	    m_vertices[base + 18] = colorEnd.b;
-	    m_vertices[base + 19] = colorEnd.a;
-
-	    // a_TexCoordC4: uvs.xy
-	    m_vertices[base + 20] = uvX;
-	    m_vertices[base + 21] = uvY;
-
-	    // a_Color: colorStart.rgba
-	    m_vertices[base + 22] = colorStart.r;
-	    m_vertices[base + 23] = colorStart.g;
-	    m_vertices[base + 24] = colorStart.b;
-	    m_vertices[base + 25] = colorStart.a;
-
-	    vertexIndex++;
-	};
-
-	// Quad: 4 vertices (left/right at start/end of segment)
-	addRopeVertex (0.0f, 0.0f); // left at start
-	addRopeVertex (1.0f, 0.0f); // right at start
-	addRopeVertex (1.0f, 1.0f); // right at end
-	addRopeVertex (0.0f, 1.0f); // left at end
+	appendRopeQuad (
+	    posPrev, posStart, posEnd, posAfter, sizeStart, sizeEnd, colorStart, colorEnd, trailLength, trailPosition
+	);
     }
+}
 
-    m_activeQuadCount = totalSubSegments;
+void CParticle::appendRopeQuad (
+    const glm::vec3& posPrev, const glm::vec3& posStart, const glm::vec3& posEnd, const glm::vec3& posAfter,
+    float sizeStart, float sizeEnd, const glm::vec4& colorStart, const glm::vec4& colorEnd, float trailLength,
+    float trailPosition, float end
+) {
+    size_t vertexIndex = m_activeQuadCount * verticesPerQuad;
+    const auto required = (vertexIndex + verticesPerQuad) * ROPE_FLOATS_PER_VERTEX;
+    if (m_vertices.size () < required) {
+	m_vertices.resize (required);
+    }
+    auto addRopeVertex = [&] (float uvX, float uvY) {
+	const size_t base = vertexIndex * ROPE_FLOATS_PER_VERTEX;
+
+	// a_PositionVec4: startPos.xyz, sizeStart
+	m_vertices[base + 0] = posStart.x;
+	m_vertices[base + 1] = posStart.y;
+	m_vertices[base + 2] = posStart.z;
+	m_vertices[base + 3] = sizeStart;
+
+	// a_TexCoordVec4: endPos.xyz, trailLength
+	m_vertices[base + 4] = posEnd.x;
+	m_vertices[base + 5] = posEnd.y;
+	m_vertices[base + 6] = posEnd.z;
+	m_vertices[base + 7] = trailLength;
+
+	// a_TexCoordVec4C1: CP0.xyz (neighbor before start), trailPosition
+	m_vertices[base + 8] = posPrev.x;
+	m_vertices[base + 9] = posPrev.y;
+	m_vertices[base + 10] = posPrev.z;
+	m_vertices[base + 11] = trailPosition;
+
+	// a_TexCoordVec4C2: CP1.xyz (neighbor after end), sizeEnd
+	m_vertices[base + 12] = posAfter.x;
+	m_vertices[base + 13] = posAfter.y;
+	m_vertices[base + 14] = posAfter.z;
+	m_vertices[base + 15] = sizeEnd;
+
+	// a_TexCoordVec4C3: colorEnd.rgba
+	m_vertices[base + 16] = colorEnd.r;
+	m_vertices[base + 17] = colorEnd.g;
+	m_vertices[base + 18] = colorEnd.b;
+	m_vertices[base + 19] = colorEnd.a;
+
+	// a_TexCoordC4: uvs.xy
+	m_vertices[base + 20] = uvX;
+	m_vertices[base + 21] = uvY;
+
+	// a_Color: colorStart.rgba
+	m_vertices[base + 22] = colorStart.r;
+	m_vertices[base + 23] = colorStart.g;
+	m_vertices[base + 24] = colorStart.b;
+	m_vertices[base + 25] = colorStart.a;
+
+	vertexIndex++;
+    };
+
+    // Quad: 4 vertices (left/right at start/end of segment)
+    addRopeVertex (0.0f, 0.0f); // left at start
+    addRopeVertex (1.0f, 0.0f); // right at start
+    addRopeVertex (1.0f, end); // right at end
+    addRopeVertex (0.0f, end); // left at end
+    ++m_activeQuadCount;
+}
+
+void CParticle::renderRope () {
+    if (!m_pass || (!m_ropeSegments && m_particleCount < 2)) {
+	return;
+    }
+    m_activeQuadCount = 0;
+    if (m_ropeSegments) {
+	buildTrails ();
+    } else {
+	buildRope ();
+    }
+    if (!m_activeQuadCount) {
+	return;
+    }
+    const auto vertexIndex = m_activeQuadCount * verticesPerQuad;
 
 #if !NDEBUG
     std::string str = "Rope particles ";

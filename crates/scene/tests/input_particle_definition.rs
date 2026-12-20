@@ -723,3 +723,43 @@ fn preserves_authored_vortex_audio_response_settings() {
         SettingValue::Int(5)
     );
 }
+
+#[test]
+fn oscillators_use_original_frequency_defaults() {
+    // Wallpaper Engine 2.8.42 supplies 1.0 when frequencymin is absent.
+    for name in ["oscillatealpha", "oscillatesize", "oscillateposition"] {
+        let definition = parse(json!({"operator":[{"name":name}]})).unwrap();
+        let operator = &definition_json(&definition)["operators"][0];
+        assert_eq!(operator["frequency_min"]["value"], 1.0, "{name}");
+        assert_eq!(operator["phase_max"]["value"], json!(std::f32::consts::TAU));
+        let explicit = parse(json!({"operator":[{"name":name,"frequencymin":0}]})).unwrap();
+        assert_eq!(
+            definition_json(&explicit)["operators"][0]["frequency_min"]["value"],
+            0
+        );
+    }
+}
+
+#[test]
+fn orthographic_particle_defaults_match_wallpaper_engine() {
+    let definition = parse(json!({
+        "initializer":[{"name":"sizerandom"},{"name":"velocityrandom"}],
+        "operator":[{"name":"turbulence"},{"name":"controlpointattract"}]
+    }))
+    .unwrap();
+    let actual = definition_json(&definition);
+    assert_eq!(actual["initializers"][0]["min"]["value"], 5.0);
+    assert_eq!(actual["initializers"][0]["max"]["value"], 50.0);
+    assert_eq!(
+        actual["initializers"][1]["min"]["value"],
+        json!([-32.0, -32.0, 0.0])
+    );
+    assert_eq!(
+        actual["initializers"][1]["max"]["value"],
+        json!([32.0, 32.0, 0.0])
+    );
+    assert_eq!(actual["operators"][0]["time_scale"]["value"], 20.0);
+    assert_eq!(actual["operators"][0]["scale"]["value"], json!(0.01f32));
+    assert_eq!(actual["operators"][1]["scale"]["value"], 512.0);
+    assert_eq!(actual["operators"][1]["threshold"]["value"], 512.0);
+}

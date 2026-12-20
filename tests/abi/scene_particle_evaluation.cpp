@@ -110,6 +110,34 @@ Pixel pixel (const lwe_scene_target& target, int x, int y) {
     return color;
 }
 
+void checkEmitterTiming (const Fixture& fixture, const lwe_scene_target& target) {
+    for (const auto* name : { "sphererandom", "boxrandom" }) {
+	auto authored = fixture.scene;
+	auto& definition = authored["objects"][0]["particle"];
+	definition["maxcount"] = 10;
+	definition["emitter"][0].update (
+	    { { "name", name },
+	      { "instantaneous", 0 },
+	      { "rate", 16 },
+	      { "flags", 4 },
+	      { "delay", 2 * step },
+	      { "duration", 6 * step },
+	      { "minperiodicduration", 2 * step },
+	      { "maxperiodicduration", 2 * step },
+	      { "minperiodicdelay", 2 * step },
+	      { "maxperiodicdelay", 2 * step } }
+	);
+	fixture.write (authored);
+	Scene scene (fixture);
+	std::array<float, 16> bands {};
+	const auto empty = scene.draw (target, bands);
+	// Two ticks of delay, then two bursts separated by two idle ticks.
+	for (auto count : { 0, 0, 1, 2, 2, 2, 3, 4, 4, 4, 4 }) {
+	    assert (scene.draw (target, bands) == empty + 2 * count);
+	}
+    }
+}
+
 void checkAudioEmission (const Fixture& fixture, const lwe_scene_target& target) {
     for (const auto* name : { "boxrandom", "sphererandom" }) {
 	auto authored = fixture.scene;
@@ -188,6 +216,81 @@ void main() {
     assert (scene.draw (target, bands) == empty);
     assert (pixel (target, 40, 48) == background);
     assert (pixel (target, 101, 48) == background);
+}
+
+void checkIndependentRopeTrails (const Fixture& fixture, const lwe_scene_target& target) {
+    auto authored = fixture.scene;
+    auto& particle = authored["objects"][0]["particle"];
+    particle["renderer"] = json::array ({ { { "name", "ropetrail" }, { "length", 0.5 }, { "segments", 4 } } });
+    particle["initializer"] = json::array (
+	{
+	    { { "name", "velocityrandom" }, { "min", "128 0 0" }, { "max", "128 0 0" } },
+	}
+    );
+    particle["operator"] = json::array ({ { { "name", "movement" }, { "drag", 0 } } });
+    particle["emitter"][0]["origin"] = "-64 0 0";
+    auto second = particle["emitter"][0];
+    second["origin"] = "16 0 0";
+    particle["emitter"].push_back (second);
+    fixture.write (authored);
+
+    // Project each segment between its actual endpoints, with a fixed width for pixel checks.
+    const auto shaders = fixture.directory / "shaders";
+    fs::copy_file (
+	shaders / "particle.frag", shaders / "genericropeparticle.frag", fs::copy_options::overwrite_existing
+    );
+    std::ofstream (shaders / "genericropeparticle.vert") << R"(
+attribute vec4 a_PositionVec4;
+attribute vec4 a_TexCoordVec4;
+attribute vec4 a_TexCoordVec4C1;
+attribute vec2 a_TexCoordC4;
+uniform vec4 g_RenderVar0;
+uniform mat4 g_ModelViewProjectionMatrix;
+void main() {
+    vec3 p = mix(a_PositionVec4.xyz, a_TexCoordVec4.xyz, a_TexCoordC4.y);
+    float n = a_TexCoordVec4.w;
+    float segment = a_TexCoordVec4C1.w;
+    float phase = g_RenderVar0.z;
+    float lengthUV = n - 1.0 + (n < g_RenderVar0.w ? phase : 0.0);
+    float v = (segment == 0.0 ? a_TexCoordC4.y * phase : segment - 1.0 + phase + a_TexCoordC4.y) / lengthUV;
+    p.y += (a_TexCoordC4.x - 0.5) * 6.0;
+    if (!(v >= 0.0 && v <= 1.0)) p.y += 200.0;
+    gl_Position = g_ModelViewProjectionMatrix * vec4(p, 1.0);
+}
+)";
+    std::array<float, 16> bands {};
+    Scene scene (fixture);
+    const auto empty = scene.draw (target, bands);
+    assert (scene.draw (target, bands) == empty + 4);
+    assert (pixel (target, 20, 48) == white);
+    assert (pixel (target, 60, 48) == background);
+    assert (pixel (target, 100, 48) == white);
+    scene.draw (target, bands);
+    // After three 1/16 s steps each trail spans one full 1/8 s interval and half the next.
+    assert (scene.draw (target, bands) == empty + 8);
+    assert (pixel (target, 36, 48) == white);
+    assert (pixel (target, 60, 48) == background);
+
+    particle["emitter"].erase (1);
+    fixture.write (authored);
+    Scene single (fixture);
+    assert (single.draw (target, bands) == empty);
+    assert (single.draw (target, bands) == empty + 2);
+    assert (pixel (target, 20, 48) == white);
+    // At 9/16 s the head is at x=88 and the half-second tail ends at x=24, between samples.
+    for (int i = 0; i < 8; ++i) {
+	single.draw (target, bands);
+    }
+    // The final filtered blit mixes adjacent texels. Locate each edge at half coverage.
+    constexpr int midpoint = (background[0] + white[0]) / 2;
+    assert (pixel (target, 22, 48) == background);
+    assert (pixel (target, 23, 48)[0] < midpoint);
+    assert (pixel (target, 24, 48)[0] > midpoint);
+    assert (pixel (target, 25, 48) == white);
+    assert (pixel (target, 86, 48) == white);
+    assert (pixel (target, 87, 48)[0] > midpoint);
+    assert (pixel (target, 88, 48)[0] < midpoint);
+    assert (pixel (target, 89, 48) == background);
 }
 
 void checkAudioVortex (const Fixture& fixture, const lwe_scene_target& target) {
@@ -378,7 +481,7 @@ void checkExternalParticleEvaluation (const Fixture& fixture, const lwe_scene_ta
 		for (int axis = 0; axis < 3; ++axis) {
 		    assert (rows[0].frequency[axis] == 4 + axis);
 		    assert (rows[0].amplitude[axis] == 0.25f + axis * 0.125f);
-		    assert (rows[0].phase[axis] == 0.5f + axis);
+		    assert (rows[0].phase[axis] == 0.5f - 0.5f * axis);
 		    rows[0].value[axis] = 0;
 		}
 		++state.positionOscillationCalls;
@@ -405,17 +508,17 @@ void checkExternalParticleEvaluation (const Fixture& fixture, const lwe_scene_ta
 		    }
 		    if (input->min[0] == 4) {
 			assert (input->max[0] == 6 && input->min[1] == 0.25f && input->max[1] == 0.75f);
-			assert (input->min[2] == -1 && input->max[2] > 6.5f && input->max[2] < 7);
+			assert (input->min[2] == -1 && input->max[2] == 0.5f);
 			const auto axis = state.positionOscillatorInitializerCalls++;
 			assert (axis < 3);
 			(*value)[0] = 4 + axis;
 			(*value)[1] = 0.25f + axis * 0.125f;
-			(*value)[2] = 0.5f + axis;
+			(*value)[2] = 0.5f - 0.5f * axis;
 			return LWE_OK;
 		    }
 		    assert (input->min[0] == 2 && input->max[0] == 2);
 		    assert (input->min[1] == 0.5f && input->max[1] == 1.5f);
-		    assert (input->max[2] > 6.0f);
+		    assert (input->min[2] == 0.0f && input->max[2] > 6.28f && input->max[2] < 6.29f);
 		    ++state.oscillatorInitializerCalls;
 		    (*value)[0] = 2;
 		    (*value)[1] = 1;
@@ -1094,8 +1197,10 @@ int main (int argc, char** argv) {
     assert (glCheckFramebufferStatus (GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
 
     const Fixture fixture (argv[1]);
+    checkEmitterTiming (fixture, target);
     checkAudioEmission (fixture, target);
     checkSpriteAndRopeQuadCounts (fixture, target);
+    checkIndependentRopeTrails (fixture, target);
     checkMouseTrails (fixture, target);
     checkAudioVortex (fixture, target);
     checkExternalParticleEvaluation (fixture, target);

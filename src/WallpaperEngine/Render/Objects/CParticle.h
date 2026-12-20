@@ -137,6 +137,7 @@ protected:
     void setupOperators ();
 
     // Emitter creators
+    EmitterFunc scheduleEmitter (const ParticleEmitter& emitter, EmitterFunc emit);
     EmitterFunc createBoxEmitter (const ParticleEmitter& emitter);
     EmitterFunc createSphereEmitter (const ParticleEmitter& emitter);
 
@@ -180,6 +181,14 @@ protected:
     // Rendering
     void renderSprites ();
     void renderRope ();
+    void buildRope ();
+    void updateTrails (float dt);
+    void buildTrails ();
+    void appendRopeQuad (
+	const glm::vec3& posPrev, const glm::vec3& posStart, const glm::vec3& posEnd, const glm::vec3& posAfter,
+	float sizeStart, float sizeEnd, const glm::vec4& colorStart, const glm::vec4& colorEnd, float trailLength,
+	float trailPosition, float end = 1.0f
+    );
     void drawQuads ();
     void setupPass ();
     void setupGeometryCallbacks ();
@@ -286,14 +295,16 @@ private:
     float m_refractAmount { 0.05f }; // Default from shader annotation
 
     // Renderer configuration
-    bool m_useTrailRenderer { false };
     float m_trailLength { 0.05f };
     float m_trailMaxLength { 10.0f };
     float m_trailMinLength { 0.0f };
     // Rope renderer (rope + ropetrail both use genericropeparticle shader)
     bool m_useRopeRenderer { false };
     int m_ropeSubdivision { 4 }; // Catmull-Rom subdivisions between points (smoothing)
-    int m_ropeSegments { 4 }; // ropetrail: historical position snapshots per particle
+    size_t m_ropeSegments { 0 };
+    float m_trailFraction { 0.0f };
+    // Only ropetrail has history. Each slot holds the live head followed by the newest samples first.
+    std::vector<std::vector<glm::vec3>> m_trails;
     float m_ropeUVScale { 1.0f };
     bool m_ropeUVScrolling { false };
     bool m_ropeUVSmoothing { true }; // rope only

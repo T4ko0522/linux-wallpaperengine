@@ -179,8 +179,8 @@ pub(super) fn parse_initializer(
             max: data.color("max", Vec4::ONE)?,
         },
         "sizerandom" => ParticleInitializer::SizeRandom {
-            min: data.setting("min", SettingValue::Float(0.0))?,
-            max: data.setting("max", SettingValue::Float(20.0))?,
+            min: data.setting("min", SettingValue::Float(5.0))?,
+            max: data.setting("max", SettingValue::Float(50.0))?,
             exponent: data.setting("exponent", SettingValue::Float(1.0))?,
         },
         "alpharandom" => ParticleInitializer::AlphaRandom {
@@ -192,8 +192,8 @@ pub(super) fn parse_initializer(
             max: data.setting("max", SettingValue::Float(1.0))?,
         },
         "velocityrandom" => ParticleInitializer::VelocityRandom {
-            min: data.setting("min", SettingValue::Vec3(Vec3::splat(-32.0)))?,
-            max: data.setting("max", SettingValue::Vec3(Vec3::splat(32.0)))?,
+            min: data.setting("min", SettingValue::Vec3(Vec3::new(-32.0, -32.0, 0.0)))?,
+            max: data.setting("max", SettingValue::Vec3(Vec3::new(32.0, 32.0, 0.0)))?,
         },
         "rotationrandom" => ParticleInitializer::RotationRandom {
             min: data.setting("min", SettingValue::Vec3(Vec3::ZERO))?,
@@ -268,10 +268,10 @@ pub(super) fn parse_operator(
             end_value: data.setting("endvalue", SettingValue::Vec3(Vec3::ONE))?,
         },
         "turbulence" => ParticleOperator::Turbulence(Box::new(ParticleTurbulence {
-            scale: data.setting("scale", SettingValue::Float(0.005))?,
+            scale: data.setting("scale", SettingValue::Float(0.01))?,
             speed_min: data.setting("speedmin", SettingValue::Float(500.0))?,
             speed_max: data.setting("speedmax", SettingValue::Float(1000.0))?,
-            time_scale: data.setting("timescale", SettingValue::Float(0.01))?,
+            time_scale: data.setting("timescale", SettingValue::Float(20.0))?,
             mask: data.setting("mask", SettingValue::Vec3(Vec3::new(1.0, 1.0, 0.0)))?,
             phase_min: data.setting("phasemin", SettingValue::Float(0.0))?,
             phase_max: data.setting("phasemax", SettingValue::Float(0.0))?,
@@ -312,11 +312,11 @@ pub(super) fn parse_operator(
         "controlpointattract" => ParticleOperator::ControlPointAttract {
             control_point: data.integer("controlpoint", 0)?,
             origin: data.setting("origin", SettingValue::Vec3(Vec3::ZERO))?,
-            scale: data.setting("scale", SettingValue::Float(100.0))?,
-            threshold: data.setting("threshold", SettingValue::Float(1000.0))?,
+            scale: data.setting("scale", SettingValue::Float(512.0))?,
+            threshold: data.setting("threshold", SettingValue::Float(512.0))?,
         },
         "oscillatealpha" => ParticleOperator::OscillateAlpha {
-            frequency_min: data.setting("frequencymin", SettingValue::Float(0.0))?,
+            frequency_min: data.setting("frequencymin", SettingValue::Float(1.0))?,
             frequency_max: data.setting("frequencymax", SettingValue::Float(10.0))?,
             scale_min: data.setting("scalemin", SettingValue::Float(0.0))?,
             scale_max: data.setting("scalemax", SettingValue::Float(1.0))?,
@@ -324,7 +324,7 @@ pub(super) fn parse_operator(
             phase_max: data.setting("phasemax", SettingValue::Float(TAU))?,
         },
         "oscillatesize" => ParticleOperator::OscillateSize {
-            frequency_min: data.setting("frequencymin", SettingValue::Float(0.0))?,
+            frequency_min: data.setting("frequencymin", SettingValue::Float(1.0))?,
             frequency_max: data.setting("frequencymax", SettingValue::Float(10.0))?,
             scale_min: data.setting("scalemin", SettingValue::Float(0.8))?,
             scale_max: data.setting("scalemax", SettingValue::Float(1.2))?,
@@ -332,7 +332,7 @@ pub(super) fn parse_operator(
             phase_max: data.setting("phasemax", SettingValue::Float(TAU))?,
         },
         "oscillateposition" => ParticleOperator::OscillatePosition {
-            frequency_min: data.setting("frequencymin", SettingValue::Float(0.0))?,
+            frequency_min: data.setting("frequencymin", SettingValue::Float(1.0))?,
             frequency_max: data.setting("frequencymax", SettingValue::Float(5.0))?,
             scale_min: data.setting("scalemin", SettingValue::Float(0.0))?,
             scale_max: data.setting("scalemax", SettingValue::Float(10.0))?,
