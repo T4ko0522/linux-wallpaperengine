@@ -78,6 +78,15 @@ fn timer_resolves_each_item_without_replacing_the_saved_playlist() {
     assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
     let saved = f.store.read().unwrap();
     assert_eq!(saved.assignments[&output()].wallpaper, requested);
+    assert_eq!(
+        f.snapshot().outputs[0]
+            .displayed
+            .as_ref()
+            .unwrap()
+            .wallpaper
+            .source,
+        concrete.source
+    );
     clock.advance(999);
     for _ in 0..10 {
         f.server.tick().unwrap();
@@ -99,12 +108,32 @@ fn timer_resolves_each_item_without_replacing_the_saved_playlist() {
         }
     );
     assert_eq!(f.store.read().unwrap(), saved);
+    assert_eq!(
+        f.snapshot().outputs[0]
+            .displayed
+            .as_ref()
+            .unwrap()
+            .wallpaper
+            .source,
+        WallpaperSource::Path {
+            path: FilePath::new(items[0].to_str().unwrap()).unwrap()
+        }
+    );
     f.finish(second);
     f.until(|n| {
         n.commands
             .iter()
             .any(|c| matches!(c, BackendCommand::Stop { session } if *session == first))
     });
+    assert_eq!(
+        f.snapshot().outputs[0]
+            .displayed
+            .as_ref()
+            .unwrap()
+            .wallpaper
+            .source,
+        concrete.source
+    );
     f.event(BackendEvent::Released { session: first });
     for _ in 0..10 {
         f.server.tick().unwrap();
@@ -180,6 +209,17 @@ fn failed_item_preserves_saved_selection_and_old_session_then_advances_to_the_fo
             .any(|c| matches!(c, BackendCommand::Stop { session } if *session == first))
     );
     assert_eq!(f.store.read().unwrap(), saved);
+    assert_eq!(
+        f.snapshot().outputs[0]
+            .displayed
+            .as_ref()
+            .unwrap()
+            .wallpaper
+            .source,
+        WallpaperSource::Path {
+            path: FilePath::new(items[0].to_str().unwrap()).unwrap()
+        }
+    );
     clock.advance(1000);
     let (_, next) = prepared_project(&mut f);
     assert_eq!(

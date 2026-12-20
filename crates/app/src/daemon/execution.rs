@@ -982,10 +982,15 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         {
             return Ok(());
         }
-        let displayed = displayed_lease.map(|lease| &lease.assignment);
+        let displayed = displayed_lease.map(|lease| {
+            let mut assignment = lease.assignment.clone();
+            assignment.wallpaper.source = lease.source.clone();
+            assignment.wallpaper.workshop_id = lease.workshop_id.clone();
+            assignment
+        });
         let saved = self.saved_assignment();
         if saved.as_ref().is_some_and(|a| !assignment_fits(a))
-            || displayed.is_some_and(|a| !assignment_fits(a))
+            || displayed.as_ref().is_some_and(|a| !assignment_fits(a))
         {
             return Err(ErrorCode::CapacityExceeded);
         }
@@ -996,7 +1001,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 output_id: output.clone(),
                 connected: is_connected(output),
                 saved: self.saved_assignment_for(&self.visible, output),
-                displayed: displayed.filter(|_| is_connected(output)).cloned(),
+                displayed: displayed.as_ref().filter(|_| is_connected(output)).cloned(),
                 saved_intent: if self.visible.intents.get(output)
                     == Some(&settings::PlaybackIntent::Stopped)
                 {
