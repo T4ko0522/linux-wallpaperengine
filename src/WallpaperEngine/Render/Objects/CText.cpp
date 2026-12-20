@@ -6,7 +6,6 @@
 #include "WallpaperEngine/Render/Planning/TextPlan.h"
 
 #include <algorithm>
-#include <limits>
 #include <new>
 #include <optional>
 #include <unordered_map>
@@ -61,10 +60,13 @@ struct CText::Glyphs {
 
     explicit Glyphs (FT_Face face) : face (face) { }
 
-    void setPixelSize (unsigned int size) {
+    void setPointSize (unsigned int size) {
 	cache.clear ();
 	retainedBytes = 0;
-	cacheEnabled = FT_Set_Pixel_Sizes (face, 0, size) == 0;
+	cacheEnabled = FT_Set_Char_Size (face, 0, size, 300, 300) == 0;
+	if (!cacheEnabled) {
+	    throw std::runtime_error ("could not set Text point size");
+	}
     }
 
     [[nodiscard]] std::optional<Bitmap> load (uint32_t codepoint, bool retain) {
@@ -125,7 +127,6 @@ CText::CText (Wallpapers::CScene& scene, const Text& text) :
     CObject (scene, text), ScriptableObject (scene, text), m_text (text) {
     this->registerProperty ("color", *text.color);
     this->registerProperty ("alpha", *text.alpha);
-    this->registerProperty ("pointSize", *text.pointSize);
     // The dedicated layer script updates the string before scene evaluation.
     this->registerProperty ("text", *text.text, false);
     this->registerProperty ("pointSize", *text.pointSize);
@@ -170,9 +171,9 @@ void CText::setup () {
 	return;
     }
 
-    m_lastPixelSize = pixelSize ();
+    m_lastPointSize = pointSize26Dot6 ();
     m_glyphs = std::make_unique<Glyphs> (m_font->face ());
-    m_glyphs->setPixelSize (m_lastPixelSize);
+    m_glyphs->setPointSize (m_lastPointSize);
 
     if (programs) {
 	m_program = programs->take ("object/" + std::to_string (getId ()) + "/text");
@@ -210,11 +211,10 @@ void CText::setup () {
     }
 }
 
-unsigned int CText::pixelSize () const {
-    const double size = m_text.pointSize->value->getFloat ();
-    return static_cast<unsigned int> (
-	std::min (std::max (1.0, size), static_cast<double> (std::numeric_limits<unsigned int>::max ()))
-    );
+unsigned int CText::pointSize26Dot6 () const {
+    // Wallpaper Engine passes a 26.6 point size to FreeType, independently of output DPI.
+    const float size = m_text.pointSize->value->getFloat ();
+    return static_cast<unsigned int> (std::min (256.0f, std::max (1.0f, size)) * 64.0f);
 }
 
 void CText::initScriptLayer () {
@@ -235,48 +235,93 @@ void CText::initScriptLayer () {
 
 void CText::rebuildTextureFrom (const std::string& text, bool retainGlyphs) {
     const auto previousSize = std::exchange (m_textureSize, glm::ivec2 { 0, 0 });
-    // Measure the line, then place its glyphs into a single grayscale mask.
     const auto codepoints = Planning::textCodepoints (text);
+    const auto& metrics = m_font->face ()->size->metrics;
+    const int lineHeight = std::max (1, static_cast<int> (metrics.height >> 6));
+    const int ascender = static_cast<int> (metrics.ascender >> 6);
+    const int descender = static_cast<int> (metrics.descender >> 6);
+    GLint limit = 0;
+    glGetIntegerv (GL_MAX_TEXTURE_SIZE, &limit);
 
-    int penX = 0;
-    int maxAscent = 0;
-    int maxDescent = 0;
-
-    for (auto codepoint : codepoints) {
-	if (const auto glyph = m_glyphs->load (codepoint, retainGlyphs)) {
-	    penX += glyph->advance;
-	    maxAscent = std::max (maxAscent, glyph->top);
-	    maxDescent = std::max (maxDescent, static_cast<int> (glyph->rows) - glyph->top);
+    struct Line {
+	size_t begin;
+	size_t end;
+	int left = 0;
+	int right = 0;
+    };
+    std::vector<Line> lines;
+    int width = 1;
+    int top = 0;
+    int bottom = 0;
+    int baseline = 0;
+    for (size_t i = 0;;) {
+	Line line { i, i };
+	int pen = 0;
+	for (; i < codepoints.size () && codepoints[i] != '\n' && codepoints[i] != '\r'; ++i) {
+	    if (const auto glyph = m_glyphs->load (codepoints[i], retainGlyphs)) {
+		line.left = std::min (line.left, pen + glyph->left);
+		line.right = std::max (line.right, pen + glyph->left + static_cast<int> (glyph->width));
+		top = std::min (top, baseline - glyph->top);
+		bottom = std::max (bottom, baseline - glyph->top + static_cast<int> (glyph->rows));
+		pen += glyph->advance;
+		if (pen > limit || pen < -limit) {
+		    throw std::runtime_error ("Text exceeds maximum texture width");
+		}
+	    }
+	}
+	line.end = i;
+	line.right = std::max (line.right, pen);
+	width = std::max (width, line.right - line.left);
+	lines.push_back (line);
+	if (i == codepoints.size ()) {
+	    break;
+	}
+	if (codepoints[i++] == '\r' && i < codepoints.size () && codepoints[i] == '\n') {
+	    ++i;
+	}
+	baseline += lineHeight;
+	if (baseline > limit) {
+	    throw std::runtime_error ("Text exceeds maximum texture height");
 	}
     }
 
-    const int width = std::max (1, penX);
-    const int height = std::max (1, maxAscent + maxDescent);
+    const int height = std::max (1, bottom - top);
+    if (width > limit || height > limit) {
+	throw std::runtime_error ("Text exceeds maximum texture size");
+    }
+    // Anchor the line box so scripted text stays fixed as its ink bounds change.
+    const float horizontal = m_text.alignment == "left" ? 0.0f : m_text.alignment == "right" ? 1.0f : 0.5f;
+    const float firstBaseline = m_text.verticalalign == "top" ? ascender
+	: m_text.verticalalign == "bottom"                    ? descender - baseline
+							      : 0.5f * (ascender + descender - baseline);
+    m_maskOffset = { (0.5f - horizontal) * width, firstBaseline + top };
+
     std::vector<uint8_t> pixels (static_cast<size_t> (width) * height, 0);
-
-    penX = 0;
-    for (auto codepoint : codepoints) {
-	const auto glyph = m_glyphs->load (codepoint, retainGlyphs);
-	if (!glyph) {
-	    continue;
-	}
-
-	const auto& bmp = *glyph;
-	const int originX = penX + bmp.left;
-	const int originY = maxAscent - bmp.top;
-
-	for (unsigned int row = 0; row < bmp.rows; ++row) {
-	    for (unsigned int col = 0; col < bmp.width; ++col) {
-		const int dstX = originX + static_cast<int> (col);
-		const int dstY = originY + static_cast<int> (row);
-		if (dstX < 0 || dstX >= width || dstY < 0 || dstY >= height) {
-		    continue;
-		}
-		pixels[static_cast<size_t> (dstY) * width + dstX] = bmp.buffer[row * bmp.pitch + col];
+    baseline = 0;
+    for (const auto& line : lines) {
+	int pen = static_cast<int> (horizontal * (width - (line.right - line.left))) - line.left;
+	for (size_t i = line.begin; i < line.end; ++i) {
+	    const auto glyph = m_glyphs->load (codepoints[i], retainGlyphs);
+	    if (!glyph) {
+		continue;
 	    }
+	    const auto& bmp = *glyph;
+	    const int originX = pen + bmp.left;
+	    const int originY = baseline - top - bmp.top;
+	    for (unsigned int row = 0; row < bmp.rows; ++row) {
+		for (unsigned int col = 0; col < bmp.width; ++col) {
+		    const int dstX = originX + static_cast<int> (col);
+		    const int dstY = originY + static_cast<int> (row);
+		    if (dstX < 0 || dstX >= width || dstY < 0 || dstY >= height) {
+			continue;
+		    }
+		    auto& pixel = pixels[static_cast<size_t> (dstY) * width + dstX];
+		    pixel = std::max (pixel, bmp.buffer[static_cast<ptrdiff_t> (row) * bmp.pitch + col]);
+		}
+	    }
+	    pen += bmp.advance;
 	}
-
-	penX += bmp.advance;
+	baseline += lineHeight;
     }
 
     const bool firstUpload = (m_texture == 0);
@@ -387,11 +432,11 @@ void CText::render () {
     }
 
     const auto transform = this->resolveTransform (m_text);
-    const auto size = pixelSize ();
-    const bool sizeChanged = size != m_lastPixelSize;
+    const auto size = pointSize26Dot6 ();
+    const bool sizeChanged = size != m_lastPointSize;
     if (sizeChanged) {
-	m_glyphs->setPixelSize (size);
-	m_lastPixelSize = size;
+	m_glyphs->setPointSize (size);
+	m_lastPointSize = size;
     }
     if (sizeChanged || m_textureSize.x == 0 || renderedText != m_lastRenderedText) {
 	rebuildTextureFrom (renderedText, true);
@@ -410,7 +455,8 @@ void CText::render () {
 	transform.origin, transform.scale, transform.angle, { camera.getWidth (), camera.getHeight () }
     );
     const glm::mat4 viewProjection = camera.getProjection () * camera.getLookAt ();
-    const glm::mat4 mvp = glm::translate (viewProjection, this->parallaxOffset ()) * model;
+    const glm::mat4 mvp = glm::translate (viewProjection, this->parallaxOffset ())
+	* glm::translate (model, glm::vec3 (m_maskOffset, 0.0f));
 
     glEnable (GL_BLEND);
     glBlendFunc (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA);

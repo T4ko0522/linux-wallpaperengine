@@ -15,6 +15,7 @@ pub(super) struct GlyphBitmap {
     pub(super) width: i32,
     pub(super) height: i32,
     pub(super) pixels: Vec<u8>,
+    pub(super) offset: [f32; 2],
     _storage: Reservation,
 }
 
@@ -23,7 +24,7 @@ const MAX_TEXT_BYTES: usize = 64 << 10;
 const MAX_NATIVE_BYTES: usize = 32 << 20;
 const MAX_BITMAP_BYTES: usize = 16 << 20;
 const MAX_DIMENSION: i64 = 16_384;
-const MAX_POINTSIZE: f32 = 4096.0;
+const MAX_POINTSIZE: f32 = 256.0;
 
 #[repr(C)]
 #[derive(Default)]
@@ -47,6 +48,7 @@ unsafe extern "C" {
         allocation_limit: usize,
         result: *mut *mut c_void,
     ) -> i32;
+    fn lwe_text_ft_metrics(face: *mut c_void, ascender: *mut i64, descender: *mut i64);
     fn lwe_text_ft_load(face: *mut c_void, codepoint: u32, glyph: *mut NativeGlyph) -> i32;
     fn lwe_text_ft_close(face: *mut c_void);
     fn lwe_text_fc_match(
@@ -66,7 +68,7 @@ struct Face<'a> {
 }
 
 impl<'a> Face<'a> {
-    fn new(font: &'a [u8], index: i32, pixels: u32, cpu: &Budget) -> Result<Self> {
+    fn new(font: &'a [u8], index: i32, points_26_6: u32, cpu: &Budget) -> Result<Self> {
         // FreeType uses a capped allocator. Reserve its full capacity while the
         // library and face are alive, including the separately allocated state.
         let state_bytes = unsafe { lwe_text_ft_state_bytes() };
@@ -77,7 +79,7 @@ impl<'a> Face<'a> {
                 font.as_ptr(),
                 font.len(),
                 i64::from(index),
-                pixels,
+                points_26_6,
                 MAX_NATIVE_BYTES,
                 &mut native,
             )
@@ -137,24 +139,37 @@ fn rasterize_face(
     if font.is_empty() || font.len() > MAX_FONT_BYTES || text.len() > MAX_TEXT_BYTES {
         return Err("Text font or string exceeds the rasterization limits".into());
     }
-    if !pointsize.is_finite() || pointsize > MAX_POINTSIZE {
+    if !pointsize.is_finite() {
         return Err("unsupported Text point size".into());
     }
-    let pixels = pointsize.max(1.0) as u32;
-    let mut face = Face::new(font, index, pixels, cpu)?;
+    if text.contains(['\n', '\r']) {
+        return Err("multiline Text requires the native layout renderer".into());
+    }
+    let points_26_6 = (pointsize.clamp(1.0, MAX_POINTSIZE) * 64.0) as u32;
+    let mut face = Face::new(font, index, points_26_6, cpu)?;
     let text = if text.is_empty() { " " } else { text };
     let mut pen = 0_i64;
+    let mut min_x = 0_i64;
+    let mut max_x = 0_i64;
     let mut ascent = 0_i64;
     let mut descent = 0_i64;
     for codepoint in text.chars() {
         let Some(glyph) = face.load(codepoint)? else {
             continue;
         };
+        min_x = min_x.min(pen + i64::from(glyph.left));
+        max_x = max_x.max(pen + i64::from(glyph.left) + i64::from(glyph.width));
         pen = advance_pen(pen, glyph.advance)?;
+        max_x = max_x.max(pen);
         ascent = ascent.max(i64::from(glyph.top));
         descent = descent.max(i64::from(glyph.height) - i64::from(glyph.top));
     }
-    let width = pen.max(1);
+    let width = (max_x - min_x).max(1);
+    if width > MAX_DIMENSION {
+        return Err("Text bitmap exceeds the dimension limit".into());
+    }
+    let (mut font_ascent, mut font_descent) = (0, 0);
+    unsafe { lwe_text_ft_metrics(face.native.as_ptr(), &mut font_ascent, &mut font_descent) };
     let height = ascent
         .checked_add(descent)
         .ok_or("Text height overflow")?
@@ -175,7 +190,7 @@ fn rasterize_face(
         let Some(glyph) = face.load(codepoint)? else {
             continue;
         };
-        let origin_x = pen + i64::from(glyph.left);
+        let origin_x = pen + i64::from(glyph.left) - min_x;
         let origin_y = ascent - i64::from(glyph.top);
         for row in 0..glyph.height {
             let y = origin_y + i64::from(row);
@@ -191,7 +206,8 @@ fn rasterize_face(
             for (column, value) in source.iter().enumerate() {
                 let x = origin_x + column as i64;
                 if x >= 0 && x < width {
-                    bitmap[(y * width + x) as usize] = *value;
+                    let pixel = &mut bitmap[(y * width + x) as usize];
+                    *pixel = (*pixel).max(*value);
                 }
             }
         }
@@ -201,6 +217,10 @@ fn rasterize_face(
         width: i32::try_from(width)?,
         height: i32::try_from(height)?,
         pixels: bitmap,
+        offset: [
+            -(width as f32) * 0.5,
+            (font_ascent + font_descent) as f32 * 0.5 - ascent as f32,
+        ],
         _storage: storage,
     })
 }
@@ -287,29 +307,49 @@ mod tests {
     #[test]
     fn embedded_font_renders_the_authored_f_and_utf8_glyph() {
         let cpu = Budget::default();
-        for text in ["F", "脚"] {
-            let glyph = rasterize(FONT, text, 16.0, &cpu).unwrap();
-            assert_eq!((glyph.width, glyph.height), (16, 16));
-            for y in 0..16 {
-                let stroke = match y {
-                    0..4 => 16,
-                    8..12 => 12,
-                    _ => 4,
-                };
-                for x in 0..16 {
-                    assert_eq!(glyph.pixels[y * 16 + x], if x < stroke { 255 } else { 0 });
-                }
-            }
-            assert_eq!(cpu.used(), 256);
-        }
+        let reference = rasterize(FONT, "F", 12.0, &cpu).unwrap();
+        assert_eq!((reference.width, reference.height), (50, 50));
+        let unicode = rasterize(FONT, "脚", 12.0, &cpu).unwrap();
+        assert_eq!(unicode.pixels, reference.pixels);
+        assert_eq!(cpu.used(), 5000);
+        drop(reference);
+        drop(unicode);
         assert_eq!(cpu.used(), 0);
+    }
+
+    #[test]
+    fn points_use_300_dpi_and_center_on_font_metrics() {
+        let cpu = Budget::default();
+        let glyph = rasterize(FONT, "F", 12.0, &cpu).unwrap();
+        assert_eq!((glyph.width, glyph.height), (50, 50));
+        assert_eq!(glyph.offset, [-25.0, -25.0]);
+        let fractional = rasterize(FONT, "F", 3.84375, &cpu).unwrap();
+        assert_eq!((fractional.width, fractional.height), (17, 17));
+        assert_eq!(fractional.offset, [-8.5, -8.5]);
+    }
+
+    #[test]
+    fn point_size_clamps_and_multiline_requires_layout() {
+        let cpu = Budget::default();
+        for (requested, expected) in [(0.0, 1.0), (300.0, 256.0)] {
+            let actual = rasterize(FONT, "F", requested, &cpu).unwrap();
+            let reference = rasterize(FONT, "F", expected, &cpu).unwrap();
+            assert_eq!(
+                (actual.width, actual.height),
+                (reference.width, reference.height)
+            );
+            assert_eq!(actual.pixels, reference.pixels);
+        }
+        for content in ["F\nF", "F\rF"] {
+            assert!(rasterize(FONT, content, 12.0, &cpu).is_err());
+        }
     }
 
     #[test]
     fn blank_text_has_a_zero_coverage_bitmap() {
         let cpu = Budget::default();
         for text in ["", " "] {
-            let glyph = rasterize(FONT, text, 16.0, &cpu).unwrap();
+            let glyph = rasterize(FONT, text, 3.84375, &cpu).unwrap();
             assert_eq!((glyph.width, glyph.height), (16, 1));
             assert_eq!(glyph.pixels, vec![0; 16]);
         }
@@ -319,31 +359,26 @@ mod tests {
     #[test]
     fn rasterization_releases_budget_on_failure_and_after_the_bitmap_drops() {
         let native_bytes = MAX_NATIVE_BYTES + unsafe { lwe_text_ft_state_bytes() };
-        let cpu = Budget::new(native_bytes + 255).unwrap();
-        assert!(rasterize(FONT, "F", 16.0, &cpu).is_err());
+        let cpu = Budget::new(native_bytes + 2499).unwrap();
+        assert!(rasterize(FONT, "F", 12.0, &cpu).is_err());
         assert_eq!(cpu.used(), 0);
-        cpu.set_limit(native_bytes + 256).unwrap();
-        let glyph = rasterize(FONT, "F", 16.0, &cpu).unwrap();
-        assert_eq!(cpu.used(), 256);
+        cpu.set_limit(native_bytes + 2500).unwrap();
+        let glyph = rasterize(FONT, "F", 12.0, &cpu).unwrap();
+        assert_eq!(cpu.used(), 2500);
         drop(glyph);
         assert_eq!(cpu.used(), 0);
 
         assert!(rasterize(&FONT[..32], "F", 16.0, &cpu).is_err());
         assert_eq!(cpu.used(), 0);
         let oversized = "F".repeat(1025);
-        assert!(rasterize(FONT, &oversized, 16.0, &cpu).is_err());
+        assert!(rasterize(FONT, &oversized, 12.0, &cpu).is_err());
         assert_eq!(cpu.used(), 0);
     }
 
     #[test]
     fn unsupported_sizes_and_input_limits_are_rejected_before_rasterization() {
         let cpu = Budget::default();
-        for size in [
-            f32::NAN,
-            f32::INFINITY,
-            f32::NEG_INFINITY,
-            MAX_POINTSIZE + 1.0,
-        ] {
+        for size in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert!(rasterize(FONT, "F", size, &cpu).is_err());
         }
         assert!(rasterize(&[], "F", 16.0, &cpu).is_err());
@@ -358,12 +393,21 @@ mod tests {
         if std::env::var_os("LWE_TEST_FONTCONFIG_CHILD").is_some() {
             let cpu = Budget::default();
             for text in ["F", "脚"] {
-                let glyph = rasterize_system("Rewrite Fixture", text, 16.0, &cpu).unwrap();
-                assert_eq!((glyph.width, glyph.height), (8, 16));
-                assert_eq!(glyph.pixels.iter().filter(|pixel| **pixel != 0).count(), 96);
-                assert_eq!(cpu.used(), 128);
+                let glyph = rasterize_system("Rewrite Fixture", text, 12.0, &cpu).unwrap();
+                assert_eq!((glyph.width, glyph.height), (50, 50));
+                assert!(glyph.pixels.iter().any(|pixel| *pixel == 255));
+                assert_eq!(
+                    glyph.pixels,
+                    rasterize(FONT, text, 12.0, &Budget::default())
+                        .unwrap()
+                        .pixels
+                );
+                assert_eq!(cpu.used(), 2500);
             }
             assert_eq!(cpu.used(), 0);
+            let space = rasterize_system("Rewrite Fixture", " ", 12.0, &cpu).unwrap();
+            assert_eq!((space.width, space.height), (25, 1));
+            drop(space);
             let unavailable = Budget::new(1).unwrap();
             assert!(rasterize_system("Rewrite Fixture", "F", 16.0, &unavailable).is_err());
             assert_eq!(unavailable.used(), 0);

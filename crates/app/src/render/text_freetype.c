@@ -91,7 +91,7 @@ void lwe_text_ft_close(void *opaque) {
 }
 
 int lwe_text_ft_open(const unsigned char *font, size_t length, int64_t face_index,
-                     uint32_t pixels, size_t allocation_limit, void **result) {
+                     uint32_t character_size, size_t allocation_limit, void **result) {
     *result = NULL;
     if (font == NULL || length == 0 || length > LONG_MAX || face_index < 0 || face_index > LONG_MAX)
         return -1;
@@ -107,13 +107,19 @@ int lwe_text_ft_open(const unsigned char *font, size_t length, int64_t face_inde
     FT_Set_Default_Properties(state->library);
     if (FT_New_Memory_Face(state->library, font, (FT_Long)length, (FT_Long)face_index, &state->face) != 0)
         goto failed;
-    if (FT_Set_Pixel_Sizes(state->face, 0, pixels) != 0) goto failed;
+    if (FT_Set_Char_Size(state->face, 0, character_size, 300, 300) != 0) goto failed;
     if (state->exhausted) goto failed;
     *result = state;
     return 0;
 failed:
     lwe_text_ft_close(state);
     return -1;
+}
+
+void lwe_text_ft_metrics(void *opaque, int64_t *ascender, int64_t *descender) {
+    struct text_face *state = opaque;
+    *ascender = state->face->size->metrics.ascender >> 6;
+    *descender = state->face->size->metrics.descender >> 6;
 }
 
 struct text_glyph {

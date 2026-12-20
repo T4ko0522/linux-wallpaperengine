@@ -46,21 +46,21 @@
     "parented-text": {
       "properties": {},
       "expected_pixels": [
-        {"position": [110, 27], "rgb": [255, 255, 255], "tolerance": 1},
-        {"position": [121, 37], "rgb": [255, 255, 255], "tolerance": 1},
-        {"position": [128, 51], "rgb": [255, 255, 255], "tolerance": 1},
-        {"position": [121, 27], "rgb": [51, 102, 204], "tolerance": 1},
-        {"position": [128, 38], "rgb": [51, 102, 204], "tolerance": 1},
-        {"position": [105, 51], "rgb": [51, 102, 204], "tolerance": 1},
-        {"position": [132, 51], "rgb": [51, 102, 204], "tolerance": 1},
-        {"position": [110, 22], "rgb": [51, 102, 204], "tolerance": 1},
-        {"position": [110, 57], "rgb": [51, 102, 204], "tolerance": 1},
-        {"position": [43, 34], "rgb": [255, 255, 255], "tolerance": 1},
-        {"position": [25, 58], "rgb": [255, 255, 255], "tolerance": 1},
-        {"position": [36, 48], "rgb": [255, 255, 255], "tolerance": 1},
-        {"position": [43, 58], "rgb": [51, 102, 204], "tolerance": 1},
-        {"position": [25, 26], "rgb": [51, 102, 204], "tolerance": 1},
-        {"position": [25, 64], "rgb": [51, 102, 204], "tolerance": 1}
+        {"position": [98, 27], "rgb": [255, 255, 255], "tolerance": 1},
+        {"position": [109, 37], "rgb": [255, 255, 255], "tolerance": 1},
+        {"position": [116, 51], "rgb": [255, 255, 255], "tolerance": 1},
+        {"position": [109, 27], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [116, 38], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [93, 51], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [121, 51], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [98, 22], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [98, 58], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [43, 18], "rgb": [255, 255, 255], "tolerance": 1},
+        {"position": [25, 42], "rgb": [255, 255, 255], "tolerance": 1},
+        {"position": [36, 32], "rgb": [255, 255, 255], "tolerance": 1},
+        {"position": [43, 42], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [25, 10], "rgb": [51, 102, 204], "tolerance": 1},
+        {"position": [25, 48], "rgb": [51, 102, 204], "tolerance": 1}
       ]
     },
     "web": {

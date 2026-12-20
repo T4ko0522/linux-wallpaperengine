@@ -658,29 +658,84 @@ void checkImageAndFrames (const fs::path& project, const fs::path& assets, const
     checkBackground (gl, 6);
 }
 
+void checkTextPointSize (const fs::path& project, const GlContext& gl) {
+    const TemporaryProject temporary (project);
+    const auto path = temporary.path / "scene.json";
+    auto authored = nlohmann::json::parse (std::ifstream (path));
+    auto layer = authored["objects"][1];
+    layer.erase ("parent");
+    layer["origin"] = "80 48 0";
+    layer["pointsize"] = 12;
+    // The fixture's F fills one em. At 300 dpi, 12 points span 50 scene pixels.
+    auto draw = [&] {
+	authored["objects"] = nlohmann::json::array ({ layer });
+	std::ofstream (path) << authored;
+	const Scene scene (temporary.path, temporary.path);
+	scene.update (0);
+	expectStatus (lwe_scene_render (scene.handle, &gl.target));
+    };
+    draw ();
+    require (
+	gl.pixel (56, 24)[0] == 255 && gl.pixel (103, 24)[0] == 255 && gl.pixel (56, 71)[0] == 255,
+	"12 pt glyph must cover 50 px centered on the origin"
+    );
+    require (gl.pixel (53, 24) == background && gl.pixel (56, 74) == background, "glyph exceeds 50 px");
+    const auto twelvePoints = gl.readTarget ();
+    layer["pointsize"] = 12.01;
+    draw ();
+    require (gl.readTarget () == twelvePoints, "point size must truncate to 26.6 precision");
+    for (auto [size, bound] : { std::pair { 0, 1 }, std::pair { 300, 256 } }) {
+	layer["pointsize"] = size;
+	layer["scale"] = size == 300 ? "0.05 0.05 1" : "1 1 1";
+	draw ();
+	const auto clamped = gl.readTarget ();
+	layer["pointsize"] = bound;
+	draw ();
+	require (gl.readTarget () == clamped, "point size outside 1..256 was not clamped");
+    }
+    layer["pointsize"] = 12;
+    layer["horizontalalign"] = "right";
+    layer["verticalalign"] = "top";
+    layer["scale"] = "0.5 0.5 1";
+    draw ();
+    require (
+	gl.pixel (56, 49)[0] == 255 && gl.pixel (78, 49)[0] == 255 && gl.pixel (82, 49) == background,
+	"right alignment must precede layer scaling"
+    );
+    layer["horizontalalign"] = "left";
+    layer["verticalalign"] = "bottom";
+    layer["text"] = "F\nF";
+    draw ();
+    require (
+	gl.pixel (81, 24)[0] == 255 && gl.pixel (103, 24)[0] == 255 && gl.pixel (81, 46)[0] == 255
+	    && gl.pixel (81, 50) == background,
+	"bottom alignment must include the second line"
+    );
+}
+
 void checkText (const fs::path& project, const GlContext& gl) {
     {
 	const Scene native (project, project);
 	native.update (0);
 	expectStatus (lwe_scene_render (native.handle, &gl.target));
 	// Scale the child offset (10,2) to (20,3), then rotate it to (-3,20).
-	// The resulting (107,56) anchor is top-center before rotation. The
-	// fixture's 16px F has 4px strokes and a 12px middle bar.
+	// The resulting (107,56) anchor is centered before rotation. The
+	// fixture's F has 4px strokes and a 12px middle bar.
 	struct Sample {
 	    int x;
 	    int y;
 	    Pixel color;
 	};
 	for (const auto& [x, y, color] : std::array<Sample, 9> { {
-	    { 110, 27, { 255, 255, 255, 255 } },
-	    { 121, 37, { 255, 255, 255, 255 } },
-	    { 128, 51, { 255, 255, 255, 255 } },
-	    { 121, 27, background },
-	    { 128, 38, background },
-	    { 105, 51, background },
-	    { 132, 51, background },
-	    { 110, 22, background },
-	    { 110, 57, background },
+	    { 98, 27, { 255, 255, 255, 255 } },
+	    { 109, 37, { 255, 255, 255, 255 } },
+	    { 116, 51, { 255, 255, 255, 255 } },
+	    { 109, 27, background },
+	    { 116, 38, background },
+	    { 93, 51, background },
+	    { 121, 51, background },
+	    { 98, 22, background },
+	    { 98, 58, background },
 	} }) {
 	    const auto actual = gl.pixel (x, y);
 	    require (
@@ -736,13 +791,13 @@ void checkText (const fs::path& project, const GlContext& gl) {
 	    minY = std::min (minY, y);
 	    maxX = std::max (maxX, x);
 	    maxY = std::max (maxY, y);
-	    // At 16 ppem, the centered glyph occupies [42,58) x [48,64).
+	    // The 17px mask centered at (50,48) starts at half-pixel coordinates.
 	    // Allow one neighboring texel per edge for the filtered scene blit.
-	    const bool inGlyph = x >= 42 && x < 58 && y >= 48 && y < 64;
+	    const bool inGlyph = x >= 42 && x < 58 && y >= 40 && y < 56;
 	    if (inGlyph && pixel[0] == 255 && pixel[1] == 255 && pixel[2] == 255) {
 		++solidGlyphPixels;
 	    }
-	    if (x >= 41 && x < 59 && y >= 47 && y < 65) {
+	    if (x >= 40 && x < 60 && y >= 38 && y < 58) {
 		++glyphPixels;
 	    } else {
 		++strayPixels;
@@ -824,13 +879,14 @@ void checkScriptPropertyNotifications (const fs::path& project, const fs::path& 
     }
 }
 
-void checkTextChangesAndPixelSize (const fs::path& project, const GlContext& gl) {
+void checkTextChangesAndPointSize (const fs::path& project, const GlContext& gl) {
     const TemporaryProject animated (project);
     const TemporaryProject expected (project);
     const auto path = animated.path / "scene.json";
     const auto authored = nlohmann::json::parse (std::ifstream (path));
-    const std::array<std::pair<const char*, int>, 7> frames { {
-	{ "F", 16 }, { "FF", 16 }, { "F F", 16 }, { "FéF", 16 }, { "", 16 }, { "FF", 24 }, { "F", 16 },
+    const std::array<std::pair<const char*, float>, 7> frames { {
+	{ "F", 3.84375f }, { "FF", 3.84375f }, { "F F", 3.84375f }, { "FéF", 3.84375f },
+	{ "", 3.84375f }, { "FF", 5.765625f }, { "F", 3.5f },
     } };
     auto texts = nlohmann::json::array ();
     auto sizes = nlohmann::json::array ();
@@ -842,7 +898,7 @@ void checkTextChangesAndPixelSize (const fs::path& project, const GlContext& gl)
     auto& layer = animatedScene["objects"][1];
     layer["text"] = { { "value", "F" }, { "script", "export function update() { return " + texts.dump ()
 	+ "[Math.floor(engine.time)]; }" } };
-    layer["pointsize"] = { { "value", 16 }, { "script", "export function update() { return " + sizes.dump ()
+    layer["pointsize"] = { { "value", frames.front ().second }, { "script", "export function update() { return " + sizes.dump ()
 	+ "[Math.floor(engine.runtime)]; }" } };
     std::ofstream (path) << animatedScene;
 
@@ -1892,15 +1948,26 @@ int main (int argc, char** argv) {
 	require (
 	    argc == 2
 		|| (argc == 3
-		    && (test == "texture-animation" || test == "timeline-sound" || test == "property-batch"
+		    && (test == "text" || test == "texture-animation" || test == "timeline-sound" || test == "property-batch"
 			|| test == "album-art" || test == "clipless-puppet" || test == "scene-pointer")),
 	    "usage: scene-evaluation-live REPOSITORY_ROOT "
-	    "[texture-animation|timeline-sound|property-batch|album-art|clipless-puppet|scene-pointer]"
+	    "[text|texture-animation|timeline-sound|property-batch|album-art|clipless-puppet|scene-pointer]"
 	);
 	const fs::path root = argv[1];
 	const auto assets = root / "tests/rewrite/fixtures";
 	const auto projects = root / "tests/abi/fixtures/evaluation";
 	const GlContext gl;
+	if (test.empty () || test == "text") {
+	    checkTextPointSize (assets / "parented-text", gl);
+	    checkText (assets / "parented-text", gl);
+	    checkTextChangesAndPointSize (assets / "parented-text", gl);
+	    checkTextScriptWritesBeforeEvaluation (
+		projects / "scripted-text", assets / "authored-size", assets / "parented-text", gl
+	    );
+	    if (test == "text") {
+		return EXIT_SUCCESS;
+	    }
+	}
 	if (test == "scene-pointer") {
 	    checkSceneScriptPointer (assets / "authored-size", gl);
 	    return EXIT_SUCCESS;
@@ -1931,9 +1998,6 @@ int main (int argc, char** argv) {
 	checkSceneScriptPointer (assets / "authored-size", gl);
 	checkEffectThumbnail (assets / "authored-size", projects.parent_path () / "media/cover.ppm", gl);
 	checkImageAndFrames (projects / "scripted-image", assets / "authored-size", gl);
-	checkText (assets / "parented-text", gl);
-	checkTextChangesAndPixelSize (assets / "parented-text", gl);
-	checkTextScriptWritesBeforeEvaluation (projects / "scripted-text", assets / "authored-size", assets / "parented-text", gl);
 	checkScriptPropertyNotifications (projects / "property-script", assets / "authored-size", gl);
 	checkScriptAudioBuffers (projects / "property-script", assets / "authored-size", gl);
 	checkShaderAudioUniforms (assets / "authored-size", gl);

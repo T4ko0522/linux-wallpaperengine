@@ -630,7 +630,7 @@ impl PreparedRustScene {
                         transform,
                         size: [0.0; 2],
                         glyph: None,
-                        geometry: LayerGeometry::Text,
+                        geometry: LayerGeometry::Text { offset: [0.0; 2] },
                         style: LayerStyle {
                             rgba: [1.0; 4],
                             brightness: 1.0,
@@ -676,6 +676,9 @@ impl PreparedRustScene {
                     }
                     artifacts.push(Arc::clone(text_program.as_ref().unwrap()));
                     let size = [bitmap.width as f32, bitmap.height as f32];
+                    let geometry = LayerGeometry::Text {
+                        offset: bitmap.offset,
+                    };
                     let glyph = glyphs.len();
                     glyphs.push(bitmap);
                     let mut inputs = [None; image_passes::TEXTURE_UNITS];
@@ -693,7 +696,7 @@ impl PreparedRustScene {
                         transform,
                         size,
                         glyph: Some(glyph),
-                        geometry: LayerGeometry::Text,
+                        geometry,
                         style: LayerStyle {
                             rgba: color,
                             brightness: 1.0,
@@ -938,6 +941,9 @@ fn prepare_text(
     ) else {
         return Ok(None);
     };
+    if content.contains(['\n', '\r']) {
+        return Ok(None);
+    }
     let system_family = match text.font.as_str() {
         "" | "systemfont_" => Some("sans-serif"),
         "systemfont_comicsans" => Some("Comic Sans MS"),

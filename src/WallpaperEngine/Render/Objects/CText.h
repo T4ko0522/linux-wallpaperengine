@@ -40,12 +40,12 @@ private:
     void setupQuad ();
 
     // setup() helpers (kept small to keep the setup flow linear).
-    unsigned int pixelSize () const;
+    unsigned int pointSize26Dot6 () const;
     void initScriptLayer ();
 
     const Text& m_text;
     std::string m_lastRenderedText;
-    unsigned int m_lastPixelSize = 0;
+    unsigned int m_lastPointSize = 0;
     Scripting::ScriptLayerHandle m_layerHandle = Scripting::kInvalidLayerHandle;
 
     std::unique_ptr<Planning::TextFont> m_font;
@@ -64,6 +64,7 @@ private:
     std::array<GLfloat, 4> m_colorDefault {};
     GLint m_samplerDefault = 0;
 
+    glm::vec2 m_maskOffset { 0.0f };
     glm::ivec2 m_textureSize = { 0, 0 };
 
     bool m_valid = false;

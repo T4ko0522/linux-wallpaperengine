@@ -22,7 +22,7 @@
       "name": "Offset F glyph",
       "text": "F",
       "font": "materials/fonts/fixture.ttf",
-      "pointsize": 16,
+      "pointsize": 3.84375,
       "parent": 1,
       "origin": "10 2 0"
     },
@@ -31,7 +31,7 @@
       "name": "Scaled upright F glyph",
       "text": "F",
       "font": "materials/fonts/fixture.ttf",
-      "pointsize": 16,
+      "pointsize": 3.84375,
       "origin": "34 66 0",
       "scale": "1.5 2 1"
     }

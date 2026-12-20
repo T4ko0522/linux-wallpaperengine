@@ -5410,7 +5410,7 @@ mod tests {
             serde_json::from_slice(&fs::read(assets.join("scene.json")).unwrap()).unwrap();
         scene["objects"] = json!([{
             "id": 1, "name": "F glyph", "text": "F",
-            "font": "materials/fonts/fixture.ttf", "pointsize": 16, "origin": "80 48 0"
+            "font": "materials/fonts/fixture.ttf", "pointsize": 3.84375, "origin": "80 48 0"
         }]);
         fs::write(project.join("scene.json"), scene.to_string()).unwrap();
 
@@ -5422,7 +5422,7 @@ mod tests {
             let expected = fs::read(reference.join(format!("{driver}-cpp.rgba"))).unwrap();
             assert!(rgba == expected, "Text RGBA8 differs from C++");
         }
-        assert_eq!(&rgba[(53 * 160 + 75) * 4..][..4], [255; 4]);
+        assert_eq!(&rgba[(45 * 160 + 73) * 4..][..4], [255; 4]);
         assert_eq!(&rgba[(57 * 160 + 100) * 4..][..4], [51, 102, 204, 255]);
     }
 
@@ -5451,7 +5451,7 @@ mod tests {
             serde_json::from_slice(&fs::read(base.join("scene.json")).unwrap()).unwrap();
         scene["objects"].as_array_mut().unwrap().push(json!({
             "id": 2, "name": "F over Image", "text": "F", "font": font,
-            "pointsize": 16, "origin": "80 48 0", "alpha": 0.5, "color": "0.2 1 0.4 1"
+            "pointsize": 3.84375, "origin": "80 48 0", "alpha": 0.5, "color": "0.2 1 0.4 1"
         }));
         fs::write(project.join("scene.json"), scene.to_string()).unwrap();
         let mixed_rgba = capture_rust_scene(project, &base);
@@ -5474,8 +5474,8 @@ mod tests {
         let pixel = |rgba: &[u8], x: usize, y: usize| -> [u8; 4] {
             rgba[(y * 160 + x) * 4..][..4].try_into().unwrap()
         };
-        assert_eq!(pixel(&parented_rgba, 110, 27), [255; 4]);
-        let [r, g, b, a] = pixel(&mixed_rgba, 75, 53);
+        assert_eq!(pixel(&parented_rgba, 98, 27), [255; 4]);
+        let [r, g, b, a] = pixel(&mixed_rgba, 73, 45);
         assert_eq!([r, b, a], [138, 67, 255]);
         assert!((167..=168).contains(&g));
         assert_eq!(pixel(&mixed_rgba, 100, 57), [224, 80, 32, 255]);
@@ -5498,8 +5498,8 @@ mod tests {
                 middle == mixed_rgba,
                 "animated Text alpha at 500 ms must be 0.5"
             );
-            assert!(pixel(&start, 75, 53)[1] < pixel(&middle, 75, 53)[1]);
-            assert!(pixel(&middle, 75, 53)[1] < pixel(&end, 75, 53)[1]);
+            assert!(pixel(&start, 73, 45)[1] < pixel(&middle, 73, 45)[1]);
+            assert!(pixel(&middle, 73, 45)[1] < pixel(&end, 73, 45)[1]);
             if let (Some(reference), Some(driver)) = (&reference, &driver) {
                 for (alpha, rgba) in [
                     ("quarter", &start),

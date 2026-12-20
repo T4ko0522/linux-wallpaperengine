@@ -337,7 +337,7 @@ def make_font_comparison_scene(project, *, comparison_text, comparison_font):
     scene = json.loads((project / "scene.json").read_text())
     glyph = {
         "id": 1, "name": "Embedded glyph", "text": "F", "origin": "45 48 0",
-        "pointsize": 16, "font": "materials/fonts/fixture.ttf",
+        "pointsize": 3.84375, "font": "materials/fonts/fixture.ttf",
     }
     scene["objects"] = [
         glyph,
@@ -869,7 +869,7 @@ class SceneShaderTimelineTest(unittest.TestCase):
                     raise AssertionError(f"Expected {expected}, got {actual}. {error}") from error
 
             if fractional_text_scale:
-                offsets = [(x, y) for y in range(-2, 20) for x in range(-12, 13)]
+                offsets = [(x, y) for y in range(-11, 11) for x in range(-12, 13)]
                 points = [(center + x, 48 + y) for center in (45, 115) for x, y in offsets]
                 sizes = ()
 
@@ -891,7 +891,7 @@ class SceneShaderTimelineTest(unittest.TestCase):
                 except AssertionError as error:
                     error.add_note(f"Glyph bounds (unscaled, half-scale): {sizes}")
                     raise
-                actual = pixels(((112, 52), (109, 49), (112, 60)))
+                actual = pixels(((112, 50), (109, 49), (112, 54)))
                 self.assertGreaterEqual(actual[0][0], 128, f"Expected visible ink in the shorter stem: {actual}")
                 self.assertEqual(actual[1:], (BACKGROUND, BACKGROUND))
                 daemon.terminate()

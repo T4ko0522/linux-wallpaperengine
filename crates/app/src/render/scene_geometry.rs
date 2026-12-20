@@ -5,7 +5,7 @@ use wallpaperengine_scene::evaluation::ResolvedObjectSnapshot;
 #[derive(Clone, Copy)]
 pub(super) enum LayerGeometry {
     Image { alignment: [f32; 2] },
-    Text,
+    Text { offset: [f32; 2] },
 }
 
 pub(super) fn image_alignment(authored: &str) -> [f32; 2] {
@@ -79,16 +79,22 @@ pub(super) fn layer_geometry(
         let model = Mat4::from_translation(Vec3::new(x - w * 0.5, h * 0.5 - y, z))
             * Mat4::from_rotation_z(-transform.angle)
             * Mat4::from_scale(Vec3::new(sx, sy, sz));
-        let left = -width * 0.5;
-        let right = width * 0.5;
+        let LayerGeometry::Text {
+            offset: [left, top],
+        } = geometry
+        else {
+            unreachable!()
+        };
+        let right = left + width;
+        let bottom = top + height;
         return (
             [
-                [left, 0.0, 0.0, 0.0, 0.0],
-                [right, 0.0, 0.0, 1.0, 0.0],
-                [right, height, 0.0, 1.0, 1.0],
-                [left, 0.0, 0.0, 0.0, 0.0],
-                [right, height, 0.0, 1.0, 1.0],
-                [left, height, 0.0, 0.0, 1.0],
+                [left, top, 0.0, 0.0, 0.0],
+                [right, top, 0.0, 1.0, 0.0],
+                [right, bottom, 0.0, 1.0, 1.0],
+                [left, top, 0.0, 0.0, 0.0],
+                [right, bottom, 0.0, 1.0, 1.0],
+                [left, bottom, 0.0, 0.0, 1.0],
             ],
             (projection * model).to_cols_array(),
         );
