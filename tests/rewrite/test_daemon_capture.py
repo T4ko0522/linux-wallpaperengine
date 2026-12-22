@@ -1,6 +1,5 @@
 import json
 import os
-from pathlib import Path
 import shutil
 import socket
 import struct
@@ -8,7 +7,8 @@ import subprocess
 import tempfile
 import time
 import unittest
-
+from itertools import pairwise
+from pathlib import Path
 
 BINARY = os.getenv("WALLPAPERENGINE_CAPTURE_TEST_BINARY")
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -59,7 +59,7 @@ class DaemonCaptureTest(unittest.TestCase):
 
     def cli(self, *args, succeed=True):
         result = subprocess.run([self.binary, *args], env=self.env, cwd=self.root,
-                                capture_output=True, text=True, timeout=25)
+                                capture_output=True, text=True, timeout=25, check=False)
         if succeed:
             self.assertEqual(result.returncode, 0, result.stderr + self.log_path.read_text(errors="replace"))
             return json.loads(result.stdout)
@@ -353,7 +353,7 @@ export function update(value) {
         self.assertEqual(len(raw), 90 * 160)
         row = raw[80 * 90:81 * 90]
         # The center crop spans about 101.25 source pixels, or 50 stripe edges.
-        edges = sum(abs(a - b) > 96 for a, b in zip(row, row[1:]))
+        edges = sum(abs(a - b) > 96 for a, b in pairwise(row))
         self.assertGreaterEqual(edges, 40, f"{edges} high-contrast edges in {list(row)}")
 
     @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_MEDIA"), "enable patched mpv and CEF")
