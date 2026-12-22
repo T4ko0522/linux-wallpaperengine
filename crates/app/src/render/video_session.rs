@@ -3,6 +3,7 @@ use super::{
     compositor::{Target, TextureView},
 };
 use std::time::Instant;
+use wallpaperengine_media::State;
 use wallpaperengine_platform::{
     Result,
     wayland::{BufferSize, RenderContext},
@@ -213,6 +214,11 @@ impl VideoSlot {
         playback: Playback,
     ) -> Result<bool> {
         let requested = self.video.update(proof)?;
+        // A recreated slot can already be visible. Keep the initial paused,
+        // zero-gain mix until prepare_frame completes its first image.
+        if self.video.state() == State::Loading {
+            return Ok(requested);
+        }
         let audio = playback.audio();
         if self.audio != Some(audio) && self.video.controls_idle() {
             self.video.set_audio(

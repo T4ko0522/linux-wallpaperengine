@@ -24,7 +24,8 @@ class DaemonCaptureTest(unittest.TestCase):
         if not outer.is_absolute():
             outer = Path(os.environ["XDG_RUNTIME_DIR"]) / outer
         self.env = dict(os.environ, XDG_RUNTIME_DIR=str(self.root), WAYLAND_DISPLAY=str(outer),
-                        XDG_CONFIG_HOME=str(self.root / "config"), XDG_SESSION_ID="capture-test")
+                        XDG_CONFIG_HOME=str(self.root / "config"), XDG_STATE_HOME=str(self.root / "state"),
+                        XDG_SESSION_ID="capture-test")
         self.env.pop("WAYLAND_SOCKET", None)
         self.presentation_trace = self.root / "presentation.jsonl"
         if os.getenv("WALLPAPERENGINE_CAPTURE_TEST_OUTPUTS"):
@@ -145,6 +146,56 @@ class DaemonCaptureTest(unittest.TestCase):
     @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_MEDIA"), "enable patched mpv")
     def test_span_video_resumes_at_each_outputs_wallpaper_deadline(self):
         self.assert_span_video_cadence(source_fps=30, wallpaper_fps=5)
+
+    @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_OUTPUTS") == "HEADLESS-1"
+                         and os.getenv("WALLPAPERENGINE_CAPTURE_TEST_MEDIA")
+                         and os.getenv("SWAYSOCK") and shutil.which("foot") and shutil.which("grim"),
+                         "requires isolated headless Sway, foot, grim and patched mpv")
+    def test_fullscreen_release_resumes_video(self):
+        project = self.root / "video"
+        project.mkdir()
+        (project / "project.json").write_text('{"title":"Video","type":"video","file":"clip.mp4"}')
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=30:duration=8",
+            "-f", "lavfi", "-i", "anullsrc=duration=8", "-c:a", "aac", "-c:v", "mpeg4",
+            project / "clip.mp4",
+        ], check=True, timeout=10)
+
+        def lifecycle():
+            snapshot = self.status()
+            self.assertTrue(snapshot["sessions"], self.log_path.read_text(errors="replace"))
+            return snapshot["sessions"][0]["lifecycle"]
+
+        def pixels():
+            return subprocess.check_output(["grim", "-o", "HEADLESS-1", "-t", "ppm", "-"],
+                                           env=self.env, timeout=5)
+
+        for audio in (False, True):
+            with self.subTest(audio=audio):
+                self.cli("--screen-root", "HEADLESS-1", "--bg", str(project), "--assets-dir", "assets",
+                         "--fullscreen-pause-per-output", "--fullscreen-release-resources",
+                         "--no-audio-processing", "--hwdec", "no", "--scaling", "fill",
+                         *([] if audio else ["--silent"]))
+                self.wait_for(lambda: lifecycle() == "running")
+                playback = self.status()["outputs"][0]["displayed"]["wallpaper"]["playback"]
+                self.assertTrue(playback["fullscreen_release_resources"])
+                self.assertEqual(playback["audio_enabled"], audio)
+                for _ in range(2):
+                    window = subprocess.Popen(["foot", "--fullscreen", "sleep", "30"], env=self.env)
+                    try:
+                        self.wait_for(lambda: lifecycle() == "paused")
+                        time.sleep(1)  # Let asynchronous resource release finish.
+                    finally:
+                        window.terminate()
+                        window.wait(timeout=5)
+                    self.wait_for(lambda: lifecycle() == "running")
+                    # Skip the window disappearing and the first restored image.
+                    for _ in range(3):
+                        frame = pixels()
+                        self.wait_for(lambda previous=frame: pixels() != previous)
+                    output = self.status()["outputs"][0]
+                    self.assertEqual(output["displayed"]["wallpaper"]["source"]["path"], str(project))
+                    self.assertIsNone(output["error"])
 
     def assert_span_video_cadence(self, source_fps, wallpaper_fps):
         outputs = os.environ["WALLPAPERENGINE_CAPTURE_TEST_OUTPUTS"].split(",")
