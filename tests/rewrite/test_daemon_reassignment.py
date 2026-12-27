@@ -1,11 +1,8 @@
 """Exercise live independent/span reassignment in a fresh headless Sway."""
 
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
 import fcntl
 import json
 import os
-from pathlib import Path
 import shutil
 import socket
 import struct
@@ -13,7 +10,9 @@ import subprocess
 import tempfile
 import time
 import unittest
-
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from pathlib import Path
 
 BINARY = os.getenv("WALLPAPERENGINE_REASSIGNMENT_TEST_BINARY")
 SWAY = shutil.which("sway")
@@ -111,7 +110,7 @@ class DaemonReassignmentTest(unittest.TestCase):
 
     def sway_layouts(self):
         result = subprocess.run([SWAYMSG, "-r", "-t", "get_outputs"], env=self.env,
-                                capture_output=True, timeout=5)
+                                capture_output=True, check=False, timeout=5)
         if result.returncode == 0:
             return {row["name"]: tuple(row["rect"][key] for key in ("x", "y", "width", "height"))
                     for row in json.loads(result.stdout) if row["active"]}
@@ -152,7 +151,7 @@ void main() {
 
     def run_cli(self, *args):
         return subprocess.run([self.binary, *args], cwd=self.root, env=self.env,
-                              capture_output=True, text=True, timeout=25)
+                              capture_output=True, text=True, check=False, timeout=25)
 
     def successful_lines(self, returncode, stdout, stderr, count):
         self.assertEqual(returncode, 0, stdout + stderr)
@@ -348,6 +347,42 @@ void main() {
 
     def test_independent_to_span_keeps_old_playback_on_preparation_error(self):
         self.check_preparation_failure(initially_span=False)
+
+    def test_shared_wallpaper_syncs_multiple_properties_without_restarting(self):
+        project = self.independent[0]
+        metadata = project / "project.json"
+        document = json.loads(metadata.read_text())
+        document["general"] = {"properties": {
+            name: {"type": "bool", "value": True, "text": name} for name in ("clock", "particles")
+        }}
+        metadata.write_text(json.dumps(document))
+
+        first, second = OUTPUTS[:2]
+        result = self.run_cli(*self.flags, "--screen-root", first, "--bg", project)
+        self.successful_lines(result.returncode, result.stdout, result.stderr, 1)
+        # Keep the original connection so polling cannot auto-start a replacement daemon.
+        request, _ = self.enterContext(self.control_peer())
+        before = request("before", {"op": "status"})["result"]["snapshot"]
+        result = self.run_cli(*self.flags, "--screen-root", second, "--bg", project,
+                              "--property", "clock=false", "--property", "particles=false")
+        self.successful_lines(result.returncode, result.stdout, result.stderr, 1)
+
+        def synced():
+            snapshot = request("after", {"op": "status"})["result"]["snapshot"]
+            rows = {row["output_id"]: row for row in snapshot["outputs"]}
+            for output in (first, second):
+                displayed = rows[output]["displayed"]
+                if not displayed:
+                    return False
+                edits = displayed["wallpaper"]["raw_properties"]
+                if {p["name"]: p["value"] for p in edits} != {"clock": "false", "particles": "false"}:
+                    return False
+            return snapshot
+
+        after = self.wait_for(synced, "shared properties on both outputs")
+        sessions = {tuple(s["outputs"]): s["session_id"] for s in after["sessions"]}
+        self.assertEqual(sessions[(first,)], before["sessions"][0]["session_id"])
+        self.assertIn((second,), sessions)
 
     def test_failed_workshop_apply_logs_wallpaper_id_and_missing_scene(self):
         workshop_id = "1234567890"

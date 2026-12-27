@@ -3804,12 +3804,16 @@ impl<'a> SceneBackend<'a> {
         Ok(())
     }
 
-    fn set_typed_properties(
+    fn set_property_batch(
         &mut self,
         session: NativeId,
         request: RequestKey,
+        mut raw_properties: Vec<RawProperty>,
         properties: Vec<Property>,
     ) {
+        if properties.is_empty() {
+            return self.set_properties(session, request, &raw_properties);
+        }
         let result = self
             .slots
             .get(&session)
@@ -3835,7 +3839,10 @@ impl<'a> SceneBackend<'a> {
                 })
             });
         match result {
-            Ok(properties) => self.set_properties(session, request, &properties),
+            Ok(typed) => {
+                raw_properties.extend(typed);
+                self.set_properties(session, request, &raw_properties);
+            }
             Err(error) => self.events.push_back(BackendEvent::PropertyUpdated {
                 request,
                 result: Err(error),
@@ -4115,9 +4122,10 @@ impl Backend for SceneBackend<'_> {
             BackendCommand::SetProperties {
                 session,
                 request,
+                raw_properties,
                 properties,
             } => {
-                self.set_typed_properties(session, request, properties);
+                self.set_property_batch(session, request, raw_properties, properties);
             }
         }
     }

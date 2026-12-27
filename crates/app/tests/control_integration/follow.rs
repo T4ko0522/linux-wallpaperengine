@@ -908,6 +908,88 @@ fn accepted_local_reservation_fences_older_follow_ready_in_same_drain() {
     assert_eq!(displayed_path(&follower.snapshot()), Some("/local-newer"));
 }
 
+fn apply_shared_batch(f: &mut Fixture, session: NativeId, raw: &[RawProperty], typed: &[Property]) {
+    let is_batch = |c: &BackendCommand| matches!(c, BackendCommand::SetProperties { .. });
+    f.until(|n| n.commands.iter().any(is_batch));
+    let batch = {
+        let mut native = f.native.lock().unwrap();
+        let index = native.commands.iter().position(is_batch).unwrap();
+        native.commands.remove(index)
+    };
+    let BackendCommand::SetProperties {
+        session: target,
+        request,
+        raw_properties,
+        properties,
+    } = batch
+    else {
+        unreachable!()
+    };
+    assert_eq!(target, session);
+    assert_eq!(raw_properties, raw);
+    assert_eq!(properties, typed);
+    f.event(BackendEvent::PropertyUpdated {
+        request,
+        result: Ok(()),
+    });
+    f.server.tick().unwrap();
+    let snapshot = f.snapshot();
+    let displayed = &snapshot.outputs[0].displayed.as_ref().unwrap().wallpaper;
+    assert_eq!(displayed.raw_properties, raw);
+    assert_eq!(displayed.properties, typed);
+}
+
+#[test]
+fn shared_property_sync_waits_for_an_in_flight_live_update() {
+    let mut f = Fixture::new();
+    let session = first_selection(&mut f, "/shared-project");
+    let wallpaper = f.store.read().unwrap().assignments[&output()]
+        .wallpaper
+        .clone();
+    let local = f.submit(
+        "local",
+        Operation::SetProperty {
+            targets: Targets::Outputs {
+                outputs: vec![output()],
+            },
+            property: RawProperty {
+                name: PropertyName::new("clock").unwrap(),
+                value: "false".into(),
+            },
+        },
+    );
+    f.until(|n| {
+        n.commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::SetProperty { request, .. } if *request == local))
+    });
+    let shared = [RawProperty {
+        name: PropertyName::new("particles").unwrap(),
+        value: "false".into(),
+    }];
+    f.store.save_properties(&wallpaper, &shared, &[]).unwrap();
+    // Hold the render receipt across multiple settings polls.
+    drive_for(&mut f, Duration::from_millis(300));
+    assert!(
+        !f.native
+            .lock()
+            .unwrap()
+            .commands
+            .iter()
+            .any(|c| matches!(c, BackendCommand::SetProperties { .. }))
+    );
+
+    f.event(BackendEvent::PropertyUpdated {
+        request: local.clone(),
+        result: Err(ProtocolError {
+            code: ErrorCode::InvalidArgument,
+            message: "invalid local edit".into(),
+        }),
+    });
+    assert!(matches!(f.terminal(&local), TerminalOutcome::Failed { .. }));
+    apply_shared_batch(&mut f, session, &shared, &[]);
+}
+
 #[test]
 fn shared_property_changes_update_other_display_without_restarting_wallpaper() {
     let mut writer = Fixture::new();
@@ -964,38 +1046,12 @@ fn shared_property_changes_update_other_display_without_restarting_wallpaper() {
         writer.terminal(&key),
         TerminalOutcome::Success { .. }
     ));
-    follower.until(|n| n.commands.iter().any(|c| matches!(c, BackendCommand::SetProperty { session, property: actual, .. } if *session == follower_session && actual == &property)));
-    let request = follower
-        .native
-        .lock()
-        .unwrap()
-        .commands
-        .iter()
-        .find_map(|c| match c {
-            BackendCommand::SetProperty { request, .. } => Some(request.clone()),
-            _ => None,
-        })
-        .unwrap();
-    follower.event(BackendEvent::PropertyUpdated {
-        request,
-        result: Ok(()),
-    });
-    let deadline = Instant::now() + Duration::from_secs(3);
-    loop {
-        let snapshot = follower.snapshot();
-        if snapshot.outputs[0]
-            .displayed
-            .as_ref()
-            .unwrap()
-            .wallpaper
-            .raw_properties
-            == vec![property.clone()]
-        {
-            break;
-        }
-        assert!(Instant::now() < deadline);
-        std::thread::sleep(Duration::from_millis(1));
-    }
+    apply_shared_batch(
+        &mut follower,
+        follower_session,
+        std::slice::from_ref(&property),
+        &[],
+    );
     let next_property = RawProperty {
         name: property.name.clone(),
         value: "0 0 1".into(),
@@ -1007,7 +1063,12 @@ fn shared_property_changes_update_other_display_without_restarting_wallpaper() {
     else {
         unreachable!()
     };
+    let typed = Property {
+        name: PropertyName::new("enabled").unwrap(),
+        value: PropertyValue::Bool { value: false },
+    };
     wallpaper.raw_properties.push(next_property.clone());
+    wallpaper.properties.push(typed.clone());
     let next = writer.submit(
         "apply-with-property",
         Operation::Select { target, wallpaper },
@@ -1026,7 +1087,7 @@ fn shared_property_changes_update_other_display_without_restarting_wallpaper() {
         writer.terminal(&next),
         TerminalOutcome::Success { .. }
     ));
-    follower.until(|n| n.commands.iter().any(|c| matches!(c, BackendCommand::SetProperty { session, property: actual, .. } if *session == follower_session && actual == &next_property)));
+    apply_shared_batch(&mut follower, follower_session, &[next_property], &[typed]);
     assert!(
         !follower
             .native

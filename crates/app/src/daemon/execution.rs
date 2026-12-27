@@ -98,9 +98,11 @@ pub enum BackendCommand {
         request: RequestKey,
         property: RawProperty,
     },
+    /// Apply the entire delta as one update with one PropertyUpdated receipt.
     SetProperties {
         session: NativeId,
         request: RequestKey,
+        raw_properties: Vec<RawProperty>,
         properties: Vec<Property>,
     },
 }
@@ -399,7 +401,6 @@ struct PropertySync {
     request: RequestKey,
     session: NativeId,
     wallpaper: Wallpaper,
-    remaining: usize,
 }
 struct RetrySave {
     key: RequestKey,
@@ -683,14 +684,17 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
     pub(crate) fn evictable(&self) -> bool {
         self.idle() && self.retry_save.is_none()
     }
+    // Live edits and shared settings use the same single-slot render mailbox.
+    fn property_pending(&self) -> bool {
+        self.property_update.is_some() || self.property_sync.is_some()
+    }
     pub(crate) fn reassignable(&self) -> bool {
         self.initialized
             && self.publication_error.is_none()
             && !self.restart_required()
             && !self.reassignment_pending
             && self.work.is_empty()
-            && self.property_update.is_none()
-            && self.property_sync.is_none()
+            && !self.property_pending()
             && !self.saving
             && self.following.is_empty()
             && self.pending_follow.is_none()
@@ -1275,7 +1279,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 self.work[i].operation,
                 Operation::SetProperty { .. } | Operation::SetProperties { .. }
             ) {
-                if self.property_update.is_some() || self.property_sync.is_some() {
+                if self.property_pending() {
                     continue;
                 }
                 let Some(lease) = self.displayed_lease() else {
@@ -1308,6 +1312,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                             BackendCommand::SetProperties {
                                 session,
                                 request: key,
+                                raw_properties: Vec::new(),
                                 properties: properties.clone(),
                             }
                         }
@@ -1988,7 +1993,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         if snapshot.generation < self.visible.generation {
             return;
         }
-        if self.saving || self.property_sync.is_some() {
+        if self.saving || self.property_pending() {
             if self
                 .deferred_snapshot
                 .as_ref()
@@ -2017,7 +2022,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                 old.wallpaper.properties != next.wallpaper.properties
                     || old.wallpaper.raw_properties != next.wallpaper.raw_properties
             });
-        if property_only && properties_changed && !explicit && self.property_sync.is_none() {
+        if property_only && properties_changed && !explicit {
             if let Some(next) = saved.assignment.as_ref().map(|a| &a.wallpaper) {
                 if let Some(lease) = self.displayed_lease() {
                     let previous = &lease.assignment.wallpaper;
@@ -2043,8 +2048,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                             .filter(|p| !previous.properties.contains(p))
                             .cloned()
                             .collect();
-                        let remaining = raw.len() + usize::from(!typed.is_empty());
-                        if remaining > 0 {
+                        if !raw.is_empty() || !typed.is_empty() {
                             let session = lease.lease.id();
                             let request = RequestKey {
                                 scope: ClientScope {
@@ -2062,22 +2066,13 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
                                 request: request.clone(),
                                 session,
                                 wallpaper: next.clone(),
-                                remaining,
                             });
-                            for property in raw {
-                                self.backend.command(BackendCommand::SetProperty {
-                                    session,
-                                    request: request.clone(),
-                                    property,
-                                });
-                            }
-                            if !typed.is_empty() {
-                                self.backend.command(BackendCommand::SetProperties {
-                                    session,
-                                    request,
-                                    properties: typed,
-                                });
-                            }
+                            self.backend.command(BackendCommand::SetProperties {
+                                session,
+                                request,
+                                raw_properties: raw,
+                                properties: typed,
+                            });
                         }
                         self.update_visible(snapshot);
                         self.observed = Some(saved);
@@ -2232,31 +2227,16 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             return;
         }
         if let BackendEvent::PropertyUpdated { request, result } = event {
-            if self
-                .property_sync
-                .as_ref()
-                .is_some_and(|sync| sync.request == request)
-            {
+            if let Some(sync) = self.property_sync.take_if(|sync| sync.request == request) {
                 if let Err(error) = result {
                     self.error = Some(error);
-                    self.property_sync = None;
-                } else {
-                    let sync = self.property_sync.as_mut().unwrap();
-                    sync.remaining -= 1;
-                    if sync.remaining == 0 {
-                        let sync = self.property_sync.take().unwrap();
-                        if let Some(lease) = self.leases.get_mut(&sync.session) {
-                            lease.assignment.wallpaper.properties = sync.wallpaper.properties;
-                            lease.assignment.wallpaper.raw_properties =
-                                sync.wallpaper.raw_properties;
-                            self.published = None;
-                        }
-                    }
+                } else if let Some(lease) = self.leases.get_mut(&sync.session) {
+                    lease.assignment.wallpaper.properties = sync.wallpaper.properties;
+                    lease.assignment.wallpaper.raw_properties = sync.wallpaper.raw_properties;
+                    self.published = None;
                 }
-                if self.property_sync.is_none() {
-                    if let Some((snapshot, explicit)) = self.deferred_snapshot.take() {
-                        self.observe_external_with(snapshot, ledger, explicit);
-                    }
+                if let Some((snapshot, explicit)) = self.deferred_snapshot.take() {
+                    self.observe_external_with(snapshot, ledger, explicit);
                 }
                 return;
             }
@@ -2747,10 +2727,11 @@ impl<B: Backend, C: MonotonicClock + Clone> Execution for SettingsExecution<B, C
         }
         let actions = self.transition.tick();
         self.actions(actions, ledger);
-        if !self.saving {
-            if let Some((snapshot, explicit)) = self.deferred_snapshot.take() {
-                self.observe_external_with(snapshot, ledger, explicit);
-            }
+        if !self.saving
+            && !self.property_pending()
+            && let Some((snapshot, explicit)) = self.deferred_snapshot.take()
+        {
+            self.observe_external_with(snapshot, ledger, explicit);
         }
         self.try_follow(ledger);
         self.advance_playlist(ledger);
