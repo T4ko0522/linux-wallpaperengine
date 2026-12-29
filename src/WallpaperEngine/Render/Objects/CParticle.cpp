@@ -2606,9 +2606,8 @@ void CParticle::updateParticleViewProjection () {
 }
 
 void CParticle::updateParticleRenderVars () {
-    m_renderVar0 = m_ropeSegments
-	? glm::vec4 (0.0f, 0.0f, m_trailFraction, static_cast<float> (m_ropeSegments + 1))
-	: glm::vec4 (m_trailLength, m_trailMaxLength, m_trailMinLength, 0.0f);
+    m_renderVar0 = m_ropeSegments ? glm::vec4 (0.0f, 0.0f, m_trailFraction, static_cast<float> (m_ropeSegments + 1))
+				  : glm::vec4 (m_trailLength, m_trailMaxLength, m_trailMinLength, 0.0f);
 
     if (m_spritesheetFrames > 0 && m_spritesheetCols > 0 && m_spritesheetRows > 0) {
 	float frameWidth = 1.0f / static_cast<float> (m_spritesheetCols);
