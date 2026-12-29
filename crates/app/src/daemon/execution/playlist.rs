@@ -32,17 +32,16 @@ impl PlaylistState {
         self.sampled_at = now;
     }
 
-    pub(super) fn due(&mut self, now: BootTimeMs, paused: bool) -> bool {
-        if paused && !self.cursor.update_on_pause() {
-            if let Some(deadline) = &mut self.next_at {
-                deadline.0 = deadline
-                    .0
-                    .saturating_add(now.0.saturating_sub(self.sampled_at.0));
-            }
+    pub(super) fn due(&mut self, now: BootTimeMs, paused: bool, low_vram: bool) -> bool {
+        // A timer advance would allocate another renderer during resource suspension.
+        let frozen = low_vram || (paused && !self.cursor.update_on_pause());
+        if frozen && let Some(deadline) = &mut self.next_at {
+            deadline.0 = deadline
+                .0
+                .saturating_add(now.0.saturating_sub(self.sampled_at.0));
         }
         self.sampled_at = now;
-        self.next_at.is_some_and(|deadline| now.0 >= deadline.0)
-            && (!paused || self.cursor.update_on_pause())
+        !frozen && self.next_at.is_some_and(|deadline| now.0 >= deadline.0)
     }
 }
 
@@ -135,7 +134,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
         let Some(playlist) = lease.playlist.as_mut() else {
             return;
         };
-        if !playlist.due(self.clock.now(), paused) {
+        if !playlist.due(self.clock.now(), paused, self.low_vram) {
             return;
         }
         let saved = playback(&self.visible, &self.output);

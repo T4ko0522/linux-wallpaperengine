@@ -12,10 +12,11 @@ Examples:
 
 Commands:
       --daemon [--config PATH]    Run the daemon with an optional config file.
-      --check-config PATH         Validate configuration without starting the daemon.
+      --check-config PATH         Validate config without starting the daemon.
   -h, --help                      Show this help.
       --reload                    Validate and reload the active configuration.
-      --dump-config               Print effective settings, excluding temporary options.
+      --dump-config               Print effective settings, excluding temporary
+                                  options.
       --set-config JSON           Persist a partial JSON configuration.
       --status                    Show the current daemon state.
       --resync                    Fetch a fresh state snapshot.
@@ -36,7 +37,7 @@ Wallpaper and outputs:
 Playback:
   -f, --fps N                     Playback limit in FPS (1-60, default 30).
       --disable-mouse             Ignore pointer input.
-      --idle-fps-limit            Limit rendering to 15 FPS after 10 minutes of inactivity.
+      --idle-fps-limit            Cap rendering at 15 FPS after 10 idle minutes.
       --no-fullscreen-pause       Keep playing under fullscreen apps.
       --fullscreen-pause-only-active
                                   Pause only for the active fullscreen app.
@@ -46,6 +47,11 @@ Playback:
                                   Release rendering resources while paused.
       --fullscreen-pause-ignore-appid APP_ID
                                   Ignore this app when checking fullscreen.
+      --suspend-on-low-vram[=LOW_MIB,LOW_SECS,HIGH_MIB,HIGH_SECS]
+                                  Freeze desktop wallpapers and free resources
+                                  below LOW MiB for LOW seconds. Resume at or
+                                  above HIGH MiB for HIGH seconds.
+                                  Defaults to 2048,5,5120,30.
   -v, --volume N                  Set volume (0-128).
   -s, --silent                    Mute audio. Cannot be used with --volume.
       --noautomute                Keep audio on when other apps play sound.
@@ -62,7 +68,8 @@ Rendering:
                                   The output mode limits size and FPS, using
                                   the generated video when ready.
       --disable-particles         Turn off Scene particles.
-      --limit-scene-buffers       Limit Scene effect and layer buffers to output size.
+      --limit-scene-buffers       Limit Scene effect and layer buffers to the
+                                  output size.
       --disable-mouse-trails      Hide Scene cursor particles and trails.
       --disable-parallax          Turn off Scene parallax.
 
@@ -71,7 +78,8 @@ Properties and capture:
       --set-property NAME=VALUE   Set a Scene or Web property at startup.
                                   For live changes, specify one output or
                                   the entire span without a wallpaper.
-      --reset-property NAME       Restore the author default when selecting a wallpaper.
+      --reset-property NAME       Restore the author default when selecting
+                                  a wallpaper.
       --property NAME=VALUE       Alias for --set-property.
       --screenshot MS             Capture after a delay in ms. Requires
                                   --screenshot-output.

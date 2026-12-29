@@ -475,7 +475,7 @@ impl RenderWorker {
 // Native and Rust allocations share glibc arenas. Returning a session's
 // allocations can otherwise leave tens of MiB resident after playback stops.
 // The render thread only signals this process-wide, bounded worker.
-fn reclaim_unused_memory() {
+pub(crate) fn reclaim_unused_memory() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         use std::sync::OnceLock;

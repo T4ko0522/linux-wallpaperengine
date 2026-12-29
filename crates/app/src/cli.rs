@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
 };
 pub use wallpaperengine_protocol::Scaling;
-use wallpaperengine_protocol::VideoDecodeSize;
+use wallpaperengine_protocol::{LowVramPolicy, VideoDecodeSize};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputError(pub String);
@@ -112,6 +112,7 @@ pub struct PlaybackOptions {
     pub fullscreen_pause_only_active: bool,
     pub fullscreen_pause_per_output: bool,
     pub fullscreen_release_resources: bool,
+    pub low_vram: LowVramPolicy,
     pub fullscreen_pause_ignore_app_ids: Vec<String>,
     pub audio_enabled: bool,
     pub volume: u8,
@@ -140,6 +141,7 @@ impl Default for PlaybackOptions {
             fullscreen_pause_only_active: false,
             fullscreen_pause_per_output: false,
             fullscreen_release_resources: false,
+            low_vram: LowVramPolicy::default(),
             fullscreen_pause_ignore_app_ids: vec![],
             audio_enabled: true,
             volume: 15,
@@ -201,6 +203,32 @@ fn geometry(value: &str) -> Result<Geometry, InputError> {
         ));
     }
     Ok(result)
+}
+
+fn low_vram_policy(inline: Option<&str>) -> Result<LowVramPolicy, InputError> {
+    let Some(values) = inline else {
+        return Ok(LowVramPolicy {
+            enabled: true,
+            ..Default::default()
+        });
+    };
+    let parts: Vec<_> = values.split(',').collect();
+    let [low, suspend, high, resume] = parts.as_slice() else {
+        return Err(invalid(
+            "use --suspend-on-low-vram[=LOW_MIB,LOW_SECS,HIGH_MIB,HIGH_SECS]",
+        ));
+    };
+    let policy = LowVramPolicy {
+        enabled: true,
+        suspend_below_mib: unsigned(low, "VRAM suspend threshold")?,
+        suspend_after_secs: unsigned(suspend, "VRAM suspend delay")?,
+        resume_at_mib: unsigned(high, "VRAM resume threshold")?,
+        resume_after_secs: unsigned(resume, "VRAM resume delay")?,
+    };
+    policy
+        .validate()
+        .map_err(|error| invalid(error.to_string()))?;
+    Ok(policy)
 }
 
 /// Parses arguments excluding argv[0]. Does not inspect the filesystem or start playback.
@@ -322,6 +350,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
             "--layer" => Some("layer"),
             "--fullscreen-pause-per-output" => Some("fullscreen_pause_per_output"),
             "--fullscreen-release-resources" => Some("fullscreen_release_resources"),
+            "--suspend-on-low-vram" => Some("low_vram"),
             "--no-fullscreen-pause" => Some("pause_on_fullscreen"),
             "--fullscreen-pause-only-active" => Some("fullscreen_pause_only_active"),
             "--fullscreen-pause-ignore-appid" => Some("fullscreen_pause_ignore_app_ids"),
@@ -563,6 +592,7 @@ fn parse(input: &[String]) -> Result<Command, InputError> {
             }
             "--fullscreen-pause-per-output" => cli.playback.fullscreen_pause_per_output = true,
             "--fullscreen-release-resources" => cli.playback.fullscreen_release_resources = true,
+            "--suspend-on-low-vram" => cli.playback.low_vram = low_vram_policy(inline)?,
             "--no-fullscreen-pause" => cli.playback.pause_on_fullscreen = false,
             "--fullscreen-pause-only-active" => cli.playback.fullscreen_pause_only_active = true,
             "--fullscreen-pause-ignore-appid" => cli
@@ -1035,6 +1065,7 @@ fn playback_wallpaper(
         fullscreen_pause_only_active: b.fullscreen_pause_only_active,
         fullscreen_pause_per_output: b.fullscreen_pause_per_output,
         fullscreen_release_resources: b.fullscreen_release_resources,
+        low_vram: b.low_vram,
         fullscreen_pause_ignore_app_ids: b.fullscreen_pause_ignore_app_ids.clone(),
         audio_enabled: b.audio_enabled,
         automute: b.automute,

@@ -654,6 +654,39 @@ fn settings_default_budgets_match_acceptance_and_wire_cap_cannot_grow() {
 }
 
 #[test]
+fn low_vram_policy_can_be_saved_and_overridden_per_output() {
+    let dir = Temp::new();
+    let store = SettingsStore::open(&dir.0).unwrap();
+    store
+        .patch_config(
+            r#"{
+                "playback":{"low_vram":{"enabled":true,"suspend_below_mib":1536}},
+                "outputs":{"DP-1":{"playback":{"low_vram":{"enabled":false}}}}
+            }"#,
+        )
+        .unwrap();
+    let config = store.config().unwrap();
+    let (options, presentation) = config.resolve(None);
+    assert!(options.low_vram.enabled);
+    assert_eq!(options.low_vram.suspend_below_mib, 1536);
+    assert_eq!(options.low_vram.resume_at_mib, 5120);
+    assert!(!config.resolve(Some(&output("DP-1"))).0.low_vram.enabled);
+    store.save_playback(&options, &presentation).unwrap();
+    let mut wallpaper = Wallpaper::new(WallpaperSource::Path {
+        path: FilePath::new("/fixture").unwrap(),
+    });
+    store
+        .resolve_selection(&mut wallpaper, Some(&output("DP-2")))
+        .unwrap();
+    assert_eq!(wallpaper.playback.low_vram, options.low_vram);
+    assert!(
+        store
+            .patch_config(r#"{"playback":{"low_vram":{"resume_at_mib":1000}}}"#)
+            .is_err()
+    );
+}
+
+#[test]
 fn gpu_budget_can_be_enabled_and_disabled_in_saved_settings() {
     let dir = Temp::new();
     let store = SettingsStore::open(&dir.0).unwrap();

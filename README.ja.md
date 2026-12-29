@@ -127,6 +127,8 @@ Steam Workshop から壁紙をダウンロードするか、`project.json` を�
 
 使用中の GPU メモリに上限を設けるには、設定の **Rendering** で **Limit GPU memory** を有効にし、MiB 単位で指定します。既定では上限は無効です。
 
+VRAM 不足時に描画リソースを解放するには、**Rendering → Suspend on low VRAM** を有効にするか、`playback.low_vram.enabled` を `true` にします。既定の条件では、空きが 2 GiB 未満の状態が5秒続くとデスクトップ壁紙の最終フレームを残して停止し、5 GiB 以上の状態が30秒続くと再開します。再開直後に再び停止した場合は、最大5分間、不足分を加味して復帰条件を引き上げます。この機能は既定で無効で、描画に使う GPU の `GL_NVX_gpu_memory_info` 対応が必要です。
+
 ## CLI の使い方
 
 ### 使用例
@@ -152,6 +154,7 @@ wallpaperengine-app --screen-span DP-1,HDMI-A-1 --bg /path/to/wallpaper
 | `--bg ID_OR_PATH` | ダウンロード済みの Workshop ID またはローカルの壁紙フォルダーを指定します。 |
 | `--window XxYxWIDTHxHEIGHT` | Xwayland の独立ウィンドウで再生します。 |
 | `--fps FPS` | フレームレートの上限を1〜60 FPSで指定します。既定値は30です。 |
+| `--suspend-on-low-vram` | VRAM 不足時の自動停止を有効にします。`--suspend-on-low-vram=2048,5,5120,30` のように停止時の空き MiB・秒数、復帰時の空き MiB・秒数を指定できます。 |
 | `--silent` | 壁紙の音声をミュートします。 |
 | `--status` | 現在の再生状態を表示します。 |
 

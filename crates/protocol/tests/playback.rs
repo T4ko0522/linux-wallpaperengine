@@ -12,6 +12,8 @@ fn wallpaper() -> Value {
             "idle_fps_limit":true, "fps":144, "web_render_scale":100, "hwdec":"nvdec-copy", "video_decode_size":"output", "volume":128, "layer":"overlay",
             "pause_on_fullscreen":false, "fullscreen_pause_only_active":true,
             "fullscreen_pause_per_output":true, "fullscreen_release_resources":true,
+            "low_vram":{"enabled":true,"suspend_below_mib":1024,"suspend_after_secs":3,
+                "resume_at_mib":4096,"resume_after_secs":20},
             "fullscreen_pause_ignore_app_ids":["firefox"], "audio_enabled":false,
             "automute":false, "audio_processing":false, "mouse_enabled":false,
             "parallax_enabled":false, "particles_enabled":false, "limit_scene_buffers":true, "mouse_trails_enabled":false,
@@ -60,6 +62,8 @@ fn omitted_options_use_cli_defaults() {
             "playback":{"idle_fps_limit":false,"fps":30,"web_render_scale":100,"hwdec":"auto","video_decode_size":"original","layer":"bottom", "pause_on_fullscreen":true,
                 "fullscreen_pause_only_active":false,"fullscreen_pause_ignore_app_ids":[],
                 "fullscreen_pause_per_output":false,"fullscreen_release_resources":false,
+                "low_vram":{"enabled":false,"suspend_below_mib":2048,"suspend_after_secs":5,
+                    "resume_at_mib":5120,"resume_after_secs":30},
                 "audio_enabled":true,"volume":15,"automute":true,"audio_processing":true,
                 "mouse_enabled":true,"parallax_enabled":true,"particles_enabled":true, "limit_scene_buffers":false,"mouse_trails_enabled":true,
                 "dump_structure":false,"render_debug":[]}
@@ -93,6 +97,11 @@ fn invalid_options_are_rejected_on_wire_and_saved_assignment_load() {
         ("/playback/hwdec", json!("bogus")),
         ("/playback/video_decode_size", json!("bogus")),
         ("/playback/layer", json!("bogus")),
+        ("/playback/low_vram/suspend_below_mib", json!(0)),
+        ("/playback/low_vram/resume_at_mib", json!(1024)),
+        ("/playback/low_vram/resume_at_mib", json!(512)),
+        ("/playback/low_vram/suspend_after_secs", json!(0)),
+        ("/playback/low_vram/resume_after_secs", json!(0)),
         ("/playback/audio_enabled", json!("true")),
         (
             "/playback/render_debug",
@@ -142,6 +151,7 @@ fn invalid_options_are_rejected_on_wire_and_saved_assignment_load() {
         "",
         "/source",
         "/playback",
+        "/playback/low_vram",
         "/presentation",
         "/raw_properties/0",
     ] {

@@ -837,6 +837,7 @@ fn playback_flags_record_their_explicit_configuration_fields() {
         (&["--hwdec", "auto"], "hwdec"),
         (&["--layer", "bottom"], "layer"),
         (&["--no-fullscreen-pause"], "pause_on_fullscreen"),
+        (&["--suspend-on-low-vram"], "low_vram"),
         (
             &["--fullscreen-pause-only-active"],
             "fullscreen_pause_only_active",
@@ -866,6 +867,51 @@ fn playback_flags_record_their_explicit_configuration_fields() {
             [(*expected).to_owned()].into(),
             "{arguments:?}"
         );
+    }
+}
+
+#[test]
+fn low_vram_suspension_is_opt_in_and_sends_both_thresholds_and_delays() {
+    use std::path::Path;
+    use wallpaperengine_protocol::{LowVramPolicy, Operation};
+
+    assert!(!run(&["./wallpaper"]).playback.low_vram.enabled);
+    let defaults = run(&["./wallpaper", "--suspend-on-low-vram"]);
+    assert_eq!(
+        defaults.playback.low_vram,
+        LowVramPolicy {
+            enabled: true,
+            ..Default::default()
+        }
+    );
+    let options = run(&[
+        "--suspend-on-low-vram=1024,2,4096,15",
+        "--screen-root",
+        "DP-1",
+        "--bg",
+        "./wallpaper",
+        "--assets-dir",
+        "assets",
+    ]);
+    let operations = desktop_operations(&options, Path::new("/caller"), None).unwrap();
+    let Operation::Select { wallpaper, .. } = &operations[0] else {
+        panic!()
+    };
+    assert_eq!(
+        wallpaper.playback.low_vram,
+        LowVramPolicy {
+            enabled: true,
+            suspend_below_mib: 1024,
+            suspend_after_secs: 2,
+            resume_at_mib: 4096,
+            resume_after_secs: 15,
+        }
+    );
+    assert!(wallpaper.overrides.explicit_options.contains("low_vram"));
+
+    for value in ["", "1,2,3", "1,2,3,4,5", "1,-2,3,4", "3,2,3,4", "1,0,3,4"] {
+        let option = format!("--suspend-on-low-vram={value}");
+        assert!(parse_args(["./wallpaper", &option]).is_err(), "{option}");
     }
 }
 

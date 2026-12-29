@@ -147,6 +147,53 @@ class DaemonCaptureTest(unittest.TestCase):
     def test_span_video_resumes_at_each_outputs_wallpaper_deadline(self):
         self.assert_span_video_cadence(source_fps=30, wallpaper_fps=5)
 
+    @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_VRAM")
+                         and os.getenv("WALLPAPERENGINE_CAPTURE_TEST_MEDIA") and shutil.which("grim")
+                         and {"HEADLESS-1", "HEADLESS-2"}.issubset(
+                             os.getenv("WALLPAPERENGINE_CAPTURE_TEST_OUTPUTS", "").split(",")),
+                         "requires isolated headless outputs, GL_NVX_gpu_memory_info and patched mpv")
+    def test_low_vram_keeps_the_last_video_frame_until_reselection(self):
+        project = self.root / "video"
+        project.mkdir()
+        (project / "project.json").write_text('{"title":"Video","type":"video","file":"clip.mp4"}')
+        subprocess.run([
+            "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=160x96:rate=30:duration=8",
+            "-c:v", "mpeg4", project / "clip.mp4",
+        ], check=True, timeout=10)
+        options = ["--bg", str(project), "--assets-dir", "assets", "--hwdec", "no",
+                   "--no-fullscreen-pause", "--no-audio-processing", "--silent"]
+
+        def pixels(name):
+            return subprocess.check_output(["grim", "-o", name, "-t", "ppm", "-"], env=self.env, timeout=5)
+
+        def states():
+            return {s["outputs"][0]: s["lifecycle"] for s in self.status()["sessions"]}
+
+        # Force a shortage without actually exhausting the test GPU.
+        self.cli("--screen-root", "HEADLESS-1", *options, "--suspend-on-low-vram=999999,1,1000000,1")
+        self.cli("--screen-root", "HEADLESS-2", *options)
+        self.wait_for(lambda: states() == {"HEADLESS-1": "paused", "HEADLESS-2": "running"})
+        held = pixels("HEADLESS-1")
+        self.assertGreater(len(set(held.split(b"\n", 3)[3])), 8)
+        for _ in range(3):
+            frame = pixels("HEADLESS-2")
+            self.wait_for(lambda previous=frame: pixels("HEADLESS-2") != previous)
+        self.assertTrue(pixels("HEADLESS-1") == held)
+
+        # A candidate that fails to load must leave the suspended assignment intact.
+        broken = self.root / "broken"
+        broken.mkdir()
+        (broken / "project.json").write_text('{"title":"Broken","type":"video","file":"missing.mp4"}')
+        self.cli("--screen-root", "HEADLESS-1", "--bg", str(broken), "--assets-dir", "assets", succeed=False)
+        self.wait_for(lambda: states() == {"HEADLESS-1": "paused", "HEADLESS-2": "running"})
+        self.assertTrue(pixels("HEADLESS-1") == held)
+
+        # A new selection without the policy must not wait on the old threshold.
+        self.cli("--screen-root", "HEADLESS-1", *options)
+        self.wait_for(lambda: states() == {"HEADLESS-1": "running", "HEADLESS-2": "running"})
+        frame = pixels("HEADLESS-1")
+        self.wait_for(lambda: pixels("HEADLESS-1") != frame)
+
     @unittest.skipUnless(os.getenv("WALLPAPERENGINE_CAPTURE_TEST_OUTPUTS") == "HEADLESS-1"
                          and os.getenv("WALLPAPERENGINE_CAPTURE_TEST_MEDIA")
                          and os.getenv("SWAYSOCK") and shutil.which("foot") and shutil.which("grim"),
