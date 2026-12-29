@@ -439,7 +439,10 @@ fn fullscreen_pause_preserves_playlist_remaining_time() {
     f.finish(first);
     assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
     clock.advance(400);
-    f.event(BackendEvent::PauseChanged { paused: true });
+    f.event(BackendEvent::PauseChanged {
+        fullscreen: true,
+        low_vram: false,
+    });
     f.until(|native| {
         native.commands.iter().any(|command|
         matches!(command, BackendCommand::Pause { session, paused: true } if *session == first))
@@ -456,7 +459,10 @@ fn fullscreen_pause_preserves_playlist_remaining_time() {
             .iter()
             .any(|command| matches!(command, BackendCommand::Prepare { .. }))
     );
-    f.event(BackendEvent::PauseChanged { paused: false });
+    f.event(BackendEvent::PauseChanged {
+        fullscreen: false,
+        low_vram: false,
+    });
     f.server.tick().unwrap();
     clock.advance(599);
     for _ in 0..10 {
@@ -475,11 +481,8 @@ fn fullscreen_pause_preserves_playlist_remaining_time() {
     assert_ne!(first, next);
 }
 
-#[test]
-fn fullscreen_pause_keeps_update_on_pause_playlist_timers_running() {
-    let clock = FixtureClock::manual();
-    let mut f = Fixture::with_clock(None, None, clock.clone());
-    let (selection, _) = playlist(&f, "seconds");
+fn update_on_pause_playlist(f: &Fixture) -> Operation {
+    let (selection, _) = playlist(f, "seconds");
     let Operation::Select { wallpaper, .. } = &selection else {
         unreachable!()
     };
@@ -490,11 +493,54 @@ fn fullscreen_pause_keeps_update_on_pause_playlist_timers_running() {
         serde_json::from_slice(&std::fs::read(catalog_path.as_str()).unwrap()).unwrap();
     catalog["steamuser"]["general"]["playlists"][0]["settings"]["updateonpause"] = true.into();
     std::fs::write(catalog_path.as_str(), serde_json::to_vec(&catalog).unwrap()).unwrap();
+    selection
+}
+
+#[test]
+fn low_vram_freezes_update_on_pause_playlist_until_only_fullscreen_remains() {
+    let clock = FixtureClock::manual();
+    let mut f = Fixture::with_clock(None, None, clock.clone());
+    let selection = update_on_pause_playlist(&f);
     let key = f.submit("playlist", selection);
     let (first, _) = prepared_project(&mut f);
     f.finish(first);
     assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
-    f.event(BackendEvent::PauseChanged { paused: true });
+
+    clock.advance(400);
+    for (fullscreen, low_vram) in [(false, true), (true, true), (true, false)] {
+        f.event(BackendEvent::PauseChanged {
+            fullscreen,
+            low_vram,
+        });
+        f.server.tick().unwrap();
+        clock.advance(if low_vram { 5000 } else { 599 });
+        f.server.tick().unwrap();
+        let sessions = f.snapshot().sessions;
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].lifecycle, Lifecycle::Paused);
+        if low_vram {
+            // The next tick must account for this time under the old pause reasons.
+            clock.advance(1000);
+        }
+    }
+    clock.advance(1);
+    let (next, _) = prepared_project(&mut f);
+    assert_ne!(first, next);
+}
+
+#[test]
+fn fullscreen_pause_keeps_update_on_pause_playlist_timers_running() {
+    let clock = FixtureClock::manual();
+    let mut f = Fixture::with_clock(None, None, clock.clone());
+    let selection = update_on_pause_playlist(&f);
+    let key = f.submit("playlist", selection);
+    let (first, _) = prepared_project(&mut f);
+    f.finish(first);
+    assert!(matches!(f.terminal(&key), TerminalOutcome::Success { .. }));
+    f.event(BackendEvent::PauseChanged {
+        fullscreen: true,
+        low_vram: false,
+    });
     f.until(|native| {
         native.commands.iter().any(|command|
         matches!(command, BackendCommand::Pause { session, paused: true } if *session == first))

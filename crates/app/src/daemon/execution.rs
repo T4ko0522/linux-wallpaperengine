@@ -112,9 +112,10 @@ pub enum BackendEvent {
         session: NativeId,
         workshop_id: WorkshopId,
     },
-    /// The output owner's fullscreen policy changed. Applied to transition and playlist clocks.
+    /// Output pause reasons used by the transition and playlist clocks.
     PauseChanged {
-        paused: bool,
+        fullscreen: bool,
+        low_vram: bool,
     },
     /// Must precede events for sessions retired by this loss.
     OutputsLost,
@@ -497,6 +498,7 @@ pub struct SettingsExecution<B, C = Clock> {
     backend: B,
     worker: Worker,
     transition: Transition<Ticket, C>,
+    low_vram: bool,
     clock: C,
     work: Vec<Work>,
     property_update: Option<(RequestKey, SessionId)>,
@@ -620,6 +622,7 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             outputs,
             span,
             transition: Transition::new(clock.clone()),
+            low_vram: false,
             clock,
             work: vec![],
             property_update: None,
@@ -2212,17 +2215,22 @@ impl<B: Backend, C: MonotonicClock + Clone> SettingsExecution<B, C> {
             }
             return;
         }
-        if let BackendEvent::PauseChanged { paused } = event {
+        if let BackendEvent::PauseChanged {
+            fullscreen,
+            low_vram,
+        } = event
+        {
             let now = self.clock.now();
             // Settle elapsed time under the previous pause state before changing lifecycle.
             for lease in self.leases.values_mut() {
                 if let Some(playlist) = lease.playlist.as_mut() {
                     let previous =
                         self.transition.lifecycle(lease.lease.id()) == Some(Lifecycle::Paused);
-                    playlist.due(now, previous);
+                    playlist.due(now, previous, self.low_vram);
                 }
             }
-            let actions = self.transition.set_paused(paused);
+            self.low_vram = low_vram;
+            let actions = self.transition.set_paused(fullscreen || low_vram);
             self.actions(actions, ledger);
             return;
         }

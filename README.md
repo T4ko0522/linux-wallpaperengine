@@ -127,6 +127,8 @@ To restore your wallpapers when you sign in, enable **Start at login** in the GU
 
 To cap active GPU memory, enable **Limit GPU memory** under **Rendering** in Settings and enter a limit in MiB. The cap is disabled by default.
 
+To free resources when VRAM runs low, enable **Rendering → Suspend on low VRAM** or set `playback.low_vram.enabled` to `true`. By default, desktop wallpapers keep their last frame after 5 seconds below 2 GiB free and resume after 30 seconds at or above 5 GiB. If restarting immediately brings free VRAM below the lower threshold, the resume threshold increases to account for the shortfall for up to 5 minutes. The feature is off by default and requires `GL_NVX_gpu_memory_info` on the rendering GPU.
+
 ## CLI usage
 
 ### Examples
@@ -152,6 +154,7 @@ wallpaperengine-app --screen-span DP-1,HDMI-A-1 --bg /path/to/wallpaper
 | `--bg ID_OR_PATH` | Select a downloaded Workshop item or a local wallpaper folder. |
 | `--window XxYxWIDTHxHEIGHT` | Play in a standalone Xwayland window. |
 | `--fps FPS` | Limit the frame rate to 1–60 FPS. The default is 30. |
+| `--suspend-on-low-vram` | Enable automatic suspension. To customize the thresholds and delays, use `--suspend-on-low-vram=2048,5,5120,30` (suspend MiB, seconds, resume MiB, seconds). |
 | `--silent` | Mute wallpaper audio. |
 | `--status` | Show the current playback status. |
 

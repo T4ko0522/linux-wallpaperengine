@@ -2118,7 +2118,10 @@ fn fullscreen_pause_freezes_an_in_progress_fade_and_restores_gain() {
     });
     clock.advance(150);
     f.server.tick().unwrap();
-    f.event(BackendEvent::PauseChanged { paused: true });
+    f.event(BackendEvent::PauseChanged {
+        fullscreen: true,
+        low_vram: false,
+    });
     f.until(|native| {
         native.commands.iter().any(|command|
         matches!(command, BackendCommand::Pause { session, paused: true } if *session == new))
@@ -2144,7 +2147,10 @@ fn fullscreen_pause_freezes_an_in_progress_fade_and_restores_gain() {
             |command| matches!(command, BackendCommand::Present { session } if *session == new)
         ));
     }
-    f.event(BackendEvent::PauseChanged { paused: false });
+    f.event(BackendEvent::PauseChanged {
+        fullscreen: false,
+        low_vram: false,
+    });
     f.server.tick().unwrap();
     clock.advance(150);
     f.until(|native| {

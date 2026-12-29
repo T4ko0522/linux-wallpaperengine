@@ -1,7 +1,7 @@
 use super::*;
 use wallpaperengine_protocol::{
-    Clamp, FrameRate, HardwareDecoder, Layer, PlaybackOptions, PresentationOptions, RenderDebug,
-    Scaling, VideoDecodeSize, Volume, WebRenderScale,
+    Clamp, FrameRate, HardwareDecoder, Layer, LowVramPolicy, PlaybackOptions, PresentationOptions,
+    RenderDebug, Scaling, VideoDecodeSize, Volume, WebRenderScale,
 };
 
 // Absence and an explicit value equal to the default have different precedence.
@@ -61,6 +61,7 @@ playback_patch! {
     fullscreen_pause_only_active: bool,
     fullscreen_pause_per_output: bool,
     fullscreen_release_resources: bool,
+    low_vram: LowVramPolicy,
     fullscreen_pause_ignore_app_ids: Vec<String>,
     audio_enabled: bool,
     volume: Volume,

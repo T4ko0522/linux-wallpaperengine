@@ -1,5 +1,6 @@
 //! Wayland assignment rendering, presentation and cleanup on a shared host.
 pub(crate) mod av_trace;
+mod low_vram;
 use super::project::{LoadedKind, ProjectCleanup, ProjectPreparer, ProjectReceipt, ProjectTicket};
 use super::scene_clock::WallClockSnapshot;
 use super::scene_evaluation::PreparedEvaluation;
@@ -177,6 +178,7 @@ struct Slot<'a> {
     audio_monitor: Option<Rc<RefCell<SharedAudioMonitor>>>,
     stopping: bool,
     suspending: bool,
+    low_vram: low_vram::Pressure,
     failed: bool,
     resize_deferred: bool,
     mix: Mix,
@@ -314,6 +316,7 @@ pub struct SceneBackend<'a> {
     layer: Layer,
     fullscreen_paused: bool,
     fullscreen_unavailable_reported: bool,
+    low_vram_paused: bool,
     catalog: SceneCatalog,
     cpu: Budget,
     gpu: Budget,
@@ -328,7 +331,7 @@ pub struct SceneBackend<'a> {
     retry_open: bool,
     reopen_missing: bool,
     idle_missing_outputs: Option<Vec<OutputId>>,
-    last_frame_start: BTreeMap<OutputKey, Instant>,
+    last_frames: BTreeMap<OutputKey, SubmittedFrame>,
     last_unblended_presentations: BTreeMap<OutputKey, UnblendedPresentation>,
     pointer: CanvasPointer,
     pointer_origin: Option<(OutputId, (f64, f64))>,
@@ -350,6 +353,31 @@ impl SurfaceHandoff {
 struct OutputGeometry {
     position: (i32, i32),
     size: BufferSize,
+}
+
+struct SubmittedFrame {
+    started: Instant,
+    /// A full, unblended frame at this output's current layout.
+    still: Option<NativeId>,
+    confirmed: bool,
+}
+
+impl SubmittedFrame {
+    fn new(started: Instant, still: Option<NativeId>, previous: Option<&Self>) -> Self {
+        // The frame gate accepts a new swap only after the previous callback.
+        // If both frames show this assignment, an acknowledged image is
+        // available even while the newest one is in flight.
+        let confirmed = previous.is_some_and(|frame| frame.still == still);
+        Self {
+            started,
+            still,
+            confirmed,
+        }
+    }
+
+    fn can_hold(&self, id: NativeId, callback_received: bool) -> bool {
+        self.still == Some(id) && (self.confirmed || callback_received)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -555,6 +583,7 @@ pub struct SharedSceneHost(Rc<RefCell<SharedSceneState>>);
 
 struct SharedSceneState {
     host: SceneHost,
+    vram: low_vram::Sampler,
     surfaces: BTreeMap<OutputId, PhysicalSurface>,
     next_surface_group: u64,
     wake: VideoWake,
@@ -734,6 +763,7 @@ impl SharedSceneHost {
         host.set_program_wakeup(wake.clone());
         Ok(Self(Rc::new(RefCell::new(SharedSceneState {
             host,
+            vram: low_vram::Sampler::default(),
             surfaces: BTreeMap::new(),
             next_surface_group: 1,
             wake,
@@ -1010,6 +1040,7 @@ impl<'a> SceneBackend<'a> {
             layer: Layer::Background,
             fullscreen_paused: false,
             fullscreen_unavailable_reported: false,
+            low_vram_paused: false,
             catalog,
             cpu,
             gpu,
@@ -1024,7 +1055,7 @@ impl<'a> SceneBackend<'a> {
             retry_open: false,
             reopen_missing: false,
             idle_missing_outputs: None,
-            last_frame_start: BTreeMap::new(),
+            last_frames: BTreeMap::new(),
             last_unblended_presentations: BTreeMap::new(),
             pointer: CanvasPointer::default(),
             pointer_origin: None,
@@ -1607,6 +1638,7 @@ impl<'a> SceneBackend<'a> {
                         audio_monitor: None,
                         stopping: false,
                         suspending: false,
+                        low_vram: low_vram::Pressure::default(),
                         failed: false,
                         resize_deferred: false,
                         mix: Mix {
@@ -1700,7 +1732,15 @@ impl<'a> SceneBackend<'a> {
                 if slot.stopping {
                     return true;
                 }
-                if self.fullscreen_paused {
+                if self.fullscreen_paused
+                    || slot.low_vram.paused()
+                    || self
+                        .slots
+                        .values()
+                        .any(|other| !other.stopping && !other.failed)
+                {
+                    // Keep the last buffer attached while a replacement loads.
+                    // A failed replacement can still resume this assignment.
                     Phase::Suspended
                 } else {
                     match self.submit_project(&slot.wallpaper, slot.generation.current()) {
@@ -2625,6 +2665,7 @@ impl<'a> SceneBackend<'a> {
                     .is_some_and(|layout| layout.span_scale != span_scale))
         {
             self.layout = Some(OutputLayout::new(&self.geometry, span_scale)?);
+            self.last_frames.clear();
             self.last_unblended_presentations.clear();
         }
         self.key = self
@@ -2648,7 +2689,7 @@ impl<'a> SceneBackend<'a> {
     }
 
     fn retire_surface(&mut self) -> Result<()> {
-        self.last_frame_start.clear();
+        self.last_frames.clear();
         self.last_unblended_presentations.clear();
         self.pointer = CanvasPointer::default();
         self.pointer_origin = None;
@@ -2750,7 +2791,7 @@ impl<'a> SceneBackend<'a> {
                 self.surfaces
                     .retain(|_, key| shared.host.snapshot(*key).is_some());
                 span_outputs_changed = true;
-                self.last_frame_start
+                self.last_frames
                     .retain(|key, _| self.surfaces.values().any(|value| value == key));
                 self.last_unblended_presentations
                     .retain(|key, _| self.surfaces.values().any(|value| value == key));
@@ -2961,9 +3002,6 @@ impl<'a> SceneBackend<'a> {
         }
     }
     fn update_fullscreen_pause(&mut self) {
-        if self.offscreen {
-            return;
-        }
         let playback = self
             .slots
             .values()
@@ -3014,10 +3052,69 @@ impl<'a> SceneBackend<'a> {
             self.diagnostic(message);
         }
         self.fullscreen_unavailable_reported = unavailable;
-        if requested != self.fullscreen_paused {
-            self.fullscreen_paused = requested;
-            self.events
-                .push_back(BackendEvent::PauseChanged { paused: requested });
+        self.fullscreen_paused = requested;
+    }
+
+    fn update_low_vram(&mut self) -> bool {
+        // Let an incoming assignment fade in. Keep the outgoing slot's
+        // pressure state intact in case its replacement fails to load.
+        if self.slots.len() != 1 {
+            return false;
+        }
+        let Some((&id, slot)) = self.slots.iter_mut().next().filter(|(_, slot)| {
+            slot.wallpaper.playback.low_vram.enabled
+                && slot.displayed
+                && !slot.failed
+                && (!slot.stopping || slot.suspending)
+        }) else {
+            return false;
+        };
+        // Measure the cost of a restart only once it has produced a frame.
+        if slot.present.is_some() {
+            return slot.low_vram.paused();
+        }
+        let mut shared = self.host.0.borrow_mut();
+        let SharedSceneState {
+            host,
+            vram,
+            surfaces,
+            ..
+        } = &mut *shared;
+        let sample = vram.sample(Instant::now(), || host.free_vram_mib());
+
+        // Leave the existing Wayland buffers attached. They already include
+        // scaling and the individual output's crop. Every member of a span
+        // needs a confirmed frame, even if their callbacks are out of phase.
+        let can_suspend = slot.suspending
+            || matches!(slot.phase, Phase::Suspended)
+            || (!self.surfaces.is_empty()
+                && self.surfaces.iter().all(|(name, key)| {
+                    self.last_frames.get(key).is_some_and(|frame| {
+                        frame.can_hold(id, host.frame_deadline(*key).is_some())
+                    }) && surfaces.get(name).is_some_and(|surface| {
+                        surface.key == *key
+                            && surface.owner == self.group
+                            && surface.last_presenter == self.group
+                            && surface.candidate.is_none()
+                    })
+                }));
+        slot.low_vram
+            .observe(slot.wallpaper.playback.low_vram, sample, can_suspend);
+        slot.low_vram.paused()
+    }
+
+    fn update_pause(&mut self) {
+        if self.offscreen {
+            return;
+        }
+        let previous = (self.fullscreen_paused, self.low_vram_paused);
+        self.update_fullscreen_pause();
+        self.low_vram_paused = self.update_low_vram();
+        if previous != (self.fullscreen_paused, self.low_vram_paused) {
+            self.events.push_back(BackendEvent::PauseChanged {
+                fullscreen: self.fullscreen_paused,
+                low_vram: self.low_vram_paused,
+            });
         }
     }
     fn update_automute(&mut self) -> Result<()> {
@@ -3180,6 +3277,16 @@ impl<'a> SceneBackend<'a> {
     }
 
     pub(crate) fn activity_wait(&self) -> Option<ActivityWait<'_>> {
+        let mut wait = self.render_wait()?;
+        if self.slots.len() == 1
+            && let Some(next) = self.slots.values().next()?.low_vram.deadline()
+        {
+            wait.deadline = Some(wait.deadline.map_or(next, |due| due.min(next)));
+        }
+        Some(wait)
+    }
+
+    fn render_wait(&self) -> Option<ActivityWait<'_>> {
         let monitor = self.monitor.0.borrow();
         if self.reassigning
             || self.transport_failed
@@ -3191,7 +3298,9 @@ impl<'a> SceneBackend<'a> {
         {
             return None;
         }
-        if self.watching_idle_outputs() || (self.fullscreen_paused && self.all_suspended()) {
+        if self.watching_idle_outputs()
+            || ((self.fullscreen_paused || self.low_vram_paused) && self.all_suspended())
+        {
             return Some(ActivityWait::default());
         }
         if !self.compositing {
@@ -3325,9 +3434,9 @@ impl<'a> SceneBackend<'a> {
                 continue;
             };
             if let Some(interval) = interval
-                && let Some(last) = self.last_frame_start.get(&surface)
+                && let Some(last) = self.last_frames.get(&surface)
             {
-                due = due.max(*last + interval);
+                due = due.max(last.started + interval);
             }
             if due <= now {
                 // The output can become ready during the tick. Retry without
@@ -3405,16 +3514,17 @@ impl<'a> SceneBackend<'a> {
             self.compositing = self.host.ensure_compositor(key, &self.cpu, &self.gpu)?;
         }
         self.update_pointer();
-        self.update_fullscreen_pause();
+        self.update_pause();
         // Suspend only an established assignment so a candidate or fade is never
         // mistaken for a displayed wallpaper that can be recreated in place.
-        if self.fullscreen_paused && self.slots.len() == 1 {
+        if (self.fullscreen_paused || self.low_vram_paused) && self.slots.len() == 1 {
             for (id, slot) in &mut self.slots {
                 if slot.displayed
                     && !slot.stopping
                     && !slot.failed
                     && !matches!(slot.phase, Phase::Suspended)
-                    && slot.wallpaper.playback.fullscreen_release_resources
+                    && (self.low_vram_paused
+                        || slot.wallpaper.playback.fullscreen_release_resources)
                 {
                     slot.begin_stop(*id);
                     slot.suspending = true;
@@ -3444,6 +3554,7 @@ impl<'a> SceneBackend<'a> {
                     slot.audio_monitor = None;
                     slot.window_scene_gain = None;
                     slot.phase = Phase::Suspended;
+                    crate::daemon::threaded_backend::reclaim_unused_memory();
                     self.last_unblended_presentations.clear();
                     self.slots.insert(id, slot);
                 } else if complete {
@@ -3510,9 +3621,9 @@ impl<'a> SceneBackend<'a> {
                 // A Wayland frame callback can leave a surface ready across
                 // many ticks before the wallpaper's own deadline arrives.
                 ready.retain(|surface| {
-                    self.last_frame_start
+                    self.last_frames
                         .get(surface)
-                        .is_none_or(|last| now.duration_since(*last) >= interval)
+                        .is_none_or(|last| now.duration_since(last.started) >= interval)
                 });
             }
         }
@@ -3587,8 +3698,17 @@ impl<'a> SceneBackend<'a> {
             if frame_failed {
                 self.reset_candidate_mix();
             }
-            let visible =
-                !self.catalog.dynamic || frames.iter().any(|frame| frame.mix.opacity > 0.);
+            // A suspended outgoing slot has no texture left to blend with.
+            // Keep its compositor buffer visible until the replacement is opaque.
+            let replacing_still = self
+                .slots
+                .values()
+                .any(|slot| slot.suspending || matches!(slot.phase, Phase::Suspended));
+            let visible = if replacing_still {
+                frames.iter().any(|frame| frame.mix.opacity == 1.)
+            } else {
+                !self.catalog.dynamic || frames.iter().any(|frame| frame.mix.opacity > 0.)
+            };
             let mut submitted = BTreeSet::new();
             let mut pixel = None;
             let mut configured = BTreeSet::new();
@@ -3710,7 +3830,15 @@ impl<'a> SceneBackend<'a> {
                     {
                         candidate.content = current;
                     }
-                    self.last_frame_start.insert(surface, now);
+                    let still = current
+                        .filter(|layer| {
+                            layer.opacity == 1.
+                                && outgoing.is_none()
+                                && report.current_size.contains(&layer.session)
+                        })
+                        .map(|layer| layer.session);
+                    let frame = SubmittedFrame::new(now, still, self.last_frames.get(&surface));
+                    self.last_frames.insert(surface, frame);
                     if let Some(image) = presented_image {
                         self.last_unblended_presentations.insert(surface, image);
                     } else {
@@ -4393,6 +4521,26 @@ mod fixture_support;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn span_stills_do_not_require_simultaneous_frame_callbacks() {
+        let owner = wallpaperengine_runtime::session::SessionLease::allocate().unwrap();
+        let other = wallpaperengine_runtime::session::SessionLease::allocate().unwrap();
+        let now = Instant::now();
+        let first = SubmittedFrame::new(now, Some(owner.id()), None);
+        assert!(!first.can_hold(owner.id(), false));
+        assert!(first.can_hold(owner.id(), true));
+
+        // The first output submitted another frame while the second output
+        // was waiting for its first callback. Both can now retain the image.
+        let second = SubmittedFrame::new(now, Some(owner.id()), Some(&first));
+        assert!(second.can_hold(owner.id(), false));
+        assert!(!second.can_hold(other.id(), true));
+        let incoming = SubmittedFrame::new(now, Some(other.id()), Some(&second));
+        assert!(!incoming.can_hold(other.id(), false));
+        let blended = SubmittedFrame::new(now, None, Some(&second));
+        assert!(!blended.can_hold(owner.id(), true));
+    }
 
     #[test]
     fn idle_limit_preserves_low_rates_and_restores_the_configured_rate() {

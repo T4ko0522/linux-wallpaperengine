@@ -2238,6 +2238,36 @@ impl SceneHost {
     pub fn graphics_info(&mut self, key: OutputKey) -> Result<String> {
         self.host.graphics_info(key)
     }
+    /// Query the GPU backing this wallpaper, including allocations by other
+    /// applications. Never create a drawable or context just to take a sample.
+    pub(super) fn free_vram_mib(&mut self) -> Option<u32> {
+        use glow::HasContext;
+        const GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX: u32 = 0x9049;
+        // The last drawable can be out of date after a scale change while
+        // suspended. Sampling must still work before another frame is drawn.
+        self.host
+            .access_group_resources(|proof, _| {
+                if !proof
+                    .supported_extensions()
+                    .contains("GL_NVX_gpu_memory_info")
+                {
+                    return Ok(None);
+                }
+                // glGetIntegerv leaves the destination unchanged on error.
+                // Keep that distinct from a successful reading of zero KiB.
+                let mut kib = [-1];
+                unsafe {
+                    proof.get_parameter_i32_slice(
+                        GPU_MEMORY_INFO_CURRENT_AVAILABLE_VIDMEM_NVX,
+                        &mut kib,
+                    );
+                }
+                scene_gl_result(&proof)?;
+                Ok(u32::try_from(kib[0]).ok().map(|n| n / 1024))
+            })
+            .ok()?
+            .flatten()
+    }
     pub fn generation(&self) -> Option<u64> {
         self.host.generation()
     }

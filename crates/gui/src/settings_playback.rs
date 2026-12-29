@@ -14,8 +14,8 @@ use gpui_kit::{
 };
 use wallpaperengine_app::render::scene_backend::SceneCatalog;
 use wallpaperengine_protocol::{
-    Clamp, FilePath, FrameRate, HardwareDecoder, Layer, Scaling, VideoDecodeSize, Volume,
-    WebRenderScale,
+    Clamp, FilePath, FrameRate, HardwareDecoder, Layer, LowVramPolicy, Scaling, VideoDecodeSize,
+    Volume, WebRenderScale,
 };
 
 use crate::{
@@ -60,6 +60,68 @@ impl<T: Copy + PartialEq> SelectItem for OptionItem<T> {
 
 type Choice<T> = Entity<SelectState<SearchableVec<OptionItem<T>>>>;
 
+struct LowVramControls {
+    suspend_below_mib: Entity<InputState>,
+    suspend_after_secs: Entity<InputState>,
+    resume_at_mib: Entity<InputState>,
+    resume_after_secs: Entity<InputState>,
+}
+
+impl LowVramControls {
+    fn new(policy: LowVramPolicy, window: &mut Window, cx: &mut App) -> Self {
+        let mut input = |value| number(value, 1., f64::from(u32::MAX), window, cx);
+        Self {
+            suspend_below_mib: input(policy.suspend_below_mib),
+            suspend_after_secs: input(policy.suspend_after_secs),
+            resume_at_mib: input(policy.resume_at_mib),
+            resume_after_secs: input(policy.resume_after_secs),
+        }
+    }
+
+    fn read(&self, cx: &App) -> Result<LowVramPolicy, String> {
+        let read = |input: &Entity<InputState>| {
+            input.read(cx).value().trim().parse::<u32>().map_err(|_| {
+                "VRAM thresholds and delays must be positive whole numbers.".to_owned()
+            })
+        };
+        let policy = LowVramPolicy {
+            enabled: true,
+            suspend_below_mib: read(&self.suspend_below_mib)?,
+            suspend_after_secs: read(&self.suspend_after_secs)?,
+            resume_at_mib: read(&self.resume_at_mib)?,
+            resume_after_secs: read(&self.resume_after_secs)?,
+        };
+        policy.validate().map_err(|error| error.to_string())?;
+        Ok(policy)
+    }
+
+    fn render(&self, draft: &PlaybackPreferences, cx: &mut Context<SettingsDialog>) -> Div {
+        let enabled = draft.playback.low_vram.enabled;
+        let desktop = draft.mode != DisplayMode::Window;
+        div()
+            .flex()
+            .flex_col()
+            .child(toggle(
+                "Suspend on low VRAM",
+                enabled,
+                desktop,
+                cx,
+                |draft, checked| draft.playback.low_vram.enabled = checked,
+            ))
+            .when(desktop && enabled, |panel| {
+                panel.children(
+                    [
+                        ("Suspend below (MiB free)", &self.suspend_below_mib),
+                        ("Suspend delay (seconds)", &self.suspend_after_secs),
+                        ("Resume at or above (MiB free)", &self.resume_at_mib),
+                        ("Resume delay (seconds)", &self.resume_after_secs),
+                    ]
+                    .map(|(label, input)| row(label, numeric(input, label))),
+                )
+            })
+    }
+}
+
 pub(crate) struct PlaybackControls {
     scaling: Choice<Scaling>,
     clamp: Choice<Clamp>,
@@ -70,6 +132,7 @@ pub(crate) struct PlaybackControls {
     web_scale: Entity<InputState>,
     decoder: Choice<HardwareDecoder>,
     video_decode_size: Choice<VideoDecodeSize>,
+    low_vram: LowVramControls,
     ignore_app_ids: Entity<TextareaState>,
     volume: Entity<InputState>,
     audio_processing: Choice<Option<bool>>,
@@ -138,6 +201,7 @@ impl PlaybackControls {
                 window,
                 cx,
             ),
+            low_vram: LowVramControls::new(draft.playback.low_vram, window, cx),
             ignore_app_ids: cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .default_value(draft.playback.fullscreen_pause_ignore_app_ids.join("\n"))
@@ -202,6 +266,9 @@ impl PlaybackControls {
             .ok_or_else(|| "Volume must be a whole number from 0 to 128.".to_owned())?;
         let ignored = ignored_app_ids(&self.ignore_app_ids.read(cx).value())?;
 
+        if draft.playback.low_vram.enabled && draft.mode != DisplayMode::Window {
+            draft.playback.low_vram = self.low_vram.read(cx)?;
+        }
         draft.playback.fps = fps;
         draft.playback.web_render_scale = web_scale;
         draft.playback.volume = volume;
@@ -289,7 +356,8 @@ impl PlaybackControls {
                         draft.playback.limit_scene_buffers = checked;
                     },
                 ))
-                .child(assets(draft, colors, cx)),
+                .child(assets(draft, colors, cx))
+                .child(self.low_vram.render(draft, cx)),
             PlaybackSection::Fullscreen => settings
                 .child(toggle(
                     "Pause while fullscreen",

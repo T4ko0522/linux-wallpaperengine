@@ -395,7 +395,7 @@ mod tests {
             for text in ["F", "脚"] {
                 let glyph = rasterize_system("Rewrite Fixture", text, 12.0, &cpu).unwrap();
                 assert_eq!((glyph.width, glyph.height), (50, 50));
-                assert!(glyph.pixels.iter().any(|pixel| *pixel == 255));
+                assert!(glyph.pixels.contains(&255));
                 assert_eq!(
                     glyph.pixels,
                     rasterize(FONT, text, 12.0, &Budget::default())

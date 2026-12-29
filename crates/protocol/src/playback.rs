@@ -145,6 +145,46 @@ pub enum RenderDebug {
     SkipObject { id: i32 },
     SkipEffect { id: i32 },
 }
+
+/// Free VRAM thresholds and continuous dwell times for desktop playback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LowVramPolicy {
+    pub enabled: bool,
+    pub suspend_below_mib: u32,
+    pub suspend_after_secs: u32,
+    pub resume_at_mib: u32,
+    pub resume_after_secs: u32,
+}
+
+impl Default for LowVramPolicy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            suspend_below_mib: 2048,
+            suspend_after_secs: 5,
+            resume_at_mib: 5120,
+            resume_after_secs: 30,
+        }
+    }
+}
+
+impl LowVramPolicy {
+    pub fn validate(self) -> Result<(), Error> {
+        if self.suspend_below_mib == 0 || self.resume_at_mib <= self.suspend_below_mib {
+            return Err(Error::Invalid(
+                "VRAM thresholds must be positive and the resume threshold must exceed the suspend threshold",
+            ));
+        }
+        if self.suspend_after_secs == 0 || self.resume_after_secs == 0 {
+            return Err(Error::Invalid(
+                "VRAM suspend and resume delays must be positive",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlaybackOptions {
@@ -158,6 +198,7 @@ pub struct PlaybackOptions {
     pub fullscreen_pause_only_active: bool,
     pub fullscreen_pause_per_output: bool,
     pub fullscreen_release_resources: bool,
+    pub low_vram: LowVramPolicy,
     /// Case-insensitive substring matches against Wayland app_id; empty patterns have no effect.
     pub fullscreen_pause_ignore_app_ids: Vec<String>,
     pub audio_enabled: bool,
@@ -185,6 +226,7 @@ impl Default for PlaybackOptions {
             fullscreen_pause_only_active: false,
             fullscreen_pause_per_output: false,
             fullscreen_release_resources: false,
+            low_vram: LowVramPolicy::default(),
             fullscreen_pause_ignore_app_ids: vec![],
             audio_enabled: true,
             volume: Volume(15),
@@ -202,6 +244,7 @@ impl Default for PlaybackOptions {
 }
 impl PlaybackOptions {
     pub fn validate(&self) -> Result<(), Error> {
+        self.low_vram.validate()?;
         // A wire body cannot contain more entries than bytes. Use the existing
         // protocol budget rather than inventing a smaller product-specific cap.
         if self.fullscreen_pause_ignore_app_ids.len() > MAX_BODY_BYTES
